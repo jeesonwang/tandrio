@@ -9,3 +9,15 @@ name = "nanobuild"
 path = "src/main.rs"
 
 [dependencies]
+clap = { workspace = true }
+dirs = { workspace = true }
+nanobuild-types = { path = "../nanobuild-types" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+clap = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
