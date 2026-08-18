@@ -5,3 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
+nanobuild-tools = { path = "../nanobuild-tools" }
+nanobuild-types = { path = "../nanobuild-types" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

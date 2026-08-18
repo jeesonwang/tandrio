@@ -53,6 +53,18 @@ impl ToolBridge {
         }
     }
 
+    pub fn mvp() -> Self {
+        let mut b = Self::new();
+        b.register(crate::implementations::read_file::ReadFileTool);
+        b.register(crate::implementations::list_dir::ListDirTool);
+        b.register(crate::implementations::grep::GrepTool);
+        b.register(crate::implementations::write_file::WriteFileTool);
+        b.register(crate::implementations::search_replace::SearchReplaceTool);
+        let bash = b.bash.clone();
+        b.register(crate::implementations::bash::BashTool { registry: bash });
+        b
+    }
+
     pub fn register<T: Tool>(&mut self, tool: T) {
         let adapter = ToolAdapter(tool);
         self.tools
