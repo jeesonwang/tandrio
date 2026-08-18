@@ -1,1 +1,55 @@
-// conversation/chat_completions.rs / responses.rs / messages.rs
+use serde_json::{json, Value};
+
+use super::{sanitize_tool_arguments, ConversationItem, ConversationRequest};
+
+pub fn encode_chat_completions(req: &ConversationRequest) -> Value {
+    json!({
+        "model": req.model,
+        "stream": true,
+        "messages": items_to_chat_messages(&req.items),
+        "tools": req.tools.iter().map(|t| json!({
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            }
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn items_to_chat_messages(items: &[ConversationItem]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::System(s) => json!({"role": "system", "content": s.content}),
+            ConversationItem::User(u) => json!({"role": "user", "content": u.content}),
+            ConversationItem::Assistant(a) => {
+                let mut msg = json!({"role": "assistant", "content": a.content});
+                if !a.tool_calls.is_empty() {
+                    msg["tool_calls"] = Value::Array(
+                        a.tool_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": sanitize_tool_arguments(&tc.id, &tc.name, &tc.arguments),
+                                    }
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                msg
+            }
+            ConversationItem::ToolResult(t) => json!({
+                "role": "tool",
+                "tool_call_id": t.tool_call_id,
+                "content": t.content,
+            }),
+        })
+        .collect()
+}

@@ -1,0 +1,56 @@
+use nanobuild_types::conversation::chat_completions::encode_chat_completions;
+use nanobuild_types::*;
+
+fn sample_req(arguments: &str) -> ConversationRequest {
+    ConversationRequest {
+        model: "grok-4".into(),
+        tools: vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "target_file": { "type": "string" } }
+            }),
+        }],
+        items: vec![
+            ConversationItem::system("you are nanobuild"),
+            ConversationItem::user("read a.rs"),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: arguments.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "fn main() {}"),
+        ],
+    }
+}
+
+#[test]
+fn encode_system_user_assistant_tool_roundtrip() {
+    let got = encode_chat_completions(&sample_req(r#"{"target_file":"a.rs"}"#));
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/chat_completions/request_text_and_tools.json"
+    ))
+    .unwrap();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn illegal_arguments_become_empty_object_on_the_wire() {
+    let got = encode_chat_completions(&sample_req("not-json{{{"));
+    let args = got["messages"][2]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .unwrap();
+    assert_eq!(args, "{}");
+
+    for non_object in ["null", "[]", "\"text\"", "42"] {
+        let got = encode_chat_completions(&sample_req(non_object));
+        assert_eq!(
+            got["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            "{}",
+        );
+    }
+}

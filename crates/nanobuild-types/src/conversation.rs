@@ -4,6 +4,8 @@ pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
+pub use chat_completions::encode_chat_completions;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConversationItem {
