@@ -85,7 +85,11 @@ pub(crate) async fn execute_tool_calls(
 async fn write_cancelled(calls: &[ToolCall], ctx: &TurnCtx) -> ToolBatch {
     for call in calls {
         if let Err(error) = push_tool_result(ctx, &call.id, "cancelled".to_string()).await {
-            return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+            let message = format!("failed to persist cancellation: {error}");
+            let _ = ctx.events.send(SessionEvent::Error {
+                message: message.clone(),
+            });
+            return ToolBatch::Stop(TurnOutcome::Error { message });
         }
     }
     ToolBatch::Stop(TurnOutcome::Cancelled)

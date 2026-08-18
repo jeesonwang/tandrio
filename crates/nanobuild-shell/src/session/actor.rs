@@ -72,6 +72,16 @@ impl SessionActor {
                     Some(SessionCommand::Cancel { respond_to }) => {
                         if let Some(run) = &mut self.running {
                             run.cancel.cancel();
+                            if let Some(id) = self
+                                .turn_ctx
+                                .current_request_id
+                                .lock()
+                                .unwrap()
+                                .clone()
+                            {
+                                self.turn_ctx.sampler.cancel(&id);
+                            }
+                            self.turn_ctx.bridge.kill_foreground_bash();
                             run.cancel_acks.push(respond_to);
                         } else {
                             let _ = respond_to.send(());
