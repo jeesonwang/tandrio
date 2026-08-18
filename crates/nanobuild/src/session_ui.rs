@@ -27,6 +27,7 @@ pub async fn run_session_ui(
     definition: AgentDefinition,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
 ) -> i32 {
@@ -35,6 +36,7 @@ pub async fn run_session_ui(
         definition,
         sampler,
         permission,
+        asks_rx,
         resume_path,
         first_prompt,
         None,
@@ -47,19 +49,16 @@ pub async fn run_session_ui_with_input(
     definition: AgentDefinition,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
     input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
 ) -> i32 {
-    let (perm, asks_rx) = InteractivePermission::pair();
-    if permission.bypass() {
-        perm.set_bypass(true);
-    }
     let handle = match AgentHost::new_session(
         cwd,
         definition.clone(),
         sampler.clone(),
-        perm.clone(),
+        permission.clone(),
         resume_path,
     )
     .await
@@ -85,7 +84,7 @@ pub async fn run_session_ui_with_input(
     run_session_loop(
         handle,
         events,
-        perm,
+        permission,
         asks_rx,
         input_rx,
         first_prompt,
@@ -107,7 +106,6 @@ pub async fn run_session_loop(
     sampler: SamplerConfig,
 ) -> i32 {
     let mut prompt_rx: Option<oneshot::Receiver<TurnOutcome>> = None;
-    let mut last_outcome: Option<TurnOutcome> = None;
     let mut turn_running = false;
     let mut active_ask: Option<PermissionAsk> = None;
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
@@ -134,7 +132,10 @@ pub async fn run_session_loop(
                     let _ = io::stdout().flush();
                     streamed = true;
                 }
-                Some(SessionEvent::ReasoningDelta { .. }) => {}
+                Some(SessionEvent::ReasoningDelta { text }) => {
+                    print_reasoning_delta(&text);
+                    streamed = true;
+                }
                 Some(SessionEvent::ToolStarted { name, summary }) => {
                     println!("{name}: {summary}");
                 }
@@ -151,10 +152,11 @@ pub async fn run_session_loop(
                     streamed = false;
                     turn_running = false;
                     cancel_ack = None;
-                    last_outcome = Some(outcome);
+                    print_turn_outcome(&outcome);
                 }
                 None => {
-                    return exit_code(last_outcome);
+                    eprintln!("session actor exited unexpectedly");
+                    return 1;
                 }
             },
             reply = async {
@@ -164,9 +166,7 @@ pub async fn run_session_loop(
                 }
             }, if prompt_rx.is_some() => {
                 prompt_rx = None;
-                if let Some(outcome) = reply {
-                    last_outcome = Some(outcome);
-                }
+                let _ = reply;
             },
             _ack = async {
                 match cancel_ack.as_mut() {
@@ -281,6 +281,18 @@ fn spawn_reedline_input() -> mpsc::UnboundedReceiver<InputEvent> {
     rx
 }
 
+fn print_reasoning_delta(text: &str) {
+    print!("\x1b[2m{text}\x1b[0m");
+    let _ = io::stdout().flush();
+}
+
+fn print_turn_outcome(outcome: &TurnOutcome) {
+    match outcome {
+        TurnOutcome::Cancelled => eprintln!("cancelled"),
+        TurnOutcome::Error { .. } | TurnOutcome::Completed { .. } | TurnOutcome::Empty => {}
+    }
+}
+
 fn print_banner(handle: &SessionHandle, sampler: &SamplerConfig) {
     println!(
         "nanobuild  model={}  api={}  cwd={}  session={}",
@@ -307,13 +319,6 @@ fn send_prompt(handle: &SessionHandle, text: String) -> oneshot::Receiver<TurnOu
         respond_to: tx,
     });
     rx
-}
-
-fn exit_code(outcome: Option<TurnOutcome>) -> i32 {
-    match outcome {
-        Some(TurnOutcome::Completed { .. }) | Some(TurnOutcome::Empty) | None => 0,
-        Some(TurnOutcome::Cancelled) | Some(TurnOutcome::Error { .. }) => 1,
-    }
 }
 
 fn handle_ctrl_c(

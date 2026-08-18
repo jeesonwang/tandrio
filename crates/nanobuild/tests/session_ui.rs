@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use nanobuild::{
     handle_clear, handle_exit, parse_input, resolve_resume_path, run_session_loop,
-    split_continuation, InputEvent, InputPolicy, InteractivePermission, ParsedInput, SlashCommand,
+    run_session_ui_with_input, split_continuation, InputEvent, InputPolicy, InteractivePermission,
+    ParsedInput, SlashCommand,
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
@@ -325,6 +326,107 @@ async fn clear_creation_failure_keeps_old_session_alive() {
 fn continue_without_print_still_resolves_resume_path() {
     let latest = Some(PathBuf::from("/tmp/sess.jsonl"));
     assert_eq!(resolve_resume_path(true, latest.clone()).unwrap(), latest);
+}
+
+#[tokio::test]
+async fn session_actor_death_exits_nonzero() {
+    let handle = dummy_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let code = timeout(
+        Duration::from_secs(2),
+        run_session_loop(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+        ),
+    )
+    .await
+    .expect("ui should finish after actor death");
+    assert_eq!(code, 1);
+}
+
+#[tokio::test]
+async fn reasoning_delta_does_not_change_final_text() {
+    let (handle, _) = spawn_scripted(
+        vec![ScriptedResponse::Events(vec![
+            SamplingEvent::ReasoningDelta {
+                request_id: String::new(),
+                text: "secret-thought".into(),
+            },
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "Hi".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse {
+                    content: "Hi".into(),
+                    tool_calls: vec![],
+                },
+            },
+        ])],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        Some("think".into()),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+    sleep(Duration::from_millis(100)).await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn injected_permission_receives_slash_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx.send(InputEvent::Line("/yes".into())).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission.clone(),
+            asks_rx,
+            Some(path),
+            None,
+            Some(input_rx),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+    assert!(permission.bypass());
 }
 
 #[tokio::test]

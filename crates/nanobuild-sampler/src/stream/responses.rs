@@ -25,6 +25,14 @@ impl ResponsesAccumulator {
                 self.content.push_str(text);
                 vec![Delta::Text(text.to_string())]
             }
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                let text = data.get("delta").and_then(|d| d.as_str()).unwrap_or("");
+                if text.is_empty() {
+                    return vec![];
+                }
+                self.saw_output = true;
+                vec![Delta::Thinking(text.to_string())]
+            }
             "response.output_item.added" => {
                 let item = &data["item"];
                 if item["type"].as_str() != Some("function_call") {

@@ -23,6 +23,12 @@ impl ChatCompletionsAccumulator {
                 out.push(Delta::Text(text.to_string()));
             }
         }
+        if let Some(text) = delta.get("reasoning_content").and_then(|c| c.as_str()) {
+            if !text.is_empty() {
+                self.saw_output = true;
+                out.push(Delta::Thinking(text.to_string()));
+            }
+        }
         if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
             for call in calls {
                 let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;

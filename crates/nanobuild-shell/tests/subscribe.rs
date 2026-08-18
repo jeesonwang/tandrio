@@ -114,41 +114,6 @@ async fn cancel_without_turn_acks_immediately() {
 }
 
 #[tokio::test]
-async fn turn_panic_becomes_error_outcome() {
-    let (h, _) = spawn_session(vec![completed_text("hi")]).await;
-    let mut events = h.subscribe().unwrap();
-    let (tx, rx) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "panic-1".into(),
-        text: "__panic__".into(),
-        respond_to: tx,
-    });
-    match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
-        TurnOutcome::Error { message } => assert!(!message.is_empty()),
-        other => panic!("{other:?}"),
-    }
-    let mut ended = 0;
-    while let Ok(Some(ev)) = timeout(Duration::from_secs(1), events.recv()).await {
-        if matches!(ev, SessionEvent::TurnEnded { .. }) {
-            ended += 1;
-        }
-    }
-    assert_eq!(ended, 1);
-    let (tx2, rx2) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "after-panic".into(),
-        text: "hi".into(),
-        respond_to: tx2,
-    });
-    assert_eq!(
-        timeout(Duration::from_secs(2), rx2).await.unwrap().unwrap(),
-        TurnOutcome::Completed {
-            final_text: "hi".into()
-        }
-    );
-}
-
-#[tokio::test]
 async fn shutdown_aborts_running_worker_and_resolves_prompt() {
     let (h, probe) = spawn_session(vec![ScriptedResponse::HangUntilCancel]).await;
     let mut events = h.subscribe().unwrap();

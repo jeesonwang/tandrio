@@ -102,6 +102,47 @@ async fn streams_text_deltas_then_completed() {
 }
 
 #[tokio::test]
+async fn reasoning_content_emits_reasoning_and_is_excluded_from_content() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[
+        r#"{"choices":[{"delta":{"reasoning_content":"secret-thought"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"Hi"}}]}"#,
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer test-key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("r-think".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    let thoughts: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            SamplingEvent::ReasoningDelta { request_id, text } => {
+                Some((request_id.as_str(), text.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thoughts, vec![("r-think", "secret-thought")]);
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert_eq!(response.content, "Hi");
+            assert!(!response.content.contains("secret-thought"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn accumulates_tool_arguments_by_index() {
     let server = MockServer::start().await;
     let body = sse_body(&[

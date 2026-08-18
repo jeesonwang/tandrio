@@ -62,9 +62,7 @@ pub async fn process_conversation_turn(
     let mut samples = 0u32;
     loop {
         if samples >= MAX_MODEL_SAMPLES {
-            return TurnOutcome::Error {
-                message: "exceeded 20 model samples".into(),
-            };
+            return sample_cap_exceeded(&ctx.events);
         }
         samples += 1;
 
@@ -126,9 +124,7 @@ pub async fn process_conversation_turn(
         match execute_tool_calls(response.tool_calls, &ctx, &cancel).await {
             ToolBatch::Continue => {
                 if samples >= MAX_MODEL_SAMPLES {
-                    return TurnOutcome::Error {
-                        message: "exceeded 20 model samples".into(),
-                    };
+                    return sample_cap_exceeded(&ctx.events);
                 }
             }
             ToolBatch::Stop(outcome) => return outcome,
@@ -198,6 +194,14 @@ fn handle_sample_event(
     }
 }
 
+fn sample_cap_exceeded(events: &mpsc::UnboundedSender<SessionEvent>) -> TurnOutcome {
+    let message = String::from("exceeded 20 model samples");
+    let _ = events.send(SessionEvent::Error {
+        message: message.clone(),
+    });
+    TurnOutcome::Error { message }
+}
+
 fn sample_error(events: &mpsc::UnboundedSender<SessionEvent>, error: SamplingError) -> SampleOut {
     if matches!(error, SamplingError::Cancelled) {
         return SampleOut::Outcome(TurnOutcome::Cancelled);
@@ -258,6 +262,7 @@ pub(crate) fn spawn_turn_supervisor(
     ctx: TurnCtx,
 ) -> (JoinHandle<()>, AbortHandle) {
     let worker = tokio::spawn(async move {
+        #[cfg(test)]
         if text == "__panic__" {
             panic!("test panic");
         }
@@ -279,4 +284,77 @@ pub(crate) fn spawn_turn_supervisor(
         guard.finish(outcome);
     });
     (supervisor, worker_abort)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nanobuild_agent::AgentDefinition;
+    use nanobuild_chat::ChatStateHandle;
+    use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+    use nanobuild_tools::AtomicPermission;
+    use nanobuild_types::ConversationResponse;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    use crate::{AgentHost, SessionCommand, SessionEvent, TurnOutcome};
+
+    fn completed_text(text: &str) -> ScriptedResponse {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse {
+                content: text.into(),
+                tool_calls: vec![],
+            },
+        }])
+    }
+
+    #[tokio::test]
+    async fn turn_panic_becomes_error_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text("hi")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            "grok-4".into(),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "panic-1".into(),
+            text: "__panic__".into(),
+            respond_to: tx,
+        });
+        match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
+            TurnOutcome::Error { message } => assert!(!message.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        let mut ended = 0;
+        while let Ok(Some(ev)) = timeout(Duration::from_secs(1), events.recv()).await {
+            if matches!(ev, SessionEvent::TurnEnded { .. }) {
+                ended += 1;
+            }
+        }
+        assert_eq!(ended, 1);
+        let (tx2, rx2) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "after-panic".into(),
+            text: "hi".into(),
+            respond_to: tx2,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx2).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "hi".into()
+            }
+        );
+    }
 }

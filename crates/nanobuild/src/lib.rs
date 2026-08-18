@@ -25,7 +25,10 @@ pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, Slash
 pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
-pub use session_ui::{handle_clear, handle_exit, run_session_loop, run_session_ui, InputEvent};
+pub use session_ui::{
+    handle_clear, handle_exit, run_session_loop, run_session_ui, run_session_ui_with_input,
+    InputEvent,
+};
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
@@ -81,7 +84,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     if !plan.print {
-        let (permission, _asks) = InteractivePermission::pair();
+        let (permission, asks) = InteractivePermission::pair();
         if cli.yes {
             permission.set_bypass(true);
         }
@@ -90,6 +93,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
             definition,
             sampler,
             permission,
+            asks,
             plan.resume_path,
             cli.prompt,
         )

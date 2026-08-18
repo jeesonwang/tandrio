@@ -320,13 +320,18 @@ async fn twenty_first_sample_is_not_sent() {
         })
         .collect();
     let (h, probe, _) = spawn_session(scripts).await;
-    let _ev = h.subscribe().unwrap();
+    let mut ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "loop").await;
     match outcome {
         TurnOutcome::Error { message } => assert!(message.contains("20"), "{message}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(probe.submits.load(Ordering::SeqCst), 20);
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Error { message } if message.contains("20")
+    )));
 }
 
 #[tokio::test]
