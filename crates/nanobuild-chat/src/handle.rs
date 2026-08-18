@@ -43,7 +43,8 @@ impl ChatStateHandle {
         Ok(Self::start(path, file, items))
     }
 
-    pub(crate) async fn spawn_with_writer<W>(
+    /// Inject a custom writer (tests: fail-after-N / in-memory). Production uses [`Self::spawn`].
+    pub async fn spawn_with_writer<W>(
         path: PathBuf,
         mut writer: W,
         initial_system: String,

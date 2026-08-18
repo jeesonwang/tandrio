@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -14,6 +17,37 @@ use nanobuild_sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedR
 use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionHandle};
 use nanobuild_types::{ConversationItem, ConversationResponse, ToolCall};
+
+/// Each JSONL item does one `write_all` + one `flush`; count both toward `remaining_ok`.
+struct FailAfterNWriter {
+    remaining_ok: usize,
+}
+
+impl AsyncWrite for FailAfterNWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.remaining_ok == 0 {
+            return Poll::Ready(Err(std::io::Error::other("injected write failure")));
+        }
+        self.remaining_ok -= 1;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.remaining_ok == 0 {
+            return Poll::Ready(Err(std::io::Error::other("injected flush failure")));
+        }
+        self.remaining_ok -= 1;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 struct ScriptedPermission {
     bypass: AtomicBool,
@@ -106,6 +140,23 @@ struct Spawned {
     cwd: PathBuf,
 }
 
+async fn spawn_session_with_chat(
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    chat: ChatStateHandle,
+    cwd: PathBuf,
+) -> Spawned {
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        permission,
+        "grok-4".into(),
+    );
+    Spawned { handle, chat, cwd }
+}
+
 async fn spawn_session_with(
     sampler: SamplerHandle,
     permission: Arc<dyn PermissionHandle>,
@@ -115,16 +166,8 @@ async fn spawn_session_with(
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let handle = AgentHost::new_session_with_handles(
-        cwd.clone(),
-        AgentDefinition::builtin(),
-        sampler,
-        chat.clone(),
-        permission,
-        "grok-4".into(),
-    );
     std::mem::forget(dir);
-    Spawned { handle, chat, cwd }
+    spawn_session_with_chat(sampler, permission, chat, cwd).await
 }
 
 async fn spawn_session_with_sampler(sampler: SamplerHandle) -> SessionHandle {
@@ -344,4 +387,77 @@ async fn remaining_calls_get_cancelled_results() {
         })
         .collect();
     assert_eq!(results.len(), 2, "{items:?}");
+}
+
+#[tokio::test]
+async fn cancel_persist_failure_is_error_not_cancelled() {
+    // system + user + assistant = 3 items × (write + flush); next push (cancelled ToolResult) fails
+    let chat = ChatStateHandle::spawn_with_writer(
+        PathBuf::from("/tmp/unused-cancel-persist.jsonl"),
+        FailAfterNWriter { remaining_ok: 6 },
+        "sys".into(),
+    )
+    .await
+    .unwrap();
+    let perm = ScriptedPermission::pending();
+    let (sampler, _probe) = scripted_handle(vec![completed_with_calls(
+        "",
+        vec![tool_call(
+            "c1",
+            "write_file",
+            r#"{"path":"tmp/x","content":"secret"}"#,
+        )],
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    let spawned = spawn_session_with_chat(sampler, perm.clone(), chat, cwd).await;
+    let mut ev = spawned.handle.subscribe().unwrap();
+    let (ptx, prx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "persist-fail-1".into(),
+        text: "write".into(),
+        respond_to: ptx,
+    });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if !perm.seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("permission request not seen");
+
+    let (ctx, crx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Cancel { respond_to: ctx });
+
+    let outcome = timeout(Duration::from_secs(2), prx).await.unwrap().unwrap();
+    match outcome {
+        TurnOutcome::Error { message } => {
+            assert!(
+                message.contains("failed to persist cancellation"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+    timeout(Duration::from_secs(2), crx).await.unwrap().unwrap();
+
+    let mut saw_error_event = false;
+    while let Ok(event) = ev.try_recv() {
+        if let SessionEvent::Error { message } = event {
+            if message.contains("failed to persist cancellation") {
+                saw_error_event = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_error_event,
+        "SessionEvent::Error with persist cancellation message required"
+    );
 }
