@@ -10,11 +10,15 @@ nanobuild-agent = { path = "../nanobuild-agent" }
 nanobuild-chat = { path = "../nanobuild-chat" }
 nanobuild-sampler = { path = "../nanobuild-sampler" }
 nanobuild-tools = { path = "../nanobuild-tools" }
+nanobuild-types = { path = "../nanobuild-types" }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 nanobuild-sampler = { path = "../nanobuild-sampler", features = ["test-util"] }
 nanobuild-types = { path = "../nanobuild-types" }
 tempfile = { workspace = true }

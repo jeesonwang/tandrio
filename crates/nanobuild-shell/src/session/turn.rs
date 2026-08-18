@@ -1,51 +1,224 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc;
+use nanobuild_chat::ChatError;
+use nanobuild_sampler::{SamplerHandle, SamplingError, SamplingEvent};
+use nanobuild_types::{AssistantItem, ConversationResponse};
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use super::{TurnCtx, TurnOutcome};
+use super::tool_calls::{execute_tool_calls, ToolBatch};
+use super::{SessionEvent, SharedSamplerEvents, TurnCtx, TurnOutcome};
 
-static STUB_HANG_DROP_PROBE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-
-pub fn set_stub_hang_drop_probe(flag: Arc<AtomicBool>) {
-    *STUB_HANG_DROP_PROBE.lock().expect("stub hang drop probe") = Some(flag);
-}
-
-fn take_stub_hang_drop_probe() -> Option<Arc<AtomicBool>> {
-    STUB_HANG_DROP_PROBE
-        .lock()
-        .expect("stub hang drop probe")
-        .take()
-}
-
-struct DropProbe {
-    flag: Arc<AtomicBool>,
-}
-
-impl Drop for DropProbe {
-    fn drop(&mut self) {
-        self.flag.store(true, Ordering::SeqCst);
-    }
-}
+pub const MAX_MODEL_SAMPLES: u32 = 20;
 
 pub(crate) struct TurnFinished {
     pub prompt_id: String,
     pub outcome: TurnOutcome,
 }
 
-pub async fn process_conversation_turn(
-    text: String,
-    _cancel: CancellationToken,
-    _ctx: TurnCtx,
-) -> TurnOutcome {
-    if text == "__hang__" {
-        let _probe = take_stub_hang_drop_probe().map(|flag| DropProbe { flag });
-        std::future::pending::<()>().await;
-        unreachable!()
+enum SampleOut {
+    Response(ConversationResponse),
+    Outcome(TurnOutcome),
+}
+
+struct CurrentRequestGuard {
+    slot: Arc<Mutex<Option<String>>>,
+}
+
+impl CurrentRequestGuard {
+    fn set(slot: Arc<Mutex<Option<String>>>, request_id: String) -> Self {
+        *slot.lock().expect("current request id") = Some(request_id);
+        Self { slot }
     }
-    TurnOutcome::Completed { final_text: text }
+}
+
+impl Drop for CurrentRequestGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().expect("current request id") = None;
+    }
+}
+
+pub(crate) fn persistence_outcome(
+    events: &mpsc::UnboundedSender<SessionEvent>,
+    error: ChatError,
+) -> TurnOutcome {
+    let message = error.to_string();
+    let _ = events.send(SessionEvent::Error {
+        message: message.clone(),
+    });
+    TurnOutcome::Error { message }
+}
+
+pub async fn process_conversation_turn(
+    user_text: String,
+    cancel: CancellationToken,
+    ctx: TurnCtx,
+) -> TurnOutcome {
+    if let Err(error) = ctx.chat.push_user_message(user_text).await {
+        return persistence_outcome(&ctx.events, error);
+    }
+
+    let mut samples = 0u32;
+    loop {
+        if samples >= MAX_MODEL_SAMPLES {
+            return TurnOutcome::Error {
+                message: "exceeded 20 model samples".into(),
+            };
+        }
+        samples += 1;
+
+        let tools = ctx.bridge.tool_definitions();
+        let req = match ctx.chat.build_request(tools, ctx.model.clone()).await {
+            Ok(req) => req,
+            Err(error) => return persistence_outcome(&ctx.events, error),
+        };
+        let request_id = uuid::Uuid::now_v7().to_string();
+        let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+        if cancel.is_cancelled() {
+            return TurnOutcome::Cancelled;
+        }
+        ctx.sampler.submit(request_id.clone(), req);
+        let response = match drain_sample(
+            ctx.sampler.clone(),
+            ctx.sampler_events.clone(),
+            &ctx.events,
+            &cancel,
+            &request_id,
+        )
+        .await
+        {
+            SampleOut::Response(response) => response,
+            SampleOut::Outcome(outcome) => return outcome,
+        };
+        drop(_current);
+
+        if response.tool_calls.is_empty() {
+            if response.content.is_empty() {
+                return TurnOutcome::Empty;
+            }
+            if let Err(error) = ctx
+                .chat
+                .push_assistant(AssistantItem {
+                    content: response.content.clone(),
+                    tool_calls: vec![],
+                })
+                .await
+            {
+                return persistence_outcome(&ctx.events, error);
+            }
+            return TurnOutcome::Completed {
+                final_text: response.content,
+            };
+        }
+
+        if let Err(error) = ctx
+            .chat
+            .push_assistant(AssistantItem {
+                content: response.content,
+                tool_calls: response.tool_calls.clone(),
+            })
+            .await
+        {
+            return persistence_outcome(&ctx.events, error);
+        }
+
+        match execute_tool_calls(response.tool_calls, &ctx, &cancel).await {
+            ToolBatch::Continue => {
+                if samples >= MAX_MODEL_SAMPLES {
+                    return TurnOutcome::Error {
+                        message: "exceeded 20 model samples".into(),
+                    };
+                }
+            }
+            ToolBatch::Stop(outcome) => return outcome,
+        }
+    }
+}
+
+async fn drain_sample(
+    sampler: SamplerHandle,
+    sampler_events: SharedSamplerEvents,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+    cancel: &CancellationToken,
+    request_id: &str,
+) -> SampleOut {
+    let mut rx = sampler_events.lock().await;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                // submit 与这里的 cancel 由同一个 worker 顺序发送；即使 actor 的
+                // best-effort cancel 早于 SamplerActor 注册，这一次也在 submit 之后。
+                sampler.cancel(request_id);
+                return SampleOut::Outcome(TurnOutcome::Cancelled);
+            }
+            event = rx.recv() => match event {
+                Ok(event) => {
+                    if let Some(out) = handle_sample_event(event, request_id, events) {
+                        return out;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return sample_error(events, SamplingError::Lagged);
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    let message = String::from("sampler event channel closed");
+                    let _ = events.send(SessionEvent::Error {
+                        message: message.clone(),
+                    });
+                    return SampleOut::Outcome(TurnOutcome::Error { message });
+                }
+            }
+        }
+    }
+}
+
+fn handle_sample_event(
+    event: SamplingEvent,
+    request_id: &str,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+) -> Option<SampleOut> {
+    if sampling_request_id(&event) != request_id {
+        return None;
+    }
+    match event {
+        SamplingEvent::TextDelta { text, .. } => {
+            let _ = events.send(SessionEvent::TextDelta { text });
+            None
+        }
+        SamplingEvent::ReasoningDelta { text, .. } => {
+            let _ = events.send(SessionEvent::ReasoningDelta { text });
+            None
+        }
+        SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
+        SamplingEvent::Error { error, .. } => Some(sample_error(events, error)),
+        SamplingEvent::StreamStarted { .. }
+        | SamplingEvent::ToolCallDelta { .. }
+        | SamplingEvent::Retrying { .. } => None,
+    }
+}
+
+fn sample_error(events: &mpsc::UnboundedSender<SessionEvent>, error: SamplingError) -> SampleOut {
+    if matches!(error, SamplingError::Cancelled) {
+        return SampleOut::Outcome(TurnOutcome::Cancelled);
+    }
+    let message = error.to_string();
+    let _ = events.send(SessionEvent::Error {
+        message: message.clone(),
+    });
+    SampleOut::Outcome(TurnOutcome::Error { message })
+}
+
+fn sampling_request_id(event: &SamplingEvent) -> &str {
+    match event {
+        SamplingEvent::StreamStarted { request_id }
+        | SamplingEvent::TextDelta { request_id, .. }
+        | SamplingEvent::ReasoningDelta { request_id, .. }
+        | SamplingEvent::ToolCallDelta { request_id, .. }
+        | SamplingEvent::Retrying { request_id, .. }
+        | SamplingEvent::Completed { request_id, .. }
+        | SamplingEvent::Error { request_id, .. } => request_id,
+    }
 }
 
 struct FinishGuard {

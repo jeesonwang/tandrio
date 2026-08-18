@@ -1,1 +1,105 @@
-// Serial tool dispatch is implemented in Task 14.
+use nanobuild_tools::{is_auto_allow, preview_summary, PermissionDecision, ToolContext};
+use nanobuild_types::{ToolCall, ToolResultItem};
+use tokio_util::sync::CancellationToken;
+
+use super::turn::persistence_outcome;
+use super::{SessionEvent, TurnCtx, TurnOutcome};
+
+pub(crate) enum ToolBatch {
+    Continue,
+    Stop(TurnOutcome),
+}
+
+pub(crate) async fn execute_tool_calls(
+    calls: Vec<ToolCall>,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+) -> ToolBatch {
+    for (index, call) in calls.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return write_cancelled(&calls[index..], ctx).await;
+        }
+
+        let args = match serde_json::from_str(&call.arguments) {
+            Ok(args) => args,
+            Err(error) => {
+                if let Err(error) =
+                    push_tool_result(ctx, &call.id, format!("invalid tool arguments: {error}"))
+                        .await
+                {
+                    return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+                }
+                continue;
+            }
+        };
+
+        let tool_ctx = ToolContext {
+            cwd: ctx.cwd.clone(),
+            cancel: cancel.clone(),
+        };
+        let summary = preview_summary(&tool_ctx, &call.name, &args).await;
+        let decision = if is_auto_allow(&call.name) || ctx.permission.bypass() {
+            PermissionDecision::Allow
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => PermissionDecision::Cancelled,
+                decision = ctx.permission.request(&call.name, &summary) => decision,
+            }
+        };
+
+        match decision {
+            PermissionDecision::Allow => {
+                let name = call.name.clone();
+                let _ = ctx.events.send(SessionEvent::ToolStarted {
+                    name: name.clone(),
+                    summary,
+                });
+                let result = ctx.bridge.call(tool_ctx, &call.name, args, &call.id).await;
+                let _ = ctx.events.send(SessionEvent::ToolFinished {
+                    name,
+                    ok: result.ok,
+                });
+                if let Err(error) = push_tool_result(ctx, &call.id, result.prompt_text).await {
+                    return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+                }
+            }
+            PermissionDecision::Deny => {
+                if let Err(error) =
+                    push_tool_result(ctx, &call.id, "permission denied".to_string()).await
+                {
+                    return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+                }
+            }
+            PermissionDecision::Cancelled => {
+                return write_cancelled(&calls[index..], ctx).await;
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return ToolBatch::Stop(TurnOutcome::Cancelled);
+    }
+    ToolBatch::Continue
+}
+
+async fn write_cancelled(calls: &[ToolCall], ctx: &TurnCtx) -> ToolBatch {
+    for call in calls {
+        if let Err(error) = push_tool_result(ctx, &call.id, "cancelled".to_string()).await {
+            return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+        }
+    }
+    ToolBatch::Stop(TurnOutcome::Cancelled)
+}
+
+async fn push_tool_result(
+    ctx: &TurnCtx,
+    tool_call_id: &str,
+    content: String,
+) -> nanobuild_chat::ChatResult<()> {
+    ctx.chat
+        .push_tool_result(ToolResultItem {
+            tool_call_id: tool_call_id.to_string(),
+            content,
+        })
+        .await
+}
