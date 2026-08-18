@@ -1,24 +1,6 @@
-use nanobuild_types::{ConversationResponse, ToolCall};
-
 use crate::events::SamplingError;
-
-pub enum Delta {
-    Text(String),
-    #[allow(dead_code)]
-    Thinking(String),
-    Tool {
-        index: u32,
-        id: Option<String>,
-        name: Option<String>,
-        arguments_delta: Option<String>,
-    },
-}
-
-pub struct AccumTool {
-    pub id: String,
-    pub name: String,
-    pub arguments: String,
-}
+use crate::stream::{into_response, AccumTool, Delta};
+use nanobuild_types::ConversationResponse;
 
 #[derive(Default)]
 pub struct ChatCompletionsAccumulator {
@@ -88,18 +70,7 @@ impl ChatCompletionsAccumulator {
     }
 
     pub fn into_response(self) -> ConversationResponse {
-        ConversationResponse {
-            content: self.content,
-            tool_calls: self
-                .tools
-                .into_iter()
-                .map(|t| ToolCall {
-                    id: t.id,
-                    name: t.name,
-                    arguments: t.arguments,
-                })
-                .collect(),
-        }
+        into_response(self.content, self.tools)
     }
 }
 

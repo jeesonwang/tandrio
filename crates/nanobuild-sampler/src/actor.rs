@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use nanobuild_types::conversation::encode_chat_completions;
+use nanobuild_types::conversation::messages::encode_messages;
+use nanobuild_types::conversation::responses::encode_responses;
 use nanobuild_types::{ApiBackend, ConversationRequest, ConversationResponse};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -12,7 +14,10 @@ use crate::config::SamplerConfig;
 use crate::events::{SamplingError, SamplingEvent};
 use crate::handle::SamplerCommand;
 use crate::retry::{backoff_ms, classify, to_error, RetryClass, MAX_RETRIES};
-use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator, Delta};
+use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
+use crate::stream::messages::MessagesAccumulator;
+use crate::stream::responses::ResponsesAccumulator;
+use crate::stream::{Delta, SseEvent, SseParser, StreamKind};
 
 pub async fn run(
     config: SamplerConfig,
@@ -103,6 +108,79 @@ enum AttemptOutcome {
     Cancelled,
 }
 
+enum StreamSession {
+    Chat(ChatCompletionsAccumulator),
+    Responses(ResponsesAccumulator),
+    Messages(MessagesAccumulator),
+}
+
+impl StreamSession {
+    fn new(kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::ChatCompletions => Self::Chat(ChatCompletionsAccumulator::default()),
+            StreamKind::Responses => Self::Responses(ResponsesAccumulator::default()),
+            StreamKind::Messages => Self::Messages(MessagesAccumulator::default()),
+        }
+    }
+
+    fn apply(&mut self, ev: &SseEvent) -> Result<Vec<Delta>, SamplingError> {
+        match self {
+            Self::Chat(acc) => push_sse_line(acc, &format!("data: {}", ev.data)),
+            Self::Responses(acc) => Ok(acc.apply(&ev.event, &parse_sse_data(&ev.data)?)),
+            Self::Messages(acc) => Ok(acc.apply(&ev.event, &parse_sse_data(&ev.data)?)),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Chat(acc) => acc.saw_done,
+            Self::Responses(acc) => acc.completed,
+            Self::Messages(acc) => acc.stopped,
+        }
+    }
+
+    fn saw_output(&self) -> bool {
+        match self {
+            Self::Chat(acc) => acc.saw_output,
+            Self::Responses(acc) => acc.saw_output,
+            Self::Messages(acc) => acc.saw_output,
+        }
+    }
+
+    fn into_response(self) -> ConversationResponse {
+        match self {
+            Self::Chat(acc) => acc.into_response(),
+            Self::Responses(acc) => acc.into_response(),
+            Self::Messages(acc) => acc.into_response(),
+        }
+    }
+
+    fn incomplete_message(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "stream ended without [DONE]",
+            Self::Responses(_) => "stream ended without response.completed",
+            Self::Messages(_) => "stream ended without message_stop",
+        }
+    }
+}
+
+fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingError> {
+    if data.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(data).map_err(|e| SamplingError::Transport {
+        message: e.to_string(),
+    })
+}
+
+fn encode_body(backend: ApiBackend, request: &ConversationRequest) -> serde_json::Value {
+    match backend {
+        ApiBackend::ChatCompletions => encode_chat_completions(request),
+        ApiBackend::Responses => encode_responses(request),
+        ApiBackend::Messages => encode_messages(request),
+    }
+}
+
 async fn run_request(
     config: SamplerConfig,
     client: reqwest::Client,
@@ -181,14 +259,8 @@ async fn do_attempt(
     cancel: &CancellationToken,
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> AttemptOutcome {
-    if config.api_backend != ApiBackend::ChatCompletions {
-        return AttemptOutcome::Fatal(SamplingError::Transport {
-            message: format!("unsupported api backend: {}", config.api_backend.as_str()),
-        });
-    }
-
     let url = join_url(&config.base_url, config.api_backend.path());
-    let body = encode_chat_completions(request);
+    let body = encode_body(config.api_backend, request);
     let builder = apply_auth(
         client.post(&url).json(&body),
         config.auth_scheme,
@@ -243,9 +315,9 @@ async fn do_attempt(
         request_id: request_id.to_string(),
     });
 
-    let mut acc = ChatCompletionsAccumulator::default();
+    let mut session = StreamSession::new(StreamKind::from_backend(config.api_backend));
+    let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
-    let mut buf = Vec::new();
 
     loop {
         let chunk = tokio::select! {
@@ -256,7 +328,7 @@ async fn do_attempt(
             None => break,
             Some(Err(e)) => {
                 let message = e.to_string();
-                if acc.saw_output {
+                if session.saw_output() {
                     return AttemptOutcome::Fatal(SamplingError::Transport { message });
                 }
                 return AttemptOutcome::Retry {
@@ -266,28 +338,29 @@ async fn do_attempt(
                 };
             }
             Some(Ok(bytes)) => {
-                buf.extend_from_slice(&bytes);
-                if let Err(error) = drain_lines(&mut buf, &mut acc, request_id, event_tx) {
+                if let Err(error) =
+                    drain_sse(&mut parser, &mut session, &bytes, request_id, event_tx)
+                {
                     return AttemptOutcome::Fatal(error);
                 }
-                if acc.saw_done {
-                    return AttemptOutcome::Success(acc.into_response());
+                if session.is_finished() {
+                    return AttemptOutcome::Success(session.into_response());
                 }
             }
         }
     }
 
-    if !buf.is_empty() {
-        if let Err(error) = apply_line(&mut acc, &buf, request_id, event_tx) {
+    if let Some(ev) = parser.finish() {
+        if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
             return AttemptOutcome::Fatal(error);
         }
     }
 
-    if acc.saw_done {
-        return AttemptOutcome::Success(acc.into_response());
+    if session.is_finished() {
+        return AttemptOutcome::Success(session.into_response());
     }
-    let message = "stream ended without [DONE]".to_string();
-    if acc.saw_output {
+    let message = session.incomplete_message().to_string();
+    if session.saw_output() {
         AttemptOutcome::Fatal(SamplingError::Transport { message })
     } else {
         AttemptOutcome::Retry {
@@ -298,30 +371,29 @@ async fn do_attempt(
     }
 }
 
-fn drain_lines(
-    buf: &mut Vec<u8>,
-    acc: &mut ChatCompletionsAccumulator,
+fn drain_sse(
+    parser: &mut SseParser,
+    session: &mut StreamSession,
+    bytes: &[u8],
     request_id: &str,
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> Result<(), SamplingError> {
-    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-        let line: Vec<u8> = buf.drain(..=pos).collect();
-        apply_line(acc, &line, request_id, event_tx)?;
-        if acc.saw_done {
+    for ev in parser.push(bytes) {
+        apply_sse(session, &ev, request_id, event_tx)?;
+        if session.is_finished() {
             break;
         }
     }
     Ok(())
 }
 
-fn apply_line(
-    acc: &mut ChatCompletionsAccumulator,
-    line: &[u8],
+fn apply_sse(
+    session: &mut StreamSession,
+    ev: &SseEvent,
     request_id: &str,
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> Result<(), SamplingError> {
-    let line = String::from_utf8_lossy(line);
-    let deltas = push_sse_line(acc, &line)?;
+    let deltas = session.apply(ev)?;
     for delta in deltas {
         match delta {
             Delta::Text(text) => {
