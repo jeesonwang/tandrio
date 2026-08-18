@@ -1,0 +1,134 @@
+use nanobuild_types::ConversationItem;
+use tokio::io::AsyncWrite;
+use tokio::sync::mpsc;
+
+use crate::commands::ChatCommand;
+use crate::persist;
+use crate::{ChatError, ChatResult};
+
+pub(crate) async fn run<W>(
+    mut writer: W,
+    mut items: Vec<ConversationItem>,
+    mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let mut failed: Option<String> = None;
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            ChatCommand::Push { item, reply } => {
+                let _ = reply.send(push(&mut writer, &mut items, &mut failed, item).await);
+            }
+            ChatCommand::BuildRequest {
+                tools,
+                model,
+                reply,
+            } => {
+                let _ = reply.send(snapshot(&failed, || nanobuild_types::ConversationRequest {
+                    items: items.clone(),
+                    tools,
+                    model,
+                }));
+            }
+            ChatCommand::Items { reply } => {
+                let _ = reply.send(snapshot(&failed, || items.clone()));
+            }
+        }
+    }
+}
+
+async fn push<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    items: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
+    item: ConversationItem,
+) -> ChatResult<()> {
+    if let Some(msg) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    match persist::write_item(writer, &item).await {
+        Ok(()) => {
+            items.push(item);
+            Ok(())
+        }
+        Err(err) => {
+            *failed = Some(err.to_string());
+            Err(err)
+        }
+    }
+}
+
+fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult<T> {
+    if let Some(msg) = failed {
+        Err(ChatError::PersistenceFailed(msg.clone()))
+    } else {
+        Ok(build())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::AsyncWrite;
+
+    use crate::handle::ChatStateHandle;
+    use crate::ChatError;
+
+    struct FailAfterNWriter {
+        remaining_ok: usize,
+    }
+
+    impl AsyncWrite for FailAfterNWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.remaining_ok == 0 {
+                return Poll::Ready(Err(std::io::Error::other("injected write failure")));
+            }
+            self.remaining_ok -= 1;
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.remaining_ok == 0 {
+                return Poll::Ready(Err(std::io::Error::other("injected flush failure")));
+            }
+            self.remaining_ok -= 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_or_flush_failure_is_returned_to_caller() {
+        let writer = FailAfterNWriter { remaining_ok: 2 };
+        let chat = ChatStateHandle::spawn_with_writer(
+            PathBuf::from("/tmp/unused.jsonl"),
+            writer,
+            "sys".into(),
+        )
+        .await
+        .unwrap();
+        let err = chat
+            .push_user_message("must fail".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ChatError::Io(_) | ChatError::PersistenceFailed(_)
+        ));
+        assert!(chat.build_request(vec![], "m".into()).await.is_err());
+    }
+}
