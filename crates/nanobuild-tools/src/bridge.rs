@@ -1,31 +1,55 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nanobuild_types::ToolSpec;
 
 use crate::dispatch::{ErasedTool, ToolAdapter};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
-/// Placeholder until Task 10 adds pgid / kill. Do not introduce `BashHandle`.
-#[derive(Default)]
-pub struct BashRegistry;
+#[derive(Clone, Default)]
+pub struct BashRegistry {
+    pgid: Arc<Mutex<Option<i32>>>,
+}
 
 impl BashRegistry {
     pub fn new() -> Self {
-        Self
+        Self {
+            pgid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn register(&self, pgid: i32) {
+        *self.pgid.lock().expect("bash registry") = Some(pgid);
+    }
+
+    pub fn clear(&self, pgid: i32) {
+        let mut slot = self.pgid.lock().expect("bash registry");
+        if *slot == Some(pgid) {
+            *slot = None;
+        }
+    }
+
+    pub fn kill(&self) {
+        let pgid = self.pgid.lock().expect("bash registry").as_ref().copied();
+        let Some(pgid) = pgid else {
+            return;
+        };
+        // Safety: `pgid` is a process group this registry created. `kill(-pgid, …)`
+        // signals that group only; it does not wait and does not take call() locks.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
     }
 }
 
 pub struct ToolBridge {
     tools: HashMap<String, Arc<dyn ErasedTool>>,
-    bash: Option<Arc<BashRegistry>>,
+    pub bash: Arc<BashRegistry>,
 }
 
 impl ToolBridge {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
-            bash: None,
+            bash: Arc::new(BashRegistry::new()),
         }
     }
 
@@ -61,9 +85,7 @@ impl ToolBridge {
     }
 
     pub fn kill_foreground_bash(&self) {
-        let Some(_bash) = &self.bash else {
-            return;
-        };
+        self.bash.kill();
     }
 }
 
