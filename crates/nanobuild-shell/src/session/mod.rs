@@ -1,0 +1,47 @@
+mod actor;
+mod commands;
+mod events;
+mod handle;
+mod spawn;
+pub mod tool_calls;
+pub mod turn;
+
+pub use commands::{SessionCommand, TurnOutcome};
+pub use events::{SessionEvent, SubscribeError};
+pub use handle::SessionHandle;
+pub(crate) use spawn::spawn;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::{SamplerHandle, SamplingEvent};
+use nanobuild_tools::{PermissionHandle, ToolBridge};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub type SharedSamplerEvents =
+    Arc<tokio::sync::Mutex<tokio::sync::broadcast::Receiver<SamplingEvent>>>;
+
+#[derive(Clone)]
+pub struct TurnCtx {
+    pub sampler: SamplerHandle,
+    pub sampler_events: SharedSamplerEvents,
+    pub current_request_id: Arc<std::sync::Mutex<Option<String>>>,
+    pub chat: ChatStateHandle,
+    pub bridge: Arc<ToolBridge>,
+    pub permission: Arc<dyn PermissionHandle>,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub events: mpsc::UnboundedSender<SessionEvent>,
+}
+
+pub struct RunningTurn {
+    pub prompt_id: String,
+    pub prompt_reply: Option<oneshot::Sender<TurnOutcome>>,
+    pub cancel: CancellationToken,
+    pub supervisor_join: JoinHandle<()>,
+    pub worker_abort: tokio::task::AbortHandle,
+    pub cancel_acks: Vec<oneshot::Sender<()>>,
+}
