@@ -1,0 +1,40 @@
+{
+  "model": "grok-4",
+  "stream": true,
+  "max_tokens": 8192,
+  "system": "you are nanobuild",
+  "messages": [
+    { "role": "user", "content": "read a.rs" },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "c1",
+          "name": "read_file",
+          "input": { "target_file": "a.rs" }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "c1",
+          "content": "fn main() {}"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read a file",
+      "input_schema": {
+        "type": "object",
+        "properties": { "target_file": { "type": "string" } }
+      }
+    }
+  ]
+}
