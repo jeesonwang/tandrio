@@ -1,7 +1,10 @@
 mod cli;
 mod config;
 mod headless;
+mod input;
 mod permission_headless;
+mod permission_ui;
+mod session_ui;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -18,8 +21,11 @@ pub use config::{
     EnvSnapshot,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
+pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
+pub use permission_ui::{InteractivePermission, PermissionAsk};
+pub use session_ui::{handle_clear, handle_exit, run_session_loop, run_session_ui, InputEvent};
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
@@ -54,19 +60,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         }
     };
 
-    if !plan.print {
-        println!("nanobuild session UI is not implemented yet");
-        return 0;
-    }
-
-    let prompt = match read_merged_prompt(cli.prompt.clone()) {
-        Ok(prompt) => prompt,
-        Err(err) => {
-            eprintln!("{err}");
-            return 2;
-        }
-    };
-
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
@@ -79,7 +72,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     if cli.yes {
         definition.permission_mode = PermissionMode::BypassPermissions;
     }
-    let permission = Arc::new(HeadlessPermission::new(cli.yes));
     let sampler = SamplerConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,
@@ -88,6 +80,31 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         auth_scheme: cfg.auth,
     };
 
+    if !plan.print {
+        let (permission, _asks) = InteractivePermission::pair();
+        if cli.yes {
+            permission.set_bypass(true);
+        }
+        return run_session_ui(
+            cwd,
+            definition,
+            sampler,
+            permission,
+            plan.resume_path,
+            cli.prompt,
+        )
+        .await;
+    }
+
+    let prompt = match read_merged_prompt(cli.prompt.clone()) {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+
+    let permission = Arc::new(HeadlessPermission::new(cli.yes));
     let interrupt = CancellationToken::new();
     let sig = interrupt.clone();
     tokio::spawn(async move {

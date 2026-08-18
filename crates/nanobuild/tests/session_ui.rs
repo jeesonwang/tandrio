@@ -1,0 +1,353 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nanobuild::{
+    handle_clear, handle_exit, parse_input, resolve_resume_path, run_session_loop,
+    split_continuation, InputEvent, InputPolicy, InteractivePermission, ParsedInput, SlashCommand,
+};
+use nanobuild_agent::AgentDefinition;
+use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use nanobuild_shell::{
+    AgentHost, HostError, SamplerConfig, SessionCommand, SessionHandle, TurnOutcome,
+};
+use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionHandle};
+use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ToolCall};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{sleep, timeout};
+
+fn test_sampler_config() -> SamplerConfig {
+    SamplerConfig {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: "k".into(),
+        model: "grok-4".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+    }
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse {
+            content: text.into(),
+            tool_calls: vec![],
+        },
+    }])
+}
+
+fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse {
+            content: content.into(),
+            tool_calls,
+        },
+    }])
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+fn dummy_handle() -> SessionHandle {
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = mpsc::unbounded_channel();
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+}
+
+fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut gate = Some(open);
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to } => {
+                    if let Some(rx) = gate.take() {
+                        let _ = rx.await;
+                    }
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+            }
+        }
+    });
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "latched".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/latched.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+}
+
+async fn spawn_scripted(
+    scripts: Vec<ScriptedResponse>,
+    permission: Arc<dyn PermissionHandle>,
+) -> (SessionHandle, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        permission,
+        "grok-4".into(),
+    );
+    std::mem::forget(dir);
+    (handle, cwd)
+}
+
+struct NotifyOnRequest {
+    inner: Arc<InteractivePermission>,
+    hit: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl PermissionHandle for NotifyOnRequest {
+    async fn request(&self, name: &str, summary: &str) -> PermissionDecision {
+        let fut = self.inner.request(name, summary);
+        self.hit.notify_one();
+        fut.await
+    }
+
+    fn set_bypass(&self, on: bool) {
+        self.inner.set_bypass(on);
+    }
+
+    fn bypass(&self) -> bool {
+        self.inner.bypass()
+    }
+}
+
+#[test]
+fn parse_slash_commands() {
+    assert!(matches!(
+        parse_input("/help"),
+        ParsedInput::Slash(SlashCommand::Help)
+    ));
+    assert!(matches!(
+        parse_input("/exit"),
+        ParsedInput::Slash(SlashCommand::Exit)
+    ));
+    assert!(matches!(
+        parse_input("/yes"),
+        ParsedInput::Slash(SlashCommand::Yes)
+    ));
+    assert!(matches!(
+        parse_input("/clear"),
+        ParsedInput::Slash(SlashCommand::Clear)
+    ));
+    assert!(matches!(parse_input(" /yes"), ParsedInput::Prompt(_))); // 前导空格不当命令
+    assert!(matches!(parse_input("hello"), ParsedInput::Prompt(s) if s == "hello"));
+}
+
+#[test]
+fn mid_turn_cannot_submit() {
+    assert!(!InputPolicy { turn_running: true }.can_submit());
+    assert!(InputPolicy {
+        turn_running: false
+    }
+    .can_submit());
+}
+
+#[test]
+fn backslash_continues_line() {
+    assert_eq!(split_continuation("hello\\"), Some("hello".into()));
+    assert_eq!(split_continuation("hello"), None);
+}
+
+#[tokio::test]
+async fn yes_sets_bypass_immediately() {
+    let (p, _asks) = InteractivePermission::pair();
+    assert!(!p.bypass());
+    p.set_bypass(true);
+    assert!(p.bypass());
+}
+
+#[tokio::test]
+async fn permission_ctrl_c_is_cancelled_not_deny() {
+    let (p, mut asks) = InteractivePermission::pair();
+    let request = tokio::spawn({
+        let p = p.clone();
+        async move { p.request("write_file", "diff").await }
+    });
+    let ask = asks.recv().await.unwrap();
+    let _ = ask.reply.send(PermissionDecision::Cancelled);
+    assert_eq!(request.await.unwrap(), PermissionDecision::Cancelled);
+}
+
+#[tokio::test]
+async fn permission_ask_is_serviced_while_turn_is_running() {
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let wrapped = Arc::new(NotifyOnRequest {
+        inner: permission.clone(),
+        hit: hit.clone(),
+    });
+    let (handle, cwd) = spawn_scripted(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"created.txt","content":"secret"}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        wrapped,
+    )
+    .await;
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        Some("write it".into()),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+
+    timeout(Duration::from_secs(2), hit.notified())
+        .await
+        .expect("permission request should start");
+    input_tx.send(InputEvent::Line("n".into())).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(!cwd.join("created.txt").exists());
+}
+
+#[tokio::test]
+async fn clear_and_exit_wait_for_cancel_ack() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let handle = spawn_latched_handle(open_rx);
+    let create_called = Arc::new(AtomicBool::new(false));
+    let flag = create_called.clone();
+    let mut clear_fut = std::pin::pin!(handle_clear(&handle, true, move || {
+        flag.store(true, Ordering::SeqCst);
+        async { Ok(dummy_handle()) }
+    }));
+
+    tokio::select! {
+        _ = &mut clear_fut => panic!("handle_clear finished before latch opened"),
+        _ = sleep(Duration::from_millis(50)) => {}
+    }
+    assert!(!create_called.load(Ordering::SeqCst));
+
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), clear_fut)
+        .await
+        .expect("handle_clear should finish after latch")
+        .expect("create_new should succeed");
+
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let handle = spawn_latched_handle(open_rx);
+    let mut exit_fut = std::pin::pin!(handle_exit(&handle, true));
+    tokio::select! {
+        _ = &mut exit_fut => panic!("handle_exit finished before latch opened"),
+        _ = sleep(Duration::from_millis(50)) => {}
+    }
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), exit_fut)
+        .await
+        .expect("handle_exit should finish after latch");
+}
+
+#[tokio::test]
+async fn clear_creation_failure_keeps_old_session_alive() {
+    let (handle, _) = spawn_scripted(
+        vec![completed_text("still alive")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+
+    let err = handle_clear(&handle, false, || async {
+        Err(HostError::Resume("injected failure".into()))
+    })
+    .await;
+    assert!(err.is_err());
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "after-clear-fail".into(),
+        text: "hello".into(),
+        respond_to: tx,
+    });
+    let outcome = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("old handle should still accept Prompt")
+        .expect("prompt reply");
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "still alive".into()
+        }
+    );
+}
+
+#[test]
+fn continue_without_print_still_resolves_resume_path() {
+    let latest = Some(PathBuf::from("/tmp/sess.jsonl"));
+    assert_eq!(resolve_resume_path(true, latest.clone()).unwrap(), latest);
+}
+
+#[tokio::test]
+async fn session_ui_new_session_receives_resume_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "old-sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("remember me".into()).await.unwrap();
+    drop(chat);
+
+    let h = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(path),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.session_id(), id);
+    let jsonl = std::fs::read_to_string(h.session_path()).unwrap();
+    assert!(jsonl.contains("remember me"));
+    assert!(!jsonl.lines().next().unwrap().contains("old-sys"));
+}

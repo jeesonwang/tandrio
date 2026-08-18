@@ -1,0 +1,443 @@
+use std::future::Future;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nanobuild_agent::AgentDefinition;
+use nanobuild_sampler::SamplerConfig;
+use nanobuild_shell::{
+    AgentHost, HostError, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
+};
+use nanobuild_tools::PermissionDecision;
+use reedline::{DefaultPrompt, Reedline, Signal};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
+use crate::permission_ui::{InteractivePermission, PermissionAsk};
+
+pub enum InputEvent {
+    Line(String),
+    CtrlC,
+    Eof,
+    Error(String),
+}
+
+pub async fn run_session_ui(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    resume_path: Option<PathBuf>,
+    first_prompt: Option<String>,
+) -> i32 {
+    run_session_ui_with_input(
+        cwd,
+        definition,
+        sampler,
+        permission,
+        resume_path,
+        first_prompt,
+        None,
+    )
+    .await
+}
+
+pub async fn run_session_ui_with_input(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    resume_path: Option<PathBuf>,
+    first_prompt: Option<String>,
+    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+) -> i32 {
+    let (perm, asks_rx) = InteractivePermission::pair();
+    if permission.bypass() {
+        perm.set_bypass(true);
+    }
+    let handle = match AgentHost::new_session(
+        cwd,
+        definition.clone(),
+        sampler.clone(),
+        perm.clone(),
+        resume_path,
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let events = match handle.subscribe() {
+        Ok(events) => events,
+        Err(err) => {
+            eprintln!("{err:?}");
+            return 2;
+        }
+    };
+    let input_rx = match input_rx {
+        Some(rx) => rx,
+        None => spawn_reedline_input(),
+    };
+    print_banner(&handle, &sampler);
+    run_session_loop(
+        handle,
+        events,
+        perm,
+        asks_rx,
+        input_rx,
+        first_prompt,
+        definition,
+        sampler,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_loop(
+    mut handle: SessionHandle,
+    mut events: mpsc::UnboundedReceiver<SessionEvent>,
+    permission: Arc<InteractivePermission>,
+    mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    first_prompt: Option<String>,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+) -> i32 {
+    let mut prompt_rx: Option<oneshot::Receiver<TurnOutcome>> = None;
+    let mut last_outcome: Option<TurnOutcome> = None;
+    let mut turn_running = false;
+    let mut active_ask: Option<PermissionAsk> = None;
+    let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
+    let mut pending_line: Option<String> = None;
+    let mut streamed = false;
+
+    if let Some(text) = first_prompt {
+        if !text.is_empty() {
+            prompt_rx = Some(send_prompt(&handle, text));
+            turn_running = true;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            ask = asks_rx.recv() => if let Some(ask) = ask {
+                println!("{}: {}", ask.name, ask.summary);
+                active_ask = Some(ask);
+            },
+            event = events.recv() => match event {
+                Some(SessionEvent::TextDelta { text }) => {
+                    print!("{text}");
+                    let _ = io::stdout().flush();
+                    streamed = true;
+                }
+                Some(SessionEvent::ReasoningDelta { .. }) => {}
+                Some(SessionEvent::ToolStarted { name, summary }) => {
+                    println!("{name}: {summary}");
+                }
+                Some(SessionEvent::ToolFinished { name, ok }) => {
+                    println!("{name} {}", if ok { "ok" } else { "failed" });
+                }
+                Some(SessionEvent::Error { message }) => {
+                    eprintln!("{message}");
+                }
+                Some(SessionEvent::TurnEnded { outcome }) => {
+                    if streamed {
+                        println!();
+                    }
+                    streamed = false;
+                    turn_running = false;
+                    cancel_ack = None;
+                    last_outcome = Some(outcome);
+                }
+                None => {
+                    return exit_code(last_outcome);
+                }
+            },
+            reply = async {
+                match prompt_rx.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => None,
+                }
+            }, if prompt_rx.is_some() => {
+                prompt_rx = None;
+                if let Some(outcome) = reply {
+                    last_outcome = Some(outcome);
+                }
+            },
+            _ack = async {
+                match cancel_ack.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => None,
+                }
+            }, if cancel_ack.is_some() => {
+                cancel_ack = None;
+            },
+            input = input_rx.recv() => match input {
+                Some(InputEvent::Line(line)) => {
+                    if let Some(code) = handle_line(
+                        line,
+                        &mut handle,
+                        &mut events,
+                        &permission,
+                        &mut asks_rx,
+                        &mut prompt_rx,
+                        &mut turn_running,
+                        &mut active_ask,
+                        &mut cancel_ack,
+                        &mut pending_line,
+                        &definition,
+                        &sampler,
+                    ).await {
+                        return code;
+                    }
+                }
+                Some(InputEvent::CtrlC) => {
+                    if let Some(code) = handle_ctrl_c(
+                        &handle,
+                        &mut active_ask,
+                        &mut cancel_ack,
+                        turn_running,
+                    ) {
+                        return code;
+                    }
+                }
+                Some(InputEvent::Eof) | None => {
+                    handle_exit(&handle, turn_running).await;
+                    return 0;
+                }
+                Some(InputEvent::Error(message)) => {
+                    eprintln!("{message}");
+                    handle_exit(&handle, turn_running).await;
+                    return 1;
+                }
+            },
+        }
+    }
+}
+
+pub async fn handle_clear<F, Fut>(
+    handle: &SessionHandle,
+    turn_running: bool,
+    create_new: F,
+) -> Result<(SessionHandle, mpsc::UnboundedReceiver<SessionEvent>), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<SessionHandle, HostError>>,
+{
+    if turn_running {
+        wait_cancel_ack(handle).await;
+    }
+    let new_handle = create_new().await.map_err(|err| err.to_string())?;
+    let events = new_handle.subscribe().map_err(|err| format!("{err:?}"))?;
+    handle.send(SessionCommand::Shutdown);
+    Ok((new_handle, events))
+}
+
+pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
+    if turn_running {
+        wait_cancel_ack(handle).await;
+    }
+    handle.send(SessionCommand::Shutdown);
+}
+
+async fn wait_cancel_ack(handle: &SessionHandle) {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel { respond_to: tx });
+    let _ = rx.await;
+}
+
+fn spawn_reedline_input() -> mpsc::UnboundedReceiver<InputEvent> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::spawn_blocking(move || {
+        let mut editor = Reedline::create();
+        let prompt = DefaultPrompt::default();
+        loop {
+            match editor.read_line(&prompt) {
+                Ok(Signal::Success(line)) => {
+                    if tx.send(InputEvent::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Ok(Signal::CtrlC) => {
+                    if tx.send(InputEvent::CtrlC).is_err() {
+                        break;
+                    }
+                }
+                Ok(Signal::CtrlD) => {
+                    let _ = tx.send(InputEvent::Eof);
+                    break;
+                }
+                Err(err) => {
+                    let _ = tx.send(InputEvent::Error(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn print_banner(handle: &SessionHandle, sampler: &SamplerConfig) {
+    println!(
+        "nanobuild  model={}  api={}  cwd={}  session={}",
+        sampler.model,
+        sampler.api_backend.as_str(),
+        handle.cwd().display(),
+        handle.session_id(),
+    );
+}
+
+fn print_help() {
+    println!("commands:");
+    println!("  /help   show this list");
+    println!("  /yes    auto-approve remaining tool calls");
+    println!("  /clear  start a new session (keeps the old JSONL)");
+    println!("  /exit   exit");
+}
+
+fn send_prompt(handle: &SessionHandle, text: String) -> oneshot::Receiver<TurnOutcome> {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: uuid::Uuid::now_v7().to_string(),
+        text,
+        respond_to: tx,
+    });
+    rx
+}
+
+fn exit_code(outcome: Option<TurnOutcome>) -> i32 {
+    match outcome {
+        Some(TurnOutcome::Completed { .. }) | Some(TurnOutcome::Empty) | None => 0,
+        Some(TurnOutcome::Cancelled) | Some(TurnOutcome::Error { .. }) => 1,
+    }
+}
+
+fn handle_ctrl_c(
+    handle: &SessionHandle,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    turn_running: bool,
+) -> Option<i32> {
+    if cancel_ack.is_some() {
+        return Some(1);
+    }
+    let had_ask = if let Some(ask) = active_ask.take() {
+        let _ = ask.reply.send(PermissionDecision::Cancelled);
+        true
+    } else {
+        false
+    };
+    if had_ask || turn_running {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel { respond_to: tx });
+        *cancel_ack = Some(rx);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_line(
+    line: String,
+    handle: &mut SessionHandle,
+    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    permission: &Arc<InteractivePermission>,
+    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
+    prompt_rx: &mut Option<oneshot::Receiver<TurnOutcome>>,
+    turn_running: &mut bool,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    pending_line: &mut Option<String>,
+    definition: &AgentDefinition,
+    sampler: &SamplerConfig,
+) -> Option<i32> {
+    if active_ask.is_some() {
+        let decision = match line.trim() {
+            "y" | "Y" => PermissionDecision::Allow,
+            "n" | "N" | "" => PermissionDecision::Deny,
+            _ => {
+                println!("please answer y or N");
+                return None;
+            }
+        };
+        if let Some(ask) = active_ask.take() {
+            let _ = ask.reply.send(decision);
+        }
+        return None;
+    }
+
+    if let Some(part) = split_continuation(&line) {
+        *pending_line = Some(match pending_line.take() {
+            Some(buf) => format!("{buf}\n{part}"),
+            None => part,
+        });
+        return None;
+    }
+
+    let text = match pending_line.take() {
+        Some(buf) => format!("{buf}\n{line}"),
+        None => line,
+    };
+
+    match parse_input(&text) {
+        ParsedInput::Empty => {}
+        ParsedInput::Prompt(text) => {
+            if !(InputPolicy {
+                turn_running: *turn_running,
+            })
+            .can_submit()
+            {
+                println!("wait for the turn to finish or Ctrl-C");
+                return None;
+            }
+            *prompt_rx = Some(send_prompt(handle, text));
+            *turn_running = true;
+        }
+        ParsedInput::Slash(SlashCommand::Help) => print_help(),
+        ParsedInput::Slash(SlashCommand::Yes) => {
+            permission.set_bypass(true);
+            println!("auto-approve enabled");
+        }
+        ParsedInput::Slash(SlashCommand::Clear) => {
+            let next_cwd = handle.cwd();
+            let next_definition = definition.clone();
+            let next_sampler = sampler.clone();
+            let next_permission = permission.clone();
+            match handle_clear(handle, *turn_running, move || {
+                AgentHost::new_session(
+                    next_cwd,
+                    next_definition,
+                    next_sampler,
+                    next_permission,
+                    None,
+                )
+            })
+            .await
+            {
+                Ok((new_handle, new_events)) => {
+                    *handle = new_handle;
+                    *events = new_events;
+                    *prompt_rx = None;
+                    *turn_running = false;
+                    *active_ask = None;
+                    *cancel_ack = None;
+                    *pending_line = None;
+                    while asks_rx.try_recv().is_ok() {}
+                    print_banner(handle, sampler);
+                }
+                Err(err) => eprintln!("{err}"),
+            }
+        }
+        ParsedInput::Slash(SlashCommand::Exit) => {
+            handle_exit(handle, *turn_running).await;
+            return Some(0);
+        }
+        ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
+            println!("unknown command: {cmd}");
+        }
+    }
+    None
+}

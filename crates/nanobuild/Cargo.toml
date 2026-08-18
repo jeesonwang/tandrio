@@ -18,6 +18,7 @@ nanobuild-sampler = { path = "../nanobuild-sampler" }
 nanobuild-shell = { path = "../nanobuild-shell" }
 nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }
+reedline = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

@@ -30,16 +30,26 @@ impl ChatStateHandle {
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
         let mut items = persist::read_jsonl(&path)?;
         persist::apply_current_system(&mut items, current_system);
-        let synthesized = persist::fill_missing_tool_results(&mut items);
+        persist::fill_missing_tool_results(&mut items);
 
-        let mut file = tokio::fs::OpenOptions::new()
+        let tmp = path.with_extension("jsonl.tmp");
+        {
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .await?;
+            for item in &items {
+                persist::write_item(&mut file, item).await?;
+            }
+        }
+        tokio::fs::rename(&tmp, &path).await?;
+        let file = tokio::fs::OpenOptions::new()
             .write(true)
             .append(true)
             .open(&path)
             .await?;
-        for item in &synthesized {
-            persist::write_item(&mut file, item).await?;
-        }
         Ok(Self::start(path, file, items))
     }
 

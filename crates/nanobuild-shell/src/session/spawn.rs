@@ -14,6 +14,14 @@ pub(crate) fn spawn(
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
     let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+    let session_path = turn_ctx.chat.path();
+    let session_id = session_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let cwd = turn_ctx.cwd.clone();
+    let permission = turn_ctx.permission.clone();
     tokio::spawn(SessionActor::new(agent, turn_ctx, mailbox, finished_tx, finished_rx).run());
-    SessionHandle::new(cmd_tx, event_rx)
+    SessionHandle::from_parts(cmd_tx, event_rx, session_id, cwd, session_path, permission)
 }
