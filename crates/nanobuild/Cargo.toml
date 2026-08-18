@@ -9,15 +9,29 @@ name = "nanobuild"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
+nanobuild-agent = { path = "../nanobuild-agent" }
+nanobuild-chat = { path = "../nanobuild-chat" }
+nanobuild-sampler = { path = "../nanobuild-sampler" }
+nanobuild-shell = { path = "../nanobuild-shell" }
+nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 toml = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 clap = { workspace = true }
+nanobuild-agent = { path = "../nanobuild-agent" }
+nanobuild-chat = { path = "../nanobuild-chat" }
+nanobuild-sampler = { path = "../nanobuild-sampler", features = ["test-util"] }
+nanobuild-shell = { path = "../nanobuild-shell" }
+nanobuild-types = { path = "../nanobuild-types" }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
