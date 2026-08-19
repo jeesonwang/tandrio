@@ -252,6 +252,10 @@ async fn run_session_loop_with_max_turns(
                 Some(SessionEvent::ToolFinished { name, ok }) => {
                     println!("{name} {}", if ok { "ok" } else { "failed" });
                 }
+                Some(SessionEvent::ToolOutputDelta { text, .. }) => {
+                    print!("{text}");
+                    let _ = io::stdout().flush();
+                }
                 Some(SessionEvent::Error { message }) => {
                     eprintln!("{message}");
                 }

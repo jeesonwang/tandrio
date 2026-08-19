@@ -6,15 +6,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::bridge::BashRegistry;
 use crate::shell_state::{private_state_file, ShellState};
 use crate::tasks::{kill_pgid, BackgroundTask, TaskRegistry, TaskStatus};
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
 
 const OUTPUT_BUDGET: usize = 32 * 1024;
+const STREAM_FLUSH: usize = 512;
 const SIGTERM_GRACE: Duration = Duration::from_millis(200);
 const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -173,13 +175,52 @@ fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
     }
 }
 
+fn flush_stream(pending: &mut Vec<u8>, output: Option<&UnboundedSender<ToolOutputDelta>>) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(tx) = output {
+        let text = String::from_utf8_lossy(pending).into_owned();
+        let _ = tx.send(ToolOutputDelta { text });
+    }
+    pending.clear();
+}
+
+fn push_stream(
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+    output: Option<&UnboundedSender<ToolOutputDelta>>,
+) {
+    if output.is_none() {
+        return;
+    }
+    let mut start = 0;
+    for (i, byte) in chunk.iter().copied().enumerate() {
+        if byte == b'\n' {
+            pending.extend_from_slice(&chunk[start..=i]);
+            flush_stream(pending, output);
+            start = i + 1;
+        }
+    }
+    if start < chunk.len() {
+        pending.extend_from_slice(&chunk[start..]);
+    }
+    while pending.len() >= STREAM_FLUSH {
+        let rest = pending.split_off(STREAM_FLUSH);
+        flush_stream(pending, output);
+        *pending = rest;
+    }
+}
+
 async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     budget: usize,
     live: Option<LivePublish>,
+    output: Option<&UnboundedSender<ToolOutputDelta>>,
 ) -> Capped {
     let mut acc = CappedAcc::new(budget);
     let mut buf = vec![0u8; 8192];
+    let mut pending = Vec::new();
 
     loop {
         match reader.read(&mut buf).await {
@@ -189,10 +230,13 @@ async fn read_capped<R: AsyncRead + Unpin>(
                 if let Some(ref live) = live {
                     live.set(acc.text());
                 }
+                push_stream(&mut pending, &buf[..n], output);
             }
             Err(_) => break,
         }
     }
+
+    flush_stream(&mut pending, output);
 
     let text = acc.text();
     if let Some(ref live) = live {
@@ -293,13 +337,18 @@ fn split_live(live: Option<Arc<Mutex<String>>>) -> (Option<LivePublish>, Option<
 fn take_readers(
     child: &mut tokio::process::Child,
     live: Option<Arc<Mutex<String>>>,
+    output: Option<UnboundedSender<ToolOutputDelta>>,
 ) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (stdout_live, stderr_live) = split_live(live);
+    let stdout_output = output.clone();
+    let stderr_output = output;
     let stdout_task = tokio::spawn(async move {
         match stdout {
-            Some(pipe) => read_capped(pipe, OUTPUT_BUDGET / 2, stdout_live).await,
+            Some(pipe) => {
+                read_capped(pipe, OUTPUT_BUDGET / 2, stdout_live, stdout_output.as_ref()).await
+            }
             None => Capped {
                 text: String::new(),
             },
@@ -307,7 +356,9 @@ fn take_readers(
     });
     let stderr_task = tokio::spawn(async move {
         match stderr {
-            Some(pipe) => read_capped(pipe, OUTPUT_BUDGET / 2, stderr_live).await,
+            Some(pipe) => {
+                read_capped(pipe, OUTPUT_BUDGET / 2, stderr_live, stderr_output.as_ref()).await
+            }
             None => Capped {
                 text: String::new(),
             },
@@ -446,6 +497,7 @@ impl BashTool {
             status,
             notify,
             waiter: Mutex::new(Some(waiter)),
+            pump: Mutex::new(None),
         });
         let existing = output.lock().expect("task output").clone();
         ToolRunResult {
@@ -474,7 +526,8 @@ impl BashTool {
         let spawned_at = tokio::time::Instant::now();
         let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
         let output = Arc::new(Mutex::new(String::new()));
-        let (stdout_task, stderr_task) = take_readers(&mut child, Some(output.clone()));
+        let (stdout_task, stderr_task) =
+            take_readers(&mut child, Some(output.clone()), ctx.output.clone());
         self.register_background(
             args,
             summary,
@@ -575,7 +628,7 @@ impl Tool for BashTool {
         } else {
             None
         };
-        let (stdout_task, stderr_task) = take_readers(&mut child, live);
+        let (stdout_task, stderr_task) = take_readers(&mut child, live, ctx.output.clone());
 
         let deadline_sleep = async {
             if let Some(at) = deadline_at {

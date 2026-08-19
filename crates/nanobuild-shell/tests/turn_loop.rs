@@ -1002,3 +1002,41 @@ async fn second_prompt_queues_and_runs_after_first() {
         "must not publish idle between A and B: {queue_states:?}"
     );
 }
+
+#[tokio::test]
+async fn background_bash_deltas_keep_name_bash_after_task_id() {
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","background":true}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_later = false;
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(50), ev.recv()).await {
+            Ok(Some(SessionEvent::ToolOutputDelta { name, text })) => {
+                if text.contains("later-chunk") {
+                    assert_eq!(name, "bash");
+                    saw_later = true;
+                    break;
+                }
+            }
+            Ok(Some(_)) | Ok(None) | Err(_) => {}
+        }
+    }
+    assert!(saw_later, "later chunk should stream as name=bash");
+    h.send(SessionCommand::Shutdown);
+}

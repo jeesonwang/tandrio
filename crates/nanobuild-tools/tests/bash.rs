@@ -15,6 +15,15 @@ fn ctx(cwd: &Path) -> ToolContext {
     }
 }
 
+fn fg_tool() -> BashTool {
+    let cwd = std::env::temp_dir();
+    BashTool {
+        registry: Arc::new(BashRegistry::new()),
+        state: Arc::new(std::sync::Mutex::new(nanobuild_tools::ShellState::new(cwd))),
+        tasks: Arc::new(TaskRegistry::new()),
+    }
+}
+
 fn live_bridge(_cwd: &Path) -> ToolBridge {
     ToolBridge::mvp()
 }
@@ -459,4 +468,192 @@ async fn block_until_background_keeps_original_deadline() {
         )
         .await;
     assert!(done.prompt_text.contains("killed") || done.prompt_text.contains("signal"));
+}
+
+#[tokio::test]
+async fn bash_emits_output_deltas() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tool = fg_tool();
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+        output: Some(tx),
+    };
+    let out = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: "printf 'hello\\nworld\\n'".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(out.ok);
+    let mut acc = String::new();
+    while let Ok(delta) = rx.try_recv() {
+        acc.push_str(&delta.text);
+    }
+    assert!(acc.contains("hello"), "{acc}");
+}
+
+#[tokio::test]
+async fn bash_flushes_pending_bytes_at_eof() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tool = fg_tool();
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+        output: Some(tx),
+    };
+    let out = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: "printf 'no-newline'".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    let mut acc = String::new();
+    while let Ok(delta) = rx.try_recv() {
+        acc.push_str(&delta.text);
+    }
+    assert!(acc.contains("no-newline"), "{acc}");
+}
+
+#[tokio::test]
+async fn bash_emits_when_pending_reaches_512_bytes() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tool = fg_tool();
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+        output: Some(tx),
+    };
+    let out = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: "python3 -c 'import sys; sys.stdout.write(\"a\"*600); sys.stdout.flush(); import time; time.sleep(0.2)'".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    let mut chunks = Vec::new();
+    while let Ok(delta) = rx.try_recv() {
+        chunks.push(delta.text);
+    }
+    assert!(
+        chunks.iter().any(|c| c.len() >= 512),
+        "expected a 512-byte emit, got {chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn background_bash_keeps_emitting_after_returning_task_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = live_bridge(dir.path());
+    let out = bridge
+        .call(
+            ToolContext {
+                cwd: dir.path().to_path_buf(),
+                cancel: CancellationToken::new(),
+                output: Some(tx),
+            },
+            "bash",
+            serde_json::json!({
+                "command": "printf 'first\\n'; sleep 0.4; printf 'second\\n'",
+                "background": true
+            }),
+            "c-stream-bg",
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(out.prompt_text.contains("task_id:"), "{}", out.prompt_text);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut acc = String::new();
+    while Instant::now() < deadline {
+        while let Ok(delta) = rx.try_recv() {
+            acc.push_str(&delta.text);
+        }
+        if acc.contains("second") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(acc.contains("first"), "{acc}");
+    assert!(acc.contains("second"), "{acc}");
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn await_bash_does_not_replay_already_streamed_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ToolContext {
+                cwd: dir.path().to_path_buf(),
+                cancel: CancellationToken::new(),
+                output: Some(tx),
+            },
+            "bash",
+            serde_json::json!({
+                "command": "printf 'hello-streamed\\n'; sleep 30",
+                "background": true
+            }),
+            "c-no-replay",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut acc = String::new();
+    while Instant::now() < deadline {
+        while let Ok(delta) = rx.try_recv() {
+            acc.push_str(&delta.text);
+        }
+        if acc.contains("hello-streamed") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(acc.contains("hello-streamed"), "{acc}");
+    while rx.try_recv().is_ok() {}
+
+    let (await_tx, mut await_rx) = tokio::sync::mpsc::unbounded_channel();
+    let snap = bridge
+        .call(
+            ToolContext {
+                cwd: dir.path().to_path_buf(),
+                cancel: CancellationToken::new(),
+                output: Some(await_tx),
+            },
+            "await_bash",
+            serde_json::json!({"task_id": id, "timeout": 0}),
+            "w-no-replay",
+        )
+        .await;
+    assert!(snap.ok, "{}", snap.prompt_text);
+    let mut replayed = String::new();
+    while let Ok(delta) = await_rx.try_recv() {
+        replayed.push_str(&delta.text);
+    }
+    assert!(
+        !replayed.contains("hello-streamed"),
+        "await_bash must not replay streamed chunks: {replayed}"
+    );
+    bridge.kill_all_background().await;
 }

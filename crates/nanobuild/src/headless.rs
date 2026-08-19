@@ -52,6 +52,10 @@ pub async fn run_headless(
                 Some(SessionEvent::ToolFinished { name, ok }) => {
                     let _ = writeln!(stderr, "{name} {}", if ok { "ok" } else { "failed" });
                 }
+                Some(SessionEvent::ToolOutputDelta { text, .. }) => {
+                    let _ = write!(stderr, "{text}");
+                    let _ = stderr.flush();
+                }
                 Some(SessionEvent::Error { message }) => {
                     let _ = writeln!(stderr, "{message}");
                 }

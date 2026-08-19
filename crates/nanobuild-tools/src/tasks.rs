@@ -46,6 +46,7 @@ pub struct BackgroundTask {
     pub status: Arc<Mutex<TaskStatus>>,
     pub notify: Arc<Notify>,
     pub waiter: Mutex<Option<JoinHandle<()>>>,
+    pub pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Clone, Default)]
@@ -65,6 +66,13 @@ impl TaskRegistry {
             .expect("task registry")
             .insert(id.clone(), task);
         id
+    }
+
+    pub fn attach_pump(&self, id: &str, pump: JoinHandle<()>) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.get(id) {
+            *task.pump.lock().expect("task pump") = Some(pump);
+        }
     }
 
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
@@ -100,10 +108,11 @@ impl TaskRegistry {
     }
 
     pub async fn kill_all(&self) {
-        let (pgids, handles) = {
+        let (pgids, handles, pumps) = {
             let inner = self.inner.lock().expect("task registry");
             let mut pgids = Vec::new();
             let mut handles = Vec::new();
+            let mut pumps = Vec::new();
             for task in inner.values() {
                 {
                     let mut status = task.status.lock().expect("task status");
@@ -116,8 +125,11 @@ impl TaskRegistry {
                 if let Some(handle) = task.waiter.lock().expect("task waiter").take() {
                     handles.push(handle);
                 }
+                if let Some(handle) = task.pump.lock().expect("task pump").take() {
+                    pumps.push(handle);
+                }
             }
-            (pgids, handles)
+            (pgids, handles, pumps)
         };
         for pgid in &pgids {
             kill_pgid(*pgid, libc::SIGTERM);
@@ -128,11 +140,14 @@ impl TaskRegistry {
         for pgid in &pgids {
             kill_pgid(*pgid, libc::SIGKILL);
         }
-        if handles.is_empty() {
+        if handles.is_empty() && pumps.is_empty() {
             return;
         }
         let _ = tokio::time::timeout(REAP_TIMEOUT, async {
             for handle in handles {
+                let _ = handle.await;
+            }
+            for handle in pumps {
                 let _ = handle.await;
             }
         })

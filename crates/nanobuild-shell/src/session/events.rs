@@ -16,6 +16,10 @@ pub enum SessionEvent {
         name: String,
         ok: bool,
     },
+    ToolOutputDelta {
+        name: String,
+        text: String,
+    },
     Error {
         message: String,
     },

@@ -1,7 +1,9 @@
 use nanobuild_tools::{
-    grant_for, is_auto_allow, is_edit_tool, preview_summary, PermissionDecision, ToolContext,
+    grant_for, is_auto_allow, is_edit_tool, preview_summary, PermissionDecision, TaskRegistry,
+    ToolContext, ToolOutputDelta,
 };
 use nanobuild_types::{ToolCall, ToolResultItem};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::turn::persistence_outcome;
@@ -62,7 +64,30 @@ pub(crate) async fn execute_tool_calls(
                     name: name.clone(),
                     summary,
                 });
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ToolOutputDelta>();
+                let events = ctx.events.clone();
+                let pump_name = name.clone();
+                let pump = tokio::spawn(async move {
+                    while let Some(delta) = out_rx.recv().await {
+                        let _ = events.send(SessionEvent::ToolOutputDelta {
+                            name: pump_name.clone(),
+                            text: delta.text,
+                        });
+                    }
+                });
+                let tool_ctx = ToolContext {
+                    cwd: ctx.cwd.clone(),
+                    cancel: cancel.clone(),
+                    output: Some(out_tx.clone()),
+                };
                 let result = ctx.bridge.call(tool_ctx, &call.name, args, &call.id).await;
+                drop(out_tx);
+                match background_task_id(&call.name, &result.prompt_text, &ctx.bridge.tasks) {
+                    Some(id) => ctx.bridge.tasks.attach_pump(&id, pump),
+                    None => {
+                        let _ = pump.await;
+                    }
+                }
                 let _ = ctx.events.send(SessionEvent::ToolFinished {
                     name,
                     ok: result.ok,
@@ -101,6 +126,24 @@ async fn write_cancelled(calls: &[ToolCall], ctx: &TurnCtx) -> ToolBatch {
         }
     }
     ToolBatch::Stop(TurnOutcome::Cancelled)
+}
+
+fn background_task_id(name: &str, prompt_text: &str, tasks: &TaskRegistry) -> Option<String> {
+    if name != "bash" {
+        return None;
+    }
+    let id = prompt_text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("task_id: "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)?;
+    if tasks.snapshot(&id).is_some() {
+        Some(id)
+    } else {
+        None
+    }
 }
 
 async fn push_tool_result(

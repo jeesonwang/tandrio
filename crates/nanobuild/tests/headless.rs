@@ -352,3 +352,41 @@ fn without_p_print_is_false() {
     let c = Cli::try_parse_from(["nanobuild"]).unwrap();
     assert!(!c.print);
 }
+
+#[tokio::test]
+async fn bash_output_delta_goes_to_stderr_not_stdout() {
+    let (handle, _) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"printf 'hello\nworld\n'"}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "run".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    let out = String::from_utf8_lossy(&stdout);
+    let err = String::from_utf8_lossy(&stderr);
+    assert_eq!(out, "done\n");
+    assert!(
+        err.lines().any(|line| line == "hello"),
+        "stderr must contain streamed bash line, got {err}"
+    );
+    assert!(!out.contains("hello"));
+}
