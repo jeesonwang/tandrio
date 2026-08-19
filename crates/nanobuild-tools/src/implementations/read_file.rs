@@ -10,7 +10,15 @@ use crate::tool::{Tool, ToolContext, ToolRunResult};
 #[derive(Debug, Deserialize)]
 pub struct ReadFileArgs {
     pub target_file: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_i64"
+    )]
     pub offset: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
+    )]
     pub limit: Option<usize>,
 }
 

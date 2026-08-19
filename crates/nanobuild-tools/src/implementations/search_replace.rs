@@ -11,7 +11,10 @@ pub struct SearchReplaceArgs {
     pub file_path: String,
     pub old_string: String,
     pub new_string: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_bool"
+    )]
     pub replace_all: bool,
 }
 
@@ -47,8 +50,8 @@ impl Tool for SearchReplaceTool {
         if args.old_string.is_empty() {
             return ToolRunResult {
                 ok: false,
-                prompt_text: "old_string must not be empty; use write_file to replace the whole file"
-                    .into(),
+                prompt_text:
+                    "old_string must not be empty; use write_file to replace the whole file".into(),
                 summary: String::new(),
             };
         }

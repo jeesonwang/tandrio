@@ -65,6 +65,18 @@ async fn read_file_negative_offset_counts_from_end() {
     assert_eq!(lines, ["9|line-9", "10|line-10"]);
 }
 
+#[test]
+fn read_file_args_accept_string_offset_and_limit() {
+    let args: ReadFileArgs = serde_json::from_value(serde_json::json!({
+        "target_file": "a.rs",
+        "offset": "5",
+        "limit": "3"
+    }))
+    .unwrap();
+    assert_eq!(args.offset, Some(5));
+    assert_eq!(args.limit, Some(3));
+}
+
 #[tokio::test]
 async fn read_file_defaults_to_1000_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -149,6 +161,29 @@ async fn list_dir_truncates_when_output_exceeds_budget() {
     assert!(
         out.prompt_text.contains("truncated"),
         "expected truncation note: {}",
+        out.prompt_text
+    );
+}
+
+#[tokio::test]
+async fn list_dir_does_not_follow_symlink_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("a")).unwrap();
+    fs::write(dir.path().join("file.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("a/back")).unwrap();
+
+    let out = ListDirTool
+        .run(
+            &ctx_at(&dir),
+            ListDirArgs {
+                target_directory: ".".into(),
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(
+        !out.prompt_text.contains("a/back/a"),
+        "symlink dirs must be leaves, got: {}",
         out.prompt_text
     );
 }

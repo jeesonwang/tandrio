@@ -4,6 +4,7 @@ pub mod implementations;
 mod paths;
 mod permission;
 mod preview;
+mod serde_lenient;
 mod tool;
 
 pub use bridge::{BashRegistry, ToolBridge};

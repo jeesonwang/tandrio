@@ -31,8 +31,10 @@ fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
 #[test]
 fn encode_matches_fixture() {
     let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, ""));
-    let expected: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/responses/request_text_and_tools.json")).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/responses/request_text_and_tools.json"
+    ))
+    .unwrap();
     assert_eq!(got, expected);
 }
 

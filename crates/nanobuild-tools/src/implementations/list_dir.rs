@@ -73,7 +73,7 @@ fn list_bfs(root: &Path) -> (String, bool) {
             out.push_str("\n[truncated]");
             return (out, true);
         }
-        if child.is_dir() {
+        if is_real_dir(&child) {
             queue.push_back(child);
         }
     }
@@ -84,7 +84,7 @@ fn list_bfs(root: &Path) -> (String, bool) {
                 out.push_str("\n[truncated]");
                 return (out, true);
             }
-            if child.is_dir() {
+            if is_real_dir(&child) {
                 queue.push_back(child);
             }
         }
@@ -121,10 +121,16 @@ fn push_entry(out: &mut String, root: &Path, path: &Path) -> bool {
     true
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata()
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false)
+}
+
 fn rel_display(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let mut display = rel.to_string_lossy().replace('\\', "/");
-    if path.is_dir() && !display.ends_with('/') {
+    if is_real_dir(path) && !display.ends_with('/') {
         display.push('/');
     }
     display

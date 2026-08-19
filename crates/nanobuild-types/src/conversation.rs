@@ -78,13 +78,20 @@ pub fn sanitize_tool_arguments(_id: &str, _name: &str, arguments: &str) -> Strin
 
 impl ConversationItem {
     pub fn system(content: impl Into<String>) -> Self {
-        Self::System(SystemItem { content: content.into() })
+        Self::System(SystemItem {
+            content: content.into(),
+        })
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self::User(UserItem { content: content.into() })
+        Self::User(UserItem {
+            content: content.into(),
+        })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        Self::Assistant(AssistantItem { content: content.into(), tool_calls })
+        Self::Assistant(AssistantItem {
+            content: content.into(),
+            tool_calls,
+        })
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self::ToolResult(ToolResultItem {
@@ -101,8 +108,12 @@ mod tests {
     #[test]
     fn jsonl_tagged_roundtrip() {
         let items = vec![
-            ConversationItem::System(SystemItem { content: "sys".into() }),
-            ConversationItem::User(UserItem { content: "hi".into() }),
+            ConversationItem::System(SystemItem {
+                content: "sys".into(),
+            }),
+            ConversationItem::User(UserItem {
+                content: "hi".into(),
+            }),
             ConversationItem::Assistant(AssistantItem {
                 content: "ok".into(),
                 tool_calls: vec![ToolCall {

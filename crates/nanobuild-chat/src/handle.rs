@@ -18,39 +18,31 @@ pub struct ChatStateHandle {
 
 impl ChatStateHandle {
     pub async fn spawn(path: PathBuf, initial_system: String) -> ChatResult<Self> {
-        let file = tokio::fs::OpenOptions::new()
+        let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&path)
             .await?;
-        Self::spawn_with_writer(path, file, initial_system).await
+        let system = ConversationItem::system(initial_system);
+        persist::write_item(&mut file, &system).await?;
+        let persistence = actor::ChatPersistence::File {
+            path: path.clone(),
+            writer: file,
+        };
+        Ok(Self::start(path, persistence, vec![system]))
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
         let mut items = persist::read_jsonl(&path)?;
         persist::apply_current_system(&mut items, current_system);
         persist::fill_missing_tool_results(&mut items);
-
-        let tmp = path.with_extension("jsonl.tmp");
-        {
-            let mut file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)
-                .await?;
-            for item in &items {
-                persist::write_item(&mut file, item).await?;
-            }
-        }
-        tokio::fs::rename(&tmp, &path).await?;
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .append(true)
-            .open(&path)
-            .await?;
-        Ok(Self::start(path, file, items))
+        let file = persist::rewrite_jsonl(&path, &items).await?;
+        let persistence = actor::ChatPersistence::File {
+            path: path.clone(),
+            writer: file,
+        };
+        Ok(Self::start(path, persistence, items))
     }
 
     /// Inject a custom writer (tests: fail-after-N / in-memory). Production uses [`Self::spawn`].
@@ -64,15 +56,20 @@ impl ChatStateHandle {
     {
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut writer, &system).await?;
-        Ok(Self::start(path, writer, vec![system]))
+        Ok(Self::start(
+            path,
+            actor::ChatPersistence::Injected(Box::new(writer)),
+            vec![system],
+        ))
     }
 
-    fn start<W>(path: PathBuf, writer: W, items: Vec<ConversationItem>) -> Self
-    where
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
+    fn start(
+        path: PathBuf,
+        persistence: actor::ChatPersistence,
+        items: Vec<ConversationItem>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        tokio::spawn(actor::run(writer, items, cmd_rx));
+        tokio::spawn(actor::run(persistence, items, cmd_rx));
         Self { cmd_tx, path }
     }
 

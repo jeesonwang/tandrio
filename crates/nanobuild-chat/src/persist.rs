@@ -44,34 +44,50 @@ pub(crate) fn apply_current_system(items: &mut Vec<ConversationItem>, current_sy
     }
 }
 
-pub(crate) fn fill_missing_tool_results(
-    items: &mut Vec<ConversationItem>,
-) -> Vec<ConversationItem> {
-    let mut pending = Vec::new();
-    for item in items.iter() {
-        match item {
-            ConversationItem::Assistant(assistant) => {
-                for call in &assistant.tool_calls {
-                    pending.push(call.id.clone());
-                }
-            }
-            ConversationItem::ToolResult(result) => {
-                if let Some(idx) = pending.iter().position(|id| id == &result.tool_call_id) {
-                    pending.remove(idx);
-                }
-            }
-            _ => {}
+pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
+    let mut repairs = Vec::new();
+    let mut index = 0;
+
+    while index < items.len() {
+        let ConversationItem::Assistant(assistant) = &items[index] else {
+            index += 1;
+            continue;
+        };
+        if assistant.tool_calls.is_empty() {
+            index += 1;
+            continue;
         }
+
+        let call_ids: Vec<String> = assistant
+            .tool_calls
+            .iter()
+            .map(|call| call.id.clone())
+            .collect();
+        let mut answered = std::collections::HashSet::new();
+        let mut insert_at = index + 1;
+        while let Some(ConversationItem::ToolResult(result)) = items.get(insert_at) {
+            answered.insert(result.tool_call_id.clone());
+            insert_at += 1;
+        }
+        let synthesized: Vec<ConversationItem> = call_ids
+            .into_iter()
+            .filter(|id| !answered.contains(id))
+            .map(|id| ConversationItem::tool_result(id, "interrupted"))
+            .collect();
+        if !synthesized.is_empty() {
+            repairs.push((insert_at, synthesized));
+        }
+        index = insert_at;
     }
-    let synthesized: Vec<ConversationItem> = pending
-        .into_iter()
-        .map(|id| ConversationItem::tool_result(id, "interrupted"))
-        .collect();
-    items.extend(synthesized.iter().cloned());
-    synthesized
+
+    let repaired = repairs.iter().map(|(_, items)| items.len()).sum();
+    for (insert_at, synthesized) in repairs.into_iter().rev() {
+        items.splice(insert_at..insert_at, synthesized);
+    }
+    repaired
 }
 
-pub(crate) async fn write_item<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     item: &ConversationItem,
 ) -> ChatResult<()> {
@@ -80,4 +96,28 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin>(
     writer.write_all(&line).await?;
     writer.flush().await?;
     Ok(())
+}
+
+pub(crate) async fn rewrite_jsonl(
+    path: &Path,
+    items: &[ConversationItem],
+) -> ChatResult<tokio::fs::File> {
+    let tmp = path.with_extension("jsonl.tmp");
+    {
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .await?;
+        for item in items {
+            write_item(&mut file, item).await?;
+        }
+    }
+    tokio::fs::rename(&tmp, path).await?;
+    Ok(tokio::fs::OpenOptions::new()
+        .write(true)
+        .append(true)
+        .open(path)
+        .await?)
 }

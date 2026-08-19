@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use nanobuild_types::ConversationItem;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -6,30 +8,55 @@ use crate::commands::ChatCommand;
 use crate::persist;
 use crate::{ChatError, ChatResult};
 
-pub(crate) async fn run<W>(
-    mut writer: W,
+pub(crate) enum ChatPersistence {
+    File {
+        path: PathBuf,
+        writer: tokio::fs::File,
+    },
+    Injected(Box<dyn AsyncWrite + Unpin + Send>),
+}
+
+impl ChatPersistence {
+    async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
+        match self {
+            Self::File { writer, .. } => persist::write_item(writer, item).await,
+            Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
+        }
+    }
+
+    async fn rewrite(&mut self, items: &[ConversationItem]) -> ChatResult<()> {
+        match self {
+            Self::File { path, writer } => {
+                *writer = persist::rewrite_jsonl(path, items).await?;
+                Ok(())
+            }
+            Self::Injected(_) => Err(ChatError::PersistenceFailed(
+                "cannot rewrite an injected append-only writer".into(),
+            )),
+        }
+    }
+}
+
+pub(crate) async fn run(
+    mut persistence: ChatPersistence,
     mut items: Vec<ConversationItem>,
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
-) where
-    W: AsyncWrite + Unpin,
-{
+) {
     let mut failed: Option<String> = None;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             ChatCommand::Push { item, reply } => {
-                let _ = reply.send(push(&mut writer, &mut items, &mut failed, item).await);
+                let _ = reply.send(push(&mut persistence, &mut items, &mut failed, item).await);
             }
             ChatCommand::BuildRequest {
                 tools,
                 model,
                 reply,
             } => {
-                let _ = reply.send(snapshot(&failed, || nanobuild_types::ConversationRequest {
-                    items: items.clone(),
-                    tools,
-                    model,
-                }));
+                let _ = reply.send(
+                    repair_and_build(&mut persistence, &mut items, &mut failed, tools, model).await,
+                );
             }
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || items.clone()));
@@ -38,8 +65,8 @@ pub(crate) async fn run<W>(
     }
 }
 
-async fn push<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn push(
+    persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
     failed: &mut Option<String>,
     item: ConversationItem,
@@ -47,7 +74,7 @@ async fn push<W: AsyncWrite + Unpin>(
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    match persist::write_item(writer, &item).await {
+    match persistence.append(&item).await {
         Ok(()) => {
             items.push(item);
             Ok(())
@@ -65,6 +92,28 @@ fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult
     } else {
         Ok(build())
     }
+}
+
+async fn repair_and_build(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
+    tools: Vec<nanobuild_types::ToolSpec>,
+    model: String,
+) -> ChatResult<nanobuild_types::ConversationRequest> {
+    snapshot(failed, || ())?;
+    let repaired = persist::fill_missing_tool_results(items);
+    if repaired > 0 {
+        if let Err(err) = persistence.rewrite(items).await {
+            *failed = Some(err.to_string());
+            return Err(err);
+        }
+    }
+    Ok(nanobuild_types::ConversationRequest {
+        items: items.clone(),
+        tools,
+        model,
+    })
 }
 
 #[cfg(test)]

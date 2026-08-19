@@ -16,6 +16,10 @@ const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Debug, Deserialize)]
 pub struct BashArgs {
     pub command: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
+    )]
     pub timeout: Option<u64>,
     pub description: Option<String>,
 }
@@ -25,7 +29,10 @@ pub struct BashTool {
 }
 
 pub fn clamp_timeout(ms: Option<u64>) -> u64 {
-    ms.unwrap_or(120_000).clamp(1, 300_000)
+    match ms {
+        None | Some(0) => 120_000,
+        Some(ms) => ms.min(300_000),
+    }
 }
 
 pub fn truncate_head_tail(s: &str, max: usize) -> String {

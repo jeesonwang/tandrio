@@ -109,6 +109,7 @@ pub async fn run_session_loop(
     let mut turn_running = false;
     let mut active_ask: Option<PermissionAsk> = None;
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
+    let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
     let mut streamed = false;
 
@@ -153,6 +154,24 @@ pub async fn run_session_loop(
                     turn_running = false;
                     cancel_ack = None;
                     print_turn_outcome(&outcome);
+                    if let Some(code) = apply_after_cancel(
+                        &mut after_cancel,
+                        &mut handle,
+                        &mut events,
+                        &permission,
+                        &mut asks_rx,
+                        &mut prompt_rx,
+                        &mut turn_running,
+                        &mut active_ask,
+                        &mut cancel_ack,
+                        &mut pending_line,
+                        &definition,
+                        &sampler,
+                    )
+                    .await
+                    {
+                        return code;
+                    }
                 }
                 None => {
                     eprintln!("session actor exited unexpectedly");
@@ -175,6 +194,24 @@ pub async fn run_session_loop(
                 }
             }, if cancel_ack.is_some() => {
                 cancel_ack = None;
+                if let Some(code) = apply_after_cancel(
+                    &mut after_cancel,
+                    &mut handle,
+                    &mut events,
+                    &permission,
+                    &mut asks_rx,
+                    &mut prompt_rx,
+                    &mut turn_running,
+                    &mut active_ask,
+                    &mut cancel_ack,
+                    &mut pending_line,
+                    &definition,
+                    &sampler,
+                )
+                .await
+                {
+                    return code;
+                }
             },
             input = input_rx.recv() => match input {
                 Some(InputEvent::Line(line)) => {
@@ -188,6 +225,7 @@ pub async fn run_session_loop(
                         &mut turn_running,
                         &mut active_ask,
                         &mut cancel_ack,
+                        &mut after_cancel,
                         &mut pending_line,
                         &definition,
                         &sampler,
@@ -311,6 +349,77 @@ fn print_help() {
     println!("  /exit   exit");
 }
 
+#[derive(Clone, Copy, Default)]
+enum AfterCancel {
+    #[default]
+    None,
+    Clear,
+    Exit,
+}
+
+fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Receiver<()>>) {
+    if cancel_ack.is_none() {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel { respond_to: tx });
+        *cancel_ack = Some(rx);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_after_cancel(
+    after_cancel: &mut AfterCancel,
+    handle: &mut SessionHandle,
+    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    permission: &Arc<InteractivePermission>,
+    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
+    prompt_rx: &mut Option<oneshot::Receiver<TurnOutcome>>,
+    turn_running: &mut bool,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    pending_line: &mut Option<String>,
+    definition: &AgentDefinition,
+    sampler: &SamplerConfig,
+) -> Option<i32> {
+    match std::mem::take(after_cancel) {
+        AfterCancel::None => None,
+        AfterCancel::Exit => {
+            handle_exit(handle, false).await;
+            Some(0)
+        }
+        AfterCancel::Clear => {
+            let next_cwd = handle.cwd();
+            let next_definition = definition.clone();
+            let next_sampler = sampler.clone();
+            let next_permission = permission.clone();
+            match handle_clear(handle, false, move || {
+                AgentHost::new_session(
+                    next_cwd,
+                    next_definition,
+                    next_sampler,
+                    next_permission,
+                    None,
+                )
+            })
+            .await
+            {
+                Ok((new_handle, new_events)) => {
+                    *handle = new_handle;
+                    *events = new_events;
+                    *prompt_rx = None;
+                    *turn_running = false;
+                    *active_ask = None;
+                    *cancel_ack = None;
+                    *pending_line = None;
+                    while asks_rx.try_recv().is_ok() {}
+                    print_banner(handle, sampler);
+                }
+                Err(err) => eprintln!("{err}"),
+            }
+            None
+        }
+    }
+}
+
 fn send_prompt(handle: &SessionHandle, text: String) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
@@ -355,6 +464,7 @@ async fn handle_line(
     turn_running: &mut bool,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
@@ -407,38 +517,36 @@ async fn handle_line(
             println!("auto-approve enabled");
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
-            let next_cwd = handle.cwd();
-            let next_definition = definition.clone();
-            let next_sampler = sampler.clone();
-            let next_permission = permission.clone();
-            match handle_clear(handle, *turn_running, move || {
-                AgentHost::new_session(
-                    next_cwd,
-                    next_definition,
-                    next_sampler,
-                    next_permission,
-                    None,
-                )
-            })
+            if *turn_running {
+                request_cancel(handle, cancel_ack);
+                *after_cancel = AfterCancel::Clear;
+            } else if let Some(code) = apply_after_cancel(
+                &mut AfterCancel::Clear,
+                handle,
+                events,
+                permission,
+                asks_rx,
+                prompt_rx,
+                turn_running,
+                active_ask,
+                cancel_ack,
+                pending_line,
+                definition,
+                sampler,
+            )
             .await
             {
-                Ok((new_handle, new_events)) => {
-                    *handle = new_handle;
-                    *events = new_events;
-                    *prompt_rx = None;
-                    *turn_running = false;
-                    *active_ask = None;
-                    *cancel_ack = None;
-                    *pending_line = None;
-                    while asks_rx.try_recv().is_ok() {}
-                    print_banner(handle, sampler);
-                }
-                Err(err) => eprintln!("{err}"),
+                return Some(code);
             }
         }
         ParsedInput::Slash(SlashCommand::Exit) => {
-            handle_exit(handle, *turn_running).await;
-            return Some(0);
+            if *turn_running {
+                request_cancel(handle, cancel_ack);
+                *after_cancel = AfterCancel::Exit;
+            } else {
+                handle_exit(handle, false).await;
+                return Some(0);
+            }
         }
         ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
             println!("unknown command: {cmd}");

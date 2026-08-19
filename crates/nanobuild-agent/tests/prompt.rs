@@ -5,9 +5,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use tempfile::tempdir;
 
-use nanobuild_agent::{
-    collect_agents_md, render_system_prompt, AgentBuilder, AgentDefinition,
-};
+use nanobuild_agent::{collect_agents_md, render_system_prompt, AgentBuilder, AgentDefinition};
 use nanobuild_tools::ToolBridge;
 
 fn write(path: &Path, contents: &str) {

@@ -124,6 +124,45 @@ async fn fills_missing_tool_results_with_interrupted() {
 }
 
 #[tokio::test]
+async fn build_request_repairs_dangling_tool_calls_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("hi".into()).await.unwrap();
+    chat.push_assistant(AssistantItem {
+        content: "".into(),
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    })
+    .await
+    .unwrap();
+    chat.push_user_message("later".into()).await.unwrap();
+
+    let req = chat.build_request(Vec::new(), "grok".into()).await.unwrap();
+    match req.items.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.tool_call_id, "c1");
+            assert_eq!(tr.content, "interrupted");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(req.items.get(4), Some(&ConversationItem::user("later")));
+
+    let on_disk: Vec<ConversationItem> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(on_disk, req.items, "disk order must match request order");
+}
+
+#[tokio::test]
 async fn consecutive_uuid_v7_sessions_use_distinct_paths() {
     let dir = tempfile::tempdir().unwrap();
     let (id1, p1) = create_session_file(dir.path()).unwrap();

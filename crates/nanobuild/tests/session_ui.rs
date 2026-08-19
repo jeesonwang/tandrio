@@ -72,7 +72,7 @@ fn dummy_handle() -> SessionHandle {
 
 fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let (_event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
@@ -91,6 +91,7 @@ fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
                 }
             }
         }
+        drop(event_tx);
     });
     SessionHandle::from_parts(
         cmd_tx,
@@ -252,6 +253,68 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
         .expect("ui task");
     assert_eq!(code, 0);
     assert!(!cwd.join("created.txt").exists());
+}
+
+#[tokio::test]
+async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
+    let (_open_tx, open_rx) = oneshot::channel::<()>();
+    let handle = spawn_latched_handle(open_rx);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        Some("hi".into()),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::CtrlC).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("/clear must not block the loop; second Ctrl-C should exit")
+        .expect("ui task");
+    assert_eq!(code, 1);
+}
+
+#[tokio::test]
+async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
+    let (_open_tx, open_rx) = oneshot::channel::<()>();
+    let handle = spawn_latched_handle(open_rx);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        Some("hi".into()),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::CtrlC).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("/exit must not block the loop; second Ctrl-C should exit")
+        .expect("ui task");
+    assert_eq!(code, 1);
 }
 
 #[tokio::test]

@@ -43,7 +43,10 @@ impl Tool for WriteFileTool {
             if let Err(err) = fs::create_dir_all(parent).await {
                 return ToolRunResult {
                     ok: false,
-                    prompt_text: format!("failed to create parent dirs for {}: {err}", path.display()),
+                    prompt_text: format!(
+                        "failed to create parent dirs for {}: {err}",
+                        path.display()
+                    ),
                     summary: "write_file failed".into(),
                 };
             }

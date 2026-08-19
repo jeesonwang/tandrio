@@ -31,8 +31,10 @@ fn encode_matches_fixture() {
         }],
         items: base_items(r#"{"target_file":"a.rs"}"#),
     };
-    let expected: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/messages/request_text_and_tools.json")).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/messages/request_text_and_tools.json"
+    ))
+    .unwrap();
     assert_eq!(encode_messages(&req), expected);
 }
 
@@ -78,7 +80,10 @@ fn illegal_arguments_become_empty_object_and_no_thinking() {
         items: base_items("not-json"),
     };
     let got = encode_messages(&req);
-    assert_eq!(got["messages"][1]["content"][0]["input"], serde_json::json!({}));
+    assert_eq!(
+        got["messages"][1]["content"][0]["input"],
+        serde_json::json!({})
+    );
     assert!(got.get("thinking").is_none());
 
     for non_object in ["null", "[]", "\"text\"", "42"] {

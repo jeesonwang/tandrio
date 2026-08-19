@@ -139,6 +139,17 @@ async fn timeout_is_milliseconds_not_seconds() {
 #[test]
 fn default_and_cap() {
     assert_eq!(clamp_timeout(None), 120_000);
+    assert_eq!(clamp_timeout(Some(0)), 120_000);
     assert_eq!(clamp_timeout(Some(1_000)), 1_000);
     assert_eq!(clamp_timeout(Some(1_000_000)), 300_000);
+}
+
+#[test]
+fn args_accept_string_timeout_like_grok_models() {
+    let args: BashArgs = serde_json::from_value(serde_json::json!({
+        "command": "true",
+        "timeout": "120000"
+    }))
+    .unwrap();
+    assert_eq!(args.timeout, Some(120_000));
 }

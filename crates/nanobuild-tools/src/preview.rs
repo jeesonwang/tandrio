@@ -1,6 +1,7 @@
 use serde_json::Value;
 use similar::TextDiff;
 
+use crate::implementations::search_replace::SearchReplaceArgs;
 use crate::paths::resolve_path;
 use crate::tool::ToolContext;
 
@@ -29,27 +30,43 @@ fn bash_summary(args: &Value) -> String {
 }
 
 async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
-    let file_path = args.get("file_path").and_then(Value::as_str).unwrap_or("");
-    let old_string = args.get("old_string").and_then(Value::as_str).unwrap_or("");
-    let new_string = args.get("new_string").and_then(Value::as_str).unwrap_or("");
-    let replace_all = args
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let path = resolve_path(&ctx.cwd, file_path);
+    let SearchReplaceArgs {
+        file_path,
+        old_string,
+        new_string,
+        replace_all,
+    } = match serde_json::from_value(args.clone()) {
+        Ok(args) => args,
+        Err(_) => return "invalid arguments".to_string(),
+    };
+    let path = resolve_path(&ctx.cwd, &file_path);
+    if old_string.is_empty() {
+        return format!(
+            "{file_path}: old_string must not be empty; use write_file to replace the whole file"
+        );
+    }
     let src = match tokio::fs::read_to_string(&path).await {
         Ok(src) => src,
         Err(_) => return file_path.to_string(),
     };
+    let count = src.matches(&old_string).count();
+    if count == 0 {
+        return format!("{file_path}: old_string not found in {file_path}");
+    }
+    if !replace_all && count > 1 {
+        return format!(
+            "{file_path}: old_string matched {count} times; pass replace_all=true or provide a larger unique string"
+        );
+    }
     let next = if replace_all {
-        src.replace(old_string, new_string)
+        src.replace(&old_string, &new_string)
     } else {
-        src.replacen(old_string, new_string, 1)
+        src.replacen(&old_string, &new_string, 1)
     };
     let diff = TextDiff::from_lines(&src, &next)
         .unified_diff()
         .context_radius(3)
-        .header(file_path, file_path)
+        .header(&file_path, &file_path)
         .to_string();
     format!("{file_path}\n{diff}")
 }

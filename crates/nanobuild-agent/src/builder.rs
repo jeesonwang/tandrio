@@ -28,9 +28,7 @@ impl AgentBuilder {
     }
 
     pub fn build(self) -> Agent {
-        let tools = self
-            .tools
-            .unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
+        let tools = self.tools.unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
         let now = chrono::Local::now().date_naive();
         let system_prompt = render_system_prompt(&self.cwd, &self.definition, now);
         Agent {

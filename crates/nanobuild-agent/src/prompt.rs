@@ -43,20 +43,14 @@ pub fn collect_agents_md(cwd: &Path) -> String {
     chunks.join("\n\n")
 }
 
-pub fn render_system_prompt(
-    cwd: &Path,
-    definition: &AgentDefinition,
-    now: NaiveDate,
-) -> String {
+pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: NaiveDate) -> String {
     let mut parts = Vec::new();
 
     if definition.prompt_mode == PromptMode::Extend {
         parts.push(BUILTIN_SYSTEM_PROMPT.to_string());
     }
 
-    let cwd_display = cwd
-        .canonicalize()
-        .unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     parts.push(format!(
         "Working directory: {}\nDate: {}",
         cwd_display.display(),
