@@ -7,11 +7,17 @@ use super::{RunningTurn, SessionCommand, SessionEvent, TurnCtx, TurnOutcome};
 
 pub(crate) struct SessionActor {
     #[allow(dead_code)]
+    // Agent definition and tool configuration owned by this session.
     agent: Agent,
+    // Shared context used to execute conversation turns.
     turn_ctx: TurnCtx,
+    // The turn currently running, if any.
     running: Option<RunningTurn>,
+    // Receives commands sent to the session actor.
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
+    // Sends notifications when a turn supervisor finishes.
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
+    // Receives turn completion notifications from supervisors.
     finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
 }
 

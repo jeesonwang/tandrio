@@ -9,10 +9,15 @@ const _: () = assert!(MAX_CONSECUTIVE_TRUE_NOOPS < NUDGE_AFTER_IDENTICAL_TOOL_CA
 
 #[derive(Default)]
 pub(crate) struct IdenticalToolCallRun {
+    // Hash of the previous tool-call step signature.
     last_signature_hash: Option<u64>,
+    // Name of the tool in the current repeated run.
     pub tool_name: String,
+    // Number of consecutive matching tool-call steps.
     pub run_len: u32,
+    // Whether the current run consists of true no-op steps.
     is_true_noop_run: bool,
+    // Whether the stationarity nudge has already been sent for this run.
     nudged: bool,
 }
 

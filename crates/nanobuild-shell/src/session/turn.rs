@@ -51,6 +51,19 @@ pub(crate) fn persistence_outcome(
     TurnOutcome::Error { message }
 }
 
+/// Runs one user conversation turn until the model returns a final response,
+/// a tool execution stops the turn, or cancellation/error handling terminates it.
+///
+/// The function persists the user message, repeatedly samples the model, executes
+/// returned tool calls, persists their results, and feeds those results into the
+/// next model request.
+///
+/// # Arguments
+///
+/// * `user_text` - The user's input text that starts this conversation turn.
+/// * `cancel` - A cancellation token used to stop the turn and any active work.
+/// * `ctx` - Shared session state and services, including chat persistence, the
+///   sampler, tools, permissions, model configuration, and event reporting.
 pub async fn process_conversation_turn(
     user_text: String,
     cancel: CancellationToken,
