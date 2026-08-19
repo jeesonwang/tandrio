@@ -7,10 +7,11 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+use super::stationarity::{
+    is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
+};
 use super::tool_calls::{execute_tool_calls, ToolBatch};
 use super::{SessionEvent, SharedSamplerEvents, TurnCtx, TurnOutcome};
-
-pub const MAX_MODEL_SAMPLES: u32 = 20;
 
 pub(crate) struct TurnFinished {
     pub prompt_id: String,
@@ -59,12 +60,24 @@ pub async fn process_conversation_turn(
         return persistence_outcome(&ctx.events, error);
     }
 
-    let mut samples = 0u32;
+    let mut identical_tool_calls = IdenticalToolCallRun::default();
+    let mut tool_turn_count = 1u32;
     loop {
-        if samples >= MAX_MODEL_SAMPLES {
-            return sample_cap_exceeded(&ctx.events);
+        if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
+            return TurnOutcome::StationarityEnded;
         }
-        samples += 1;
+        if identical_tool_calls.take_nudge() {
+            if let Err(error) = ctx
+                .chat
+                .push_user_message(stationarity_nudge(
+                    &identical_tool_calls.tool_name,
+                    identical_tool_calls.run_len,
+                ))
+                .await
+            {
+                return persistence_outcome(&ctx.events, error);
+            }
+        }
 
         let tools = ctx.bridge.tool_definitions();
         let req = match ctx.chat.build_request(tools, ctx.model.clone()).await {
@@ -121,11 +134,27 @@ pub async fn process_conversation_turn(
             return persistence_outcome(&ctx.events, error);
         }
 
+        let step_tool_name = response
+            .tool_calls
+            .first()
+            .map(|call| call.name.as_str())
+            .unwrap_or_default();
+        let is_true_noop = is_true_noop_step(&response.tool_calls);
+        identical_tool_calls.observe(
+            &step_signature(&response.tool_calls),
+            step_tool_name,
+            is_true_noop,
+        );
+
         match execute_tool_calls(response.tool_calls, &ctx, &cancel).await {
             ToolBatch::Continue => {
-                if samples >= MAX_MODEL_SAMPLES {
-                    return sample_cap_exceeded(&ctx.events);
+                let next_turn = tool_turn_count + 1;
+                if let Some(limit) = ctx.max_turns {
+                    if next_turn > limit {
+                        return TurnOutcome::MaxTurnsReached { limit };
+                    }
                 }
+                tool_turn_count = next_turn;
             }
             ToolBatch::Stop(outcome) => return outcome,
         }
@@ -192,14 +221,6 @@ fn handle_sample_event(
         | SamplingEvent::ToolCallDelta { .. }
         | SamplingEvent::Retrying { .. } => None,
     }
-}
-
-fn sample_cap_exceeded(events: &mpsc::UnboundedSender<SessionEvent>) -> TurnOutcome {
-    let message = String::from("exceeded 20 model samples");
-    let _ = events.send(SessionEvent::Error {
-        message: message.clone(),
-    });
-    TurnOutcome::Error { message }
 }
 
 fn sample_error(events: &mpsc::UnboundedSender<SessionEvent>, error: SamplingError) -> SampleOut {

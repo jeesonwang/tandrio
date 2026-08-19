@@ -18,7 +18,7 @@ impl HeadlessPermission {
 #[async_trait]
 impl PermissionHandle for HeadlessPermission {
     async fn request(&self, _name: &str, _summary: &str) -> PermissionDecision {
-        PermissionDecision::Deny
+        PermissionDecision::Cancelled
     }
 
     fn set_bypass(&self, on: bool) {

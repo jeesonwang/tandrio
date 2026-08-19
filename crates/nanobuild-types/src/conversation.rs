@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn jsonl_tagged_roundtrip() {
-        let items = vec![
+        let items = [
             ConversationItem::System(SystemItem {
                 content: "sys".into(),
             }),

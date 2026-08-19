@@ -3,6 +3,7 @@ mod commands;
 mod events;
 mod handle;
 mod spawn;
+mod stationarity;
 pub mod tool_calls;
 pub mod turn;
 
@@ -35,6 +36,7 @@ pub struct TurnCtx {
     pub cwd: PathBuf,
     pub model: String,
     pub events: mpsc::UnboundedSender<SessionEvent>,
+    pub max_turns: Option<u32>,
 }
 
 pub struct RunningTurn {

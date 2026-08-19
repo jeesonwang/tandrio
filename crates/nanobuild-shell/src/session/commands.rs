@@ -18,4 +18,6 @@ pub enum TurnOutcome {
     Cancelled,
     Empty,
     Error { message: String },
+    StationarityEnded,
+    MaxTurnsReached { limit: u32 },
 }

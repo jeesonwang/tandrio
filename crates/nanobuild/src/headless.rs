@@ -72,6 +72,14 @@ pub async fn run_headless(
             let _ = writeln!(stderr, "cancelled");
             1
         }
+        TurnOutcome::StationarityEnded => {
+            let _ = writeln!(stderr, "stopped after repeated identical tool calls");
+            1
+        }
+        TurnOutcome::MaxTurnsReached { limit } => {
+            let _ = writeln!(stderr, "max turns reached ({limit})");
+            1
+        }
         TurnOutcome::Error { message } => {
             let _ = writeln!(stderr, "{message}");
             1

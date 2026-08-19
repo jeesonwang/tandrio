@@ -263,9 +263,7 @@ async fn interrupt_sends_cancel_and_exits_1() {
 }
 
 #[tokio::test]
-async fn default_denies_bash_and_write_allows_readonly() {
-    // 第一轮 tool=write_file；permission 应 Deny；第二轮 list_dir；第三轮文本
-    // cwd 里文件未被创建
+async fn default_cancels_write_and_bash_without_yes() {
     let (handle, cwd) = spawn_headless(
         vec![
             completed_with_calls(
@@ -279,11 +277,7 @@ async fn default_denies_bash_and_write_allows_readonly() {
                     tool_call("c2", "bash", r#"{"command":"touch created.txt"}"#),
                 ],
             ),
-            completed_with_calls(
-                "",
-                vec![tool_call("c3", "list_dir", r#"{"target_directory":"."}"#)],
-            ),
-            completed_text("listed"),
+            completed_text("should-not-run"),
         ],
         Arc::new(HeadlessPermission::new(false)),
     )
@@ -298,12 +292,38 @@ async fn default_denies_bash_and_write_allows_readonly() {
         CancellationToken::new(),
     )
     .await;
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&stdout).is_empty());
+    assert!(!cwd.join("created.txt").exists());
+    assert!(String::from_utf8_lossy(&stderr).contains("cancelled"));
+}
+
+#[tokio::test]
+async fn default_allows_readonly_without_yes() {
+    let (handle, _) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "list_dir", r#"{"target_directory":"."}"#)],
+            ),
+            completed_text("listed"),
+        ],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "look".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(code, 0);
     assert_eq!(String::from_utf8_lossy(&stdout), "listed\n");
-    assert!(!cwd.join("created.txt").exists());
-    let err = String::from_utf8_lossy(&stderr);
-    assert!(err.contains("list_dir"));
-    assert!(!err.contains("write_file"));
+    assert!(String::from_utf8_lossy(&stderr).contains("list_dir"));
 }
 
 #[test]

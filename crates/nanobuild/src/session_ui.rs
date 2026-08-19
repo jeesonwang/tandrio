@@ -22,6 +22,13 @@ pub enum InputEvent {
     Error(String),
 }
 
+#[derive(Debug, Default)]
+pub struct SessionUiOptions {
+    pub resume_path: Option<PathBuf>,
+    pub first_prompt: Option<String>,
+    pub max_turns: Option<u32>,
+}
+
 pub async fn run_session_ui(
     cwd: PathBuf,
     definition: AgentDefinition,
@@ -31,19 +38,34 @@ pub async fn run_session_ui(
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
 ) -> i32 {
-    run_session_ui_with_input(
+    run_session_ui_with_options(
         cwd,
         definition,
         sampler,
         permission,
         asks_rx,
-        resume_path,
-        first_prompt,
-        None,
+        SessionUiOptions {
+            resume_path,
+            first_prompt,
+            max_turns: None,
+        },
     )
     .await
 }
 
+pub async fn run_session_ui_with_options(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    options: SessionUiOptions,
+) -> i32 {
+    run_session_ui_with_input_options(cwd, definition, sampler, permission, asks_rx, options, None)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_session_ui_with_input(
     cwd: PathBuf,
     definition: AgentDefinition,
@@ -54,12 +76,43 @@ pub async fn run_session_ui_with_input(
     first_prompt: Option<String>,
     input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
 ) -> i32 {
-    let handle = match AgentHost::new_session(
+    run_session_ui_with_input_options(
+        cwd,
+        definition,
+        sampler,
+        permission,
+        asks_rx,
+        SessionUiOptions {
+            resume_path,
+            first_prompt,
+            max_turns: None,
+        },
+        input_rx,
+    )
+    .await
+}
+
+pub async fn run_session_ui_with_input_options(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    options: SessionUiOptions,
+    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+) -> i32 {
+    let SessionUiOptions {
+        resume_path,
+        first_prompt,
+        max_turns,
+    } = options;
+    let handle = match AgentHost::new_session_with_max_turns(
         cwd,
         definition.clone(),
         sampler.clone(),
         permission.clone(),
         resume_path,
+        max_turns,
     )
     .await
     {
@@ -81,7 +134,7 @@ pub async fn run_session_ui_with_input(
         None => spawn_reedline_input(),
     };
     print_banner(&handle, &sampler);
-    run_session_loop(
+    run_session_loop_with_max_turns(
         handle,
         events,
         permission,
@@ -90,12 +143,38 @@ pub async fn run_session_ui_with_input(
         first_prompt,
         definition,
         sampler,
+        max_turns,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_loop(
+    handle: SessionHandle,
+    events: mpsc::UnboundedReceiver<SessionEvent>,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    first_prompt: Option<String>,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+) -> i32 {
+    run_session_loop_with_max_turns(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        first_prompt,
+        definition,
+        sampler,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_loop_with_max_turns(
     mut handle: SessionHandle,
     mut events: mpsc::UnboundedReceiver<SessionEvent>,
     permission: Arc<InteractivePermission>,
@@ -104,6 +183,7 @@ pub async fn run_session_loop(
     first_prompt: Option<String>,
     definition: AgentDefinition,
     sampler: SamplerConfig,
+    max_turns: Option<u32>,
 ) -> i32 {
     let mut prompt_rx: Option<oneshot::Receiver<TurnOutcome>> = None;
     let mut turn_running = false;
@@ -167,6 +247,7 @@ pub async fn run_session_loop(
                         &mut pending_line,
                         &definition,
                         &sampler,
+                        max_turns,
                     )
                     .await
                     {
@@ -207,6 +288,7 @@ pub async fn run_session_loop(
                     &mut pending_line,
                     &definition,
                     &sampler,
+                    max_turns,
                 )
                 .await
                 {
@@ -229,6 +311,7 @@ pub async fn run_session_loop(
                         &mut pending_line,
                         &definition,
                         &sampler,
+                        max_turns,
                     ).await {
                         return code;
                     }
@@ -327,6 +410,12 @@ fn print_reasoning_delta(text: &str) {
 fn print_turn_outcome(outcome: &TurnOutcome) {
     match outcome {
         TurnOutcome::Cancelled => eprintln!("cancelled"),
+        TurnOutcome::StationarityEnded => {
+            eprintln!("stopped after repeated identical tool calls")
+        }
+        TurnOutcome::MaxTurnsReached { limit } => {
+            eprintln!("max turns reached ({limit})")
+        }
         TurnOutcome::Error { .. } | TurnOutcome::Completed { .. } | TurnOutcome::Empty => {}
     }
 }
@@ -379,6 +468,7 @@ async fn apply_after_cancel(
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
+    max_turns: Option<u32>,
 ) -> Option<i32> {
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
@@ -392,12 +482,13 @@ async fn apply_after_cancel(
             let next_sampler = sampler.clone();
             let next_permission = permission.clone();
             match handle_clear(handle, false, move || {
-                AgentHost::new_session(
+                AgentHost::new_session_with_max_turns(
                     next_cwd,
                     next_definition,
                     next_sampler,
                     next_permission,
                     None,
+                    max_turns,
                 )
             })
             .await
@@ -468,6 +559,7 @@ async fn handle_line(
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
+    max_turns: Option<u32>,
 ) -> Option<i32> {
     if active_ask.is_some() {
         let decision = match line.trim() {
@@ -533,6 +625,7 @@ async fn handle_line(
                 pending_line,
                 definition,
                 sampler,
+                max_turns,
             )
             .await
             {

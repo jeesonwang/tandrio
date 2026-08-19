@@ -43,6 +43,13 @@ fn cli_parses_print_yes_continue_api() {
 }
 
 #[test]
+fn cli_parses_max_turns() {
+    let c = Cli::try_parse_from(["nanobuild", "-p", "--max-turns", "3", "hello"]).unwrap();
+    assert_eq!(c.max_turns, Some(3));
+    assert!(Cli::try_parse_from(["nanobuild", "--max-turns", "0"]).is_err());
+}
+
+#[test]
 fn missing_key_is_config_error() {
     let err = load_config(&empty_cli(), &EnvSnapshot::default(), None).unwrap_err();
     assert!(matches!(err, ConfigError::MissingApiKey));

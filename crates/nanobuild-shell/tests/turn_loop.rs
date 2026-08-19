@@ -305,33 +305,113 @@ async fn readonly_tools_skip_request() {
     assert!(perm.seen.lock().expect("seen").is_empty());
 }
 
+fn identical_read(id: &str) -> ScriptedResponse {
+    completed_with_calls(
+        "",
+        vec![tool_call(id, "read_file", r#"{"target_file":"README"}"#)],
+    )
+}
+
+fn bash_true(id: &str, command: &str) -> ScriptedResponse {
+    completed_with_calls(
+        "",
+        vec![tool_call(
+            id,
+            "bash",
+            &format!(r#"{{"command":"{command}"}}"#),
+        )],
+    )
+}
+
+async fn spawn_session_with_max_turns(
+    scripts: Vec<ScriptedResponse>,
+    permission: Arc<dyn PermissionHandle>,
+    max_turns: Option<u32>,
+) -> (SessionHandle, ScriptedProbe, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        permission,
+        "grok-4".into(),
+        max_turns,
+    );
+    std::mem::forget(dir);
+    (handle, probe, cwd)
+}
+
 #[tokio::test]
-async fn twenty_first_sample_is_not_sent() {
-    let scripts = (0..20)
-        .map(|i| {
-            completed_with_calls(
-                "",
-                vec![tool_call(
-                    &format!("c{i}"),
-                    "read_file",
-                    r#"{"target_file":"README"}"#,
-                )],
-            )
-        })
-        .collect();
+async fn sixteenth_identical_tool_call_stops_without_seventeenth_sample() {
+    let mut scripts: Vec<_> = (0..16).map(|i| identical_read(&format!("c{i}"))).collect();
+    scripts.push(completed_text("should-not-run"));
     let (h, probe, _) = spawn_session(scripts).await;
     let mut ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "loop").await;
-    match outcome {
-        TurnOutcome::Error { message } => assert!(message.contains("20"), "{message}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(probe.submits.load(Ordering::SeqCst), 20);
+    assert_eq!(outcome, TurnOutcome::StationarityEnded);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 16);
     let events = recv_until_ended(&mut ev).await;
     assert!(events.iter().any(|event| matches!(
         event,
-        SessionEvent::Error { message } if message.contains("20")
+        SessionEvent::TurnEnded {
+            outcome: TurnOutcome::StationarityEnded
+        }
     )));
+}
+
+#[tokio::test]
+async fn eighth_identical_tool_call_injects_nudge_before_next_sample() {
+    let mut scripts: Vec<_> = (0..8).map(|i| identical_read(&format!("c{i}"))).collect();
+    scripts.push(completed_text("broke-out"));
+    let (h, probe, _) = spawn_session(scripts).await;
+    let outcome = prompt_and_wait(&h, "p1", "loop").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "broke-out".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    let jsonl = std::fs::read_to_string(h.session_path()).unwrap();
+    assert!(
+        jsonl.contains("<system-reminder>") && jsonl.contains("read_file") && jsonl.contains("8"),
+        "{jsonl}"
+    );
+}
+
+#[tokio::test]
+async fn four_true_noops_stop_without_fifth_sample() {
+    let scripts = vec![
+        bash_true("c1", "true"),
+        bash_true("c2", " TRUE "),
+        bash_true("c3", "true"),
+        bash_true("c4", "True"),
+        completed_text("should-not-run"),
+    ];
+    let (h, probe, _) = spawn_session_with(scripts, Arc::new(AtomicPermission::allow_all())).await;
+    let outcome = prompt_and_wait(&h, "p1", "noop").await;
+    assert_eq!(outcome, TurnOutcome::StationarityEnded);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn max_turns_stops_after_first_tool_batch() {
+    let (h, probe, _) = spawn_session_with_max_turns(
+        vec![identical_read("c1"), completed_text("should-not-run")],
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(1),
+    )
+    .await;
+    let outcome = prompt_and_wait(&h, "p1", "once").await;
+    assert_eq!(outcome, TurnOutcome::MaxTurnsReached { limit: 1 });
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

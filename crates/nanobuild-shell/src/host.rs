@@ -41,6 +41,7 @@ fn finish_session(
     chat: ChatStateHandle,
     permission: Arc<dyn PermissionHandle>,
     model: String,
+    max_turns: Option<u32>,
 ) -> SessionHandle {
     if built.agent.definition.permission_mode == PermissionMode::BypassPermissions {
         permission.set_bypass(true);
@@ -57,6 +58,7 @@ fn finish_session(
         cwd,
         model,
         events: event_tx,
+        max_turns,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }
@@ -68,6 +70,18 @@ impl AgentHost {
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
+    ) -> Result<SessionHandle, HostError> {
+        Self::new_session_with_max_turns(cwd, definition, sampler, permission, resume_path, None)
+            .await
+    }
+
+    pub async fn new_session_with_max_turns(
+        cwd: PathBuf,
+        definition: AgentDefinition,
+        sampler: SamplerConfig,
+        permission: Arc<dyn PermissionHandle>,
+        resume_path: Option<PathBuf>,
+        max_turns: Option<u32>,
     ) -> Result<SessionHandle, HostError> {
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let built = build_agent_and_bridge(cwd.clone(), definition);
@@ -87,7 +101,9 @@ impl AgentHost {
         };
         let model = sampler.model.clone();
         let sampler = SamplerHandle::spawn(sampler);
-        Ok(finish_session(cwd, built, sampler, chat, permission, model))
+        Ok(finish_session(
+            cwd, built, sampler, chat, permission, model, max_turns,
+        ))
     }
 
     pub fn new_session_with_handles(
@@ -98,8 +114,22 @@ impl AgentHost {
         permission: Arc<dyn PermissionHandle>,
         model: String,
     ) -> SessionHandle {
+        Self::new_session_with_handles_and_max_turns(
+            cwd, definition, sampler, chat, permission, model, None,
+        )
+    }
+
+    pub fn new_session_with_handles_and_max_turns(
+        cwd: PathBuf,
+        definition: AgentDefinition,
+        sampler: SamplerHandle,
+        chat: ChatStateHandle,
+        permission: Arc<dyn PermissionHandle>,
+        model: String,
+        max_turns: Option<u32>,
+    ) -> SessionHandle {
         let built = build_agent_and_bridge(cwd.clone(), definition);
-        finish_session(cwd, built, sampler, chat, permission, model)
+        finish_session(cwd, built, sampler, chat, permission, model, max_turns)
     }
 }
 

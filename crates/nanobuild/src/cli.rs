@@ -11,6 +11,9 @@ pub struct Cli {
     pub print: bool,
     #[arg(long)]
     pub yes: bool,
+    /// Maximum tool-follow-up model samples in one Prompt. Default: unlimited.
+    #[arg(long = "max-turns", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_turns: Option<u32>,
     #[arg(long)]
     pub r#continue: bool,
     /// chat_completions | responses | messages

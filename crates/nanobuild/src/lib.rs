@@ -27,7 +27,7 @@ pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use session_ui::{
     handle_clear, handle_exit, run_session_loop, run_session_ui, run_session_ui_with_input,
-    InputEvent,
+    run_session_ui_with_input_options, run_session_ui_with_options, InputEvent, SessionUiOptions,
 };
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
@@ -88,14 +88,17 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         if cli.yes {
             permission.set_bypass(true);
         }
-        return run_session_ui(
+        return run_session_ui_with_options(
             cwd,
             definition,
             sampler,
             permission,
             asks,
-            plan.resume_path,
-            cli.prompt,
+            SessionUiOptions {
+                resume_path: plan.resume_path,
+                first_prompt: cli.prompt,
+                max_turns: cli.max_turns,
+            },
         )
         .await;
     }
@@ -116,7 +119,16 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         sig.cancel();
     });
 
-    match AgentHost::new_session(cwd, definition, sampler, permission, plan.resume_path).await {
+    match AgentHost::new_session_with_max_turns(
+        cwd,
+        definition,
+        sampler,
+        permission,
+        plan.resume_path,
+        cli.max_turns,
+    )
+    .await
+    {
         Ok(handle) => {
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
