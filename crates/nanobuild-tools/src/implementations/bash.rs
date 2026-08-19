@@ -74,6 +74,79 @@ struct Capped {
     text: String,
 }
 
+struct CappedAcc {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+    budget: usize,
+}
+
+impl CappedAcc {
+    fn new(budget: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            total: 0,
+            budget,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let keep = self.budget / 2;
+        self.total += chunk.len();
+        if self.head.len() < keep {
+            let take = (keep - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                push_tail(&mut self.tail, keep, &chunk[take..]);
+            }
+        } else {
+            push_tail(&mut self.tail, keep, chunk);
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.total <= self.budget {
+            let mut all = self.head.clone();
+            all.extend_from_slice(&self.tail);
+            String::from_utf8_lossy(&all).into_owned()
+        } else {
+            let head_s = String::from_utf8_lossy(&self.head);
+            let tail_s = String::from_utf8_lossy(&self.tail);
+            format!(
+                "{head_s}\n\n[truncated {} bytes]\n\n{tail_s}",
+                self.total.saturating_sub(self.budget)
+            )
+        }
+    }
+}
+
+struct LiveParts {
+    stdout: String,
+    stderr: String,
+}
+
+struct LivePublish {
+    combined: Arc<Mutex<String>>,
+    parts: Arc<Mutex<LiveParts>>,
+    is_stderr: bool,
+}
+
+impl LivePublish {
+    fn set(&self, text: String) {
+        let formatted = {
+            let mut parts = self.parts.lock().expect("live parts");
+            if self.is_stderr {
+                parts.stderr = text;
+            } else {
+                parts.stdout = text;
+            }
+            combined_output(&parts.stdout, &parts.stderr)
+        };
+        *self.combined.lock().expect("task output") = formatted;
+    }
+}
+
 struct RegisteredPgid<'a> {
     registry: &'a BashRegistry,
     pgid: i32,
@@ -100,45 +173,31 @@ fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
     }
 }
 
-async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, budget: usize) -> Capped {
-    let keep = budget / 2;
-    let mut head = Vec::new();
-    let mut tail = Vec::new();
-    let mut total = 0usize;
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    budget: usize,
+    live: Option<LivePublish>,
+) -> Capped {
+    let mut acc = CappedAcc::new(budget);
     let mut buf = vec![0u8; 8192];
 
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                total += n;
-                let chunk = &buf[..n];
-                if head.len() < keep {
-                    let take = (keep - head.len()).min(chunk.len());
-                    head.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        push_tail(&mut tail, keep, &chunk[take..]);
-                    }
-                } else {
-                    push_tail(&mut tail, keep, chunk);
+                acc.push(&buf[..n]);
+                if let Some(ref live) = live {
+                    live.set(acc.text());
                 }
             }
             Err(_) => break,
         }
     }
 
-    let text = if total <= budget {
-        let mut all = head;
-        all.extend_from_slice(&tail);
-        String::from_utf8_lossy(&all).into_owned()
-    } else {
-        let head_s = String::from_utf8_lossy(&head);
-        let tail_s = String::from_utf8_lossy(&tail);
-        format!(
-            "{head_s}\n\n[truncated {} bytes]\n\n{tail_s}",
-            total.saturating_sub(budget)
-        )
-    };
+    let text = acc.text();
+    if let Some(ref live) = live {
+        live.set(text.clone());
+    }
     Capped { text }
 }
 
@@ -208,12 +267,39 @@ fn spawn_bash(wrapped: &str, cwd: &Path) -> std::io::Result<tokio::process::Chil
         .spawn()
 }
 
-fn take_readers(child: &mut tokio::process::Child) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
+fn split_live(live: Option<Arc<Mutex<String>>>) -> (Option<LivePublish>, Option<LivePublish>) {
+    let combined = match live {
+        Some(combined) => combined,
+        None => return (None, None),
+    };
+    let parts = Arc::new(Mutex::new(LiveParts {
+        stdout: String::new(),
+        stderr: String::new(),
+    }));
+    (
+        Some(LivePublish {
+            combined: combined.clone(),
+            parts: parts.clone(),
+            is_stderr: false,
+        }),
+        Some(LivePublish {
+            combined,
+            parts,
+            is_stderr: true,
+        }),
+    )
+}
+
+fn take_readers(
+    child: &mut tokio::process::Child,
+    live: Option<Arc<Mutex<String>>>,
+) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let (stdout_live, stderr_live) = split_live(live);
     let stdout_task = tokio::spawn(async move {
         match stdout {
-            Some(pipe) => read_capped(pipe, OUTPUT_BUDGET / 2).await,
+            Some(pipe) => read_capped(pipe, OUTPUT_BUDGET / 2, stdout_live).await,
             None => Capped {
                 text: String::new(),
             },
@@ -221,7 +307,7 @@ fn take_readers(child: &mut tokio::process::Child) -> (JoinHandle<Capped>, JoinH
     });
     let stderr_task = tokio::spawn(async move {
         match stderr {
-            Some(pipe) => read_capped(pipe, OUTPUT_BUDGET / 2).await,
+            Some(pipe) => read_capped(pipe, OUTPUT_BUDGET / 2, stderr_live).await,
             None => Capped {
                 text: String::new(),
             },
@@ -335,11 +421,11 @@ impl BashTool {
         child: tokio::process::Child,
         stdout_task: JoinHandle<Capped>,
         stderr_task: JoinHandle<Capped>,
+        output: Arc<Mutex<String>>,
         pgid: i32,
         deadline_at: Option<tokio::time::Instant>,
         state_file: Option<tempfile::NamedTempFile>,
     ) -> ToolRunResult {
-        let output = Arc::new(Mutex::new(String::new()));
         let status = Arc::new(Mutex::new(TaskStatus::Running));
         let notify = Arc::new(Notify::new());
         let waiter = spawn_waiter(
@@ -387,13 +473,15 @@ impl BashTool {
         };
         let spawned_at = tokio::time::Instant::now();
         let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
-        let (stdout_task, stderr_task) = take_readers(&mut child);
+        let output = Arc::new(Mutex::new(String::new()));
+        let (stdout_task, stderr_task) = take_readers(&mut child, Some(output.clone()));
         self.register_background(
             args,
             summary,
             child,
             stdout_task,
             stderr_task,
+            output,
             pid as i32,
             deadline_at,
             None,
@@ -481,7 +569,13 @@ impl Tool for BashTool {
         };
         let spawned_at = tokio::time::Instant::now();
         let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
-        let (stdout_task, stderr_task) = take_readers(&mut child);
+        let output = Arc::new(Mutex::new(String::new()));
+        let live = if block_ms.is_some() {
+            Some(output.clone())
+        } else {
+            None
+        };
+        let (stdout_task, stderr_task) = take_readers(&mut child, live);
 
         let deadline_sleep = async {
             if let Some(at) = deadline_at {
@@ -586,6 +680,7 @@ impl Tool for BashTool {
                         child,
                         stdout_task,
                         stderr_task,
+                        output,
                         pgid,
                         deadline_at,
                         Some(state_file),

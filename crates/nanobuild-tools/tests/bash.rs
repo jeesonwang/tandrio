@@ -373,6 +373,47 @@ async fn await_bash_snapshot_and_unknown() {
 }
 
 #[tokio::test]
+async fn await_bash_sees_output_while_background_task_still_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "printf 'hello-from-bg\\n'; sleep 30",
+                "background": true
+            }),
+            "c-live",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let snap = loop {
+        let snap = bridge
+            .call(
+                ctx(dir.path()),
+                "await_bash",
+                serde_json::json!({"task_id": id, "timeout": 0}),
+                "w-live",
+            )
+            .await;
+        if snap.prompt_text.contains("hello-from-bg") {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background output: {}",
+            snap.prompt_text
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(snap.ok, "{}", snap.prompt_text);
+    assert!(snap.prompt_text.contains("running"), "{}", snap.prompt_text);
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
 async fn explicit_timeout_still_kills_immediate_background_task() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
