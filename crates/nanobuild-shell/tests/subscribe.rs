@@ -78,12 +78,18 @@ async fn prompt_returns_completed_and_emits_turn_ended() {
             final_text: "hi".into()
         }
     );
-    assert!(matches!(
-        timeout(Duration::from_secs(1), ev.recv()).await.unwrap(),
-        Some(SessionEvent::TurnEnded {
-            outcome: TurnOutcome::Completed { .. }
-        })
-    ));
+    let mut ended = None;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(1), ev.recv()).await {
+        if let SessionEvent::TurnEnded {
+            prompt_id,
+            outcome: TurnOutcome::Completed { .. },
+        } = event
+        {
+            ended = Some(prompt_id);
+            break;
+        }
+    }
+    assert_eq!(ended.as_deref(), Some("p1"));
 }
 
 #[tokio::test]
@@ -137,6 +143,58 @@ async fn shutdown_aborts_running_worker_and_resolves_prompt() {
         }
     }
     assert_eq!(ended, 1);
+}
+
+#[tokio::test]
+async fn shutdown_fails_queued_prompt_with_cancelled() {
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (h, _) = spawn_session(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse {
+                content: "one".into(),
+                tool_calls: vec![],
+            },
+        }],
+    }])
+    .await;
+    let _events = h.subscribe().unwrap();
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        respond_to: a_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let (b_tx, b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second".into(),
+        respond_to: b_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.send(SessionCommand::Shutdown);
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx)
+            .await
+            .expect("B oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    match timeout(Duration::from_secs(2), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap()
+    {
+        TurnOutcome::Error { .. } | TurnOutcome::Cancelled => {}
+        other => panic!("{other:?}"),
+    }
+    let _ = release;
 }
 
 #[tokio::test]

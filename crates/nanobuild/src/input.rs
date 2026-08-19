@@ -49,6 +49,6 @@ pub struct InputPolicy {
 
 impl InputPolicy {
     pub fn can_submit(&self) -> bool {
-        !self.turn_running
+        true
     }
 }

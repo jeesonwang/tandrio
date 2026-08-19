@@ -6,13 +6,13 @@ use std::time::Duration;
 use nanobuild::{
     handle_clear, handle_exit, parse_input, resolve_resume_path, resolve_slash_resume,
     run_session_loop, run_session_ui_with_input, split_continuation, InputEvent, InputPolicy,
-    InteractivePermission, ParsedInput, SlashCommand,
+    InteractivePermission, ParsedInput, PromptQueueView, SlashCommand,
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    AgentHost, HostError, SamplerConfig, SessionCommand, SessionHandle, TurnOutcome,
+    AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ToolCall};
@@ -217,8 +217,46 @@ fn parse_slash_commands() {
 }
 
 #[test]
-fn mid_turn_cannot_submit() {
-    assert!(!InputPolicy { turn_running: true }.can_submit());
+fn mid_turn_can_submit() {
+    assert!(InputPolicy { turn_running: true }.can_submit());
+    assert!(InputPolicy {
+        turn_running: false
+    }
+    .can_submit());
+}
+
+#[test]
+fn authoritative_queue_state_recovers_after_ctrl_c() {
+    let mut queue = PromptQueueView::default();
+    queue.apply(&SessionEvent::PromptQueueState {
+        running_prompt_id: Some("A".into()),
+        queued_count: 2,
+    });
+    assert!(queue.busy());
+    assert!(InputPolicy { turn_running: true }.can_submit());
+
+    queue.apply(&SessionEvent::PromptQueued {
+        prompt_id: "C".into(),
+        preview: "ignored".into(),
+    });
+    queue.apply(&SessionEvent::TurnEnded {
+        prompt_id: "B".into(),
+        outcome: TurnOutcome::Cancelled,
+    });
+    assert_eq!(queue.queued_count, 2);
+    assert_eq!(queue.running_prompt_id.as_deref(), Some("A"));
+
+    queue.apply(&SessionEvent::PromptQueueState {
+        running_prompt_id: Some("A".into()),
+        queued_count: 0,
+    });
+    assert!(queue.busy());
+
+    queue.apply(&SessionEvent::PromptQueueState {
+        running_prompt_id: None,
+        queued_count: 0,
+    });
+    assert!(!queue.busy());
     assert!(InputPolicy {
         turn_running: false
     }

@@ -12,7 +12,7 @@ use nanobuild_tools::PermissionDecision;
 use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
+use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 
 pub enum InputEvent {
@@ -20,6 +20,35 @@ pub enum InputEvent {
     CtrlC,
     Eof,
     Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptQueueView {
+    pub running_prompt_id: Option<String>,
+    pub queued_count: usize,
+}
+
+impl PromptQueueView {
+    pub fn apply(&mut self, event: &SessionEvent) {
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued_count,
+        } = event
+        {
+            self.running_prompt_id = running_prompt_id.clone();
+            self.queued_count = *queued_count;
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running_prompt_id.is_some() || self.queued_count > 0
+    }
+
+    pub fn mark_submitted(&mut self, prompt_id: String) {
+        if !self.busy() {
+            self.running_prompt_id = Some(prompt_id);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -185,8 +214,7 @@ async fn run_session_loop_with_max_turns(
     sampler: SamplerConfig,
     max_turns: Option<u32>,
 ) -> i32 {
-    let mut prompt_rx: Option<oneshot::Receiver<TurnOutcome>> = None;
-    let mut turn_running = false;
+    let mut queue = PromptQueueView::default();
     let mut active_ask: Option<PermissionAsk> = None;
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
     let mut after_cancel = AfterCancel::None;
@@ -195,8 +223,8 @@ async fn run_session_loop_with_max_turns(
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
-            prompt_rx = Some(send_prompt(&handle, text));
-            turn_running = true;
+            let prompt_id = send_prompt(&handle, text);
+            queue.mark_submitted(prompt_id);
         }
     }
 
@@ -227,12 +255,17 @@ async fn run_session_loop_with_max_turns(
                 Some(SessionEvent::Error { message }) => {
                     eprintln!("{message}");
                 }
-                Some(SessionEvent::TurnEnded { outcome }) => {
+                Some(SessionEvent::PromptQueued { preview, .. }) => {
+                    println!("queued: {preview}");
+                }
+                Some(event @ SessionEvent::PromptQueueState { .. }) => {
+                    queue.apply(&event);
+                }
+                Some(SessionEvent::TurnEnded { outcome, .. }) => {
                     if streamed {
                         println!();
                     }
                     streamed = false;
-                    turn_running = false;
                     cancel_ack = None;
                     print_turn_outcome(&outcome);
                     if let Some(code) = apply_after_cancel(
@@ -241,8 +274,7 @@ async fn run_session_loop_with_max_turns(
                         &mut events,
                         &permission,
                         &mut asks_rx,
-                        &mut prompt_rx,
-                        &mut turn_running,
+                        &mut queue,
                         &mut active_ask,
                         &mut cancel_ack,
                         &mut pending_line,
@@ -260,15 +292,6 @@ async fn run_session_loop_with_max_turns(
                     return 1;
                 }
             },
-            reply = async {
-                match prompt_rx.as_mut() {
-                    Some(rx) => rx.await.ok(),
-                    None => None,
-                }
-            }, if prompt_rx.is_some() => {
-                prompt_rx = None;
-                let _ = reply;
-            },
             _ack = async {
                 match cancel_ack.as_mut() {
                     Some(rx) => rx.await.ok(),
@@ -282,8 +305,7 @@ async fn run_session_loop_with_max_turns(
                     &mut events,
                     &permission,
                     &mut asks_rx,
-                    &mut prompt_rx,
-                    &mut turn_running,
+                    &mut queue,
                     &mut active_ask,
                     &mut cancel_ack,
                     &mut pending_line,
@@ -304,8 +326,7 @@ async fn run_session_loop_with_max_turns(
                         &mut events,
                         &permission,
                         &mut asks_rx,
-                        &mut prompt_rx,
-                        &mut turn_running,
+                        &mut queue,
                         &mut active_ask,
                         &mut cancel_ack,
                         &mut after_cancel,
@@ -322,18 +343,18 @@ async fn run_session_loop_with_max_turns(
                         &handle,
                         &mut active_ask,
                         &mut cancel_ack,
-                        turn_running,
+                        queue.busy(),
                     ) {
                         return code;
                     }
                 }
                 Some(InputEvent::Eof) | None => {
-                    handle_exit(&handle, turn_running).await;
+                    handle_exit(&handle, queue.busy()).await;
                     return 0;
                 }
                 Some(InputEvent::Error(message)) => {
                     eprintln!("{message}");
-                    handle_exit(&handle, turn_running).await;
+                    handle_exit(&handle, queue.busy()).await;
                     return 1;
                 }
             },
@@ -504,8 +525,7 @@ async fn apply_after_cancel(
     events: &mut mpsc::UnboundedReceiver<SessionEvent>,
     permission: &Arc<InteractivePermission>,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
-    prompt_rx: &mut Option<oneshot::Receiver<TurnOutcome>>,
-    turn_running: &mut bool,
+    queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     pending_line: &mut Option<String>,
@@ -525,8 +545,7 @@ async fn apply_after_cancel(
                 events,
                 permission,
                 asks_rx,
-                prompt_rx,
-                turn_running,
+                queue,
                 active_ask,
                 cancel_ack,
                 pending_line,
@@ -544,8 +563,7 @@ async fn apply_after_cancel(
                 events,
                 permission,
                 asks_rx,
-                prompt_rx,
-                turn_running,
+                queue,
                 active_ask,
                 cancel_ack,
                 pending_line,
@@ -566,8 +584,7 @@ async fn replace_session(
     events: &mut mpsc::UnboundedReceiver<SessionEvent>,
     permission: &Arc<InteractivePermission>,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
-    prompt_rx: &mut Option<oneshot::Receiver<TurnOutcome>>,
-    turn_running: &mut bool,
+    queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     pending_line: &mut Option<String>,
@@ -595,8 +612,7 @@ async fn replace_session(
         Ok((new_handle, new_events)) => {
             *handle = new_handle;
             *events = new_events;
-            *prompt_rx = None;
-            *turn_running = false;
+            *queue = PromptQueueView::default();
             *active_ask = None;
             *cancel_ack = None;
             *pending_line = None;
@@ -607,14 +623,18 @@ async fn replace_session(
     }
 }
 
-fn send_prompt(handle: &SessionHandle, text: String) -> oneshot::Receiver<TurnOutcome> {
+fn send_prompt(handle: &SessionHandle, text: String) -> String {
+    let prompt_id = uuid::Uuid::now_v7().to_string();
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
-        prompt_id: uuid::Uuid::now_v7().to_string(),
+        prompt_id: prompt_id.clone(),
         text,
         respond_to: tx,
     });
-    rx
+    tokio::spawn(async move {
+        let _ = rx.await;
+    });
+    prompt_id
 }
 
 fn handle_ctrl_c(
@@ -647,8 +667,7 @@ async fn handle_line(
     events: &mut mpsc::UnboundedReceiver<SessionEvent>,
     permission: &Arc<InteractivePermission>,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
-    prompt_rx: &mut Option<oneshot::Receiver<TurnOutcome>>,
-    turn_running: &mut bool,
+    queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     after_cancel: &mut AfterCancel,
@@ -695,16 +714,8 @@ async fn handle_line(
     match parse_input(&text) {
         ParsedInput::Empty => {}
         ParsedInput::Prompt(text) => {
-            if !(InputPolicy {
-                turn_running: *turn_running,
-            })
-            .can_submit()
-            {
-                println!("wait for the turn to finish or Ctrl-C");
-                return None;
-            }
-            *prompt_rx = Some(send_prompt(handle, text));
-            *turn_running = true;
+            let prompt_id = send_prompt(handle, text);
+            queue.mark_submitted(prompt_id);
         }
         ParsedInput::Slash(SlashCommand::Help) => print_help(),
         ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
@@ -724,7 +735,7 @@ async fn handle_line(
                     println!("already on {id}");
                 }
                 Ok(path) => {
-                    if *turn_running {
+                    if queue.busy() {
                         request_cancel(handle, cancel_ack);
                         *after_cancel = AfterCancel::Resume(path);
                     } else if let Some(code) = apply_after_cancel(
@@ -733,8 +744,7 @@ async fn handle_line(
                         events,
                         permission,
                         asks_rx,
-                        prompt_rx,
-                        turn_running,
+                        queue,
                         active_ask,
                         cancel_ack,
                         pending_line,
@@ -751,7 +761,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Compact) => {
-            if *turn_running {
+            if queue.busy() {
                 eprintln!("a turn or queued prompt is already pending");
                 return None;
             }
@@ -765,7 +775,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
-            if *turn_running {
+            if queue.busy() {
                 request_cancel(handle, cancel_ack);
                 *after_cancel = AfterCancel::Clear;
             } else if let Some(code) = apply_after_cancel(
@@ -774,8 +784,7 @@ async fn handle_line(
                 events,
                 permission,
                 asks_rx,
-                prompt_rx,
-                turn_running,
+                queue,
                 active_ask,
                 cancel_ack,
                 pending_line,
@@ -789,7 +798,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Exit) => {
-            if *turn_running {
+            if queue.busy() {
                 request_cancel(handle, cancel_ack);
                 *after_cancel = AfterCancel::Exit;
             } else {

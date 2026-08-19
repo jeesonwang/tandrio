@@ -252,8 +252,9 @@ async fn plain_text_returns_full_final_text() {
     assert!(events.iter().any(|event| matches!(
         event,
         SessionEvent::TurnEnded {
+            prompt_id,
             outcome: TurnOutcome::Completed { final_text }
-        } if final_text == "Hello"
+        } if prompt_id == "p1" && final_text == "Hello"
     )));
 }
 
@@ -437,8 +438,9 @@ async fn sixteenth_identical_tool_call_stops_without_seventeenth_sample() {
     assert!(events.iter().any(|event| matches!(
         event,
         SessionEvent::TurnEnded {
+            prompt_id,
             outcome: TurnOutcome::StationarityEnded
-        }
+        } if prompt_id == "p1"
     )));
 }
 
@@ -879,4 +881,124 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
     assert!(items
         .iter()
         .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
+}
+
+#[tokio::test]
+async fn second_prompt_queues_and_runs_after_first() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse {
+                    content: "one".into(),
+                    tool_calls: vec![],
+                },
+            }],
+        },
+        completed_text("two"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        respond_to: a_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample should start");
+
+    let (b_tx, mut b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second".into(),
+        respond_to: b_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        matches!(b_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "B must stay queued while A is gated"
+    );
+
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "one".into()
+        }
+    );
+    let b_outcome = timeout(Duration::from_secs(5), b_rx)
+        .await
+        .expect("B oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        b_outcome,
+        TurnOutcome::Completed {
+            final_text: "two".into()
+        }
+    );
+
+    let mut events = Vec::new();
+    let mut saw_queued_b = false;
+    let mut queue_states = Vec::new();
+    while let Ok(Some(event)) = timeout(Duration::from_secs(1), ev.recv()).await {
+        if let SessionEvent::PromptQueued { prompt_id, preview } = &event {
+            if prompt_id == "B" && preview == "second" {
+                saw_queued_b = true;
+            }
+        }
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued_count,
+        } = &event
+        {
+            queue_states.push((running_prompt_id.clone(), *queued_count));
+        }
+        let ended_b = matches!(
+            &event,
+            SessionEvent::TurnEnded {
+                prompt_id,
+                outcome: TurnOutcome::Completed { final_text }
+            } if prompt_id == "B" && final_text == "two"
+        );
+        events.push(event);
+        if ended_b {
+            break;
+        }
+    }
+    assert!(saw_queued_b, "expected PromptQueued for B in {events:?}");
+    let mut saw_running_a_queued = false;
+    let mut saw_idle_between = false;
+    let mut saw_running_b = false;
+    for (running, queued) in &queue_states {
+        if running.as_deref() == Some("A") && *queued == 1 {
+            saw_running_a_queued = true;
+        } else if saw_running_a_queued && !saw_running_b && running.is_none() && *queued == 0 {
+            saw_idle_between = true;
+        } else if running.as_deref() == Some("B") {
+            saw_running_b = true;
+        }
+    }
+    assert!(
+        saw_running_a_queued,
+        "expected running=A queued=1: {queue_states:?}"
+    );
+    assert!(
+        saw_running_b,
+        "expected running=B after dequeue: {queue_states:?}"
+    );
+    assert!(
+        !saw_idle_between,
+        "must not publish idle between A and B: {queue_states:?}"
+    );
 }

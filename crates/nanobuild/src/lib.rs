@@ -32,7 +32,7 @@ pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use session_ui::{
     handle_clear, handle_exit, resolve_slash_resume, run_session_loop, run_session_ui,
     run_session_ui_with_input, run_session_ui_with_input_options, run_session_ui_with_options,
-    InputEvent, SessionUiOptions,
+    InputEvent, PromptQueueView, SessionUiOptions,
 };
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.

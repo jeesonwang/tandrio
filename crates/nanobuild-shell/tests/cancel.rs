@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWrite;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
 use nanobuild_agent::AgentDefinition;
@@ -564,5 +564,97 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
+    );
+}
+
+#[tokio::test]
+async fn cancel_drops_queued_prompt() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse {
+                content: "one".into(),
+                tool_calls: vec![],
+            },
+        }],
+    }]);
+    let spawned = spawn_session_with(sampler, Arc::new(AtomicPermission::deny_by_default())).await;
+    let mut ev = spawned.handle.subscribe().unwrap();
+
+    let (a_tx, a_rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        respond_to: a_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+
+    let (b_tx, b_rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second".into(),
+        respond_to: b_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (c_tx, c_rx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Cancel { respond_to: c_tx });
+
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx)
+            .await
+            .expect("B oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), c_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let _ = release;
+
+    let mut states = Vec::new();
+    let mut saw_turn_ended_b = false;
+    while let Ok(Some(event)) = timeout(Duration::from_millis(300), ev.recv()).await {
+        match event {
+            SessionEvent::PromptQueueState {
+                running_prompt_id,
+                queued_count,
+            } => states.push((running_prompt_id, queued_count)),
+            SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "B" => {
+                saw_turn_ended_b = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        states
+            .iter()
+            .any(|(running, queued)| running.as_deref() == Some("A") && *queued == 0),
+        "expected running=A queued=0 after cancel-clear: {states:?}"
+    );
+    assert_eq!(
+        states.last(),
+        Some(&(None, 0)),
+        "expected final running=None queued=0: {states:?}"
+    );
+    assert!(
+        !saw_turn_ended_b,
+        "dropped queued B must not emit TurnEnded"
     );
 }
