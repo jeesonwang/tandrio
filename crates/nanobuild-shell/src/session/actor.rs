@@ -4,7 +4,7 @@ use nanobuild_agent::Agent;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::compact::compact_chat;
+use super::compact::{compact_chat, CompactOutcome};
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{RunningTurn, SessionCommand, SessionEvent, TurnCtx, TurnOutcome};
 
@@ -184,6 +184,7 @@ impl SessionActor {
                         let cancel = CancellationToken::new();
                         let result = compact_chat(&self.turn_ctx, &cancel)
                             .await
+                            .map(|outcome| matches!(outcome, CompactOutcome::Compacted))
                             .map_err(|err| err.to_string());
                         let _ = respond_to.send(result);
                     }

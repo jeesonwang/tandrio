@@ -52,6 +52,14 @@ pub(crate) fn persistence_outcome(
     TurnOutcome::Error { message }
 }
 
+fn overflow_error(events: &mpsc::UnboundedSender<SessionEvent>, message: String) -> TurnOutcome {
+    let displayed = SamplingError::ContextOverflow { message }.to_string();
+    let _ = events.send(SessionEvent::Error {
+        message: displayed.clone(),
+    });
+    TurnOutcome::Error { message: displayed }
+}
+
 /// Runs one user conversation turn until the model returns a final response,
 /// a tool execution stops the turn, or cancellation/error handling terminates it.
 ///
@@ -118,15 +126,19 @@ pub async fn process_conversation_turn(
             SampleOut::Outcome(outcome) => return outcome,
             SampleOut::ContextOverflow { message } => {
                 if compacted {
-                    let displayed = SamplingError::ContextOverflow { message }.to_string();
-                    let _ = ctx.events.send(SessionEvent::Error {
-                        message: displayed.clone(),
-                    });
-                    return TurnOutcome::Error { message: displayed };
+                    return overflow_error(&ctx.events, message);
                 }
-                compacted = true;
                 match super::compact::compact_chat(&ctx, &cancel).await {
-                    Ok(_) => continue,
+                    Ok(super::compact::CompactOutcome::Compacted) => {
+                        compacted = true;
+                        continue;
+                    }
+                    Ok(super::compact::CompactOutcome::NothingToCompact) => {
+                        return overflow_error(&ctx.events, message);
+                    }
+                    Ok(super::compact::CompactOutcome::Cancelled) => {
+                        return TurnOutcome::Cancelled;
+                    }
                     Err(error) => return persistence_outcome(&ctx.events, error),
                 }
             }

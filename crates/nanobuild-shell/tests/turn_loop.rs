@@ -884,6 +884,97 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
 }
 
 #[tokio::test]
+async fn cancel_during_overflow_compact_keeps_history() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ContextOverflow {
+                message: "too long".into(),
+            },
+        }]),
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse {
+                    content: "sum".into(),
+                    tool_calls: vec![],
+                },
+            }],
+        },
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "go".into(),
+        respond_to: prompt_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        respond_to: cancel_tx,
+    });
+    let outcome = timeout(Duration::from_secs(5), prompt_rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    let users: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["u1", "u2", "u3", "u4", "u5", "go"]);
+    assert!(!items.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content == "Earlier turns were dropped after a context overflow."
+                || r.content == "sum"
+    )));
+}
+
+#[tokio::test]
+async fn unsplittable_overflow_errors_without_retry() {
+    let (h, probe, _) =
+        spawn_session_with_chat(vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ContextOverflow {
+                message: "too long".into(),
+            },
+        }])])
+        .await;
+    let outcome = prompt_and_wait(&h, "p1", "go").await;
+    match outcome {
+        TurnOutcome::Error { message } => {
+            assert!(
+                message.contains("too long"),
+                "expected overflow error, got {message}"
+            );
+        }
+        other => panic!("expected overflow Error, got {other:?}"),
+    }
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "unsplittable overflow must not sample a compact summary or resample the user turn"
+    );
+}
+
+#[tokio::test]
 async fn second_prompt_queues_and_runs_after_first() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
