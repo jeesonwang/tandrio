@@ -72,6 +72,12 @@ fn cli_parses_resume_id() {
 }
 
 #[test]
+fn cli_parses_accept_edits() {
+    let cli = Cli::try_parse_from(["nanobuild", "--accept-edits"]).unwrap();
+    assert!(cli.accept_edits);
+}
+
+#[test]
 fn cli_parses_max_turns() {
     let c = Cli::try_parse_from(["nanobuild", "-p", "--max-turns", "3", "hello"]).unwrap();
     assert_eq!(c.max_turns, Some(3));

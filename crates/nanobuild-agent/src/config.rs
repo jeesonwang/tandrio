@@ -7,6 +7,7 @@ pub enum PromptMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     Default,
+    AcceptEdits,
     BypassPermissions,
 }
 

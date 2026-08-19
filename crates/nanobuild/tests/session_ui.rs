@@ -14,7 +14,7 @@ use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
     AgentHost, HostError, SamplerConfig, SessionCommand, SessionHandle, TurnOutcome,
 };
-use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionHandle};
+use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ToolCall};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
@@ -132,8 +132,13 @@ struct NotifyOnRequest {
 
 #[async_trait::async_trait]
 impl PermissionHandle for NotifyOnRequest {
-    async fn request(&self, name: &str, summary: &str) -> PermissionDecision {
-        let fut = self.inner.request(name, summary);
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        let fut = self.inner.request(name, summary, grant);
         self.hit.notify_one();
         fut.await
     }
@@ -144,6 +149,22 @@ impl PermissionHandle for NotifyOnRequest {
 
     fn bypass(&self) -> bool {
         self.inner.bypass()
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.inner.set_accept_edits(on);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.inner.accept_edits()
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.inner.grant(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.inner.is_granted(grant)
     }
 }
 
@@ -160,6 +181,10 @@ fn parse_slash_commands() {
     assert!(matches!(
         parse_input("/always-approve"),
         ParsedInput::Slash(SlashCommand::AlwaysApprove)
+    ));
+    assert!(matches!(
+        parse_input("/accept-edits"),
+        ParsedInput::Slash(SlashCommand::AcceptEdits)
     ));
     assert!(matches!(
         parse_input("/clear"),
@@ -212,7 +237,7 @@ async fn permission_ctrl_c_is_cancelled_not_deny() {
     let (p, mut asks) = InteractivePermission::pair();
     let request = tokio::spawn({
         let p = p.clone();
-        async move { p.request("write_file", "diff").await }
+        async move { p.request("write_file", "diff", None).await }
     });
     let ask = asks.recv().await.unwrap();
     let _ = ask.reply.send(PermissionDecision::Cancelled);
@@ -268,6 +293,65 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
         .expect("ui task");
     assert_eq!(code, 0);
     assert!(!cwd.join("created.txt").exists());
+}
+
+#[tokio::test]
+async fn permission_a_grants_path_and_allows() {
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let wrapped = Arc::new(NotifyOnRequest {
+        inner: permission.clone(),
+        hit: hit.clone(),
+    });
+    let (handle, cwd) = spawn_scripted(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"created.txt","content":"secret"}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        wrapped,
+    )
+    .await;
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission.clone(),
+        asks_rx,
+        input_rx,
+        Some("write it".into()),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+
+    timeout(Duration::from_secs(2), hit.notified())
+        .await
+        .expect("permission request should start");
+    input_tx.send(InputEvent::Line("a".into())).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(cwd.join("created.txt").exists());
+    let dest = cwd
+        .join("created.txt")
+        .canonicalize()
+        .unwrap_or_else(|_| cwd.join("created.txt"));
+    assert!(permission.is_granted(&PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: dest.to_string_lossy().into_owned(),
+    }));
 }
 
 #[tokio::test]
@@ -507,6 +591,40 @@ async fn injected_permission_receives_slash_always_approve() {
     .expect("ui should finish");
     assert_eq!(code, 0);
     assert!(permission.bypass());
+}
+
+#[tokio::test]
+async fn injected_permission_receives_slash_accept_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx
+        .send(InputEvent::Line("/accept-edits".into()))
+        .unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission.clone(),
+            asks_rx,
+            Some(path),
+            None,
+            Some(input_rx),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+    assert!(permission.accept_edits());
 }
 
 #[tokio::test]

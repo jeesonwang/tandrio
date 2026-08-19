@@ -2,6 +2,7 @@ pub enum SlashCommand {
     Help,
     Exit,
     AlwaysApprove,
+    AcceptEdits,
     Clear,
     Resume { id: Option<String> },
     Unknown(String),
@@ -25,6 +26,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/help" => SlashCommand::Help,
             "/exit" => SlashCommand::Exit,
             "/always-approve" => SlashCommand::AlwaysApprove,
+            "/accept-edits" => SlashCommand::AcceptEdits,
             "/clear" => SlashCommand::Clear,
             "/resume" => SlashCommand::Resume {
                 id: parts.next().map(str::to_string),

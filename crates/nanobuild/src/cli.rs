@@ -12,6 +12,9 @@ pub struct Cli {
     /// Skip write / replace / bash confirmation.
     #[arg(long, visible_aliases = ["yolo", "always-approve"])]
     pub bypass: bool,
+    /// Auto-approve write_file and search_replace; bash still asks.
+    #[arg(long = "accept-edits")]
+    pub accept_edits: bool,
     /// Maximum tool-follow-up model samples in one Prompt. Default: unlimited.
     #[arg(long = "max-turns", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,

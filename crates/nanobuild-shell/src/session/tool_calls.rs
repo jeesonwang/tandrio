@@ -1,4 +1,6 @@
-use nanobuild_tools::{is_auto_allow, preview_summary, PermissionDecision, ToolContext};
+use nanobuild_tools::{
+    grant_for, is_auto_allow, is_edit_tool, preview_summary, PermissionDecision, ToolContext,
+};
 use nanobuild_types::{ToolCall, ToolResultItem};
 use tokio_util::sync::CancellationToken;
 
@@ -39,12 +41,17 @@ pub(crate) async fn execute_tool_calls(
             output: None,
         };
         let summary = preview_summary(&tool_ctx, &call.name, &args).await;
-        let decision = if is_auto_allow(&call.name) || ctx.permission.bypass() {
+        let grant = grant_for(&ctx.cwd, &call.name, &args);
+        let auto = is_auto_allow(&call.name)
+            || ctx.permission.bypass()
+            || (ctx.permission.accept_edits() && is_edit_tool(&call.name))
+            || grant.as_ref().is_some_and(|g| ctx.permission.is_granted(g));
+        let decision = if auto {
             PermissionDecision::Allow
         } else {
             tokio::select! {
                 _ = cancel.cancelled() => PermissionDecision::Cancelled,
-                decision = ctx.permission.request(&call.name, &summary) => decision,
+                decision = ctx.permission.request(&call.name, &summary, grant) => decision,
             }
         };
 

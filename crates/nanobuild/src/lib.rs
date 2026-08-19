@@ -13,6 +13,7 @@ use std::sync::Arc;
 use nanobuild_agent::{AgentDefinition, PermissionMode};
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::AgentHost;
+use nanobuild_tools::PermissionHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use cli::{
@@ -73,6 +74,9 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     let mut definition = AgentDefinition::builtin();
+    if cli.accept_edits {
+        definition.permission_mode = PermissionMode::AcceptEdits;
+    }
     if cli.bypass {
         definition.permission_mode = PermissionMode::BypassPermissions;
     }
@@ -88,6 +92,9 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         let (permission, asks) = InteractivePermission::pair();
         if cli.bypass {
             permission.set_bypass(true);
+        }
+        if cli.accept_edits {
+            permission.set_accept_edits(true);
         }
         return run_session_ui_with_options(
             cwd,
@@ -113,6 +120,9 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     let permission = Arc::new(HeadlessPermission::new(cli.bypass));
+    if cli.accept_edits {
+        permission.set_accept_edits(true);
+    }
     let interrupt = CancellationToken::new();
     let sig = interrupt.clone();
     tokio::spawn(async move {

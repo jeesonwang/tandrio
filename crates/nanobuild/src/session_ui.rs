@@ -205,6 +205,7 @@ async fn run_session_loop_with_max_turns(
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
                 println!("{}: {}", ask.name, ask.summary);
+                println!("allow? y=once  a=this session  n=deny");
                 active_ask = Some(ask);
             },
             event = events.recv() => match event {
@@ -434,6 +435,7 @@ fn print_help() {
     println!("commands:");
     println!("  /help            show this list");
     println!("  /always-approve  auto-approve remaining tool calls");
+    println!("  /accept-edits    auto-approve file edits this session");
     println!("  /resume [id]     list sessions, or switch to one");
     println!("  /clear           start a new session (keeps the old JSONL)");
     println!("  /exit            exit");
@@ -655,11 +657,18 @@ async fn handle_line(
     max_turns: Option<u32>,
 ) -> Option<i32> {
     if active_ask.is_some() {
+        let grant = active_ask.as_ref().and_then(|ask| ask.grant.clone());
         let decision = match line.trim() {
             "y" | "Y" => PermissionDecision::Allow,
+            "a" | "A" => {
+                if let Some(g) = grant {
+                    permission.grant(g);
+                }
+                PermissionDecision::Allow
+            }
             "n" | "N" | "" => PermissionDecision::Deny,
             _ => {
-                println!("please answer y or N");
+                println!("please answer y, a, or n");
                 return None;
             }
         };
@@ -700,6 +709,10 @@ async fn handle_line(
         ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
             permission.set_bypass(true);
             println!("auto-approve enabled");
+        }
+        ParsedInput::Slash(SlashCommand::AcceptEdits) => {
+            permission.set_accept_edits(true);
+            println!("accept-edits enabled");
         }
         ParsedInput::Slash(SlashCommand::Resume { id: None }) => {
             print_session_list(&handle.session_path());

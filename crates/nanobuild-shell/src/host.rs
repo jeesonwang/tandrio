@@ -43,8 +43,10 @@ fn finish_session(
     model: String,
     max_turns: Option<u32>,
 ) -> SessionHandle {
-    if built.agent.definition.permission_mode == PermissionMode::BypassPermissions {
-        permission.set_bypass(true);
+    match built.agent.definition.permission_mode {
+        PermissionMode::BypassPermissions => permission.set_bypass(true),
+        PermissionMode::AcceptEdits => permission.set_accept_edits(true),
+        PermissionMode::Default => {}
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = mpsc::unbounded_channel();

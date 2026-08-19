@@ -5,8 +5,8 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use nanobuild_tools::{
-    is_auto_allow, resolve_path, AtomicPermission, PermissionDecision, PermissionHandle, Tool,
-    ToolBridge, ToolContext, ToolRunResult,
+    grant_for, is_auto_allow, is_edit_tool, resolve_path, AtomicPermission, PermissionDecision,
+    PermissionHandle, Tool, ToolBridge, ToolContext, ToolRunResult,
 };
 
 struct PingTool;
@@ -167,11 +167,34 @@ fn resolve_path_absolute_and_relative() {
     );
 }
 
+#[test]
+fn is_edit_tool_write_and_replace_only() {
+    assert!(is_edit_tool("write_file"));
+    assert!(is_edit_tool("search_replace"));
+    assert!(!is_edit_tool("bash"));
+    assert!(!is_edit_tool("read_file"));
+}
+
+#[test]
+fn grant_for_write_path_is_stable_after_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let args = serde_json::json!({"path": "nested/new.txt"});
+    let before = grant_for(cwd, "write_file", &args).unwrap();
+    std::fs::create_dir_all(cwd.join("nested")).unwrap();
+    std::fs::write(cwd.join("nested/new.txt"), "x").unwrap();
+    let after = grant_for(cwd, "write_file", &args).unwrap();
+    assert_eq!(before, after);
+}
+
 #[tokio::test]
 async fn permission_bypass_and_set() {
     let p = AtomicPermission::deny_by_default();
     assert!(!p.bypass());
-    assert_eq!(p.request("bash", "ls").await, PermissionDecision::Deny);
+    assert_eq!(
+        p.request("bash", "ls", None).await,
+        PermissionDecision::Deny
+    );
     p.set_bypass(true);
     assert!(p.bypass());
 }

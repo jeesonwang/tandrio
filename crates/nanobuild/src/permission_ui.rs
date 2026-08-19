@@ -1,18 +1,22 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nanobuild_tools::{PermissionDecision, PermissionHandle};
+use nanobuild_tools::{PermissionDecision, PermissionGrant, PermissionHandle};
 use tokio::sync::{mpsc, oneshot};
 
 pub struct PermissionAsk {
     pub name: String,
     pub summary: String,
+    pub grant: Option<PermissionGrant>,
     pub reply: oneshot::Sender<PermissionDecision>,
 }
 
 pub struct InteractivePermission {
     bypass: AtomicBool,
+    accept_edits: AtomicBool,
+    grants: Mutex<HashSet<PermissionGrant>>,
     asks: mpsc::UnboundedSender<PermissionAsk>,
 }
 
@@ -22,6 +26,8 @@ impl InteractivePermission {
         (
             Arc::new(Self {
                 bypass: AtomicBool::new(false),
+                accept_edits: AtomicBool::new(false),
+                grants: Mutex::new(HashSet::new()),
                 asks,
             }),
             rx,
@@ -36,20 +42,50 @@ impl InteractivePermission {
         self.bypass.load(Ordering::SeqCst)
     }
 
-    pub async fn request(&self, name: &str, summary: &str) -> PermissionDecision {
-        <Self as PermissionHandle>::request(self, name, summary).await
+    pub fn set_accept_edits(&self, on: bool) {
+        self.accept_edits.store(on, Ordering::SeqCst);
+    }
+
+    pub fn accept_edits(&self) -> bool {
+        self.accept_edits.load(Ordering::SeqCst)
+    }
+
+    pub fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().expect("permission grants").insert(grant);
+    }
+
+    pub fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .expect("permission grants")
+            .contains(grant)
+    }
+
+    pub async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        <Self as PermissionHandle>::request(self, name, summary, grant).await
     }
 }
 
 #[async_trait]
 impl PermissionHandle for InteractivePermission {
-    async fn request(&self, name: &str, summary: &str) -> PermissionDecision {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
         let (reply, rx) = oneshot::channel();
         if self
             .asks
             .send(PermissionAsk {
                 name: name.to_string(),
                 summary: summary.to_string(),
+                grant,
                 reply,
             })
             .is_err()
@@ -60,10 +96,26 @@ impl PermissionHandle for InteractivePermission {
     }
 
     fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
+        InteractivePermission::set_bypass(self, on);
     }
 
     fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
+        InteractivePermission::bypass(self)
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        InteractivePermission::set_accept_edits(self, on);
+    }
+
+    fn accept_edits(&self) -> bool {
+        InteractivePermission::accept_edits(self)
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        InteractivePermission::grant(self, grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        InteractivePermission::is_granted(self, grant)
     }
 }

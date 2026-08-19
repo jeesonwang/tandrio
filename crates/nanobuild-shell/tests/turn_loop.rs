@@ -8,15 +8,17 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use nanobuild_agent::AgentDefinition;
+use nanobuild_agent::{AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
-use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionHandle};
+use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ConversationResponse, ToolCall};
 
 struct ScriptedPermission {
     bypass: AtomicBool,
+    accept_edits: AtomicBool,
+    grants: Mutex<Vec<PermissionGrant>>,
     decisions: Mutex<VecDeque<PermissionDecision>>,
     seen: Mutex<Vec<(String, String)>>,
 }
@@ -25,6 +27,8 @@ impl ScriptedPermission {
     fn new(decisions: impl IntoIterator<Item = PermissionDecision>) -> Self {
         Self {
             bypass: AtomicBool::new(false),
+            accept_edits: AtomicBool::new(false),
+            grants: Mutex::new(Vec::new()),
             decisions: Mutex::new(decisions.into_iter().collect()),
             seen: Mutex::new(Vec::new()),
         }
@@ -33,7 +37,12 @@ impl ScriptedPermission {
 
 #[async_trait]
 impl PermissionHandle for ScriptedPermission {
-    async fn request(&self, name: &str, summary: &str) -> PermissionDecision {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
         self.seen
             .lock()
             .expect("scripted permission seen")
@@ -51,6 +60,71 @@ impl PermissionHandle for ScriptedPermission {
 
     fn bypass(&self) -> bool {
         self.bypass.load(Ordering::SeqCst)
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.accept_edits.store(on, Ordering::SeqCst);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.accept_edits.load(Ordering::SeqCst)
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().expect("scripted grants").push(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .expect("scripted grants")
+            .iter()
+            .any(|stored| stored == grant)
+    }
+}
+
+struct RecordingPermission {
+    inner: AtomicPermission,
+    seen: Mutex<Vec<String>>,
+}
+
+impl RecordingPermission {
+    fn deny_by_default() -> Self {
+        Self {
+            inner: AtomicPermission::deny_by_default(),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for RecordingPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.seen.lock().unwrap().push(name.to_string());
+        self.inner.request(name, summary, grant).await
+    }
+    fn set_bypass(&self, on: bool) {
+        self.inner.set_bypass(on);
+    }
+    fn bypass(&self) -> bool {
+        self.inner.bypass()
+    }
+    fn set_accept_edits(&self, on: bool) {
+        self.inner.set_accept_edits(on);
+    }
+    fn accept_edits(&self) -> bool {
+        self.inner.accept_edits()
+    }
+    fn grant(&self, g: PermissionGrant) {
+        self.inner.grant(g);
+    }
+    fn is_granted(&self, g: &PermissionGrant) -> bool {
+        self.inner.is_granted(g)
     }
 }
 
@@ -450,4 +524,98 @@ async fn stale_request_id_is_ignored() {
     assert!(events
         .iter()
         .any(|event| matches!(event, SessionEvent::TextDelta { text } if text == "YES")));
+}
+
+#[tokio::test]
+async fn accept_edits_skips_write_but_asks_bash() {
+    let perm = Arc::new(RecordingPermission::deny_by_default());
+    perm.set_accept_edits(true);
+    let (h, _, cwd) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("c1", "write_file", r#"{"path":"tmp/x","content":"ok"}"#),
+                    tool_call("c2", "bash", r#"{"command":"true"}"#),
+                ],
+            ),
+            completed_text("done"),
+        ],
+        perm.clone(),
+    )
+    .await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "write then bash").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert!(cwd.join("tmp/x").exists(), "write_file should execute");
+    assert_eq!(
+        perm.seen.lock().expect("seen").as_slice(),
+        ["bash".to_string()].as_slice()
+    );
+}
+
+#[tokio::test]
+async fn granted_path_is_not_asked_again() {
+    let perm = Arc::new(RecordingPermission::deny_by_default());
+    let (h, _, cwd) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("c1", "write_file", r#"{"path":"out.txt","content":"one"}"#),
+                    tool_call("c2", "write_file", r#"{"path":"out.txt","content":"two"}"#),
+                ],
+            ),
+            completed_text("wrote"),
+        ],
+        perm.clone(),
+    )
+    .await;
+    std::fs::write(cwd.join("out.txt"), "seed").unwrap();
+    let dest = cwd
+        .join("out.txt")
+        .canonicalize()
+        .unwrap_or_else(|_| cwd.join("out.txt"));
+    perm.grant(PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: dest.to_string_lossy().into_owned(),
+    });
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "write twice").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "wrote".into()
+        }
+    );
+    assert_eq!(std::fs::read_to_string(cwd.join("out.txt")).unwrap(), "two");
+    assert!(perm.seen.lock().expect("seen").is_empty());
+}
+
+#[tokio::test]
+async fn accept_edits_mode_sets_flag_on_session_start() {
+    let perm = Arc::new(AtomicPermission::deny_by_default());
+    assert!(!perm.accept_edits());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![completed_text("ok")]);
+    let mut definition = AgentDefinition::builtin();
+    definition.permission_mode = PermissionMode::AcceptEdits;
+    let _handle = AgentHost::new_session_with_handles(
+        cwd,
+        definition,
+        sampler,
+        chat,
+        perm.clone(),
+        "grok-4".into(),
+    );
+    assert!(perm.accept_edits());
 }

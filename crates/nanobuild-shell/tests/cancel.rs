@@ -15,7 +15,7 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
-use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionHandle};
+use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ConversationItem, ConversationResponse, ToolCall};
 
 /// Each JSONL item does one `write_all` + one `flush`; count both toward `remaining_ok`.
@@ -51,6 +51,8 @@ impl AsyncWrite for FailAfterNWriter {
 
 struct ScriptedPermission {
     bypass: AtomicBool,
+    accept_edits: AtomicBool,
+    grants: Mutex<Vec<PermissionGrant>>,
     decisions: Mutex<VecDeque<PermissionDecision>>,
     seen: Mutex<Vec<(String, String)>>,
 }
@@ -59,6 +61,8 @@ impl ScriptedPermission {
     pub fn pending() -> Arc<Self> {
         Arc::new(Self {
             bypass: AtomicBool::new(false),
+            accept_edits: AtomicBool::new(false),
+            grants: Mutex::new(Vec::new()),
             decisions: Mutex::new(VecDeque::new()),
             seen: Mutex::new(Vec::new()),
         })
@@ -67,6 +71,8 @@ impl ScriptedPermission {
     fn new(decisions: impl IntoIterator<Item = PermissionDecision>) -> Arc<Self> {
         Arc::new(Self {
             bypass: AtomicBool::new(false),
+            accept_edits: AtomicBool::new(false),
+            grants: Mutex::new(Vec::new()),
             decisions: Mutex::new(decisions.into_iter().collect()),
             seen: Mutex::new(Vec::new()),
         })
@@ -75,7 +81,12 @@ impl ScriptedPermission {
 
 #[async_trait]
 impl PermissionHandle for ScriptedPermission {
-    async fn request(&self, name: &str, summary: &str) -> PermissionDecision {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
         self.seen
             .lock()
             .unwrap()
@@ -94,6 +105,26 @@ impl PermissionHandle for ScriptedPermission {
 
     fn bypass(&self) -> bool {
         self.bypass.load(Ordering::SeqCst)
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.accept_edits.store(on, Ordering::SeqCst);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.accept_edits.load(Ordering::SeqCst)
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().unwrap().push(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|stored| stored == grant)
     }
 }
 

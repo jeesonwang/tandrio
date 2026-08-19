@@ -1,23 +1,34 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
-use nanobuild_tools::{PermissionDecision, PermissionHandle};
+use nanobuild_tools::{PermissionDecision, PermissionGrant, PermissionHandle};
 
 pub struct HeadlessPermission {
     bypass: AtomicBool,
+    accept_edits: AtomicBool,
+    grants: Mutex<HashSet<PermissionGrant>>,
 }
 
 impl HeadlessPermission {
     pub fn new(bypass: bool) -> Self {
         Self {
             bypass: AtomicBool::new(bypass),
+            accept_edits: AtomicBool::new(false),
+            grants: Mutex::new(HashSet::new()),
         }
     }
 }
 
 #[async_trait]
 impl PermissionHandle for HeadlessPermission {
-    async fn request(&self, _name: &str, _summary: &str) -> PermissionDecision {
+    async fn request(
+        &self,
+        _name: &str,
+        _summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
         PermissionDecision::Cancelled
     }
 
@@ -27,5 +38,24 @@ impl PermissionHandle for HeadlessPermission {
 
     fn bypass(&self) -> bool {
         self.bypass.load(Ordering::SeqCst)
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.accept_edits.store(on, Ordering::SeqCst);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.accept_edits.load(Ordering::SeqCst)
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().expect("permission grants").insert(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .expect("permission grants")
+            .contains(grant)
     }
 }
