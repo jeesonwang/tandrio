@@ -1,0 +1,310 @@
+# nanobuild
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+A thin CLI coding assistant. Type `nanobuild` in a git checkout to read files, edit them, and run commands. Interactive session UI by default; `-p` for headless one-shot.
+
+nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to the agent only through `SessionHandle`. Protocol conversion stays in the sampler.
+
+## Features
+
+- Session UI (native terminal scroll + bottom input) and headless `-p`
+- One endpoint config, three request shapes: Chat Completions, Responses, Messages
+- Seven tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `await_bash` (auto-allow)
+- `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
+- `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations
+- Permission prompt: `y` once / `a` this session / `n` deny
+- Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
+- `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
+- `/compact`; context overflow compact once then resample
+- `--resume` resumes the latest JSONL session for the current working directory
+- macOS / Linux (Windows is not a first-class target)
+
+## Requirements
+
+- Rust **1.85.0** (`rust-toolchain.toml`)
+- An API key for an OpenAI-compatible or Anthropic Messages endpoint
+
+## Install
+
+```bash
+cargo install --path crates/nanobuild
+```
+
+From a checkout:
+
+```bash
+cargo run -p nanobuild -- [OPTIONS] [PROMPT]
+```
+
+## Quick start
+
+```bash
+export NANOBUILD_API_KEY=...
+nanobuild
+nanobuild "what does this crate do?"
+nanobuild -p "summarize src/lib.rs"
+nanobuild --bypass -p "list the top-level modules"
+nanobuild --resume
+nanobuild --resume <id>
+```
+
+Flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `-p` / `--print` | Headless: run one prompt, print the final assistant text, exit |
+| `--accept-edits` | Auto-allow writes; bash still confirms |
+| `--bypass` / `--yolo` / `--always-approve` | Skip write / replace / bash confirmation |
+| `--resume [id]` | Resume the latest session for this cwd, or a specific id |
+| `--max-turns N` | Stop after the Nth model sample still returns tool calls; unlimited by default |
+| `--api` | `chat_completions` (default), `responses`, or `messages` |
+| `--base-url` | API base URL |
+| `--model` | Model id |
+
+Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/exit`. Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission prompt: `y` once / `a` this session / `n` deny.
+
+## Configuration
+
+Priority: **CLI flags > `NANOBUILD_*` env > `~/.nanobuild/config.toml` > built-in defaults**.
+
+The API key is never a CLI flag. It comes from `NANOBUILD_API_KEY` or `api_key` in the toml.
+
+```toml
+# ~/.nanobuild/config.toml
+api = "chat_completions"          # or "responses" / "messages"
+base_url = "https://api.x.ai/v1"
+api_key = "..."
+model = "grok-4"
+```
+
+| Env | Default |
+| --- | --- |
+| `NANOBUILD_API_KEY` | (required) |
+| `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
+| `NANOBUILD_MODEL` | `grok-4` |
+
+Auth: Bearer for Chat Completions and Responses; `x-api-key` for Messages.
+
+Sessions are JSONL files:
+
+```text
+~/.nanobuild/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
+```
+
+`--resume` picks the newest file in that directory by mtime; `--resume <id>` selects by exact stem or unique prefix. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd; `/resume <id>` switches to one.
+
+## Repository layout
+
+```text
+nanobuild/
+├── Cargo.toml                 # workspace: members, shared deps
+├── Cargo.lock
+├── rust-toolchain.toml        # pin 1.85.0 + rustfmt/clippy
+├── rustfmt.toml
+├── crates/                    # all library + binary crates
+│   ├── nanobuild-types/
+│   ├── nanobuild-sampler/
+│   ├── nanobuild-tools/
+│   ├── nanobuild-agent/
+│   ├── nanobuild-chat/
+│   ├── nanobuild-shell/
+│   └── nanobuild/             # the `nanobuild` binary
+└── docs/
+    └── superpowers/
+        ├── specs/             # MVP design
+        └── plans/             # implementation plan
+```
+
+Each crate is `src/` plus crate-level `tests/` (integration tests next to the library, not under `src/`).
+
+## Crate graph
+
+Dependencies go one way. Do not reverse an arrow.
+
+Library crates:
+
+```text
+nanobuild-shell   → nanobuild-agent, nanobuild-chat, nanobuild-sampler,
+                    nanobuild-tools, nanobuild-types
+nanobuild-agent   → nanobuild-tools, nanobuild-types
+nanobuild-tools   → nanobuild-types
+nanobuild-chat    → nanobuild-types
+nanobuild-sampler → nanobuild-types
+```
+
+The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `types` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
+
+```mermaid
+flowchart BT
+  types[nanobuild-types]
+  sampler[nanobuild-sampler] --> types
+  tools[nanobuild-tools] --> types
+  agent[nanobuild-agent] --> tools
+  agent --> types
+  chat[nanobuild-chat] --> types
+  shell[nanobuild-shell] --> agent
+  shell --> chat
+  shell --> sampler
+  shell --> tools
+  shell --> types
+  bin[nanobuild] --> shell
+  bin --> agent
+  bin --> chat
+  bin --> sampler
+  bin --> types
+  bin --> tools
+```
+
+`PermissionHandle` is defined in `nanobuild-tools`. The binary crate injects the interactive or headless implementation into `SessionActor`. That is why `nanobuild` depends on `tools` without forming a cycle.
+
+## What each crate owns
+
+| Crate | Role |
+| --- | --- |
+| `nanobuild-types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
+| `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
+| `nanobuild-tools` | `Tool` trait, `ToolBridge`, seven tools, `PermissionHandle` |
+| `nanobuild-agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
+| `nanobuild-chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
+| `nanobuild-shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
+| `nanobuild` | CLI, config, session UI, headless `-p` |
+
+### `crates/nanobuild-types`
+
+Internal conversation types plus one encoder per backend. Session code never branches on API shape.
+
+```text
+src/
+├── lib.rs
+├── types.rs                          # ApiBackend, AuthScheme
+├── error.rs
+├── conversation.rs                   # ConversationItem, ConversationRequest
+└── conversation/
+    ├── chat_completions.rs
+    ├── responses.rs
+    └── messages.rs
+tests/
+├── chat_completions.rs
+├── responses.rs
+├── messages.rs
+└── fixtures/{chat_completions,responses,messages}/
+```
+
+### `crates/nanobuild-sampler`
+
+Outbound HTTP. `submit(request_id, ConversationRequest)` is fire-and-forget; every `SamplingEvent` carries `request_id`.
+
+```text
+src/
+├── handle.rs / actor.rs / client.rs / config.rs / events.rs / retry.rs
+└── stream/
+    ├── chat_completions.rs
+    ├── responses.rs
+    └── messages.rs
+```
+
+### `crates/nanobuild-tools`
+
+Tools run serially. Relative paths are relative to cwd; absolute paths are used as-is. There is no sandbox.
+
+```text
+src/
+├── tool.rs / dispatch.rs / bridge.rs / permission.rs / preview.rs / paths.rs
+├── serde_lenient.rs                  # string numbers / bools from models
+├── shell_state.rs / tasks.rs
+└── implementations/
+    ├── read_file.rs / list_dir.rs / grep.rs
+    ├── write_file.rs / search_replace.rs / bash.rs / await_bash.rs
+    └── mod.rs
+```
+
+### `crates/nanobuild-agent`
+
+```text
+src/
+├── config.rs      # AgentDefinition, PermissionMode, PromptMode
+├── builder.rs     # AgentBuilder; injectable ToolBridge
+├── agent.rs       # rendered system prompt + Arc<ToolBridge>
+└── prompt.rs      # builtin prompt, AGENTS.md walk cwd → git root
+```
+
+### `crates/nanobuild-chat`
+
+One actor per session. Every item is appended to JSONL after a successful flush. Missing `ToolResult`s for dangling `tool_calls` are filled as `interrupted` on load and on every `build_request`.
+
+```text
+src/
+├── handle.rs / actor.rs / commands.rs
+├── persist.rs / compact.rs
+└── session_id.rs   # cwd hash, UUIDv7 filenames, latest-by-mtime
+```
+
+### `crates/nanobuild-shell`
+
+Mailbox loop stays responsive. A `Prompt` spawns `RunningTurn`; `Cancel` / `Shutdown` are handled without inlining the whole turn.
+
+```text
+src/
+├── host.rs         # AgentHost::new_session
+└── session/
+    ├── actor.rs / handle.rs / commands.rs / events.rs
+    ├── spawn.rs / turn.rs / tool_calls.rs / compact.rs
+    └── mod.rs      # RunningTurn, TurnCtx
+```
+
+### `crates/nanobuild` (binary)
+
+```text
+src/
+├── main.rs / lib.rs / cli.rs / config.rs
+├── session_ui.rs / input.rs / permission_ui.rs
+└── headless.rs / permission_headless.rs
+```
+
+Runtime path:
+
+```text
+CLI  ─┬─ (no -p) → SessionUi
+      └─ -p      → Headless
+            both use SessionHandle only
+              send(Prompt | Cancel | Shutdown)
+              subscribe() → mpsc SessionEvent   (exactly once, before first Prompt)
+            permission via injected PermissionHandle, not SessionEvent
+                    │
+                    ▼
+              AgentHost::new_session
+                    │
+                    ▼
+              SessionActor mailbox
+                Prompt → spawn RunningTurn
+                  ChatStateHandle::build_request
+                  SamplerHandle::submit
+                  execute_tool_calls (PermissionHandle → ToolBridge)
+                  persist ToolResult, loop (stationarity / --max-turns)
+```
+
+## Runtime files
+
+```text
+~/.nanobuild/
+├── config.toml
+└── sessions/
+    └── <16-hex cwd hash>/
+        └── <uuidv7>.jsonl
+```
+
+`AGENTS.md` files from the git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). `Claude.md` / extra rule dirs are not scanned.
+
+## Development
+
+```bash
+cargo fmt
+cargo test --workspace
+```
+
+Integration tests live in each crate’s `tests/` directory (SSE fixtures, tool behavior, persist, cancel, session UI).
+
+## License
+
+MIT

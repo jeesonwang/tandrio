@@ -1,0 +1,310 @@
+# nanobuild
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+轻量命令行编码助手。在 git 仓库里输入 `nanobuild`，即可读代码、改文件、跑命令。默认进入会话界面；`-p` 走无头单次调用。
+
+nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头模式都只通过 `SessionHandle` 跟 agent 通信；协议转换关在 sampler 里。
+
+## 功能
+
+- 会话界面（终端原生滚动 + 底部输入）与无头 `-p`
+- 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
+- 七个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`await_bash`（自动放行）
+- `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
+- `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认
+- 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
+- turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列
+- `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
+- `/compact`；超限自动摘要一次再试
+- `--resume` 按当前工作目录续上最近一份 JSONL 会话
+- 目标平台：macOS / Linux（Windows 不是第一版目标）
+
+## 环境
+
+- Rust **1.85.0**（见 `rust-toolchain.toml`）
+- OpenAI 兼容端点或 Anthropic Messages 的 API key
+
+## 安装
+
+```bash
+cargo install --path crates/nanobuild
+```
+
+在仓库里直接跑：
+
+```bash
+cargo run -p nanobuild -- [选项] [PROMPT]
+```
+
+## 快速开始
+
+```bash
+export NANOBUILD_API_KEY=...
+nanobuild
+nanobuild "这个 crate 做什么？"
+nanobuild -p "总结 src/lib.rs"
+nanobuild --bypass -p "列出顶层模块"
+nanobuild --resume
+nanobuild --resume <id>
+```
+
+旗标：
+
+| 旗标 | 含义 |
+| --- | --- |
+| `-p` / `--print` | 无头：跑一轮 prompt，打印最终助手文本后退出 |
+| `--accept-edits` | 写/改自动过，bash 仍确认 |
+| `--bypass` / `--yolo` / `--always-approve` | 跳过写文件 / 替换 / bash 的确认 |
+| `--resume [id]` | 续上该 cwd 最新一份会话，或指定 id |
+| `--max-turns N` | 第 N 次模型采样仍返回工具调用时结束；默认不限次数 |
+| `--api` | `chat_completions`（默认）、`responses` 或 `messages` |
+| `--base-url` | API 根地址 |
+| `--model` | 模型 id |
+
+会话内斜杠命令：`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/exit`。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝。
+
+## 配置
+
+优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。
+
+API key 不走命令行，只来自 `NANOBUILD_API_KEY` 或 toml 里的 `api_key`。
+
+```toml
+# ~/.nanobuild/config.toml
+api = "chat_completions"          # 或 "responses" / "messages"
+base_url = "https://api.x.ai/v1"
+api_key = "..."
+model = "grok-4"
+```
+
+| 环境变量 | 默认 |
+| --- | --- |
+| `NANOBUILD_API_KEY` | （必填） |
+| `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
+| `NANOBUILD_MODEL` | `grok-4` |
+
+鉴权：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。
+
+会话落盘：
+
+```text
+~/.nanobuild/sessions/<cwd-sha256 前 16 位十六进制>/<uuidv7>.jsonl
+```
+
+`--resume` 按 mtime 取该目录最新文件；`--resume <id>` 按完整 stem 或唯一前缀选会话。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 列出该 cwd 已保存的会话；`/resume <id>` 切换到指定会话。
+
+## 仓库目录
+
+```text
+nanobuild/
+├── Cargo.toml                 # workspace：members 与共享依赖
+├── Cargo.lock
+├── rust-toolchain.toml        # 钉死 1.85.0，带 rustfmt / clippy
+├── rustfmt.toml
+├── crates/                    # 全部库 crate 与二进制
+│   ├── nanobuild-types/
+│   ├── nanobuild-sampler/
+│   ├── nanobuild-tools/
+│   ├── nanobuild-agent/
+│   ├── nanobuild-chat/
+│   ├── nanobuild-shell/
+│   └── nanobuild/             # `nanobuild` 二进制
+└── docs/
+    └── superpowers/
+        ├── specs/             # MVP 设计
+        └── plans/             # 实现计划
+```
+
+每个 crate 是 `src/` 加上 crate 级 `tests/`（集成测试与库并列，不放进 `src/`）。
+
+## Crate 依赖方向
+
+箭头只允许向下，禁止反向。
+
+库 crate：
+
+```text
+nanobuild-shell   → nanobuild-agent, nanobuild-chat, nanobuild-sampler,
+                    nanobuild-tools, nanobuild-types
+nanobuild-agent   → nanobuild-tools, nanobuild-types
+nanobuild-tools   → nanobuild-types
+nanobuild-chat    → nanobuild-types
+nanobuild-sampler → nanobuild-types
+```
+
+`nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `types` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
+
+```mermaid
+flowchart BT
+  types[nanobuild-types]
+  sampler[nanobuild-sampler] --> types
+  tools[nanobuild-tools] --> types
+  agent[nanobuild-agent] --> tools
+  agent --> types
+  chat[nanobuild-chat] --> types
+  shell[nanobuild-shell] --> agent
+  shell --> chat
+  shell --> sampler
+  shell --> tools
+  shell --> types
+  bin[nanobuild] --> shell
+  bin --> agent
+  bin --> chat
+  bin --> sampler
+  bin --> types
+  bin --> tools
+```
+
+`PermissionHandle` 的 trait 在 `nanobuild-tools`。二进制 crate 把会话界面或无头实现注入 `SessionActor`。因此 `nanobuild` 依赖 `tools` 但不会成环。
+
+## 各 crate 职责
+
+| Crate | 职责 |
+| --- | --- |
+| `nanobuild-types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
+| `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
+| `nanobuild-tools` | `Tool` trait、`ToolBridge`、七个工具、`PermissionHandle` |
+| `nanobuild-agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
+| `nanobuild-chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
+| `nanobuild-shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
+| `nanobuild` | CLI、配置、会话界面、无头 `-p` |
+
+### `crates/nanobuild-types`
+
+内部对话类型 + 每种 backend 一个编码器。session 代码不按 API 形状分支。
+
+```text
+src/
+├── lib.rs
+├── types.rs                          # ApiBackend, AuthScheme
+├── error.rs
+├── conversation.rs                   # ConversationItem, ConversationRequest
+└── conversation/
+    ├── chat_completions.rs
+    ├── responses.rs
+    └── messages.rs
+tests/
+├── chat_completions.rs
+├── responses.rs
+├── messages.rs
+└── fixtures/{chat_completions,responses,messages}/
+```
+
+### `crates/nanobuild-sampler`
+
+出网 HTTP。`submit(request_id, ConversationRequest)` 是 fire-and-forget；每条 `SamplingEvent` 都带 `request_id`。
+
+```text
+src/
+├── handle.rs / actor.rs / client.rs / config.rs / events.rs / retry.rs
+└── stream/
+    ├── chat_completions.rs
+    ├── responses.rs
+    └── messages.rs
+```
+
+### `crates/nanobuild-tools`
+
+工具串行执行。相对路径相对 cwd；绝对路径原样使用。没有沙箱。
+
+```text
+src/
+├── tool.rs / dispatch.rs / bridge.rs / permission.rs / preview.rs / paths.rs
+├── serde_lenient.rs                  # 模型常把数字 / 布尔写成字符串
+├── shell_state.rs / tasks.rs
+└── implementations/
+    ├── read_file.rs / list_dir.rs / grep.rs
+    ├── write_file.rs / search_replace.rs / bash.rs / await_bash.rs
+    └── mod.rs
+```
+
+### `crates/nanobuild-agent`
+
+```text
+src/
+├── config.rs      # AgentDefinition、PermissionMode、PromptMode
+├── builder.rs     # AgentBuilder；ToolBridge 可注入
+├── agent.rs       # 渲染后的 system prompt + Arc<ToolBridge>
+└── prompt.rs      # 内置 prompt；AGENTS.md 从 cwd 走到 git 根
+```
+
+### `crates/nanobuild-chat`
+
+一个会话一个 actor。每条 item 在 flush 成功后追加到 JSONL。缺 `ToolResult` 的 `tool_calls` 在加载和每次 `build_request` 时补成 `interrupted`。
+
+```text
+src/
+├── handle.rs / actor.rs / commands.rs
+├── persist.rs / compact.rs
+└── session_id.rs   # cwd 哈希、UUIDv7 文件名、按 mtime 取最新
+```
+
+### `crates/nanobuild-shell`
+
+邮箱循环始终可收命令。收到 `Prompt` 后启动 `RunningTurn`；`Cancel` / `Shutdown` 不必内联等待整轮 turn。
+
+```text
+src/
+├── host.rs         # AgentHost::new_session
+└── session/
+    ├── actor.rs / handle.rs / commands.rs / events.rs
+    ├── spawn.rs / turn.rs / tool_calls.rs / compact.rs
+    └── mod.rs      # RunningTurn、TurnCtx
+```
+
+### `crates/nanobuild`（二进制）
+
+```text
+src/
+├── main.rs / lib.rs / cli.rs / config.rs
+├── session_ui.rs / input.rs / permission_ui.rs
+└── headless.rs / permission_headless.rs
+```
+
+运行时路径：
+
+```text
+CLI  ─┬─ 无 -p → SessionUi
+      └─ -p    → Headless
+            两者只通过 SessionHandle
+              send(Prompt | Cancel | Shutdown)
+              subscribe() → mpsc SessionEvent   （第一轮 Prompt 前恰好一次）
+            权限走注入的 PermissionHandle，不走 SessionEvent
+                    │
+                    ▼
+              AgentHost::new_session
+                    │
+                    ▼
+              SessionActor 邮箱
+                Prompt → spawn RunningTurn
+                  ChatStateHandle::build_request
+                  SamplerHandle::submit
+                  execute_tool_calls（PermissionHandle → ToolBridge）
+                  持久化 ToolResult，继续 loop（stationarity / --max-turns）
+```
+
+## 运行时文件
+
+```text
+~/.nanobuild/
+├── config.toml
+└── sessions/
+    └── <cwd 哈希 16 位十六进制>/
+        └── <uuidv7>.jsonl
+```
+
+从 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。不扫描 `Claude.md` 或其他规则目录。
+
+## 开发
+
+```bash
+cargo fmt
+cargo test --workspace
+```
+
+集成测试在各 crate 的 `tests/`（SSE 夹具、工具行为、持久化、取消、会话界面）。
+
+## 许可证
+
+MIT
