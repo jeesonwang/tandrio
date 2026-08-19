@@ -13,7 +13,7 @@ use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{ConversationResponse, ToolCall};
+use nanobuild_types::{ConversationItem, ConversationResponse, ToolCall};
 
 struct ScriptedPermission {
     bypass: AtomicBool,
@@ -455,9 +455,19 @@ async fn eighth_identical_tool_call_injects_nudge_before_next_sample() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
     let jsonl = std::fs::read_to_string(h.session_path()).unwrap();
     assert!(
-        jsonl.contains("<system-reminder>") && jsonl.contains("read_file") && jsonl.contains("8"),
+        jsonl.contains("read_file") && jsonl.contains("8"),
         "{jsonl}"
     );
+    let chat = ChatStateHandle::load(h.session_path(), "sys".into())
+        .await
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::SystemReminder(_))));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content.contains("system-reminder"))));
 }
 
 #[tokio::test]

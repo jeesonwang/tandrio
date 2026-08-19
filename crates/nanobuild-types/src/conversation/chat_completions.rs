@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{sanitize_tool_arguments, ConversationItem, ConversationRequest};
+use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
 
 pub fn encode_chat_completions(req: &ConversationRequest) -> Value {
     json!({
@@ -24,6 +24,10 @@ pub fn items_to_chat_messages(items: &[ConversationItem]) -> Vec<Value> {
         .map(|item| match item {
             ConversationItem::System(s) => json!({"role": "system", "content": s.content}),
             ConversationItem::User(u) => json!({"role": "user", "content": u.content}),
+            ConversationItem::SystemReminder(s) => json!({
+                "role": "user",
+                "content": wrap_system_reminder(&s.content),
+            }),
             ConversationItem::Assistant(a) => {
                 let mut msg = json!({"role": "assistant", "content": a.content});
                 if !a.tool_calls.is_empty() {

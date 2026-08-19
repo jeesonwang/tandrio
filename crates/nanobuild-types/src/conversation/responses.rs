@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{sanitize_tool_arguments, ConversationItem, ConversationRequest};
+use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
 
 pub fn encode_responses(req: &ConversationRequest) -> Value {
     let mut instructions = String::new();
@@ -18,6 +18,11 @@ pub fn encode_responses(req: &ConversationRequest) -> Value {
                 "type": "message",
                 "role": "user",
                 "content": [{ "type": "input_text", "text": u.content }],
+            })),
+            ConversationItem::SystemReminder(s) => input.push(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": wrap_system_reminder(&s.content) }],
             })),
             ConversationItem::Assistant(a) => {
                 if !a.content.is_empty() {

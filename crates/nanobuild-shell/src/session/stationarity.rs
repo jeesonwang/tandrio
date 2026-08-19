@@ -81,7 +81,7 @@ pub(crate) fn is_true_noop_step(calls: &[ToolCall]) -> bool {
 
 pub(crate) fn stationarity_nudge(tool_name: &str, run_len: u32) -> String {
     format!(
-        "<system-reminder>\nYou have called the same tool (`{tool_name}`) with the exact same arguments {run_len} times in a row — you appear to be stuck in a polling loop. Stop repeating this call. If you cannot make progress, stop and tell the user what you are waiting for. This turn will be halted automatically if the identical call keeps repeating.\n</system-reminder>"
+        "You have called the same tool (`{tool_name}`) with the exact same arguments {run_len} times in a row — you appear to be stuck in a polling loop. Stop repeating this call. If you cannot make progress, stop and tell the user what you are waiting for. This turn will be halted automatically if the identical call keeps repeating."
     )
 }
 

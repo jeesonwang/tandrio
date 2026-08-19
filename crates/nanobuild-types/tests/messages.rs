@@ -99,3 +99,20 @@ fn illegal_arguments_become_empty_object_and_no_thinking() {
         );
     }
 }
+
+#[test]
+fn system_reminder_encodes_as_wrapped_user() {
+    let req = ConversationRequest {
+        model: "grok-4".into(),
+        tools: vec![],
+        items: vec![
+            ConversationItem::system("sys"),
+            ConversationItem::system_reminder("stop looping"),
+        ],
+    };
+    let got = encode_messages(&req);
+    assert_eq!(got["messages"][0]["role"], "user");
+    let content = got["messages"][0]["content"].as_str().unwrap();
+    assert!(content.contains("<system-reminder>"));
+    assert!(content.contains("stop looping"));
+}

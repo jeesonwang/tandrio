@@ -77,6 +77,10 @@ impl ChatStateHandle {
         self.push(ConversationItem::user(text)).await
     }
 
+    pub async fn push_system_reminder(&self, text: String) -> ChatResult<()> {
+        self.push(ConversationItem::system_reminder(text)).await
+    }
+
     pub async fn push_assistant(&self, item: AssistantItem) -> ChatResult<()> {
         self.push(ConversationItem::Assistant(item)).await
     }

@@ -56,3 +56,21 @@ fn illegal_arguments_become_empty_object() {
         assert_eq!(got["input"][1]["arguments"], "{}");
     }
 }
+
+#[test]
+fn system_reminder_encodes_as_wrapped_user() {
+    let req = ConversationRequest {
+        model: "grok-4".into(),
+        tools: vec![],
+        items: vec![
+            ConversationItem::system("sys"),
+            ConversationItem::system_reminder("stop looping"),
+        ],
+    };
+    let got = encode_responses(&req);
+    assert_eq!(got["input"][0]["role"], "user");
+    assert_eq!(got["input"][0]["content"][0]["type"], "input_text");
+    let content = got["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(content.contains("<system-reminder>"));
+    assert!(content.contains("stop looping"));
+}

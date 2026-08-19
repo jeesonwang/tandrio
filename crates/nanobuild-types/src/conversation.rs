@@ -13,6 +13,7 @@ pub enum ConversationItem {
     User(UserItem),
     Assistant(AssistantItem),
     ToolResult(ToolResultItem),
+    SystemReminder(SystemReminderItem),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +36,11 @@ pub struct AssistantItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolResultItem {
     pub tool_call_id: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SystemReminderItem {
     pub content: String,
 }
 
@@ -65,6 +71,14 @@ pub struct ConversationRequest {
 pub struct ConversationResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+}
+
+pub fn wrap_system_reminder(content: &str) -> String {
+    if content.contains("<system-reminder>") {
+        content.to_string()
+    } else {
+        format!("<system-reminder>\n{content}\n</system-reminder>")
+    }
 }
 
 /// Providers that validate `function.arguments` reject the whole request.
@@ -99,6 +113,11 @@ impl ConversationItem {
             content: content.into(),
         })
     }
+    pub fn system_reminder(content: impl Into<String>) -> Self {
+        Self::SystemReminder(SystemReminderItem {
+            content: content.into(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +145,9 @@ mod tests {
                 tool_call_id: "c1".into(),
                 content: "fn main() {}".into(),
             }),
+            ConversationItem::SystemReminder(SystemReminderItem {
+                content: "stop looping".into(),
+            }),
         ];
         let line = serde_json::to_string(&items[2]).unwrap();
         assert!(line.contains(r#""type":"assistant""#));
@@ -137,6 +159,21 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let reminder_line = serde_json::to_string(&items[4]).unwrap();
+        assert!(reminder_line.contains(r#""type":"system_reminder""#));
+        let reminder_back: ConversationItem = serde_json::from_str(&reminder_line).unwrap();
+        assert_eq!(
+            reminder_back,
+            ConversationItem::system_reminder("stop looping")
+        );
+    }
+
+    #[test]
+    fn wrap_system_reminder_is_idempotent() {
+        let wrapped = wrap_system_reminder("stop looping");
+        assert!(wrapped.contains("<system-reminder>"));
+        assert!(wrapped.contains("stop looping"));
+        assert_eq!(wrap_system_reminder(&wrapped), wrapped);
     }
 
     #[test]

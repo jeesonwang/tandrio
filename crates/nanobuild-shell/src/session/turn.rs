@@ -82,7 +82,7 @@ pub async fn process_conversation_turn(
         if identical_tool_calls.take_nudge() {
             if let Err(error) = ctx
                 .chat
-                .push_user_message(stationarity_nudge(
+                .push_system_reminder(stationarity_nudge(
                     &identical_tool_calls.tool_name,
                     identical_tool_calls.run_len,
                 ))

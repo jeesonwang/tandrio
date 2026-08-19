@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{sanitize_tool_arguments, ConversationItem, ConversationRequest};
+use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
 
 const MAX_TOKENS: u32 = 8192;
 
@@ -28,6 +28,13 @@ pub fn encode_messages(req: &ConversationRequest) -> Value {
             ConversationItem::User(u) => {
                 flush_tools(&mut pending_tool_results, &mut messages);
                 messages.push(json!({"role": "user", "content": u.content}));
+            }
+            ConversationItem::SystemReminder(s) => {
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": wrap_system_reminder(&s.content),
+                }));
             }
             ConversationItem::Assistant(a) => {
                 flush_tools(&mut pending_tool_results, &mut messages);
