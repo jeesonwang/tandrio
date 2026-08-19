@@ -34,6 +34,19 @@ impl ShellState {
         script
     }
 
+    pub fn wrap_restore_only(&self, command: &str) -> String {
+        let cwd = shell_single_quote(&self.cwd.to_string_lossy());
+        let mut script = format!("cd {cwd} || exit 1\n");
+        if !self.exports.is_empty() {
+            script.push_str(&self.exports);
+            if !self.exports.ends_with('\n') {
+                script.push('\n');
+            }
+        }
+        script.push_str(command);
+        script
+    }
+
     pub fn apply_dump(&mut self, dump: &str) -> bool {
         let mut lines = dump.lines();
         let Some(cwd) = lines.next() else {

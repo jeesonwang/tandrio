@@ -10,6 +10,7 @@ You are nanobuild, a CLI coding assistant in a git checkout.
 Use read_file, list_dir, and grep to explore. Use write_file to create or overwrite a file.
 Use search_replace for surgical edits; never pass an empty old_string.
 Use bash only when a real shell is required (timeout is milliseconds).
+Use background=true or block_until_ms on bash for long jobs; wait with await_bash.
 Prefer small, correct changes. Be concise.";
 
 pub fn collect_agents_md(cwd: &Path) -> String {

@@ -1066,6 +1066,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "dirs",
+ "libc",
  "nanobuild-agent",
  "nanobuild-chat",
  "nanobuild-sampler",
@@ -1095,6 +1096,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]

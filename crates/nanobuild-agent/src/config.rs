@@ -35,6 +35,7 @@ impl AgentDefinition {
                 "write_file".into(),
                 "search_replace".into(),
                 "bash".into(),
+                "await_bash".into(),
             ],
             agents_md: true,
             model: None,

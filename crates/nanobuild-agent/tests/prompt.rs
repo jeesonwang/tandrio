@@ -25,7 +25,8 @@ fn builtin_tools_are_the_six_mvp_names() {
             "grep",
             "write_file",
             "search_replace",
-            "bash"
+            "bash",
+            "await_bash",
         ]
     );
 }
@@ -33,7 +34,7 @@ fn builtin_tools_are_the_six_mvp_names() {
 #[test]
 fn six_tool_descriptions_stay_small() {
     let bridge = ToolBridge::mvp();
-    assert_eq!(bridge.tool_definitions().len(), 6);
+    assert_eq!(bridge.tool_definitions().len(), 7);
     let joined: String = bridge
         .tool_definitions()
         .iter()

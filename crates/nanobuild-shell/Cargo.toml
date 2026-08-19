@@ -19,6 +19,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+libc = "0.2"
 nanobuild-sampler = { path = "../nanobuild-sampler", features = ["test-util"] }
 nanobuild-types = { path = "../nanobuild-types" }
 tempfile = { workspace = true }

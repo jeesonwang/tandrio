@@ -1,17 +1,42 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
 use nanobuild_tools::implementations::bash::{clamp_timeout, BashArgs, BashTool};
-use nanobuild_tools::{BashRegistry, Tool, ToolBridge, ToolContext, ToolRunResult};
+use nanobuild_tools::{BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolRunResult};
 
-fn ctx() -> ToolContext {
+fn ctx(cwd: &Path) -> ToolContext {
     ToolContext {
-        cwd: std::env::temp_dir(),
+        cwd: cwd.to_path_buf(),
         cancel: CancellationToken::new(),
         output: None,
     }
+}
+
+fn live_bridge(_cwd: &Path) -> ToolBridge {
+    ToolBridge::mvp()
+}
+
+fn task_id(text: &str) -> String {
+    text.lines()
+        .find_map(|l| l.strip_prefix("task_id: "))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+async fn run_on(command: &str, extra: serde_json::Value) -> ToolRunResult {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let mut args = extra;
+    args.as_object_mut()
+        .unwrap()
+        .insert("command".into(), serde_json::json!(command));
+    let out = bridge.call(ctx(dir.path()), "bash", args, "c-run-on").await;
+    bridge.kill_all_background().await;
+    out
 }
 
 async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
@@ -19,11 +44,12 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
     let tool = BashTool {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(nanobuild_tools::ShellState::new(
-            cwd,
+            cwd.clone(),
         ))),
+        tasks: Arc::new(TaskRegistry::new()),
     };
     tool.run(
-        &ctx(),
+        &ctx(&cwd),
         BashArgs {
             command: command.to_string(),
             timeout,
@@ -57,7 +83,12 @@ async fn cancel_kills_process_group() {
     let mut bridge = ToolBridge::new();
     let registry = Arc::clone(&bridge.bash);
     let state = bridge.shell_state();
-    bridge.register(BashTool { registry, state });
+    let tasks = Arc::clone(&bridge.tasks);
+    bridge.register(BashTool {
+        registry,
+        state,
+        tasks,
+    });
     let bridge = Arc::new(bridge);
 
     let cancel = CancellationToken::new();
@@ -169,12 +200,13 @@ async fn second_call_sees_cd_and_exported_var() {
     let nested = dir.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     let registry = Arc::new(BashRegistry::new());
-    let state = Arc::new(std::sync::Mutex::new(
-        nanobuild_tools::ShellState::new(dir.path().to_path_buf()),
-    ));
+    let state = Arc::new(std::sync::Mutex::new(nanobuild_tools::ShellState::new(
+        dir.path().to_path_buf(),
+    )));
     let tool = BashTool {
         registry,
         state: state.clone(),
+        tasks: Arc::new(TaskRegistry::new()),
     };
     let ctx = ToolContext {
         cwd: dir.path().to_path_buf(),
@@ -241,4 +273,149 @@ fn private_state_file_is_mode_0600_and_removed_on_drop() {
     );
     drop(file);
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn background_returns_task_id_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = ToolBridge::mvp(); // BashTool 用 ctx.cwd 初始化空 ShellState
+    let start = Instant::now();
+    let out = bridge
+        .call(
+            ToolContext {
+                cwd: dir.path().to_path_buf(),
+                cancel: CancellationToken::new(),
+                output: None,
+            },
+            "bash",
+            serde_json::json!({"command": "sleep 30", "background": true}),
+            "c-bg",
+        )
+        .await;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(out.prompt_text.contains("task_id:"), "{}", out.prompt_text);
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn block_until_then_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let out = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "sleep 30",
+                "block_until_ms": 200
+            }),
+            "c-block",
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(out.prompt_text.contains("task_id:"));
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn timeout_shorter_than_block_until_kills() {
+    let out = run_on(
+        "sleep 30",
+        serde_json::json!({"timeout": 200, "block_until_ms": 5000}),
+    )
+    .await;
+    assert!(!out.ok);
+    assert!(out.prompt_text.to_lowercase().contains("timeout"));
+    assert!(!out.prompt_text.contains("task_id:"));
+}
+
+#[tokio::test]
+async fn await_bash_snapshot_and_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command":"sleep 30","background":true}),
+            "c",
+        )
+        .await;
+    let id = started
+        .prompt_text
+        .lines()
+        .find_map(|l| l.strip_prefix("task_id: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let snap = bridge
+        .call(
+            ctx(dir.path()),
+            "await_bash",
+            serde_json::json!({"task_id": id, "timeout": 0}),
+            "w",
+        )
+        .await;
+    assert!(snap.ok);
+    assert!(snap.prompt_text.contains("running"));
+    let missing = bridge
+        .call(
+            ctx(dir.path()),
+            "await_bash",
+            serde_json::json!({"task_id":"b-nope"}),
+            "w2",
+        )
+        .await;
+    assert!(!missing.ok);
+    assert!(missing.prompt_text.contains("unknown task"));
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn explicit_timeout_still_kills_immediate_background_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command":"sleep 30","background":true,"timeout":200}),
+            "c-timeout",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let done = bridge
+        .call(
+            ctx(dir.path()),
+            "await_bash",
+            serde_json::json!({"task_id":id,"timeout":2_000}),
+            "w-timeout",
+        )
+        .await;
+    assert!(done.prompt_text.contains("killed") || done.prompt_text.contains("signal"));
+}
+
+#[tokio::test]
+async fn block_until_background_keeps_original_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command":"sleep 30","timeout":500,"block_until_ms":100}),
+            "c-block-deadline",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let done = bridge
+        .call(
+            ctx(dir.path()),
+            "await_bash",
+            serde_json::json!({"task_id":id,"timeout":2_000}),
+            "w-block-deadline",
+        )
+        .await;
+    assert!(done.prompt_text.contains("killed") || done.prompt_text.contains("signal"));
 }

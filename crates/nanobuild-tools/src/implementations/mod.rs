@@ -1,3 +1,4 @@
+pub mod await_bash;
 pub mod bash;
 pub mod grep;
 pub mod list_dir;

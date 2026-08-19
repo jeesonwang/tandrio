@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 
-pub const AUTO_ALLOW_TOOLS: &[&str] = &["read_file", "list_dir", "grep"];
+pub const AUTO_ALLOW_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "await_bash"];
 
 pub fn is_auto_allow(name: &str) -> bool {
     AUTO_ALLOW_TOOLS.contains(&name)

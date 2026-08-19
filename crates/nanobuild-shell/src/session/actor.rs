@@ -44,7 +44,7 @@ impl SessionActor {
             tokio::select! {
                 cmd = self.mailbox.recv() => match cmd {
                     None => {
-                        shutdown_running(&mut self.running, &self.turn_ctx).await;
+                        shutdown_session(&mut self.running, &self.turn_ctx).await;
                         break;
                     }
                     Some(SessionCommand::Prompt {
@@ -94,13 +94,13 @@ impl SessionActor {
                         }
                     }
                     Some(SessionCommand::Shutdown) => {
-                        shutdown_running(&mut self.running, &self.turn_ctx).await;
+                        shutdown_session(&mut self.running, &self.turn_ctx).await;
                         break;
                     }
                 },
                 fin = self.finished_rx.recv() => {
                     let Some(TurnFinished { prompt_id, outcome }) = fin else {
-                        shutdown_running(&mut self.running, &self.turn_ctx).await;
+                        shutdown_session(&mut self.running, &self.turn_ctx).await;
                         break;
                     };
                     if let Some(mut run) = self.running.take() {
@@ -122,6 +122,11 @@ impl SessionActor {
             }
         }
     }
+}
+
+async fn shutdown_session(running: &mut Option<RunningTurn>, turn_ctx: &TurnCtx) {
+    shutdown_running(running, turn_ctx).await;
+    turn_ctx.bridge.kill_all_background().await;
 }
 
 async fn shutdown_running(running: &mut Option<RunningTurn>, turn_ctx: &TurnCtx) {

@@ -97,6 +97,16 @@ impl PermissionHandle for ScriptedPermission {
     }
 }
 
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse {
+            content: text.into(),
+            tool_calls: vec![],
+        },
+    }])
+}
+
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -459,5 +469,69 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
     assert!(
         saw_error_event,
         "SessionEvent::Error with persist cancellation message required"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_shutdown_kills_and_reaps_background_tasks() {
+    let args = serde_json::json!({
+        "command": "printf '%s\\n' \"$$\" > bg.pid; sleep 30",
+        "background": true
+    })
+    .to_string();
+    let (sampler, _probe) = scripted_handle(vec![
+        completed_with_calls("", vec![tool_call("c1", "bash", &args)]),
+        completed_text("done"),
+    ]);
+    let spawned = spawn_session_with(sampler, Arc::new(AtomicPermission::allow_all())).await;
+    let mut ev = spawned.handle.subscribe().unwrap();
+    let pid_path = spawned.cwd.join("bg.pid");
+    let (ptx, prx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "idle-bg".into(),
+        text: "bg".into(),
+        respond_to: ptx,
+    });
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if pid_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pid file");
+
+    timeout(Duration::from_secs(2), prx)
+        .await
+        .expect("turn should finish after background bash returns")
+        .unwrap();
+
+    let pid: i32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "background pid should be alive before shutdown"
+    );
+
+    spawned.handle.send(SessionCommand::Shutdown);
+    timeout(Duration::from_secs(2), async {
+        while ev.recv().await.is_some() {}
+    })
+    .await
+    .expect("actor join");
+
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_eq!(rc, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
     );
 }

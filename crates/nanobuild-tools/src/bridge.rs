@@ -6,6 +6,7 @@ use nanobuild_types::ToolSpec;
 
 use crate::dispatch::{ErasedTool, ToolAdapter};
 use crate::shell_state::ShellState;
+use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 #[derive(Clone, Default)]
@@ -45,6 +46,7 @@ impl BashRegistry {
 pub struct ToolBridge {
     tools: HashMap<String, Arc<dyn ErasedTool>>,
     pub bash: Arc<BashRegistry>,
+    pub tasks: Arc<TaskRegistry>,
     shell_state: Arc<Mutex<ShellState>>,
 }
 
@@ -53,6 +55,7 @@ impl ToolBridge {
         Self {
             tools: HashMap::new(),
             bash: Arc::new(BashRegistry::new()),
+            tasks: Arc::new(TaskRegistry::new()),
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
         }
     }
@@ -70,10 +73,13 @@ impl ToolBridge {
         b.register(crate::implementations::search_replace::SearchReplaceTool);
         let bash = b.bash.clone();
         let state = b.shell_state();
+        let tasks = b.tasks.clone();
         b.register(crate::implementations::bash::BashTool {
             registry: bash,
             state,
+            tasks: tasks.clone(),
         });
+        b.register(crate::implementations::await_bash::AwaitBashTool { tasks });
         b
     }
 
@@ -110,6 +116,10 @@ impl ToolBridge {
 
     pub fn kill_foreground_bash(&self) {
         self.bash.kill();
+    }
+
+    pub async fn kill_all_background(&self) {
+        self.tasks.kill_all().await;
     }
 }
 
