@@ -21,6 +21,11 @@ pub(crate) enum SamplerCommand {
     },
 }
 
+/// Handle for a background sampler actor.
+///
+/// The handle is the primary entry point for submitting sampling requests,
+/// canceling in-flight work, and subscribing to event notifications emitted by
+/// the sampler.
 #[derive(Clone)]
 pub struct SamplerHandle {
     pub(crate) cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
@@ -29,6 +34,8 @@ pub struct SamplerHandle {
 }
 
 impl SamplerHandle {
+    /// Spawns a new sampler actor with the provided configuration and returns a
+    /// handle to interact with it.
     pub fn spawn(config: SamplerConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1024);
@@ -41,6 +48,7 @@ impl SamplerHandle {
         }
     }
 
+    /// Queues a new sampling request for the sampler.
     pub fn submit(&self, request_id: String, request: ConversationRequest) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
@@ -48,12 +56,14 @@ impl SamplerHandle {
         });
     }
 
+    /// Requests cancellation for a previously submitted sampling job.
     pub fn cancel(&self, request_id: &str) {
         let _ = self.cmd_tx.send(SamplerCommand::Cancel {
             request_id: request_id.to_string(),
         });
     }
 
+    /// Subscribes to sampler events and returns a broadcast receiver.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SamplingEvent> {
         self.subscriptions.fetch_add(1, Ordering::SeqCst);
         self.event_tx.subscribe()
