@@ -84,6 +84,9 @@ fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Shutdown => break,
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
                 SessionCommand::Prompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
@@ -189,6 +192,10 @@ fn parse_slash_commands() {
     assert!(matches!(
         parse_input("/clear"),
         ParsedInput::Slash(SlashCommand::Clear)
+    ));
+    assert!(matches!(
+        parse_input("/compact"),
+        ParsedInput::Slash(SlashCommand::Compact)
     ));
     assert!(matches!(
         parse_input("/resume"),

@@ -18,17 +18,18 @@ pub(crate) struct TurnFinished {
     pub outcome: TurnOutcome,
 }
 
-enum SampleOut {
+pub(crate) enum SampleOut {
     Response(ConversationResponse),
     Outcome(TurnOutcome),
+    ContextOverflow { message: String },
 }
 
-struct CurrentRequestGuard {
+pub(crate) struct CurrentRequestGuard {
     slot: Arc<Mutex<Option<String>>>,
 }
 
 impl CurrentRequestGuard {
-    fn set(slot: Arc<Mutex<Option<String>>>, request_id: String) -> Self {
+    pub(crate) fn set(slot: Arc<Mutex<Option<String>>>, request_id: String) -> Self {
         *slot.lock().expect("current request id") = Some(request_id);
         Self { slot }
     }
@@ -75,6 +76,7 @@ pub async fn process_conversation_turn(
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut tool_turn_count = 1u32;
+    let mut compacted = false;
     loop {
         if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
             return TurnOutcome::StationarityEnded;
@@ -114,6 +116,20 @@ pub async fn process_conversation_turn(
         {
             SampleOut::Response(response) => response,
             SampleOut::Outcome(outcome) => return outcome,
+            SampleOut::ContextOverflow { message } => {
+                if compacted {
+                    let displayed = SamplingError::ContextOverflow { message }.to_string();
+                    let _ = ctx.events.send(SessionEvent::Error {
+                        message: displayed.clone(),
+                    });
+                    return TurnOutcome::Error { message: displayed };
+                }
+                compacted = true;
+                match super::compact::compact_chat(&ctx, &cancel).await {
+                    Ok(_) => continue,
+                    Err(error) => return persistence_outcome(&ctx.events, error),
+                }
+            }
         };
         drop(_current);
 
@@ -174,7 +190,7 @@ pub async fn process_conversation_turn(
     }
 }
 
-async fn drain_sample(
+pub(crate) async fn drain_sample(
     sampler: SamplerHandle,
     sampler_events: SharedSamplerEvents,
     events: &mpsc::UnboundedSender<SessionEvent>,
@@ -229,7 +245,13 @@ fn handle_sample_event(
             None
         }
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
-        SamplingEvent::Error { error, .. } => Some(sample_error(events, error)),
+        SamplingEvent::Error { error, .. } => {
+            if let SamplingError::ContextOverflow { message } = error {
+                Some(SampleOut::ContextOverflow { message })
+            } else {
+                Some(sample_error(events, error))
+            }
+        }
         SamplingEvent::StreamStarted { .. }
         | SamplingEvent::ToolCallDelta { .. }
         | SamplingEvent::Retrying { .. } => None,

@@ -2,6 +2,7 @@ use nanobuild_agent::Agent;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::compact::compact_chat;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{RunningTurn, SessionCommand, SessionEvent, TurnCtx, TurnOutcome};
 
@@ -74,6 +75,19 @@ impl SessionActor {
                             worker_abort,
                             cancel_acks: Vec::new(),
                         });
+                    }
+                    Some(SessionCommand::Compact { respond_to }) => {
+                        if self.running.is_some() {
+                            let _ = respond_to.send(Err(
+                                "a turn or queued prompt is already pending".into(),
+                            ));
+                            continue;
+                        }
+                        let cancel = CancellationToken::new();
+                        let result = compact_chat(&self.turn_ctx, &cancel)
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Cancel { respond_to }) => {
                         if let Some(run) = &mut self.running {

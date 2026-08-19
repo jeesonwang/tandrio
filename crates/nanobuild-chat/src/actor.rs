@@ -61,6 +61,9 @@ pub(crate) async fn run(
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || items.clone()));
             }
+            ChatCommand::Replace { items: next, reply } => {
+                let _ = reply.send(replace(&mut persistence, &mut items, &mut failed, next).await);
+            }
         }
     }
 }
@@ -77,6 +80,25 @@ async fn push(
     match persistence.append(&item).await {
         Ok(()) => {
             items.push(item);
+            Ok(())
+        }
+        Err(err) => {
+            *failed = Some(err.to_string());
+            Err(err)
+        }
+    }
+}
+
+async fn replace(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
+    next: Vec<ConversationItem>,
+) -> ChatResult<()> {
+    snapshot(failed, || ())?;
+    match persistence.rewrite(&next).await {
+        Ok(()) => {
+            *items = next;
             Ok(())
         }
         Err(err) => {

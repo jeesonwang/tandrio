@@ -5,15 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
 use nanobuild_agent::{AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
-use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
+use nanobuild_sampler::{
+    scripted_handle, SamplingError, SamplingEvent, ScriptedProbe, ScriptedResponse,
+};
 use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{ConversationItem, ConversationResponse, ToolCall};
+use nanobuild_types::{AssistantItem, ConversationItem, ConversationResponse, ToolCall};
 
 struct ScriptedPermission {
     bypass: AtomicBool,
@@ -628,4 +630,157 @@ async fn accept_edits_mode_sets_flag_on_session_start() {
         "grok-4".into(),
     );
     assert!(perm.accept_edits());
+}
+
+async fn seed_user_turns(chat: &ChatStateHandle, n: usize) {
+    for i in 1..=n {
+        chat.push_user_message(format!("u{i}")).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: format!("a{i}"),
+            tool_calls: vec![],
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn spawn_session_with_chat(
+    scripts: Vec<ScriptedResponse>,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        "grok-4".into(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat)
+}
+
+#[tokio::test]
+async fn context_overflow_compacts_once_then_resamples() {
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ContextOverflow {
+                message: "too long".into(),
+            },
+        }]),
+        completed_text("sum"),
+        completed_text("after compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    let items = chat.items().await.unwrap();
+    assert!(matches!(items.first(), Some(ConversationItem::System(_))));
+    assert!(matches!(
+        items.get(1),
+        Some(ConversationItem::SystemReminder(r)) if r.content == "sum"
+    ));
+    let users: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["u5", "go"]);
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content == "u1")));
+}
+
+#[tokio::test]
+async fn manual_compact_serializes_prompt_behind_history_rewrite() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse {
+                    content: "sum".into(),
+                    tool_calls: vec![],
+                },
+            }],
+        },
+        completed_text("after compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let _ev = h.subscribe().unwrap();
+
+    let (compact_tx, mut compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (prompt_tx, mut prompt_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "after-compact".into(),
+        text: "go".into(),
+        respond_to: prompt_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        compact_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        prompt_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    release.notify_one();
+    let compacted = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let outcome = timeout(Duration::from_secs(5), prompt_rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    let items = chat.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::SystemReminder(r) if r.content == "sum")));
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content == "go")));
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
 }

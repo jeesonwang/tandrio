@@ -9,6 +9,9 @@ pub enum SessionCommand {
     Cancel {
         respond_to: oneshot::Sender<()>,
     },
+    Compact {
+        respond_to: oneshot::Sender<Result<bool, String>>,
+    },
     Shutdown,
 }
 

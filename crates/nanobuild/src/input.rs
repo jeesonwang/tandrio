@@ -4,6 +4,7 @@ pub enum SlashCommand {
     AlwaysApprove,
     AcceptEdits,
     Clear,
+    Compact,
     Resume { id: Option<String> },
     Unknown(String),
 }
@@ -28,6 +29,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/always-approve" => SlashCommand::AlwaysApprove,
             "/accept-edits" => SlashCommand::AcceptEdits,
             "/clear" => SlashCommand::Clear,
+            "/compact" => SlashCommand::Compact,
             "/resume" => SlashCommand::Resume {
                 id: parts.next().map(str::to_string),
             },

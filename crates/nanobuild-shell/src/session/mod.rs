@@ -1,5 +1,6 @@
 mod actor;
 mod commands;
+mod compact;
 mod events;
 mod handle;
 mod spawn;

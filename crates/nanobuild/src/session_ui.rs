@@ -438,6 +438,7 @@ fn print_help() {
     println!("  /accept-edits    auto-approve file edits this session");
     println!("  /resume [id]     list sessions, or switch to one");
     println!("  /clear           start a new session (keeps the old JSONL)");
+    println!("  /compact         summarize older turns");
     println!("  /exit            exit");
 }
 
@@ -747,6 +748,20 @@ async fn handle_line(
                     }
                 }
                 Err(err) => eprintln!("{err}"),
+            }
+        }
+        ParsedInput::Slash(SlashCommand::Compact) => {
+            if *turn_running {
+                eprintln!("a turn or queued prompt is already pending");
+                return None;
+            }
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Compact { respond_to: tx });
+            match rx.await {
+                Ok(Ok(true)) => println!("compacted"),
+                Ok(Ok(false)) => println!("nothing to compact"),
+                Ok(Err(err)) => eprintln!("{err}"),
+                Err(_) => eprintln!("compact failed"),
             }
         }
         ParsedInput::Slash(SlashCommand::Clear) => {

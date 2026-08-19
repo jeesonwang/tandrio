@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use nanobuild_types::ConversationRequest;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{SamplingError, SamplingEvent};
@@ -15,6 +15,12 @@ pub enum ScriptedResponse {
     /// 先发 `Retrying { attempt: 1, reason }`，再挂起直到 cancel（供 shell 测 retry 等待中 Cancel）
     RetryThenHang {
         reason: String,
+    },
+    /// Test-only: notify `started` (keeping the permit), then wait for `release` or cancel.
+    Gated {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        events: Vec<SamplingEvent>,
     },
 }
 
@@ -143,6 +149,33 @@ async fn run_script(
                 reason,
             });
             hang_until_cancel(request_id, cancel, event_tx).await;
+        }
+        Some(ScriptedResponse::Gated {
+            started,
+            release,
+            events,
+        }) => {
+            started.notify_one();
+            tokio::select! {
+                _ = release.notified() => {
+                    for ev in events {
+                        if cancel.is_cancelled() {
+                            let _ = event_tx.send(SamplingEvent::Error {
+                                request_id,
+                                error: SamplingError::Cancelled,
+                            });
+                            return;
+                        }
+                        let _ = event_tx.send(bind_request_id(ev, &request_id));
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                }
+            }
         }
     }
 }
