@@ -85,6 +85,7 @@ fn test_ctx() -> ToolContext {
     ToolContext {
         cwd: PathBuf::from("."),
         cancel: CancellationToken::new(),
+        output: None,
     }
 }
 
@@ -132,6 +133,7 @@ async fn call_forwards_cwd_and_turn_cancel_context() {
             ToolContext {
                 cwd: PathBuf::from("/tmp/session-a"),
                 cancel,
+                output: None,
             },
             "context_probe",
             serde_json::json!({}),

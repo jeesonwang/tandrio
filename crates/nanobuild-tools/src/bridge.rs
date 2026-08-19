@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nanobuild_types::ToolSpec;
 
 use crate::dispatch::{ErasedTool, ToolAdapter};
+use crate::shell_state::ShellState;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 #[derive(Clone, Default)]
@@ -43,6 +45,7 @@ impl BashRegistry {
 pub struct ToolBridge {
     tools: HashMap<String, Arc<dyn ErasedTool>>,
     pub bash: Arc<BashRegistry>,
+    shell_state: Arc<Mutex<ShellState>>,
 }
 
 impl ToolBridge {
@@ -50,7 +53,12 @@ impl ToolBridge {
         Self {
             tools: HashMap::new(),
             bash: Arc::new(BashRegistry::new()),
+            shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
         }
+    }
+
+    pub fn shell_state(&self) -> Arc<Mutex<ShellState>> {
+        Arc::clone(&self.shell_state)
     }
 
     pub fn mvp() -> Self {
@@ -61,7 +69,11 @@ impl ToolBridge {
         b.register(crate::implementations::write_file::WriteFileTool);
         b.register(crate::implementations::search_replace::SearchReplaceTool);
         let bash = b.bash.clone();
-        b.register(crate::implementations::bash::BashTool { registry: bash });
+        let state = b.shell_state();
+        b.register(crate::implementations::bash::BashTool {
+            registry: bash,
+            state,
+        });
         b
     }
 

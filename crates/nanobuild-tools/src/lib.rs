@@ -5,6 +5,7 @@ mod paths;
 mod permission;
 mod preview;
 mod serde_lenient;
+mod shell_state;
 mod tool;
 
 pub use bridge::{BashRegistry, ToolBridge};
@@ -14,4 +15,5 @@ pub use permission::{
     is_auto_allow, AtomicPermission, PermissionDecision, PermissionHandle, AUTO_ALLOW_TOOLS,
 };
 pub use preview::preview_summary;
-pub use tool::{Tool, ToolContext, ToolRunResult};
+pub use shell_state::{private_state_file, ShellState};
+pub use tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};

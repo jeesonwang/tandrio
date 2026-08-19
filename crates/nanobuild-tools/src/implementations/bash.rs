@@ -1,5 +1,5 @@
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bridge::BashRegistry;
+use crate::shell_state::{private_state_file, ShellState};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 const OUTPUT_BUDGET: usize = 32 * 1024;
@@ -22,10 +23,15 @@ pub struct BashArgs {
     )]
     pub timeout: Option<u64>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub background: Option<bool>,
+    #[serde(default)]
+    pub block_until_ms: Option<u64>,
 }
 
 pub struct BashTool {
     pub registry: Arc<BashRegistry>,
+    pub state: Arc<Mutex<ShellState>>,
 }
 
 pub fn clamp_timeout(ms: Option<u64>) -> u64 {
@@ -205,9 +211,29 @@ impl Tool for BashTool {
         let summary = summary(&args);
         let timeout_ms = clamp_timeout(args.timeout);
 
+        let state_file = match private_state_file() {
+            Ok(file) => file,
+            Err(err) => {
+                return ToolRunResult {
+                    ok: false,
+                    prompt_text: format!("failed to create shell state file: {err}"),
+                    summary,
+                };
+            }
+        };
+        let state_path = state_file.path().to_path_buf();
+
+        let wrapped = {
+            let mut guard = self.state.lock().expect("shell state");
+            if guard.cwd.as_os_str().is_empty() {
+                guard.cwd = ctx.cwd.clone();
+            }
+            guard.wrap_command(&args.command, &state_path)
+        };
+
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-lc")
-            .arg(&args.command)
+            .arg(&wrapped)
             .current_dir(&ctx.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -265,6 +291,10 @@ impl Tool for BashTool {
                 Err(err) => {
                     let _ = stdout_task.await;
                     let _ = stderr_task.await;
+                    if let Ok(dump) = std::fs::read_to_string(&state_path) {
+                        let _ = self.state.lock().expect("shell state").apply_dump(&dump);
+                    }
+                    drop(state_file);
                     return ToolRunResult {
                         ok: false,
                         prompt_text: format!("failed to wait for command: {err}"),
@@ -302,6 +332,11 @@ impl Tool for BashTool {
             .await
             .map(|capped| capped.text)
             .unwrap_or_default();
+
+        if let Ok(dump) = std::fs::read_to_string(&state_path) {
+            let _ = self.state.lock().expect("shell state").apply_dump(&dump);
+        }
+        drop(state_file);
 
         ToolRunResult {
             ok,

@@ -5,9 +5,15 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
+pub struct ToolOutputDelta {
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
+    pub output: Option<tokio::sync::mpsc::UnboundedSender<ToolOutputDelta>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

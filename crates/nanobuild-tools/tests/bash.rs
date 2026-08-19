@@ -10,12 +10,17 @@ fn ctx() -> ToolContext {
     ToolContext {
         cwd: std::env::temp_dir(),
         cancel: CancellationToken::new(),
+        output: None,
     }
 }
 
 async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
+    let cwd = std::env::temp_dir();
     let tool = BashTool {
         registry: Arc::new(BashRegistry::new()),
+        state: Arc::new(std::sync::Mutex::new(nanobuild_tools::ShellState::new(
+            cwd,
+        ))),
     };
     tool.run(
         &ctx(),
@@ -23,6 +28,8 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
             command: command.to_string(),
             timeout,
             description: None,
+            background: None,
+            block_until_ms: None,
         },
     )
     .await
@@ -49,13 +56,15 @@ async fn timeout_kills_process() {
 async fn cancel_kills_process_group() {
     let mut bridge = ToolBridge::new();
     let registry = Arc::clone(&bridge.bash);
-    bridge.register(BashTool { registry });
+    let state = bridge.shell_state();
+    bridge.register(BashTool { registry, state });
     let bridge = Arc::new(bridge);
 
     let cancel = CancellationToken::new();
     let ctx = ToolContext {
         cwd: std::env::temp_dir(),
         cancel: cancel.clone(),
+        output: None,
     };
 
     let start = Instant::now();
@@ -152,4 +161,84 @@ fn args_accept_string_timeout_like_grok_models() {
     }))
     .unwrap();
     assert_eq!(args.timeout, Some(120_000));
+}
+
+#[tokio::test]
+async fn second_call_sees_cd_and_exported_var() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let registry = Arc::new(BashRegistry::new());
+    let state = Arc::new(std::sync::Mutex::new(
+        nanobuild_tools::ShellState::new(dir.path().to_path_buf()),
+    ));
+    let tool = BashTool {
+        registry,
+        state: state.clone(),
+    };
+    let ctx = ToolContext {
+        cwd: dir.path().to_path_buf(),
+        cancel: CancellationToken::new(),
+        output: None,
+    };
+    let first = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: format!("cd '{}' && export FOO=bar", nested.display()),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(first.ok, "{}", first.prompt_text);
+    let second = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: "pwd; printf '%s' \"$FOO\"".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(second.ok, "{}", second.prompt_text);
+    assert!(
+        second.prompt_text.contains("nested"),
+        "{}",
+        second.prompt_text
+    );
+    assert!(second.prompt_text.contains("bar"), "{}", second.prompt_text);
+}
+
+#[test]
+fn apply_dump_drops_internal_nanobuild_vars() {
+    let mut state = nanobuild_tools::ShellState::new(std::env::temp_dir());
+    let dump = format!(
+        "{}\nexport FOO='ok'\nexport NANOBUILD_SHELL_STATE='/tmp/x'\nexport SHLVL='2'\n",
+        std::env::temp_dir().display()
+    );
+    assert!(state.apply_dump(&dump));
+    assert!(state.exports.contains("FOO="));
+    assert!(!state.exports.contains("NANOBUILD_SHELL_STATE"));
+    assert!(!state.exports.contains("SHLVL="));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_state_file_is_mode_0600_and_removed_on_drop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = nanobuild_tools::private_state_file().unwrap();
+    let path = file.path().to_path_buf();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(file);
+    assert!(!path.exists());
 }

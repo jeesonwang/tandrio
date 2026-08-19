@@ -36,6 +36,7 @@ pub(crate) async fn execute_tool_calls(
         let tool_ctx = ToolContext {
             cwd: ctx.cwd.clone(),
             cancel: cancel.clone(),
+            output: None,
         };
         let summary = preview_summary(&tool_ctx, &call.name, &args).await;
         let decision = if is_auto_allow(&call.name) || ctx.permission.bypass() {

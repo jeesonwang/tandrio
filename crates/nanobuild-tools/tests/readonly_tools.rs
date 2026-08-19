@@ -13,6 +13,7 @@ fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext {
         cwd: dir.path().to_path_buf(),
         cancel: CancellationToken::new(),
+        output: None,
     }
 }
 
