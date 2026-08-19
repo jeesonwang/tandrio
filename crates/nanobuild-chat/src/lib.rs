@@ -5,7 +5,9 @@ mod persist;
 mod session_id;
 
 pub use handle::ChatStateHandle;
-pub use session_id::{create_session_file, cwd_hash, latest_session_path, sessions_dir};
+pub use session_id::{
+    create_session_file, cwd_hash, latest_session_path, list_session_paths, sessions_dir,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {

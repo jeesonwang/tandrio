@@ -1,8 +1,9 @@
 pub enum SlashCommand {
     Help,
     Exit,
-    Yes,
+    AlwaysApprove,
     Clear,
+    Resume { id: Option<String> },
     Unknown(String),
 }
 
@@ -18,12 +19,16 @@ pub fn parse_input(line: &str) -> ParsedInput {
         return ParsedInput::Empty;
     }
     if line.starts_with('/') {
-        let cmd = line.split_whitespace().next().unwrap_or(line);
+        let mut parts = line.split_whitespace();
+        let cmd = parts.next().unwrap_or(line);
         return ParsedInput::Slash(match cmd {
             "/help" => SlashCommand::Help,
             "/exit" => SlashCommand::Exit,
-            "/yes" => SlashCommand::Yes,
+            "/always-approve" => SlashCommand::AlwaysApprove,
             "/clear" => SlashCommand::Clear,
+            "/resume" => SlashCommand::Resume {
+                id: parts.next().map(str::to_string),
+            },
             other => SlashCommand::Unknown(other.to_string()),
         });
     }

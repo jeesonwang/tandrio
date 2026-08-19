@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use nanobuild::{
-    launch_plan, load_config, resolve_resume_path, run, write_config_atomic, ApiBackend,
-    AuthScheme, Cli, ConfigError, EnvSnapshot, ResumeError,
+    launch_plan, load_config, lookup_resume_path, resolve_resume_path, run, write_config_atomic,
+    ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot, ResumeError,
 };
 
 fn empty_cli() -> Cli {
@@ -26,19 +26,48 @@ async fn run_with(cli: Cli, env: EnvSnapshot, home: PathBuf) -> i32 {
 }
 
 #[test]
-fn cli_parses_print_yes_continue_api() {
+fn cli_parses_print_bypass_resume_api() {
     let c = Cli::try_parse_from([
         "nanobuild",
         "-p",
-        "--yes",
-        "--continue",
+        "--bypass",
+        "--resume",
         "--api",
         "messages",
         "hello",
     ])
     .unwrap();
-    assert!(c.print && c.yes && c.r#continue);
+    assert!(c.print && c.bypass);
+    assert_eq!(c.resume, Some(None));
     assert_eq!(c.api.as_deref(), Some("messages"));
+    assert_eq!(c.prompt.as_deref(), Some("hello"));
+}
+
+#[test]
+fn cli_bypass_aliases() {
+    for flag in ["--bypass", "--yolo", "--always-approve"] {
+        let c = Cli::try_parse_from(["nanobuild", flag]).unwrap();
+        assert!(c.bypass, "{flag} should enable bypass");
+    }
+    assert!(Cli::try_parse_from(["nanobuild", "--yes"]).is_err());
+}
+
+#[test]
+fn cli_resume_replaces_continue() {
+    let c = Cli::try_parse_from(["nanobuild", "--resume"]).unwrap();
+    assert_eq!(c.resume, Some(None));
+    assert!(Cli::try_parse_from(["nanobuild", "--continue"]).is_err());
+}
+
+#[test]
+fn cli_parses_resume_id() {
+    let c = Cli::try_parse_from(["nanobuild", "--resume", "abc123"]).unwrap();
+    assert_eq!(c.resume, Some(Some("abc123".into())));
+    assert_eq!(c.prompt, None);
+
+    let c = Cli::try_parse_from(["nanobuild", "--resume", "-p", "hello"]).unwrap();
+    assert_eq!(c.resume, Some(None));
+    assert!(c.print);
     assert_eq!(c.prompt.as_deref(), Some("hello"));
 }
 
@@ -156,9 +185,9 @@ fn resolve_resume_path_returns_latest_when_flag_on() {
 }
 
 #[test]
-fn launch_plan_continue_without_print_still_sets_resume_path() {
+fn launch_plan_resume_without_print_still_sets_resume_path() {
     let mut cli = empty_cli();
-    cli.r#continue = true;
+    cli.resume = Some(None);
     cli.print = false;
     let p = PathBuf::from("/tmp/sess.jsonl");
     let plan = launch_plan(&cli, Some(p.clone())).unwrap();
@@ -167,12 +196,43 @@ fn launch_plan_continue_without_print_still_sets_resume_path() {
 }
 
 #[test]
-fn launch_plan_continue_with_print_shares_same_resume_path() {
+fn launch_plan_resume_with_print_shares_same_resume_path() {
     let mut cli = empty_cli();
-    cli.r#continue = true;
+    cli.resume = Some(None);
     cli.print = true;
     let p = PathBuf::from("/tmp/sess.jsonl");
     let plan = launch_plan(&cli, Some(p.clone())).unwrap();
     assert!(plan.print);
     assert_eq!(plan.resume_path, Some(p));
+}
+
+#[test]
+fn lookup_resume_path_by_id_not_latest() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = nanobuild_chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let older = dir.join("aaa.jsonl");
+    let newer = dir.join("bbb.jsonl");
+    std::fs::write(&older, "").unwrap();
+    let listed = loop {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&newer, "").unwrap();
+        let listed = nanobuild_chat::list_session_paths(&dir).unwrap();
+        if listed.first() == Some(&newer) {
+            break listed;
+        }
+    };
+    assert_eq!(listed, vec![newer.clone(), older.clone()]);
+
+    let latest = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap();
+    assert_eq!(latest, Some(newer));
+
+    let by_id =
+        lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some("aaa".into()))).unwrap();
+    assert_eq!(by_id, Some(older));
+
+    let err =
+        lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some("zzz".into()))).unwrap_err();
+    assert!(matches!(err, ResumeError::Lookup(msg) if msg.contains("no session to resume: zzz")));
 }

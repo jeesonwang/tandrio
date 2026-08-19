@@ -7,7 +7,7 @@ mod permission_ui;
 mod session_ui;
 
 use std::io::{self, IsTerminal, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use nanobuild_agent::{AgentDefinition, PermissionMode};
@@ -15,7 +15,10 @@ use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::AgentHost;
 use tokio_util::sync::CancellationToken;
 
-pub use cli::{launch_plan, resolve_resume_path, Cli, LaunchPlan, ResumeError};
+pub use cli::{
+    launch_plan, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
+    ResumeError,
+};
 pub use config::{
     config_path, load_config, print_config_error, write_config_atomic, AppConfig, ConfigError,
     EnvSnapshot,
@@ -26,8 +29,9 @@ pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use session_ui::{
-    handle_clear, handle_exit, run_session_loop, run_session_ui, run_session_ui_with_input,
-    run_session_ui_with_input_options, run_session_ui_with_options, InputEvent, SessionUiOptions,
+    handle_clear, handle_exit, resolve_slash_resume, run_session_loop, run_session_ui,
+    run_session_ui_with_input, run_session_ui_with_input_options, run_session_ui_with_options,
+    InputEvent, SessionUiOptions,
 };
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
@@ -44,25 +48,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         }
     };
 
-    let latest = if cli.r#continue {
-        match lookup_latest_session(home.as_deref()) {
-            Ok(path) => path,
-            Err(err) => {
-                eprintln!("{err}");
-                return 2;
-            }
-        }
-    } else {
-        None
-    };
-    let plan = match launch_plan(&cli, latest) {
-        Ok(plan) => plan,
-        Err(ResumeError::NotFound) => {
-            eprintln!("no session to continue in this directory");
-            return 2;
-        }
-    };
-
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
@@ -71,8 +56,24 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         }
     };
 
+    let resume_path = match lookup_resume_path(home.as_deref(), &cwd, &cli.resume) {
+        Ok(path) => path,
+        Err(ResumeError::NotFound) => {
+            eprintln!("no session to resume in this directory");
+            return 2;
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let plan = LaunchPlan {
+        print: cli.print,
+        resume_path,
+    };
+
     let mut definition = AgentDefinition::builtin();
-    if cli.yes {
+    if cli.bypass {
         definition.permission_mode = PermissionMode::BypassPermissions;
     }
     let sampler = SamplerConfig {
@@ -85,7 +86,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
 
     if !plan.print {
         let (permission, asks) = InteractivePermission::pair();
-        if cli.yes {
+        if cli.bypass {
             permission.set_bypass(true);
         }
         return run_session_ui_with_options(
@@ -111,7 +112,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         }
     };
 
-    let permission = Arc::new(HeadlessPermission::new(cli.yes));
+    let permission = Arc::new(HeadlessPermission::new(cli.bypass));
     let interrupt = CancellationToken::new();
     let sig = interrupt.clone();
     tokio::spawn(async move {
@@ -139,15 +140,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
             2
         }
     }
-}
-
-fn lookup_latest_session(home: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let Some(home) = home else {
-        return Ok(None);
-    };
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let dir = nanobuild_chat::sessions_dir(home, &cwd).map_err(|e| e.to_string())?;
-    nanobuild_chat::latest_session_path(&dir).map_err(|e| e.to_string())
 }
 
 fn read_merged_prompt(cli_prompt: Option<String>) -> Result<String, String> {

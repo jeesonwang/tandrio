@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nanobuild_agent::AgentDefinition;
@@ -432,18 +432,58 @@ fn print_banner(handle: &SessionHandle, sampler: &SamplerConfig) {
 
 fn print_help() {
     println!("commands:");
-    println!("  /help   show this list");
-    println!("  /yes    auto-approve remaining tool calls");
-    println!("  /clear  start a new session (keeps the old JSONL)");
-    println!("  /exit   exit");
+    println!("  /help            show this list");
+    println!("  /always-approve  auto-approve remaining tool calls");
+    println!("  /resume [id]     list sessions, or switch to one");
+    println!("  /clear           start a new session (keeps the old JSONL)");
+    println!("  /exit            exit");
 }
 
-#[derive(Clone, Copy, Default)]
+pub fn resolve_slash_resume(current: &Path, id: &str) -> Result<PathBuf, String> {
+    let dir = current
+        .parent()
+        .ok_or_else(|| "no session directory".to_string())?;
+    crate::cli::resolve_session_id(dir, id)
+}
+
+fn print_session_list(current: &Path) {
+    let Some(dir) = current.parent() else {
+        eprintln!("no session directory");
+        return;
+    };
+    let paths = match nanobuild_chat::list_session_paths(dir) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("{err}");
+            return;
+        }
+    };
+    if paths.is_empty() {
+        println!("no session to resume");
+        return;
+    }
+    println!("sessions:");
+    for path in &paths {
+        let id = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("?");
+        if path == current {
+            println!("  {id}  (current)");
+        } else {
+            println!("  {id}");
+        }
+    }
+    println!("usage: /resume <id>");
+}
+
+#[derive(Clone, Default)]
 enum AfterCancel {
     #[default]
     None,
     Clear,
     Exit,
+    Resume(PathBuf),
 }
 
 fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Receiver<()>>) {
@@ -477,37 +517,90 @@ async fn apply_after_cancel(
             Some(0)
         }
         AfterCancel::Clear => {
-            let next_cwd = handle.cwd();
-            let next_definition = definition.clone();
-            let next_sampler = sampler.clone();
-            let next_permission = permission.clone();
-            match handle_clear(handle, false, move || {
-                AgentHost::new_session_with_max_turns(
-                    next_cwd,
-                    next_definition,
-                    next_sampler,
-                    next_permission,
-                    None,
-                    max_turns,
-                )
-            })
-            .await
-            {
-                Ok((new_handle, new_events)) => {
-                    *handle = new_handle;
-                    *events = new_events;
-                    *prompt_rx = None;
-                    *turn_running = false;
-                    *active_ask = None;
-                    *cancel_ack = None;
-                    *pending_line = None;
-                    while asks_rx.try_recv().is_ok() {}
-                    print_banner(handle, sampler);
-                }
-                Err(err) => eprintln!("{err}"),
-            }
+            replace_session(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                prompt_rx,
+                turn_running,
+                active_ask,
+                cancel_ack,
+                pending_line,
+                definition,
+                sampler,
+                None,
+                max_turns,
+            )
+            .await;
             None
         }
+        AfterCancel::Resume(path) => {
+            replace_session(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                prompt_rx,
+                turn_running,
+                active_ask,
+                cancel_ack,
+                pending_line,
+                definition,
+                sampler,
+                Some(path),
+                max_turns,
+            )
+            .await;
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replace_session(
+    handle: &mut SessionHandle,
+    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    permission: &Arc<InteractivePermission>,
+    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
+    prompt_rx: &mut Option<oneshot::Receiver<TurnOutcome>>,
+    turn_running: &mut bool,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    pending_line: &mut Option<String>,
+    definition: &AgentDefinition,
+    sampler: &SamplerConfig,
+    resume_path: Option<PathBuf>,
+    max_turns: Option<u32>,
+) {
+    let next_cwd = handle.cwd();
+    let next_definition = definition.clone();
+    let next_sampler = sampler.clone();
+    let next_permission = permission.clone();
+    match handle_clear(handle, false, move || {
+        AgentHost::new_session_with_max_turns(
+            next_cwd,
+            next_definition,
+            next_sampler,
+            next_permission,
+            resume_path,
+            max_turns,
+        )
+    })
+    .await
+    {
+        Ok((new_handle, new_events)) => {
+            *handle = new_handle;
+            *events = new_events;
+            *prompt_rx = None;
+            *turn_running = false;
+            *active_ask = None;
+            *cancel_ack = None;
+            *pending_line = None;
+            while asks_rx.try_recv().is_ok() {}
+            print_banner(handle, sampler);
+        }
+        Err(err) => eprintln!("{err}"),
     }
 }
 
@@ -604,9 +697,44 @@ async fn handle_line(
             *turn_running = true;
         }
         ParsedInput::Slash(SlashCommand::Help) => print_help(),
-        ParsedInput::Slash(SlashCommand::Yes) => {
+        ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
             permission.set_bypass(true);
             println!("auto-approve enabled");
+        }
+        ParsedInput::Slash(SlashCommand::Resume { id: None }) => {
+            print_session_list(&handle.session_path());
+        }
+        ParsedInput::Slash(SlashCommand::Resume { id: Some(id) }) => {
+            match resolve_slash_resume(&handle.session_path(), &id) {
+                Ok(path) if path == handle.session_path() => {
+                    println!("already on {id}");
+                }
+                Ok(path) => {
+                    if *turn_running {
+                        request_cancel(handle, cancel_ack);
+                        *after_cancel = AfterCancel::Resume(path);
+                    } else if let Some(code) = apply_after_cancel(
+                        &mut AfterCancel::Resume(path),
+                        handle,
+                        events,
+                        permission,
+                        asks_rx,
+                        prompt_rx,
+                        turn_running,
+                        active_ask,
+                        cancel_ack,
+                        pending_line,
+                        definition,
+                        sampler,
+                        max_turns,
+                    )
+                    .await
+                    {
+                        return Some(code);
+                    }
+                }
+                Err(err) => eprintln!("{err}"),
+            }
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
             if *turn_running {

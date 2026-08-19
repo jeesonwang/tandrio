@@ -42,9 +42,24 @@ fn create_session_file_with(
 }
 
 pub fn latest_session_path(dir: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(list_session_paths(dir)?.into_iter().next())
+}
+
+/// Newest first. Same ranking as `latest_session_path`: mtime (ms), then filename.
+pub fn list_session_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut ranked = scan_session_entries(dir)?
+        .into_iter()
+        .map(rank_session)
+        .collect::<Vec<_>>();
+    ranked.sort();
+    ranked.reverse();
+    Ok(ranked.into_iter().map(|(_, _, path)| path).collect())
+}
+
+fn scan_session_entries(dir: &Path) -> io::Result<Vec<(PathBuf, SystemTime)>> {
     let read_dir = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
     let mut entries = Vec::new();
@@ -57,23 +72,27 @@ pub fn latest_session_path(dir: &Path) -> io::Result<Option<PathBuf>> {
         let modified = ent.metadata()?.modified()?;
         entries.push((path, modified));
     }
-    Ok(select_latest(entries))
+    Ok(entries)
 }
 
+fn rank_session(entry: (PathBuf, SystemTime)) -> (u128, std::ffi::OsString, PathBuf) {
+    let (path, time) = entry;
+    let millis = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    (millis, name, path)
+}
+
+#[cfg(test)]
 fn select_latest(entries: impl IntoIterator<Item = (PathBuf, SystemTime)>) -> Option<PathBuf> {
     entries
         .into_iter()
-        .map(|(path, time)| {
-            let millis = time
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let name = path
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_default();
-            (millis, name, path)
-        })
+        .map(rank_session)
         .max()
         .map(|(_, _, path)| path)
 }
@@ -86,7 +105,7 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{create_session_file_with, select_latest};
+    use super::{create_session_file_with, list_session_paths, select_latest};
 
     #[test]
     fn forced_uuid_collision_retries_without_overwriting() {
@@ -129,5 +148,23 @@ mod tests {
             select_latest([(a, base), (b.clone(), base + Duration::from_nanos(900_000)),]),
             Some(b),
         );
+    }
+
+    #[test]
+    fn list_session_paths_newest_first_skips_non_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older.jsonl");
+        let newer = dir.path().join("newer.jsonl");
+        std::fs::write(&older, "").unwrap();
+        std::fs::write(dir.path().join("skip.txt"), "").unwrap();
+        let listed = loop {
+            std::thread::sleep(Duration::from_millis(2));
+            std::fs::write(&newer, "").unwrap();
+            let listed = list_session_paths(dir.path()).unwrap();
+            if listed.first() == Some(&newer) {
+                break listed;
+            }
+        };
+        assert_eq!(listed, vec![newer, older]);
     }
 }

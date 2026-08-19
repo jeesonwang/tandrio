@@ -225,7 +225,7 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
 
     let home = tempfile::tempdir().unwrap();
-    let cli = Cli::try_parse_from(["nanobuild", "-p", "--continue", "hi"]).unwrap();
+    let cli = Cli::try_parse_from(["nanobuild", "--resume", "-p", "hi"]).unwrap();
     let env = EnvSnapshot {
         api_key: Some("k".into()),
         ..Default::default()

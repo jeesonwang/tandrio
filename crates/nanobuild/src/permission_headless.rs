@@ -8,9 +8,9 @@ pub struct HeadlessPermission {
 }
 
 impl HeadlessPermission {
-    pub fn new(yes: bool) -> Self {
+    pub fn new(bypass: bool) -> Self {
         Self {
-            bypass: AtomicBool::new(yes),
+            bypass: AtomicBool::new(bypass),
         }
     }
 }

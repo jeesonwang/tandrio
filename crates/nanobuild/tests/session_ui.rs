@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nanobuild::{
-    handle_clear, handle_exit, parse_input, resolve_resume_path, run_session_loop,
-    run_session_ui_with_input, split_continuation, InputEvent, InputPolicy, InteractivePermission,
-    ParsedInput, SlashCommand,
+    handle_clear, handle_exit, parse_input, resolve_resume_path, resolve_slash_resume,
+    run_session_loop, run_session_ui_with_input, split_continuation, InputEvent, InputPolicy,
+    InteractivePermission, ParsedInput, SlashCommand,
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
@@ -158,14 +158,29 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::Exit)
     ));
     assert!(matches!(
-        parse_input("/yes"),
-        ParsedInput::Slash(SlashCommand::Yes)
+        parse_input("/always-approve"),
+        ParsedInput::Slash(SlashCommand::AlwaysApprove)
     ));
     assert!(matches!(
         parse_input("/clear"),
         ParsedInput::Slash(SlashCommand::Clear)
     ));
-    assert!(matches!(parse_input(" /yes"), ParsedInput::Prompt(_))); // 前导空格不当命令
+    assert!(matches!(
+        parse_input("/resume"),
+        ParsedInput::Slash(SlashCommand::Resume { id: None })
+    ));
+    assert!(matches!(
+        parse_input("/resume abc"),
+        ParsedInput::Slash(SlashCommand::Resume { id: Some(ref s) }) if s == "abc"
+    ));
+    assert!(matches!(
+        parse_input("/yes"),
+        ParsedInput::Slash(SlashCommand::Unknown(_))
+    ));
+    assert!(matches!(
+        parse_input(" /always-approve"),
+        ParsedInput::Prompt(_)
+    )); // 前导空格不当命令
     assert!(matches!(parse_input("hello"), ParsedInput::Prompt(s) if s == "hello"));
 }
 
@@ -386,7 +401,7 @@ async fn clear_creation_failure_keeps_old_session_alive() {
 }
 
 #[test]
-fn continue_without_print_still_resolves_resume_path() {
+fn resume_without_print_still_resolves_resume_path() {
     let latest = Some(PathBuf::from("/tmp/sess.jsonl"));
     assert_eq!(resolve_resume_path(true, latest.clone()).unwrap(), latest);
 }
@@ -461,7 +476,7 @@ async fn reasoning_delta_does_not_change_final_text() {
 }
 
 #[tokio::test]
-async fn injected_permission_receives_slash_yes() {
+async fn injected_permission_receives_slash_always_approve() {
     let dir = tempfile::tempdir().unwrap();
     let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
     drop(
@@ -471,7 +486,9 @@ async fn injected_permission_receives_slash_yes() {
     );
     let (permission, asks_rx) = InteractivePermission::pair();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    input_tx.send(InputEvent::Line("/yes".into())).unwrap();
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(
         Duration::from_secs(5),
@@ -515,4 +532,71 @@ async fn session_ui_new_session_receives_resume_path() {
     let jsonl = std::fs::read_to_string(h.session_path()).unwrap();
     assert!(jsonl.contains("remember me"));
     assert!(!jsonl.lines().next().unwrap().contains("old-sys"));
+}
+
+#[test]
+fn resolve_slash_resume_exact_prefix_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("aaa111.jsonl");
+    let b = dir.path().join("aaa222.jsonl");
+    let c = dir.path().join("bbb333.jsonl");
+    std::fs::write(&a, "").unwrap();
+    std::fs::write(&b, "").unwrap();
+    std::fs::write(&c, "").unwrap();
+
+    assert_eq!(resolve_slash_resume(&a, "bbb333").unwrap(), c);
+    assert_eq!(resolve_slash_resume(&a, "bbb333.jsonl").unwrap(), c);
+    assert_eq!(resolve_slash_resume(&a, "bbb").unwrap(), c);
+    assert_eq!(resolve_slash_resume(&a, "aaa111").unwrap(), a);
+    let err = resolve_slash_resume(&a, "aaa").unwrap_err();
+    assert!(err.contains("ambiguous"), "{err}");
+    let err = resolve_slash_resume(&a, "zzz").unwrap_err();
+    assert!(err.contains("no session"), "{err}");
+}
+
+#[tokio::test]
+async fn slash_resume_loads_named_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id_a, path_a) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (id_b, path_b) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat_a = ChatStateHandle::spawn(path_a.clone(), "old-sys".into())
+        .await
+        .unwrap();
+    chat_a.push_user_message("from A".into()).await.unwrap();
+    drop(chat_a);
+    let chat_b = ChatStateHandle::spawn(path_b.clone(), "old-sys".into())
+        .await
+        .unwrap();
+    chat_b.push_user_message("from B".into()).await.unwrap();
+    drop(chat_b);
+
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx
+        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission,
+            asks_rx,
+            Some(path_a.clone()),
+            None,
+            Some(input_rx),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+
+    let jsonl_a = std::fs::read_to_string(&path_a).unwrap();
+    let jsonl_b = std::fs::read_to_string(&path_b).unwrap();
+    assert!(jsonl_a.contains("from A"));
+    assert!(jsonl_b.contains("from B"));
+    assert!(!jsonl_b.lines().next().unwrap().contains("old-sys"));
+    assert_ne!(id_a, id_b);
 }
