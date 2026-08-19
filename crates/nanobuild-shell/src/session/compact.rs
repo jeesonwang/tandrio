@@ -1,5 +1,6 @@
 use nanobuild_chat::{split_for_compact, ChatError};
 use nanobuild_types::{ConversationItem, ConversationRequest};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
@@ -33,10 +34,12 @@ pub async fn compact_chat(ctx: &TurnCtx, cancel: &CancellationToken) -> Result<b
         COMPACT_STUB.to_string()
     } else {
         ctx.sampler.submit(request_id.clone(), request);
+        // Compact sampling reuses drain_sample / SharedSamplerEvents, not the session UI.
+        let (quiet_events, _quiet_rx) = mpsc::unbounded_channel();
         match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
-            &ctx.events,
+            &quiet_events,
             cancel,
             &request_id,
         )

@@ -675,12 +675,40 @@ async fn context_overflow_compacts_once_then_resamples() {
                 message: "too long".into(),
             },
         }]),
-        completed_text("sum"),
-        completed_text("after compact"),
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "sum".into(),
+            },
+            SamplingEvent::ReasoningDelta {
+                request_id: String::new(),
+                text: "compact-think".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse {
+                    content: "sum".into(),
+                    tool_calls: vec![],
+                },
+            },
+        ]),
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "after compact".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse {
+                    content: "after compact".into(),
+                    tool_calls: vec![],
+                },
+            },
+        ]),
     ])
     .await;
     seed_user_turns(&chat, 5).await;
-    let _ev = h.subscribe().unwrap();
+    let mut ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "go").await;
     assert_eq!(
         outcome,
@@ -688,6 +716,18 @@ async fn context_overflow_compacts_once_then_resamples() {
             final_text: "after compact".into()
         }
     );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(
+        !events.iter().any(|event| match event {
+            SessionEvent::TextDelta { text } => text.contains("sum"),
+            SessionEvent::ReasoningDelta { text } => text.contains("compact-think"),
+            _ => false,
+        }),
+        "compact sampling must not emit session deltas: {events:?}"
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::TextDelta { text } if text == "after compact")));
     let items = chat.items().await.unwrap();
     assert!(matches!(items.first(), Some(ConversationItem::System(_))));
     assert!(matches!(
@@ -711,6 +751,48 @@ async fn context_overflow_compacts_once_then_resamples() {
 }
 
 #[tokio::test]
+async fn compact_sample_failure_uses_stub_without_session_error() {
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ContextOverflow {
+                message: "too long".into(),
+            },
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::Transport {
+                message: "summarizer down".into(),
+            },
+        }]),
+        completed_text("after compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Error { .. })),
+        "compact sample failure must not emit SessionEvent::Error: {events:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(matches!(
+        items.get(1),
+        Some(ConversationItem::SystemReminder(r))
+            if r.content == "Earlier turns were dropped after a context overflow."
+    ));
+}
+
+#[tokio::test]
 async fn manual_compact_serializes_prompt_behind_history_rewrite() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -718,19 +800,25 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         ScriptedResponse::Gated {
             started: started.clone(),
             release: release.clone(),
-            events: vec![SamplingEvent::Completed {
-                request_id: String::new(),
-                response: ConversationResponse {
-                    content: "sum".into(),
-                    tool_calls: vec![],
+            events: vec![
+                SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "sum".into(),
                 },
-            }],
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse {
+                        content: "sum".into(),
+                        tool_calls: vec![],
+                    },
+                },
+            ],
         },
         completed_text("after compact"),
     ])
     .await;
     seed_user_turns(&chat, 5).await;
-    let _ev = h.subscribe().unwrap();
+    let mut ev = h.subscribe().unwrap();
 
     let (compact_tx, mut compact_rx) = oneshot::channel();
     h.send(SessionCommand::Compact {
@@ -772,6 +860,14 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         TurnOutcome::Completed {
             final_text: "after compact".into()
         }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(
+        !events.iter().any(|event| match event {
+            SessionEvent::TextDelta { text } => text.contains("sum"),
+            _ => false,
+        }),
+        "manual compact sampling must not emit session deltas: {events:?}"
     );
     let items = chat.items().await.unwrap();
     assert!(items
