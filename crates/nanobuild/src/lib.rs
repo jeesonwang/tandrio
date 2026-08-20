@@ -86,6 +86,10 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         model: cfg.model,
         api_backend: cfg.api,
         auth_scheme: cfg.auth,
+        context_window: cfg.context_window,
+        context_window_overridden: cfg.context_window_overridden,
+        max_completion_tokens: cfg.max_completion_tokens,
+        auto_compact_threshold_percent: cfg.auto_compact_threshold_percent,
     };
 
     if !plan.print {

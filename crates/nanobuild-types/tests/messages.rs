@@ -1,4 +1,4 @@
-use nanobuild_types::conversation::messages::encode_messages;
+use nanobuild_types::conversation::messages::{encode_messages, encode_messages_with_options};
 use nanobuild_types::*;
 
 fn base_items(args: &str) -> Vec<ConversationItem> {
@@ -115,4 +115,17 @@ fn system_reminder_encodes_as_wrapped_user() {
     let content = got["messages"][0]["content"].as_str().unwrap();
     assert!(content.contains("<system-reminder>"));
     assert!(content.contains("stop looping"));
+}
+
+#[test]
+fn runtime_options_bound_output() {
+    let req = ConversationRequest {
+        model: "m".into(),
+        tools: vec![],
+        items: vec![ConversationItem::user("hi")],
+    };
+    assert_eq!(
+        encode_messages_with_options(&req, Some(4096))["max_tokens"],
+        4096
+    );
 }

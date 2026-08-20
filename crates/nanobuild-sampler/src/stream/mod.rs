@@ -2,7 +2,7 @@ pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
-use nanobuild_types::{ApiBackend, ConversationResponse, ToolCall};
+use nanobuild_types::{ApiBackend, ConversationResponse, StopReason, TokenUsage, ToolCall};
 
 pub struct SseEvent {
     pub event: String, // default "message"
@@ -52,10 +52,18 @@ impl AccumTool {
     }
 }
 
-pub fn into_response(content: String, tools: Vec<AccumTool>) -> ConversationResponse {
+pub fn into_response(
+    content: String,
+    tools: Vec<AccumTool>,
+    usage: Option<TokenUsage>,
+    stop_reason: Option<StopReason>,
+) -> ConversationResponse {
     ConversationResponse {
         content,
         tool_calls: tools.into_iter().map(AccumTool::into_tool_call).collect(),
+        usage,
+        stop_reason,
+        model_metadata: None,
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::events::SamplingError;
 use crate::stream::{into_response, AccumTool, Delta};
-use nanobuild_types::ConversationResponse;
+use nanobuild_types::{ConversationResponse, StopReason, TokenUsage};
 
 #[derive(Default)]
 pub struct ChatCompletionsAccumulator {
@@ -8,11 +8,40 @@ pub struct ChatCompletionsAccumulator {
     pub tools: Vec<AccumTool>,
     pub saw_output: bool,
     pub saw_done: bool,
+    pub usage: Option<TokenUsage>,
+    pub stop_reason: Option<StopReason>,
 }
 
 impl ChatCompletionsAccumulator {
     pub fn apply_chunk(&mut self, v: &serde_json::Value) -> Vec<Delta> {
         let mut out = Vec::new();
+        if let Some(usage) = v.get("usage") {
+            let input_tokens = usage
+                .get("prompt_tokens")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            let output_tokens = usage
+                .get("completion_tokens")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            if input_tokens > 0 || output_tokens > 0 {
+                self.usage = Some(TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                });
+            }
+        }
+        if let Some(reason) = v
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+        {
+            self.stop_reason = match reason {
+                "length" => Some(StopReason::MaxTokens),
+                "tool_calls" | "function_call" => Some(StopReason::ToolCalls),
+                "stop" => Some(StopReason::Stop),
+                _ => self.stop_reason,
+            };
+        }
         let Some(delta) = v.pointer("/choices/0/delta") else {
             return out;
         };
@@ -76,7 +105,7 @@ impl ChatCompletionsAccumulator {
     }
 
     pub fn into_response(self) -> ConversationResponse {
-        into_response(self.content, self.tools)
+        into_response(self.content, self.tools, self.usage, self.stop_reason)
     }
 }
 

@@ -1,4 +1,6 @@
-use nanobuild_types::conversation::chat_completions::encode_chat_completions;
+use nanobuild_types::conversation::chat_completions::{
+    encode_chat_completions, encode_chat_completions_with_options,
+};
 use nanobuild_types::*;
 
 fn sample_req(arguments: &str) -> ConversationRequest {
@@ -70,4 +72,12 @@ fn system_reminder_encodes_as_wrapped_user() {
     let content = got["messages"][1]["content"].as_str().unwrap();
     assert!(content.contains("<system-reminder>"));
     assert!(content.contains("stop looping"));
+}
+
+#[test]
+fn runtime_options_request_usage_and_bound_output() {
+    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096));
+    assert_eq!(got["stream_options"]["include_usage"], true);
+    assert_eq!(got["max_tokens"], 4096);
+    assert!(got.get("max_completion_tokens").is_none());
 }

@@ -3,7 +3,22 @@ use serde_json::{json, Value};
 use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
 
 pub fn encode_chat_completions(req: &ConversationRequest) -> Value {
-    json!({
+    encode_chat_completions_inner(req, None, false)
+}
+
+pub fn encode_chat_completions_with_options(
+    req: &ConversationRequest,
+    max_completion_tokens: Option<u32>,
+) -> Value {
+    encode_chat_completions_inner(req, max_completion_tokens, true)
+}
+
+fn encode_chat_completions_inner(
+    req: &ConversationRequest,
+    max_completion_tokens: Option<u32>,
+    include_usage: bool,
+) -> Value {
+    let mut body = json!({
         "model": req.model,
         "stream": true,
         "messages": items_to_chat_messages(&req.items),
@@ -15,7 +30,14 @@ pub fn encode_chat_completions(req: &ConversationRequest) -> Value {
                 "parameters": t.parameters,
             }
         })).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(max_tokens) = max_completion_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if include_usage {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    body
 }
 
 pub fn items_to_chat_messages(items: &[ConversationItem]) -> Vec<Value> {

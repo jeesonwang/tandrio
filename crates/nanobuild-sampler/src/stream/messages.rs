@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use nanobuild_types::ConversationResponse;
+use nanobuild_types::{ConversationResponse, StopReason, TokenUsage};
 
 use super::{into_response, AccumTool, Delta};
 
@@ -18,11 +18,26 @@ pub struct MessagesAccumulator {
     pub tool_slots: HashMap<u32, usize>, // content block index -> tools slot
     pub saw_output: bool,
     pub stopped: bool,
+    pub usage: Option<TokenUsage>,
+    pub stop_reason: Option<StopReason>,
 }
 
 impl MessagesAccumulator {
     pub fn apply(&mut self, event: &str, data: &serde_json::Value) -> Vec<Delta> {
         match event {
+            "message_start" => {
+                let input_tokens = data
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
+                if input_tokens > 0 {
+                    self.usage = Some(TokenUsage {
+                        input_tokens,
+                        output_tokens: 0,
+                    });
+                }
+                vec![]
+            }
             "content_block_start" => {
                 let index = data["index"].as_u64().unwrap_or(0) as u32;
                 let block = &data["content_block"];
@@ -93,6 +108,31 @@ impl MessagesAccumulator {
                     _ => vec![],
                 }
             }
+            "message_delta" => {
+                if let Some(output_tokens) = data
+                    .pointer("/usage/output_tokens")
+                    .and_then(|value| value.as_u64())
+                {
+                    self.usage
+                        .get_or_insert_with(TokenUsage::default)
+                        .output_tokens = output_tokens;
+                }
+                if let Some(reason) = data
+                    .pointer("/delta/stop_reason")
+                    .and_then(|value| value.as_str())
+                {
+                    self.stop_reason = match reason {
+                        "max_tokens" => Some(StopReason::MaxTokens),
+                        "model_context_window_exceeded" => {
+                            Some(StopReason::ModelContextWindowExceeded)
+                        }
+                        "tool_use" => Some(StopReason::ToolCalls),
+                        "end_turn" | "stop_sequence" => Some(StopReason::Stop),
+                        _ => self.stop_reason,
+                    };
+                }
+                vec![]
+            }
             "message_stop" => {
                 self.stopped = true;
                 vec![]
@@ -102,6 +142,6 @@ impl MessagesAccumulator {
     }
 
     pub fn into_response(self) -> ConversationResponse {
-        into_response(self.content, self.tools)
+        into_response(self.content, self.tools, self.usage, self.stop_reason)
     }
 }

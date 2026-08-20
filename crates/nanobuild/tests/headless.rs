@@ -34,6 +34,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
         response: ConversationResponse {
             content: text.into(),
             tool_calls: vec![],
+            ..Default::default()
         },
     }])
 }
@@ -44,6 +45,7 @@ fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedRes
         response: ConversationResponse {
             content: content.into(),
             tool_calls,
+            ..Default::default()
         },
     }])
 }
@@ -92,6 +94,7 @@ async fn run_captured(prompt: &str) -> (i32, String, String) {
                 response: ConversationResponse {
                     content: "Hello world".into(),
                     tool_calls: vec![],
+                    ..Default::default()
                 },
             },
         ])],
@@ -191,6 +194,10 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
             model: "grok-4".into(),
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
+            context_window: 256_000,
+            context_window_overridden: false,
+            max_completion_tokens: 8_192,
+            auto_compact_threshold_percent: 85,
         },
         Arc::new(HeadlessPermission::new(false)),
         Some(missing),

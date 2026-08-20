@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nanobuild_types::ConversationRequest;
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{SamplingError, SamplingEvent};
-use crate::handle::{SamplerCommand, SamplerHandle};
+use crate::handle::{SamplerCommand, SamplerHandle, SamplerRuntimeConfig};
 
 pub enum ScriptedResponse {
     Events(Vec<SamplingEvent>),
@@ -46,6 +46,7 @@ pub fn scripted_handle(scripts: Vec<ScriptedResponse>) -> (SamplerHandle, Script
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
         subscriptions,
+        runtime: Arc::new(Mutex::new(SamplerRuntimeConfig::default())),
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
@@ -75,6 +76,7 @@ async fn scripted_actor(
             SamplerCommand::Submit {
                 request_id,
                 request,
+                max_completion_tokens: _,
             } => {
                 submits.fetch_add(1, Ordering::SeqCst);
                 active_requests.fetch_add(1, Ordering::SeqCst);
@@ -203,6 +205,13 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
     match event {
         SamplingEvent::StreamStarted { request_id: id } => SamplingEvent::StreamStarted {
             request_id: bind(id),
+        },
+        SamplingEvent::ModelMetadata {
+            request_id: id,
+            metadata,
+        } => SamplingEvent::ModelMetadata {
+            request_id: bind(id),
+            metadata,
         },
         SamplingEvent::TextDelta {
             request_id: id,

@@ -85,6 +85,32 @@ fn cli_parses_max_turns() {
 }
 
 #[test]
+fn context_budget_config_respects_cli_env_file_precedence() {
+    let file = r#"
+api_key = "k"
+context_window = 100000
+max_completion_tokens = 2048
+auto_compact_threshold_percent = 70
+"#;
+    let env = EnvSnapshot {
+        context_window: Some(200_000),
+        max_completion_tokens: Some(4_096),
+        auto_compact_threshold_percent: Some(75),
+        ..key_env()
+    };
+    let mut cli = empty_cli();
+    cli.context_window = Some(300_000);
+    cli.max_completion_tokens = Some(8_192);
+    cli.auto_compact_threshold_percent = Some(80);
+    let cfg = load_config(&cli, &env, Some(file)).unwrap();
+    assert_eq!(cfg.context_window, 300_000);
+    assert!(cfg.context_window_overridden);
+    assert_eq!(cfg.max_completion_tokens, 8_192);
+    assert_eq!(cfg.auto_compact_threshold_percent, 80);
+    assert!(Cli::try_parse_from(["nanobuild", "--auto-compact-threshold", "0"]).is_err());
+}
+
+#[test]
 fn missing_key_is_config_error() {
     let err = load_config(&empty_cli(), &EnvSnapshot::default(), None).unwrap_err();
     assert!(matches!(err, ConfigError::MissingApiKey));
@@ -102,6 +128,7 @@ model = "file-model"
         api_key: Some("env-key".into()),
         base_url: Some("https://env.example/v1".into()),
         model: Some("env-model".into()),
+        ..Default::default()
     };
     let mut cli = empty_cli();
     cli.model = Some("cli-model".into());
@@ -111,6 +138,7 @@ model = "file-model"
     assert_eq!(cfg.base_url, "https://env.example/v1");
     assert_eq!(cfg.model, "cli-model");
     assert_eq!(cfg.auth, AuthScheme::Bearer);
+    assert!(!cfg.context_window_overridden);
 }
 
 #[test]

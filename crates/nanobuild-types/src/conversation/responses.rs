@@ -3,6 +3,13 @@ use serde_json::{json, Value};
 use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
 
 pub fn encode_responses(req: &ConversationRequest) -> Value {
+    encode_responses_with_options(req, None)
+}
+
+pub fn encode_responses_with_options(
+    req: &ConversationRequest,
+    max_completion_tokens: Option<u32>,
+) -> Value {
     let mut instructions = String::new();
     let mut input = Vec::new();
 
@@ -49,7 +56,7 @@ pub fn encode_responses(req: &ConversationRequest) -> Value {
         }
     }
 
-    json!({
+    let mut body = json!({
         "model": req.model,
         "stream": true,
         "instructions": instructions,
@@ -60,5 +67,9 @@ pub fn encode_responses(req: &ConversationRequest) -> Value {
             "description": t.description,
             "parameters": t.parameters,
         })).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(max_tokens) = max_completion_tokens {
+        body["max_output_tokens"] = json!(max_tokens);
+    }
+    body
 }

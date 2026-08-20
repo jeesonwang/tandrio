@@ -16,7 +16,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
 - turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
-- `/compact`；超限自动摘要一次再试
+- `/compact`；按 token 预算在窗口耗尽前自动压缩，prompt 超限时再压缩一次并重新采样
 - `--resume` 按当前工作目录续上最近一份 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
 
@@ -61,6 +61,9 @@ nanobuild --resume <id>
 | `--api` | `chat_completions`（默认）、`responses` 或 `messages` |
 | `--base-url` | API 根地址 |
 | `--model` | 模型 id |
+| `--context-window TOKENS` | 自动压缩使用的本地模型上下文预算 |
+| `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
+| `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
 会话内斜杠命令：`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/exit`。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝。
 
@@ -76,6 +79,9 @@ api = "chat_completions"          # 或 "responses" / "messages"
 base_url = "https://api.x.ai/v1"
 api_key = "..."
 model = "grok-4"
+context_window = 256000
+max_completion_tokens = 8192
+auto_compact_threshold_percent = 85
 ```
 
 | 环境变量 | 默认 |
@@ -83,8 +89,13 @@ model = "grok-4"
 | `NANOBUILD_API_KEY` | （必填） |
 | `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
 | `NANOBUILD_MODEL` | `grok-4` |
+| `NANOBUILD_CONTEXT_WINDOW` | `256000` |
+| `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
+| `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
 
 鉴权：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。
+
+`context_window` 是客户端本地预算，应设置为服务端模型真实支持的总上下文长度。设得更小会更保守地提前压缩；设得更大不能提升服务端模型上限，反而可能压缩过晚。与 Grok Build 一样，普通 turn 只有在响应元数据给出上下文窗口、且本地 token 估算已超窗时，才会因错误触发压缩。错误正文匹配仅用于阻止原请求无效重试（以及让已经开始的压缩请求降级缩短），不会单独触发普通 turn 压缩。输出侧 token 截断会单独报错，不会触发历史压缩。
 
 会话落盘：
 

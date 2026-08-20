@@ -16,7 +16,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - Permission prompt: `y` once / `a` this session / `n` deny
 - Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
-- `/compact`; context overflow compact once then resample
+- `/compact`; token-budgeted auto-compaction before the window fills, plus one compact-and-resample recovery on prompt overflow
 - `--resume` resumes the latest JSONL session for the current working directory
 - macOS / Linux (Windows is not a first-class target)
 
@@ -61,6 +61,9 @@ Flags:
 | `--api` | `chat_completions` (default), `responses`, or `messages` |
 | `--base-url` | API base URL |
 | `--model` | Model id |
+| `--context-window TOKENS` | Local model context budget used for auto-compaction |
+| `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
+| `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
 Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/exit`. Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission prompt: `y` once / `a` this session / `n` deny.
 
@@ -76,6 +79,9 @@ api = "chat_completions"          # or "responses" / "messages"
 base_url = "https://api.x.ai/v1"
 api_key = "..."
 model = "grok-4"
+context_window = 256000
+max_completion_tokens = 8192
+auto_compact_threshold_percent = 85
 ```
 
 | Env | Default |
@@ -83,8 +89,13 @@ model = "grok-4"
 | `NANOBUILD_API_KEY` | (required) |
 | `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
 | `NANOBUILD_MODEL` | `grok-4` |
+| `NANOBUILD_CONTEXT_WINDOW` | `256000` |
+| `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
+| `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
 
 Auth: Bearer for Chat Completions and Responses; `x-api-key` for Messages.
+
+`context_window` is a local budgeting value: set it to the provider model's real total context limit. A smaller value compacts conservatively; a larger value cannot raise the server-side model limit and may compact too late. Like Grok Build, nanobuild only compacts a normal turn after an error when response metadata reports a context window and the local token estimate exceeds it. Error-message matching is only a compatibility fallback for vetoing an identical retry (and for shrinking an already-running compaction request); it does not trigger normal-turn compaction by itself. Output-side token truncation is reported separately and does not trigger history compaction.
 
 Sessions are JSONL files:
 

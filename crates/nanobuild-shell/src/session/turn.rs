@@ -21,7 +21,7 @@ pub(crate) struct TurnFinished {
 pub(crate) enum SampleOut {
     Response(ConversationResponse),
     Outcome(TurnOutcome),
-    ContextOverflow { message: String },
+    Error(SamplingError),
 }
 
 pub(crate) struct CurrentRequestGuard {
@@ -47,14 +47,6 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
         message: message.clone(),
     });
     TurnOutcome::Error { message }
-}
-
-fn overflow_error(events: &SessionEventSender, message: String) -> TurnOutcome {
-    let displayed = SamplingError::ContextOverflow { message }.to_string();
-    let _ = events.send(SessionEvent::Error {
-        message: displayed.clone(),
-    });
-    TurnOutcome::Error { message: displayed }
 }
 
 /// Runs one user conversation turn until the model returns a final response,
@@ -104,6 +96,26 @@ pub async fn process_conversation_turn(
             Ok(req) => req,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
+        let estimated_input_tokens = super::compact::estimate_request_tokens(&req);
+        if !compacted
+            && super::compact::should_auto_compact(
+                estimated_input_tokens,
+                ctx.sampler.context_window(),
+                ctx.sampler.auto_compact_threshold_percent(),
+            )
+        {
+            match super::compact::compact_chat(&ctx, &cancel).await {
+                Ok(super::compact::CompactOutcome::Compacted) => {
+                    compacted = true;
+                    continue;
+                }
+                Ok(super::compact::CompactOutcome::NothingToCompact) => {}
+                Ok(super::compact::CompactOutcome::Cancelled) => {
+                    return TurnOutcome::Cancelled;
+                }
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            }
+        }
         let request_id = uuid::Uuid::now_v7().to_string();
         let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         if cancel.is_cancelled() {
@@ -119,11 +131,18 @@ pub async fn process_conversation_turn(
         )
         .await
         {
-            SampleOut::Response(response) => response,
+            SampleOut::Response(response) => {
+                if let Some(metadata) = response.model_metadata.as_ref() {
+                    ctx.sampler.apply_model_metadata(metadata, false);
+                }
+                response
+            }
             SampleOut::Outcome(outcome) => return outcome,
-            SampleOut::ContextOverflow { message } => {
-                if compacted {
-                    return overflow_error(&ctx.events, message);
+            SampleOut::Error(error) => {
+                let should_compact = !compacted
+                    && should_compact_on_error(&ctx.sampler, &error, estimated_input_tokens);
+                if !should_compact {
+                    return sample_error(&ctx.events, error).into_outcome();
                 }
                 match super::compact::compact_chat(&ctx, &cancel).await {
                     Ok(super::compact::CompactOutcome::Compacted) => {
@@ -131,7 +150,7 @@ pub async fn process_conversation_turn(
                         continue;
                     }
                     Ok(super::compact::CompactOutcome::NothingToCompact) => {
-                        return overflow_error(&ctx.events, message);
+                        return sample_error(&ctx.events, error).into_outcome();
                     }
                     Ok(super::compact::CompactOutcome::Cancelled) => {
                         return TurnOutcome::Cancelled;
@@ -217,7 +236,7 @@ pub(crate) async fn drain_sample(
             }
             event = rx.recv() => match event {
                 Ok(event) => {
-                    if let Some(out) = handle_sample_event(event, request_id, events) {
+                    if let Some(out) = handle_sample_event(&sampler, event, request_id, events) {
                         return out;
                     }
                 }
@@ -237,6 +256,7 @@ pub(crate) async fn drain_sample(
 }
 
 fn handle_sample_event(
+    sampler: &SamplerHandle,
     event: SamplingEvent,
     request_id: &str,
     events: &SessionEventSender,
@@ -245,6 +265,10 @@ fn handle_sample_event(
         return None;
     }
     match event {
+        SamplingEvent::ModelMetadata { metadata, .. } => {
+            sampler.apply_model_metadata(&metadata, false);
+            None
+        }
         SamplingEvent::TextDelta { text, .. } => {
             let _ = events.send(SessionEvent::TextDelta { text });
             None
@@ -254,13 +278,7 @@ fn handle_sample_event(
             None
         }
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
-        SamplingEvent::Error { error, .. } => {
-            if let SamplingError::ContextOverflow { message } = error {
-                Some(SampleOut::ContextOverflow { message })
-            } else {
-                Some(sample_error(events, error))
-            }
-        }
+        SamplingEvent::Error { error, .. } => Some(SampleOut::Error(error)),
         SamplingEvent::StreamStarted { .. }
         | SamplingEvent::ToolCallDelta { .. }
         | SamplingEvent::Retrying { .. } => None,
@@ -278,9 +296,42 @@ fn sample_error(events: &SessionEventSender, error: SamplingError) -> SampleOut 
     SampleOut::Outcome(TurnOutcome::Error { message })
 }
 
+impl SampleOut {
+    fn into_outcome(self) -> TurnOutcome {
+        match self {
+            Self::Outcome(outcome) => outcome,
+            Self::Error(error) => TurnOutcome::Error {
+                message: error.to_string(),
+            },
+            Self::Response(_) => TurnOutcome::Error {
+                message: "unexpected sample response".to_string(),
+            },
+        }
+    }
+}
+
+fn should_compact_on_error(
+    sampler: &SamplerHandle,
+    error: &SamplingError,
+    estimated_input_tokens: u64,
+) -> bool {
+    let Some(metadata) = error.model_metadata() else {
+        return false;
+    };
+    let exceeds_reported_window = metadata
+        .context_window
+        .filter(|window| *window > 0)
+        .is_some_and(|window| estimated_input_tokens > window);
+    if exceeds_reported_window {
+        sampler.apply_model_metadata(metadata, true);
+    }
+    exceeds_reported_window
+}
+
 fn sampling_request_id(event: &SamplingEvent) -> &str {
     match event {
         SamplingEvent::StreamStarted { request_id }
+        | SamplingEvent::ModelMetadata { request_id, .. }
         | SamplingEvent::TextDelta { request_id, .. }
         | SamplingEvent::ReasoningDelta { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
@@ -364,6 +415,8 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
+    use super::handle_sample_event;
+    use crate::session::session_event_channel;
     use crate::{AgentHost, SessionCommand, SessionEvent, TurnOutcome};
 
     fn completed_text(text: &str) -> ScriptedResponse {
@@ -372,6 +425,7 @@ mod tests {
             response: ConversationResponse {
                 content: text.into(),
                 tool_calls: vec![],
+                ..Default::default()
             },
         }])
     }
@@ -421,5 +475,28 @@ mod tests {
                 final_text: "hi".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn model_metadata_event_updates_runtime_before_terminal_event() {
+        let (sampler, _) = scripted_handle(vec![]);
+        let (events, _rx) = session_event_channel();
+
+        let out = handle_sample_event(
+            &sampler,
+            SamplingEvent::ModelMetadata {
+                request_id: "metadata-1".into(),
+                metadata: nanobuild_types::ResponseModelMetadata {
+                    context_window: Some(512_000),
+                    max_completion_tokens: Some(16_384),
+                },
+            },
+            "metadata-1",
+            &events,
+        );
+
+        assert!(out.is_none());
+        assert_eq!(sampler.context_window(), 512_000);
+        assert_eq!(sampler.max_completion_tokens(), 16_384);
     }
 }

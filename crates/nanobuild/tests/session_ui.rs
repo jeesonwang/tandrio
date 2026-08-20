@@ -27,6 +27,10 @@ fn test_sampler_config() -> SamplerConfig {
         model: "grok-4".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
+        context_window: 256_000,
+        context_window_overridden: false,
+        max_completion_tokens: 8_192,
+        auto_compact_threshold_percent: 85,
     }
 }
 
@@ -36,6 +40,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
         response: ConversationResponse {
             content: text.into(),
             tool_calls: vec![],
+            ..Default::default()
         },
     }])
 }
@@ -46,6 +51,7 @@ fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedRes
         response: ConversationResponse {
             content: content.into(),
             tool_calls,
+            ..Default::default()
         },
     }])
 }
@@ -577,6 +583,7 @@ async fn reasoning_delta_does_not_change_final_text() {
                 response: ConversationResponse {
                     content: "Hi".into(),
                     tool_calls: vec![],
+                    ..Default::default()
                 },
             },
         ])],

@@ -28,6 +28,15 @@ pub struct Cli {
     pub base_url: Option<String>,
     #[arg(long)]
     pub model: Option<String>,
+    /// Total model context window used for local budgeting and auto-compaction.
+    #[arg(long = "context-window", value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub context_window: Option<u64>,
+    /// Maximum tokens requested for one model response.
+    #[arg(long = "max-completion-tokens", value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_completion_tokens: Option<u32>,
+    /// Auto-compact when estimated input reaches this percentage of the context window.
+    #[arg(long = "auto-compact-threshold", value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub auto_compact_threshold_percent: Option<u8>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -1,29 +1,26 @@
-use crate::events::SamplingError;
+use nanobuild_types::ResponseModelMetadata;
+
+use crate::events::{is_context_overflow_hint, SamplingError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryClass {
     FatalAuth,
-    FatalContext,
     FatalHttp,
     RetryRateLimit { retry_after_ms: u64 },
     RetryTransient,
 }
 
-pub fn is_context_overflow(status: u16, body: &str) -> bool {
-    if status != 400 {
-        return false;
-    }
-    let b = body.to_ascii_lowercase();
-    b.contains("context_length_exceeded")
-        || b.contains("maximum context")
-        || b.contains("context length")
-        || b.contains("too many tokens")
-}
-
-pub fn classify(status: u16, body: &str, retry_after: Option<&str>) -> RetryClass {
+pub fn classify_with_retry_hint(
+    status: u16,
+    body: &str,
+    error_code: Option<&str>,
+    retry_after: Option<&str>,
+    should_retry: Option<bool>,
+) -> RetryClass {
     match status {
         401 | 403 => RetryClass::FatalAuth,
-        400 if is_context_overflow(status, body) => RetryClass::FatalContext,
+        _ if should_retry == Some(false) => RetryClass::FatalHttp,
+        _ if is_context_overflow_hint(body, error_code) => RetryClass::FatalHttp,
         400..=499 if status != 429 => RetryClass::FatalHttp,
         429 => {
             let ms = retry_after
@@ -47,18 +44,68 @@ pub fn backoff_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
 
 pub const MAX_RETRIES: u32 = 2;
 
-pub fn to_error(class: RetryClass, status: u16, body: &str) -> SamplingError {
+pub fn to_error(
+    class: RetryClass,
+    status: u16,
+    body: &str,
+    error_code: Option<String>,
+    should_retry: Option<bool>,
+    model_metadata: Option<ResponseModelMetadata>,
+) -> SamplingError {
     match class {
         RetryClass::FatalAuth => SamplingError::Auth {
             status,
             message: body.into(),
         },
-        RetryClass::FatalContext => SamplingError::ContextOverflow {
-            message: body.into(),
-        },
-        _ => SamplingError::Http {
+        _ => SamplingError::Api {
             status,
             message: body.into(),
+            error_code,
+            should_retry,
+            model_metadata,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_text_match_is_narrow_and_status_independent() {
+        assert!(is_context_overflow_hint(
+            "The prompt is too long for this model's context window",
+            None,
+        ));
+        assert!(!is_context_overflow_hint(
+            "documentation about context length and token counting",
+            None,
+        ));
+    }
+
+    #[test]
+    fn server_no_retry_hint_makes_five_xx_deterministic() {
+        assert_eq!(
+            classify_with_retry_hint(500, "failed", None, None, Some(false)),
+            RetryClass::FatalHttp
+        );
+    }
+
+    #[test]
+    fn structured_context_code_vetoes_five_xx_retry() {
+        assert_eq!(
+            classify_with_retry_hint(500, "failed", Some("prompt_too_long"), None, None),
+            RetryClass::FatalHttp
+        );
+    }
+
+    #[test]
+    fn generic_too_many_tokens_does_not_override_rate_limit_retry() {
+        assert_eq!(
+            classify_with_retry_hint(429, "too many tokens per minute", None, Some("2"), None),
+            RetryClass::RetryRateLimit {
+                retry_after_ms: 2_000
+            }
+        );
     }
 }

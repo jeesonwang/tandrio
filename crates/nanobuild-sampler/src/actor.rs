@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::StreamExt;
-use nanobuild_types::conversation::encode_chat_completions;
-use nanobuild_types::conversation::messages::encode_messages;
-use nanobuild_types::conversation::responses::encode_responses;
-use nanobuild_types::{ApiBackend, ConversationRequest, ConversationResponse};
+use nanobuild_types::conversation::chat_completions::encode_chat_completions_with_options;
+use nanobuild_types::conversation::messages::encode_messages_with_options;
+use nanobuild_types::conversation::responses::encode_responses_with_options;
+use nanobuild_types::{
+    ApiBackend, ConversationRequest, ConversationResponse, ResponseModelMetadata, StopReason,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -13,7 +15,7 @@ use crate::client::{apply_auth, join_url};
 use crate::config::SamplerConfig;
 use crate::events::{SamplingError, SamplingEvent};
 use crate::handle::SamplerCommand;
-use crate::retry::{backoff_ms, classify, to_error, RetryClass, MAX_RETRIES};
+use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
 use crate::stream::messages::MessagesAccumulator;
 use crate::stream::responses::ResponsesAccumulator;
@@ -34,13 +36,15 @@ pub async fn run(
             SamplerCommand::Submit {
                 request_id,
                 request,
+                max_completion_tokens,
             } => {
                 let cancel = CancellationToken::new();
                 if pending_cancels.remove(&request_id) {
                     cancel.cancel();
                 }
                 tokens.insert(request_id.clone(), cancel.clone());
-                let config = config.clone();
+                let mut config = config.clone();
+                config.max_completion_tokens = max_completion_tokens;
                 let client = client.clone();
                 let event_tx = event_tx.clone();
                 let cmd_tx = cmd_tx.clone();
@@ -147,12 +151,17 @@ impl StreamSession {
         }
     }
 
-    fn into_response(self) -> ConversationResponse {
-        match self {
+    fn into_response(self, model_metadata: Option<ResponseModelMetadata>) -> ConversationResponse {
+        let mut response = match self {
             Self::Chat(acc) => acc.into_response(),
             Self::Responses(acc) => acc.into_response(),
             Self::Messages(acc) => acc.into_response(),
+        };
+        if !response.tool_calls.is_empty() {
+            response.stop_reason = Some(StopReason::ToolCalls);
         }
+        response.model_metadata = model_metadata;
+        response
     }
 
     fn incomplete_message(&self) -> &'static str {
@@ -173,12 +182,60 @@ fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingError> {
     })
 }
 
-fn encode_body(backend: ApiBackend, request: &ConversationRequest) -> serde_json::Value {
+fn encode_body(
+    backend: ApiBackend,
+    request: &ConversationRequest,
+    max_completion_tokens: u32,
+) -> serde_json::Value {
     match backend {
-        ApiBackend::ChatCompletions => encode_chat_completions(request),
-        ApiBackend::Responses => encode_responses(request),
-        ApiBackend::Messages => encode_messages(request),
+        ApiBackend::ChatCompletions => {
+            encode_chat_completions_with_options(request, Some(max_completion_tokens))
+        }
+        ApiBackend::Responses => {
+            encode_responses_with_options(request, Some(max_completion_tokens))
+        }
+        ApiBackend::Messages => encode_messages_with_options(request, Some(max_completion_tokens)),
     }
+}
+
+fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {
+    let value = headers.get(name)?.to_str().ok()?;
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_model_metadata(headers: &reqwest::header::HeaderMap) -> Option<ResponseModelMetadata> {
+    let context_window = headers
+        .get("x-grok-context-window")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let max_completion_tokens = headers
+        .get("x-grok-max-completion-tokens")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok());
+    if context_window.is_some() || max_completion_tokens.is_some() {
+        Some(ResponseModelMetadata {
+            context_window,
+            max_completion_tokens,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_error_code(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .pointer("/error/code")
+        .or_else(|| value.pointer("/error/type"))
+        .or_else(|| value.get("code"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
 }
 
 async fn run_request(
@@ -260,7 +317,7 @@ async fn do_attempt(
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> AttemptOutcome {
     let url = join_url(&config.base_url, config.api_backend.path());
-    let body = encode_body(config.api_backend, request);
+    let body = encode_body(config.api_backend, request, config.max_completion_tokens);
     let builder = apply_auth(
         client.post(&url).json(&body),
         config.auth_scheme,
@@ -283,30 +340,47 @@ async fn do_attempt(
     };
 
     let status = response.status().as_u16();
+    let model_metadata = extract_model_metadata(response.headers());
     if status != 200 {
         let retry_after = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let should_retry = header_bool(response.headers(), "x-should-retry");
         let body = tokio::select! {
             _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
             text = response.text() => text.unwrap_or_default(),
         };
-        let class = classify(status, &body, retry_after.as_deref());
+        let error_code = parse_error_code(&body);
+        let class = classify_with_retry_hint(
+            status,
+            &body,
+            error_code.as_deref(),
+            retry_after.as_deref(),
+            should_retry,
+        );
+        let error = || {
+            to_error(
+                class,
+                status,
+                &body,
+                error_code.clone(),
+                should_retry,
+                model_metadata.clone(),
+            )
+        };
         return match class {
-            RetryClass::FatalAuth | RetryClass::FatalContext | RetryClass::FatalHttp => {
-                AttemptOutcome::Fatal(to_error(class, status, &body))
-            }
+            RetryClass::FatalAuth | RetryClass::FatalHttp => AttemptOutcome::Fatal(error()),
             RetryClass::RetryRateLimit { retry_after_ms } => AttemptOutcome::Retry {
                 reason: format!("http {status}"),
                 retry_after_ms: Some(retry_after_ms),
-                final_error: to_error(class, status, &body),
+                final_error: error(),
             },
             RetryClass::RetryTransient => AttemptOutcome::Retry {
                 reason: format!("http {status}"),
                 retry_after_ms: None,
-                final_error: to_error(class, status, &body),
+                final_error: error(),
             },
         };
     }
@@ -314,6 +388,12 @@ async fn do_attempt(
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
     });
+    if let Some(metadata) = model_metadata.clone() {
+        let _ = event_tx.send(SamplingEvent::ModelMetadata {
+            request_id: request_id.to_string(),
+            metadata,
+        });
+    }
 
     let mut session = StreamSession::new(StreamKind::from_backend(config.api_backend));
     let mut parser = SseParser::default();
@@ -344,7 +424,14 @@ async fn do_attempt(
                     return AttemptOutcome::Fatal(error);
                 }
                 if session.is_finished() {
-                    return AttemptOutcome::Success(session.into_response());
+                    let response = session.into_response(model_metadata.clone());
+                    if matches!(
+                        response.stop_reason,
+                        Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
+                    ) {
+                        return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
+                    }
+                    return AttemptOutcome::Success(response);
                 }
             }
         }
@@ -357,7 +444,14 @@ async fn do_attempt(
     }
 
     if session.is_finished() {
-        return AttemptOutcome::Success(session.into_response());
+        let response = session.into_response(model_metadata);
+        if matches!(
+            response.stop_reason,
+            Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
+        ) {
+            return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
+        }
+        return AttemptOutcome::Success(response);
     }
     let message = session.incomplete_message().to_string();
     if session.saw_output() {

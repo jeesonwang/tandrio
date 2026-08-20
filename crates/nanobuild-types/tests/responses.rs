@@ -1,4 +1,4 @@
-use nanobuild_types::conversation::responses::encode_responses;
+use nanobuild_types::conversation::responses::{encode_responses, encode_responses_with_options};
 use nanobuild_types::*;
 
 fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
@@ -73,4 +73,10 @@ fn system_reminder_encodes_as_wrapped_user() {
     let content = got["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(content.contains("<system-reminder>"));
     assert!(content.contains("stop looping"));
+}
+
+#[test]
+fn runtime_options_bound_output() {
+    let got = encode_responses_with_options(&sample_req("{}", ""), Some(4096));
+    assert_eq!(got["max_output_tokens"], 4096);
 }

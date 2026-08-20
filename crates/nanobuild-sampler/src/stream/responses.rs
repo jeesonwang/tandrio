@@ -1,8 +1,23 @@
 use std::collections::HashMap;
 
-use nanobuild_types::ConversationResponse;
+use nanobuild_types::{ConversationResponse, StopReason, TokenUsage};
 
 use super::{into_response, AccumTool, Delta};
+
+fn parse_usage(response: &serde_json::Value) -> Option<TokenUsage> {
+    let input_tokens = response
+        .pointer("/usage/input_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let output_tokens = response
+        .pointer("/usage/output_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    (input_tokens > 0 || output_tokens > 0).then_some(TokenUsage {
+        input_tokens,
+        output_tokens,
+    })
+}
 
 #[derive(Default)]
 pub struct ResponsesAccumulator {
@@ -11,6 +26,8 @@ pub struct ResponsesAccumulator {
     pub index_map: HashMap<u32, usize>, // output_index -> tools slot
     pub saw_output: bool,
     pub completed: bool,
+    pub usage: Option<TokenUsage>,
+    pub stop_reason: Option<StopReason>,
 }
 
 impl ResponsesAccumulator {
@@ -85,6 +102,14 @@ impl ResponsesAccumulator {
                 }]
             }
             "response.completed" => {
+                self.usage = parse_usage(&data["response"]);
+                self.stop_reason = Some(StopReason::Stop);
+                self.completed = true;
+                vec![]
+            }
+            "response.incomplete" => {
+                self.usage = parse_usage(&data["response"]);
+                self.stop_reason = Some(StopReason::MaxTokens);
                 self.completed = true;
                 vec![]
             }
@@ -93,6 +118,6 @@ impl ResponsesAccumulator {
     }
 
     pub fn into_response(self) -> ConversationResponse {
-        into_response(self.content, self.tools)
+        into_response(self.content, self.tools, self.usage, self.stop_reason)
     }
 }

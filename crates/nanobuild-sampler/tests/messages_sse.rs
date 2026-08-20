@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingEvent};
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest};
+use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingError, SamplingEvent};
+use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest, StopReason};
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -13,6 +13,10 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         model: "grok-4".into(),
         api_backend: ApiBackend::Messages,
         auth_scheme: AuthScheme::XApiKey,
+        context_window: 256_000,
+        context_window_overridden: false,
+        max_completion_tokens: 8_192,
+        auto_compact_threshold_percent: 85,
     }
 }
 
@@ -63,12 +67,20 @@ async fn streams_text_deltas_then_completed() {
     let server = MockServer::start().await;
     let body = sse_events(&[
         (
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":50}}}"#,
+        ),
+        (
             "content_block_start",
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
         ),
         (
             "content_block_delta",
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
         ),
         ("message_stop", r#"{"type":"message_stop"}"#),
     ]);
@@ -106,6 +118,81 @@ async fn streams_text_deltas_then_completed() {
             assert_eq!(request_id, "r1");
             assert_eq!(response.content, "Hi");
             assert!(response.tool_calls.is_empty());
+            assert_eq!(response.usage.unwrap().input_tokens, 50);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn model_context_window_stop_is_output_truncation() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":3}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("max-context".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Error {
+            error: SamplingError::MaxTokensTruncation,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn model_context_window_stop_with_tool_call_completes_as_tool_calls() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"read_file","input":{}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"target"}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":3}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("max-context-with-tool".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+
+    match events.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+            assert_eq!(response.tool_calls.len(), 1);
+            assert_eq!(response.tool_calls[0].arguments, r#"{"target"#);
         }
         other => panic!("{other:?}"),
     }

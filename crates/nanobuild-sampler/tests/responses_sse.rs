@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingEvent};
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest};
+use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingError, SamplingEvent};
+use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest, StopReason};
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -13,6 +13,10 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         model: "grok-4".into(),
         api_backend: ApiBackend::Responses,
         auth_scheme: AuthScheme::Bearer,
+        context_window: 256_000,
+        context_window_overridden: false,
+        max_completion_tokens: 8_192,
+        auto_compact_threshold_percent: 85,
     }
 }
 
@@ -66,7 +70,10 @@ async fn streams_text_deltas_then_completed() {
             "response.output_text.delta",
             r#"{"type":"response.output_text.delta","delta":"Hi"}"#,
         ),
-        ("response.completed", r#"{"type":"response.completed"}"#),
+        (
+            "response.completed",
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":60,"output_tokens":4}}}"#,
+        ),
     ]);
     Mock::given(method("POST"))
         .and(path("/responses"))
@@ -101,6 +108,109 @@ async fn streams_text_deltas_then_completed() {
             assert_eq!(request_id, "r1");
             assert_eq!(response.content, "Hi");
             assert!(response.tool_calls.is_empty());
+            assert_eq!(response.usage.unwrap().input_tokens, 60);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn incomplete_max_output_tokens_is_truncation() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[(
+        "response.incomplete",
+        r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+    )]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("max-output".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Error {
+            error: SamplingError::MaxTokensTruncation,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn incomplete_unknown_reason_is_still_truncation() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[(
+        "response.incomplete",
+        r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+    )]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("unknown-incomplete".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Error {
+            error: SamplingError::MaxTokensTruncation,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn incomplete_with_tool_call_completes_as_tool_calls() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        (
+            "response.output_item.added",
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read_file","arguments":""}}"#,
+        ),
+        (
+            "response.function_call_arguments.delta",
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"target"}"#,
+        ),
+        (
+            "response.incomplete",
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":61,"output_tokens":5}}}"#,
+        ),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("incomplete-with-tool".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+
+    match events.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+            assert_eq!(response.tool_calls.len(), 1);
+            assert_eq!(response.tool_calls[0].arguments, r#"{"target"#);
+            let usage = response.usage.as_ref().expect("usage should be preserved");
+            assert_eq!(usage.input_tokens, 61);
+            assert_eq!(usage.output_tokens, 5);
         }
         other => panic!("{other:?}"),
     }

@@ -5,6 +5,13 @@ use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, Con
 const MAX_TOKENS: u32 = 8192;
 
 pub fn encode_messages(req: &ConversationRequest) -> Value {
+    encode_messages_with_options(req, Some(MAX_TOKENS))
+}
+
+pub fn encode_messages_with_options(
+    req: &ConversationRequest,
+    max_completion_tokens: Option<u32>,
+) -> Value {
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
@@ -72,7 +79,7 @@ pub fn encode_messages(req: &ConversationRequest) -> Value {
     json!({
         "model": req.model,
         "stream": true,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_completion_tokens.unwrap_or(MAX_TOKENS),
         "system": system,
         "messages": messages,
         "tools": req.tools.iter().map(|t| json!({

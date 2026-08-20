@@ -134,6 +134,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
         response: ConversationResponse {
             content: text.into(),
             tool_calls: vec![],
+            ..Default::default()
         },
     }])
 }
@@ -144,6 +145,7 @@ fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedRes
         response: ConversationResponse {
             content: content.into(),
             tool_calls,
+            ..Default::default()
         },
     }])
 }
@@ -579,6 +581,7 @@ async fn cancel_drops_queued_prompt() {
             response: ConversationResponse {
                 content: "one".into(),
                 tool_calls: vec![],
+                ..Default::default()
             },
         }],
     }]);

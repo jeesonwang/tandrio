@@ -17,7 +17,9 @@ use nanobuild_shell::{
     AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{AssistantItem, ConversationItem, ConversationResponse, ToolCall};
+use nanobuild_types::{
+    AssistantItem, ConversationItem, ConversationResponse, ResponseModelMetadata, ToolCall,
+};
 
 struct ScriptedPermission {
     bypass: AtomicBool,
@@ -142,6 +144,7 @@ fn completed_event(text: &str) -> SamplingEvent {
         response: ConversationResponse {
             content: text.into(),
             tool_calls: vec![],
+            ..Default::default()
         },
     }
 }
@@ -152,8 +155,22 @@ fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedRes
         response: ConversationResponse {
             content: content.into(),
             tool_calls,
+            ..Default::default()
         },
     }])
+}
+
+fn context_overflow_error() -> SamplingError {
+    SamplingError::Api {
+        status: 400,
+        message: "prompt is too long for this model".into(),
+        error_code: Some("context_length_exceeded".into()),
+        should_retry: Some(false),
+        model_metadata: Some(ResponseModelMetadata {
+            context_window: Some(1),
+            max_completion_tokens: Some(8_192),
+        }),
+    }
 }
 
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
@@ -232,6 +249,7 @@ async fn plain_text_returns_full_final_text() {
             response: ConversationResponse {
                 content: "Hello".into(),
                 tool_calls: vec![],
+                ..Default::default()
             },
         },
     ])])
@@ -522,6 +540,7 @@ async fn stale_request_id_is_ignored() {
             response: ConversationResponse {
                 content: "YES".into(),
                 tool_calls: vec![],
+                ..Default::default()
             },
         },
     ])])
@@ -672,14 +691,87 @@ async fn spawn_session_with_chat(
     (handle, probe, chat)
 }
 
+async fn spawn_session_with_chat_context(
+    scripts: Vec<ScriptedResponse>,
+    context_window: u64,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    sampler.apply_model_metadata(
+        &ResponseModelMetadata {
+            context_window: Some(context_window),
+            max_completion_tokens: Some(8),
+        },
+        true,
+    );
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        "grok-4".into(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat)
+}
+
+#[tokio::test]
+async fn preflight_budget_compacts_before_first_user_sample() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![completed_text("summary"), completed_text("after compact")],
+        64,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "preflight", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    assert!(chat.items().await.unwrap().iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content == "summary"
+    )));
+}
+
+#[tokio::test]
+async fn context_error_text_without_metadata_does_not_trigger_compaction() {
+    let error = SamplingError::Api {
+        status: 400,
+        message: "prompt is too long for this model".into(),
+        error_code: Some("context_length_exceeded".into()),
+        should_retry: Some(false),
+        model_metadata: None,
+    };
+    assert!(error.is_context_overflow_hint());
+    let (handle, probe, _) =
+        spawn_session_with_chat(vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error,
+        }])])
+        .await;
+    assert!(matches!(
+        prompt_and_wait(&handle, "not-overflow", "go").await,
+        TurnOutcome::Error { .. }
+    ));
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn context_overflow_compacts_once_then_resamples() {
     let (h, _, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
-            error: SamplingError::ContextOverflow {
-                message: "too long".into(),
-            },
+            error: context_overflow_error(),
         }]),
         ScriptedResponse::Events(vec![
             SamplingEvent::TextDelta {
@@ -695,6 +787,7 @@ async fn context_overflow_compacts_once_then_resamples() {
                 response: ConversationResponse {
                     content: "sum".into(),
                     tool_calls: vec![],
+                    ..Default::default()
                 },
             },
         ]),
@@ -708,6 +801,7 @@ async fn context_overflow_compacts_once_then_resamples() {
                 response: ConversationResponse {
                     content: "after compact".into(),
                     tool_calls: vec![],
+                    ..Default::default()
                 },
             },
         ]),
@@ -761,9 +855,7 @@ async fn compact_sample_failure_uses_stub_without_session_error() {
     let (h, _, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
-            error: SamplingError::ContextOverflow {
-                message: "too long".into(),
-            },
+            error: context_overflow_error(),
         }]),
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
@@ -816,6 +908,7 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
                     response: ConversationResponse {
                         content: "sum".into(),
                         tool_calls: vec![],
+                        ..Default::default()
                     },
                 },
             ],
@@ -943,9 +1036,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
     let (h, _, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
-            error: SamplingError::ContextOverflow {
-                message: "too long".into(),
-            },
+            error: context_overflow_error(),
         }]),
         ScriptedResponse::Gated {
             started: started.clone(),
@@ -955,6 +1046,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
                 response: ConversationResponse {
                     content: "sum".into(),
                     tool_calls: vec![],
+                    ..Default::default()
                 },
             }],
         },
@@ -1005,9 +1097,7 @@ async fn unsplittable_overflow_errors_without_retry() {
     let (h, probe, _) =
         spawn_session_with_chat(vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
-            error: SamplingError::ContextOverflow {
-                message: "too long".into(),
-            },
+            error: context_overflow_error(),
         }])])
         .await;
     let outcome = prompt_and_wait(&h, "p1", "go").await;
@@ -1040,6 +1130,7 @@ async fn second_prompt_queues_and_runs_after_first() {
                 response: ConversationResponse {
                     content: "one".into(),
                     tool_calls: vec![],
+                    ..Default::default()
                 },
             }],
         },

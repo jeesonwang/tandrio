@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use nanobuild_sampler::{
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
+};
 use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 use serde::Deserialize;
 
@@ -15,6 +18,10 @@ pub struct AppConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub context_window: u64,
+    pub context_window_overridden: bool,
+    pub max_completion_tokens: u32,
+    pub auto_compact_threshold_percent: u8,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -32,6 +39,9 @@ pub struct EnvSnapshot {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_completion_tokens: Option<u32>,
+    pub auto_compact_threshold_percent: Option<u8>,
 }
 
 impl EnvSnapshot {
@@ -40,6 +50,9 @@ impl EnvSnapshot {
             api_key: env_nonempty("NANOBUILD_API_KEY"),
             base_url: env_nonempty("NANOBUILD_BASE_URL"),
             model: env_nonempty("NANOBUILD_MODEL"),
+            context_window: env_u64("NANOBUILD_CONTEXT_WINDOW"),
+            max_completion_tokens: env_u32("NANOBUILD_MAX_COMPLETION_TOKENS"),
+            auto_compact_threshold_percent: env_u8("NANOBUILD_AUTO_COMPACT_THRESHOLD"),
         }
     }
 }
@@ -50,6 +63,9 @@ struct FileConfig {
     base_url: Option<String>,
     api_key: Option<String>,
     model: Option<String>,
+    context_window: Option<u64>,
+    max_completion_tokens: Option<u32>,
+    auto_compact_threshold_percent: Option<u8>,
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -111,12 +127,35 @@ pub fn load_config(
     ])
     .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
+    let context_window_override = cli
+        .context_window
+        .or(env.context_window)
+        .or(file.context_window)
+        .filter(|value| *value > 0);
+    let context_window = context_window_override.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let max_completion_tokens = cli
+        .max_completion_tokens
+        .or(env.max_completion_tokens)
+        .or(file.max_completion_tokens)
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
+    let auto_compact_threshold_percent = cli
+        .auto_compact_threshold_percent
+        .or(env.auto_compact_threshold_percent)
+        .or(file.auto_compact_threshold_percent)
+        .filter(|value| (1..=100).contains(value))
+        .unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT);
+
     Ok(AppConfig {
         api,
         auth: default_auth_scheme(api),
         base_url,
         api_key,
         model,
+        context_window,
+        context_window_overridden: context_window_override.is_some(),
+        max_completion_tokens,
+        auto_compact_threshold_percent,
     })
 }
 
@@ -143,6 +182,9 @@ pub fn print_config_error(err: &ConfigError) {
     eprintln!("    base_url = \"https://api.x.ai/v1\"");
     eprintln!("    api_key = \"...\"");
     eprintln!("    model = \"grok-4\"");
+    eprintln!("    context_window = 256000");
+    eprintln!("    max_completion_tokens = 8192");
+    eprintln!("    auto_compact_threshold_percent = 85");
 }
 
 fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
@@ -165,4 +207,16 @@ fn nonempty(value: Option<&str>) -> Option<String> {
 
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().and_then(|s| nonempty(Some(&s)))
+}
+
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok()?.trim().parse().ok()
+}
+
+fn env_u32(key: &str) -> Option<u32> {
+    std::env::var(key).ok()?.trim().parse().ok()
+}
+
+fn env_u8(key: &str) -> Option<u8> {
+    std::env::var(key).ok()?.trim().parse().ok()
 }

@@ -21,6 +21,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
         response: ConversationResponse {
             content: text.into(),
             tool_calls: vec![],
+            ..Default::default()
         },
     }])
 }
@@ -157,6 +158,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
             response: ConversationResponse {
                 content: "one".into(),
                 tool_calls: vec![],
+                ..Default::default()
             },
         }],
     }])
@@ -209,6 +211,10 @@ async fn new_session_reports_resume_open_error() {
             model: "grok-4".into(),
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
+            context_window: 256_000,
+            context_window_overridden: false,
+            max_completion_tokens: 8_192,
+            auto_compact_threshold_percent: 85,
         },
         Arc::new(AtomicPermission::deny_by_default()),
         Some(missing),
