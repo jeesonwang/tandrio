@@ -13,7 +13,7 @@ pub struct ToolOutputDelta {
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
-    pub output: Option<tokio::sync::mpsc::UnboundedSender<ToolOutputDelta>>,
+    pub output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

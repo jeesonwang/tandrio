@@ -11,7 +11,7 @@ use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
 use super::tool_calls::{execute_tool_calls, ToolBatch};
-use super::{SessionEvent, SharedSamplerEvents, TurnCtx, TurnOutcome};
+use super::{SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnOutcome};
 
 pub(crate) struct TurnFinished {
     pub prompt_id: String,
@@ -41,10 +41,7 @@ impl Drop for CurrentRequestGuard {
     }
 }
 
-pub(crate) fn persistence_outcome(
-    events: &mpsc::UnboundedSender<SessionEvent>,
-    error: ChatError,
-) -> TurnOutcome {
+pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError) -> TurnOutcome {
     let message = error.to_string();
     let _ = events.send(SessionEvent::Error {
         message: message.clone(),
@@ -52,7 +49,7 @@ pub(crate) fn persistence_outcome(
     TurnOutcome::Error { message }
 }
 
-fn overflow_error(events: &mpsc::UnboundedSender<SessionEvent>, message: String) -> TurnOutcome {
+fn overflow_error(events: &SessionEventSender, message: String) -> TurnOutcome {
     let displayed = SamplingError::ContextOverflow { message }.to_string();
     let _ = events.send(SessionEvent::Error {
         message: displayed.clone(),
@@ -205,7 +202,7 @@ pub async fn process_conversation_turn(
 pub(crate) async fn drain_sample(
     sampler: SamplerHandle,
     sampler_events: SharedSamplerEvents,
-    events: &mpsc::UnboundedSender<SessionEvent>,
+    events: &SessionEventSender,
     cancel: &CancellationToken,
     request_id: &str,
 ) -> SampleOut {
@@ -242,7 +239,7 @@ pub(crate) async fn drain_sample(
 fn handle_sample_event(
     event: SamplingEvent,
     request_id: &str,
-    events: &mpsc::UnboundedSender<SessionEvent>,
+    events: &SessionEventSender,
 ) -> Option<SampleOut> {
     if sampling_request_id(&event) != request_id {
         return None;
@@ -270,7 +267,7 @@ fn handle_sample_event(
     }
 }
 
-fn sample_error(events: &mpsc::UnboundedSender<SessionEvent>, error: SamplingError) -> SampleOut {
+fn sample_error(events: &SessionEventSender, error: SamplingError) -> SampleOut {
     if matches!(error, SamplingError::Cancelled) {
         return SampleOut::Outcome(TurnOutcome::Cancelled);
     }

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use nanobuild_agent::AgentDefinition;
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::{
-    AgentHost, HostError, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
+    AgentHost, HostError, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
+    TurnOutcome,
 };
 use nanobuild_tools::PermissionDecision;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -48,6 +49,21 @@ impl PromptQueueView {
         if !self.busy() {
             self.running_prompt_id = Some(prompt_id);
         }
+    }
+}
+
+fn session_busy(
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+) -> bool {
+    queue.busy() || compact_rx.is_some()
+}
+
+fn reject_compact_message(compact_running: bool) -> &'static str {
+    if compact_running {
+        "compact is already running"
+    } else {
+        "a turn or queued prompt is already pending"
     }
 }
 
@@ -180,7 +196,7 @@ pub async fn run_session_ui_with_input_options(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_loop(
     handle: SessionHandle,
-    events: mpsc::UnboundedReceiver<SessionEvent>,
+    events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     input_rx: mpsc::UnboundedReceiver<InputEvent>,
@@ -205,7 +221,7 @@ pub async fn run_session_loop(
 #[allow(clippy::too_many_arguments)]
 async fn run_session_loop_with_max_turns(
     mut handle: SessionHandle,
-    mut events: mpsc::UnboundedReceiver<SessionEvent>,
+    mut events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
@@ -217,6 +233,7 @@ async fn run_session_loop_with_max_turns(
     let mut queue = PromptQueueView::default();
     let mut active_ask: Option<PermissionAsk> = None;
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
+    let mut compact_rx: Option<oneshot::Receiver<Result<bool, String>>> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
     let mut streamed = false;
@@ -281,6 +298,7 @@ async fn run_session_loop_with_max_turns(
                         &mut queue,
                         &mut active_ask,
                         &mut cancel_ack,
+                        &mut compact_rx,
                         &mut pending_line,
                         &definition,
                         &sampler,
@@ -312,6 +330,7 @@ async fn run_session_loop_with_max_turns(
                     &mut queue,
                     &mut active_ask,
                     &mut cancel_ack,
+                    &mut compact_rx,
                     &mut pending_line,
                     &definition,
                     &sampler,
@@ -320,6 +339,20 @@ async fn run_session_loop_with_max_turns(
                 .await
                 {
                     return code;
+                }
+            },
+            compact = async {
+                match compact_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if compact_rx.is_some() => {
+                compact_rx = None;
+                match compact {
+                    Some(Ok(Ok(true))) => println!("compacted"),
+                    Some(Ok(Ok(false))) => println!("nothing to compact"),
+                    Some(Ok(Err(err))) => eprintln!("{err}"),
+                    Some(Err(_)) | None => eprintln!("compact failed"),
                 }
             },
             input = input_rx.recv() => match input {
@@ -333,6 +366,7 @@ async fn run_session_loop_with_max_turns(
                         &mut queue,
                         &mut active_ask,
                         &mut cancel_ack,
+                        &mut compact_rx,
                         &mut after_cancel,
                         &mut pending_line,
                         &definition,
@@ -347,18 +381,18 @@ async fn run_session_loop_with_max_turns(
                         &handle,
                         &mut active_ask,
                         &mut cancel_ack,
-                        queue.busy(),
+                        session_busy(&queue, &compact_rx),
                     ) {
                         return code;
                     }
                 }
                 Some(InputEvent::Eof) | None => {
-                    handle_exit(&handle, queue.busy()).await;
+                    handle_exit(&handle, session_busy(&queue, &compact_rx)).await;
                     return 0;
                 }
                 Some(InputEvent::Error(message)) => {
                     eprintln!("{message}");
-                    handle_exit(&handle, queue.busy()).await;
+                    handle_exit(&handle, session_busy(&queue, &compact_rx)).await;
                     return 1;
                 }
             },
@@ -370,7 +404,7 @@ pub async fn handle_clear<F, Fut>(
     handle: &SessionHandle,
     turn_running: bool,
     create_new: F,
-) -> Result<(SessionHandle, mpsc::UnboundedReceiver<SessionEvent>), String>
+) -> Result<(SessionHandle, SessionEventReceiver), String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<SessionHandle, HostError>>,
@@ -526,12 +560,13 @@ fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Recei
 async fn apply_after_cancel(
     after_cancel: &mut AfterCancel,
     handle: &mut SessionHandle,
-    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    events: &mut SessionEventReceiver,
     permission: &Arc<InteractivePermission>,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
@@ -552,6 +587,7 @@ async fn apply_after_cancel(
                 queue,
                 active_ask,
                 cancel_ack,
+                compact_rx,
                 pending_line,
                 definition,
                 sampler,
@@ -570,6 +606,7 @@ async fn apply_after_cancel(
                 queue,
                 active_ask,
                 cancel_ack,
+                compact_rx,
                 pending_line,
                 definition,
                 sampler,
@@ -585,12 +622,13 @@ async fn apply_after_cancel(
 #[allow(clippy::too_many_arguments)]
 async fn replace_session(
     handle: &mut SessionHandle,
-    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    events: &mut SessionEventReceiver,
     permission: &Arc<InteractivePermission>,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
@@ -619,6 +657,7 @@ async fn replace_session(
             *queue = PromptQueueView::default();
             *active_ask = None;
             *cancel_ack = None;
+            *compact_rx = None;
             *pending_line = None;
             while asks_rx.try_recv().is_ok() {}
             print_banner(handle, sampler);
@@ -668,12 +707,13 @@ fn handle_ctrl_c(
 async fn handle_line(
     line: String,
     handle: &mut SessionHandle,
-    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    events: &mut SessionEventReceiver,
     permission: &Arc<InteractivePermission>,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
@@ -739,7 +779,7 @@ async fn handle_line(
                     println!("already on {id}");
                 }
                 Ok(path) => {
-                    if queue.busy() {
+                    if session_busy(queue, compact_rx) {
                         request_cancel(handle, cancel_ack);
                         *after_cancel = AfterCancel::Resume(path);
                     } else if let Some(code) = apply_after_cancel(
@@ -751,6 +791,7 @@ async fn handle_line(
                         queue,
                         active_ask,
                         cancel_ack,
+                        compact_rx,
                         pending_line,
                         definition,
                         sampler,
@@ -765,21 +806,16 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Compact) => {
-            if queue.busy() {
-                eprintln!("a turn or queued prompt is already pending");
+            if session_busy(queue, compact_rx) {
+                eprintln!("{}", reject_compact_message(compact_rx.is_some()));
                 return None;
             }
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Compact { respond_to: tx });
-            match rx.await {
-                Ok(Ok(true)) => println!("compacted"),
-                Ok(Ok(false)) => println!("nothing to compact"),
-                Ok(Err(err)) => eprintln!("{err}"),
-                Err(_) => eprintln!("compact failed"),
-            }
+            *compact_rx = Some(rx);
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
-            if queue.busy() {
+            if session_busy(queue, compact_rx) {
                 request_cancel(handle, cancel_ack);
                 *after_cancel = AfterCancel::Clear;
             } else if let Some(code) = apply_after_cancel(
@@ -791,6 +827,7 @@ async fn handle_line(
                 queue,
                 active_ask,
                 cancel_ack,
+                compact_rx,
                 pending_line,
                 definition,
                 sampler,
@@ -802,7 +839,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Exit) => {
-            if queue.busy() {
+            if session_busy(queue, compact_rx) {
                 request_cancel(handle, cancel_ack);
                 *after_cancel = AfterCancel::Exit;
             } else {
@@ -815,4 +852,28 @@ async fn handle_line(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_compact_message_matches_actor() {
+        assert_eq!(reject_compact_message(true), "compact is already running");
+        assert_eq!(
+            reject_compact_message(false),
+            "a turn or queued prompt is already pending"
+        );
+    }
+
+    #[test]
+    fn session_busy_includes_in_flight_compact() {
+        let queue = PromptQueueView::default();
+        let idle: Option<oneshot::Receiver<Result<bool, String>>> = None;
+        assert!(!session_busy(&queue, &idle));
+
+        let (_tx, rx) = oneshot::channel();
+        assert!(session_busy(&queue, &Some(rx)));
+    }
 }

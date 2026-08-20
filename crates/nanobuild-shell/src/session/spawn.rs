@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
+use super::actor::SessionActor;
+use super::{SessionEventReceiver, SessionHandle, TurnCtx};
 use nanobuild_agent::Agent;
 use tokio::sync::mpsc;
-
-use super::actor::SessionActor;
-use super::{SessionEvent, SessionHandle, TurnCtx};
 
 pub(crate) fn spawn(
     agent: Agent,
     turn_ctx: TurnCtx,
-    event_rx: mpsc::UnboundedReceiver<SessionEvent>,
+    event_rx: SessionEventReceiver,
 ) -> SessionHandle {
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();

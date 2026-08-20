@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,11 +12,12 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
+    session_event_channel, AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent,
+    SessionHandle, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ToolCall};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{sleep, timeout};
 
 fn test_sampler_config() -> SamplerConfig {
@@ -59,7 +60,7 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 
 fn dummy_handle() -> SessionHandle {
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-    let (_event_tx, event_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
     SessionHandle::from_parts(
         cmd_tx,
         event_rx,
@@ -72,7 +73,7 @@ fn dummy_handle() -> SessionHandle {
 
 fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
     tokio::spawn(async move {
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
@@ -762,4 +763,212 @@ async fn slash_resume_loads_named_session() {
     assert!(jsonl_b.contains("from B"));
     assert!(!jsonl_b.lines().next().unwrap().contains("old-sys"));
     assert_ne!(id_a, id_b);
+}
+
+struct CompactLatch {
+    compact_started: Arc<Notify>,
+    compact_count: Arc<AtomicUsize>,
+    prompt_count: Arc<AtomicUsize>,
+    cancel_count: Arc<AtomicUsize>,
+}
+
+fn spawn_latched_compact_handle(
+    cancel_open: oneshot::Receiver<()>,
+) -> (SessionHandle, CompactLatch) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let compact_started = Arc::new(Notify::new());
+    let compact_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let latch = CompactLatch {
+        compact_started: compact_started.clone(),
+        compact_count: compact_count.clone(),
+        prompt_count: prompt_count.clone(),
+        cancel_count: cancel_count.clone(),
+    };
+    tokio::spawn(async move {
+        let mut gate = Some(cancel_open);
+        let mut compact_respond = None;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Compact { respond_to } => {
+                    compact_count.fetch_add(1, Ordering::SeqCst);
+                    compact_started.notify_waiters();
+                    compact_respond = Some(respond_to);
+                }
+                SessionCommand::Cancel { respond_to } => {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rx) = gate.take() {
+                        let _ = rx.await;
+                    }
+                    drop(compact_respond.take());
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    prompt_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::Shutdown => break,
+            }
+        }
+        drop(event_tx);
+    });
+    (
+        SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "compact-latch".into(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/compact-latch.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        ),
+        latch,
+    )
+}
+
+async fn start_compact_ui(
+    cancel_open: oneshot::Receiver<()>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    CompactLatch,
+) {
+    let (handle, latch) = spawn_latched_compact_handle(cancel_open);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        None,
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+    input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+    timeout(Duration::from_secs(2), latch.compact_started.notified())
+        .await
+        .expect("compact should start");
+    (ui, input_tx, latch)
+}
+
+async fn assert_ui_still_running(ui: &mut tokio::task::JoinHandle<i32>, what: &str) {
+    tokio::select! {
+        result = &mut *ui => panic!("{what}: ui exited before cancel ack: {result:?}"),
+        _ = sleep(Duration::from_millis(80)) => {}
+    }
+}
+
+#[tokio::test]
+async fn eof_during_compact_waits_for_cancel_ack() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (mut ui, input_tx, latch) = start_compact_ui(open_rx).await;
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_ui_still_running(&mut ui, "eof during compact").await;
+    assert!(
+        latch.cancel_count.load(Ordering::SeqCst) >= 1,
+        "eof during compact must send Cancel"
+    );
+
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after compact cancel ack")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn input_error_during_compact_waits_for_cancel_ack() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (mut ui, input_tx, latch) = start_compact_ui(open_rx).await;
+
+    input_tx
+        .send(InputEvent::Error("reedline failed".into()))
+        .unwrap();
+    assert_ui_still_running(&mut ui, "input error during compact").await;
+    assert!(
+        latch.cancel_count.load(Ordering::SeqCst) >= 1,
+        "input error during compact must send Cancel"
+    );
+
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after compact cancel ack")
+        .expect("ui task");
+    assert_eq!(code, 1);
+}
+
+#[tokio::test]
+async fn ctrl_c_during_compact_sends_cancel_without_exiting() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (mut ui, input_tx, latch) = start_compact_ui(open_rx).await;
+
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    assert_ui_still_running(&mut ui, "first ctrl-c during compact").await;
+    assert!(
+        latch.cancel_count.load(Ordering::SeqCst) >= 1,
+        "ctrl-c during compact must send Cancel"
+    );
+
+    let _ = open_tx.send(());
+    assert_ui_still_running(&mut ui, "after compact cancel ack").await;
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after eof")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn compact_does_not_block_prompt_input() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch) = start_compact_ui(open_rx).await;
+
+    input_tx
+        .send(InputEvent::Line("hello while compact".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while latch.prompt_count.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("prompt submitted during compact must reach the actor");
+    assert_eq!(latch.compact_count.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn second_compact_while_running_is_rejected() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch) = start_compact_ui(open_rx).await;
+
+    input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(latch.compact_count.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
 }

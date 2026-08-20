@@ -9,7 +9,9 @@ pub mod tool_calls;
 pub mod turn;
 
 pub use commands::{SessionCommand, TurnOutcome};
-pub use events::{SessionEvent, SubscribeError};
+pub use events::{
+    session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender, SubscribeError,
+};
 pub use handle::SessionHandle;
 pub(crate) use spawn::spawn;
 
@@ -19,7 +21,7 @@ use std::sync::Arc;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
 use nanobuild_tools::{PermissionHandle, ToolBridge};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +38,7 @@ pub struct TurnCtx {
     pub permission: Arc<dyn PermissionHandle>,
     pub cwd: PathBuf,
     pub model: String,
-    pub events: mpsc::UnboundedSender<SessionEvent>,
+    pub events: SessionEventSender,
     pub max_turns: Option<u32>,
 }
 

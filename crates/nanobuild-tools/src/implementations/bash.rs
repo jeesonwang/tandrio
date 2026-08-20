@@ -1,12 +1,14 @@
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -175,22 +177,32 @@ fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
     }
 }
 
-fn flush_stream(pending: &mut Vec<u8>, output: Option<&UnboundedSender<ToolOutputDelta>>) {
-    if pending.is_empty() {
+fn complete_utf8_prefix(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => match error.error_len() {
+                Some(invalid) => offset += error.valid_up_to() + invalid,
+                None => return offset + error.valid_up_to(),
+            },
+        }
+    }
+    bytes.len()
+}
+
+fn flush_stream(pending: &mut Vec<u8>, emit_len: usize, output: Option<&Sender<ToolOutputDelta>>) {
+    if emit_len == 0 {
         return;
     }
     if let Some(tx) = output {
-        let text = String::from_utf8_lossy(pending).into_owned();
-        let _ = tx.send(ToolOutputDelta { text });
+        let text = String::from_utf8_lossy(&pending[..emit_len]).into_owned();
+        let _ = tx.try_send(ToolOutputDelta { text });
     }
-    pending.clear();
+    pending.drain(..emit_len);
 }
 
-fn push_stream(
-    pending: &mut Vec<u8>,
-    chunk: &[u8],
-    output: Option<&UnboundedSender<ToolOutputDelta>>,
-) {
+fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolOutputDelta>>) {
     if output.is_none() {
         return;
     }
@@ -198,7 +210,8 @@ fn push_stream(
     for (i, byte) in chunk.iter().copied().enumerate() {
         if byte == b'\n' {
             pending.extend_from_slice(&chunk[start..=i]);
-            flush_stream(pending, output);
+            let emit_len = pending.len();
+            flush_stream(pending, emit_len, output);
             start = i + 1;
         }
     }
@@ -206,9 +219,11 @@ fn push_stream(
         pending.extend_from_slice(&chunk[start..]);
     }
     while pending.len() >= STREAM_FLUSH {
-        let rest = pending.split_off(STREAM_FLUSH);
-        flush_stream(pending, output);
-        *pending = rest;
+        let emit_len = complete_utf8_prefix(&pending[..STREAM_FLUSH]);
+        if emit_len == 0 {
+            break;
+        }
+        flush_stream(pending, emit_len, output);
     }
 }
 
@@ -216,7 +231,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     budget: usize,
     live: Option<LivePublish>,
-    output: Option<&UnboundedSender<ToolOutputDelta>>,
+    output: Option<&Sender<ToolOutputDelta>>,
 ) -> Capped {
     let mut acc = CappedAcc::new(budget);
     let mut buf = vec![0u8; 8192];
@@ -236,7 +251,8 @@ async fn read_capped<R: AsyncRead + Unpin>(
         }
     }
 
-    flush_stream(&mut pending, output);
+    let emit_len = pending.len();
+    flush_stream(&mut pending, emit_len, output);
 
     let text = acc.text();
     if let Some(ref live) = live {
@@ -337,7 +353,7 @@ fn split_live(live: Option<Arc<Mutex<String>>>) -> (Option<LivePublish>, Option<
 fn take_readers(
     child: &mut tokio::process::Child,
     live: Option<Arc<Mutex<String>>>,
-    output: Option<UnboundedSender<ToolOutputDelta>>,
+    output: Option<Sender<ToolOutputDelta>>,
 ) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -389,18 +405,33 @@ fn exit_status_to_task(status: ExitStatus) -> TaskStatus {
     TaskStatus::Signaled(0)
 }
 
-fn spawn_waiter(
-    mut child: tokio::process::Child,
+struct BackgroundRun {
+    child: tokio::process::Child,
     stdout_task: JoinHandle<Capped>,
     stderr_task: JoinHandle<Capped>,
     output: Arc<Mutex<String>>,
-    status: Arc<Mutex<TaskStatus>>,
-    notify: Arc<Notify>,
     pgid: i32,
     deadline_at: Option<tokio::time::Instant>,
     state_file: Option<tempfile::NamedTempFile>,
+}
+
+fn spawn_waiter(
+    run: BackgroundRun,
+    status: Arc<Mutex<TaskStatus>>,
+    notify: Arc<Notify>,
+    completed_seq: Arc<AtomicU64>,
+    tasks: Arc<TaskRegistry>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let BackgroundRun {
+            mut child,
+            stdout_task,
+            stderr_task,
+            output,
+            pgid,
+            deadline_at,
+            state_file,
+        } = run;
         let termination = tokio::select! {
             waited = child.wait() => match waited {
                 Ok(status) => exit_status_to_task(status),
@@ -435,6 +466,7 @@ fn spawn_waiter(
             }
         }
         notify.notify_waiters();
+        tasks.mark_completed(&completed_seq);
         drop(state_file);
     })
 }
@@ -451,7 +483,7 @@ fn snapshot_state(state: &Mutex<ShellState>, ctx: &ToolContext) -> ShellState {
 }
 
 fn apply_state_dump(state: &Mutex<ShellState>, state_path: &Path) {
-    if let Ok(dump) = std::fs::read_to_string(state_path) {
+    if let Ok(dump) = std::fs::read(state_path) {
         let _ = state.lock().expect("shell state").apply_dump(&dump);
     }
 }
@@ -469,26 +501,19 @@ impl BashTool {
         &self,
         args: &BashArgs,
         summary: String,
-        child: tokio::process::Child,
-        stdout_task: JoinHandle<Capped>,
-        stderr_task: JoinHandle<Capped>,
-        output: Arc<Mutex<String>>,
-        pgid: i32,
-        deadline_at: Option<tokio::time::Instant>,
-        state_file: Option<tempfile::NamedTempFile>,
+        run: BackgroundRun,
     ) -> ToolRunResult {
         let status = Arc::new(Mutex::new(TaskStatus::Running));
         let notify = Arc::new(Notify::new());
+        let completed_seq = Arc::new(AtomicU64::new(0));
+        let output = run.output.clone();
+        let pgid = run.pgid;
         let waiter = spawn_waiter(
-            child,
-            stdout_task,
-            stderr_task,
-            output.clone(),
+            run,
             status.clone(),
             notify.clone(),
-            pgid,
-            deadline_at,
-            state_file,
+            completed_seq.clone(),
+            self.tasks.clone(),
         );
         let id = self.tasks.insert(BackgroundTask {
             command: args.command.clone(),
@@ -498,6 +523,8 @@ impl BashTool {
             notify,
             waiter: Mutex::new(Some(waiter)),
             pump: Mutex::new(None),
+            completed_seq,
+            active_waiters: Arc::new(AtomicUsize::new(0)),
         });
         let existing = output.lock().expect("task output").clone();
         ToolRunResult {
@@ -531,13 +558,15 @@ impl BashTool {
         self.register_background(
             args,
             summary,
-            child,
-            stdout_task,
-            stderr_task,
-            output,
-            pid as i32,
-            deadline_at,
-            None,
+            BackgroundRun {
+                child,
+                stdout_task,
+                stderr_task,
+                output,
+                pgid: pid as i32,
+                deadline_at,
+                state_file: None,
+            },
         )
     }
 }
@@ -730,13 +759,15 @@ impl Tool for BashTool {
                     return self.register_background(
                         &args,
                         summary,
-                        child,
-                        stdout_task,
-                        stderr_task,
-                        output,
-                        pgid,
-                        deadline_at,
-                        Some(state_file),
+                        BackgroundRun {
+                            child,
+                            stdout_task,
+                            stderr_task,
+                            output,
+                            pgid,
+                            deadline_at,
+                            state_file: Some(state_file),
+                        },
                     );
                 }
             }

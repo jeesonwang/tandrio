@@ -78,23 +78,18 @@ fn normalize_path(path: PathBuf) -> PathBuf {
     }
     let mut rest = Vec::new();
     let mut cursor = path.as_path();
-    loop {
-        match cursor.file_name() {
-            Some(name) => {
-                rest.push(name.to_os_string());
-                match cursor.parent() {
-                    Some(parent) => {
-                        if let Ok(canon) = parent.canonicalize() {
-                            let mut out = canon;
-                            for part in rest.iter().rev() {
-                                out.push(part);
-                            }
-                            return out;
-                        }
-                        cursor = parent;
+    while let Some(name) = cursor.file_name() {
+        rest.push(name.to_os_string());
+        match cursor.parent() {
+            Some(parent) => {
+                if let Ok(canon) = parent.canonicalize() {
+                    let mut out = canon;
+                    for part in rest.iter().rev() {
+                        out.push(part);
                     }
-                    None => break,
+                    return out;
                 }
+                cursor = parent;
             }
             None => break,
         }

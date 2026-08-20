@@ -94,6 +94,25 @@ impl SessionActor {
         }
     }
 
+    fn enqueue_prompt(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) {
+        let preview = first_line_truncated(&text, 80);
+        let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
+            prompt_id: prompt_id.clone(),
+            preview,
+        });
+        self.queued.push_back(QueuedPrompt {
+            prompt_id,
+            text,
+            respond_to,
+        });
+        self.publish_queue_state();
+    }
+
     fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
         let Some(run) = self.running.as_mut() else {
             let _ = respond_to.send(());
@@ -144,6 +163,63 @@ impl SessionActor {
         self.turn_ctx.bridge.kill_all_background().await;
     }
 
+    async fn run_manual_compact(
+        &mut self,
+        respond_to: oneshot::Sender<Result<bool, String>>,
+    ) -> bool {
+        let cancel = CancellationToken::new();
+        let ctx = self.turn_ctx.clone();
+        let work = compact_chat(&ctx, &cancel);
+        tokio::pin!(work);
+        let mut cancel_acks = Vec::new();
+        let mut shutting_down = false;
+
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                    None | Some(SessionCommand::Shutdown) => {
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
+                    Some(SessionCommand::Cancel { respond_to }) => {
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                        cancel_acks.push(respond_to);
+                    }
+                    Some(SessionCommand::Prompt { prompt_id, text, respond_to }) => {
+                        self.enqueue_prompt(prompt_id, text, respond_to);
+                    }
+                    Some(SessionCommand::Compact { respond_to }) => {
+                        let _ = respond_to.send(Err("compact is already running".into()));
+                    }
+                },
+            }
+        };
+
+        let command_result = match result {
+            Ok(CompactOutcome::Compacted) => Ok(true),
+            Ok(CompactOutcome::NothingToCompact) => Ok(false),
+            Ok(CompactOutcome::Cancelled) => Err("compact cancelled".into()),
+            Err(error) => Err(error.to_string()),
+        };
+        let _ = respond_to.send(command_result);
+        for ack in cancel_acks {
+            let _ = ack.send(());
+        }
+
+        if shutting_down {
+            self.turn_ctx.bridge.kill_all_background().await;
+            return true;
+        }
+        self.start_next_queued();
+        self.publish_queue_state();
+        false
+    }
+
     pub(crate) async fn run(mut self) {
         loop {
             tokio::select! {
@@ -158,17 +234,7 @@ impl SessionActor {
                         respond_to,
                     }) => {
                         if self.running.is_some() {
-                            let preview = first_line_truncated(&text, 80);
-                            let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
-                                prompt_id: prompt_id.clone(),
-                                preview,
-                            });
-                            self.queued.push_back(QueuedPrompt {
-                                prompt_id,
-                                text,
-                                respond_to,
-                            });
-                            self.publish_queue_state();
+                            self.enqueue_prompt(prompt_id, text, respond_to);
                             continue;
                         }
                         self.start_turn(prompt_id, text, respond_to);
@@ -181,12 +247,9 @@ impl SessionActor {
                             ));
                             continue;
                         }
-                        let cancel = CancellationToken::new();
-                        let result = compact_chat(&self.turn_ctx, &cancel)
-                            .await
-                            .map(|outcome| matches!(outcome, CompactOutcome::Compacted))
-                            .map_err(|err| err.to_string());
-                        let _ = respond_to.send(result);
+                        if self.run_manual_compact(respond_to).await {
+                            break;
+                        }
                     }
                     Some(SessionCommand::Cancel { respond_to }) => {
                         self.fail_queue(TurnOutcome::Cancelled);

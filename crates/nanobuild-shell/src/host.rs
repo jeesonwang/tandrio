@@ -1,13 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::session::{self, session_event_channel, SessionHandle, TurnCtx};
 use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
 use nanobuild_tools::{PermissionHandle, ToolBridge};
-use tokio::sync::mpsc;
-
-use crate::session::{self, SessionHandle, TurnCtx};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -49,7 +47,7 @@ fn finish_session(
         PermissionMode::Default => {}
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,

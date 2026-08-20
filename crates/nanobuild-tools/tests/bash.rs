@@ -260,13 +260,46 @@ async fn second_call_sees_cd_and_exported_var() {
 fn apply_dump_drops_internal_nanobuild_vars() {
     let mut state = nanobuild_tools::ShellState::new(std::env::temp_dir());
     let dump = format!(
-        "{}\nexport FOO='ok'\nexport NANOBUILD_SHELL_STATE='/tmp/x'\nexport SHLVL='2'\n",
+        "{}\0FOO=ok\nnext\0NANOBUILD_SHELL_STATE=line1\nline2\0SHLVL=2\0",
         std::env::temp_dir().display()
     );
-    assert!(state.apply_dump(&dump));
+    assert!(state.apply_dump(dump.as_bytes()));
     assert!(state.exports.contains("FOO="));
+    assert!(state.exports.contains("ok\nnext"));
     assert!(!state.exports.contains("NANOBUILD_SHELL_STATE"));
+    assert!(!state.exports.contains("line2"));
     assert!(!state.exports.contains("SHLVL="));
+}
+
+#[tokio::test]
+async fn multiline_internal_export_does_not_corrupt_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = ToolBridge::mvp();
+    let first = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "export NANOBUILD_MULTILINE='line1\nline2'; export KEEP='ok\nnext'"
+            }),
+            "c-multiline-env",
+        )
+        .await;
+    assert!(first.ok, "{}", first.prompt_text);
+    let second = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command": "printf '%s' \"$KEEP\""}),
+            "c-multiline-env-next",
+        )
+        .await;
+    assert!(second.ok, "{}", second.prompt_text);
+    assert!(
+        second.prompt_text.contains("ok\nnext"),
+        "{}",
+        second.prompt_text
+    );
 }
 
 #[cfg(unix)]
@@ -472,7 +505,7 @@ async fn block_until_background_keeps_original_deadline() {
 
 #[tokio::test]
 async fn bash_emits_output_deltas() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
     let ctx = ToolContext {
         cwd: std::env::temp_dir(),
@@ -501,7 +534,7 @@ async fn bash_emits_output_deltas() {
 
 #[tokio::test]
 async fn bash_flushes_pending_bytes_at_eof() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
     let ctx = ToolContext {
         cwd: std::env::temp_dir(),
@@ -530,7 +563,7 @@ async fn bash_flushes_pending_bytes_at_eof() {
 
 #[tokio::test]
 async fn bash_emits_when_pending_reaches_512_bytes() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
     let ctx = ToolContext {
         cwd: std::env::temp_dir(),
@@ -561,9 +594,68 @@ async fn bash_emits_when_pending_reaches_512_bytes() {
 }
 
 #[tokio::test]
+async fn bash_streaming_preserves_utf8_across_512_byte_boundary() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let tool = fg_tool();
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+        output: Some(tx),
+    };
+    let out = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: "python3 -c 'import sys; sys.stdout.write(\"a\"*511+\"中\")'".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    let mut streamed = String::new();
+    while let Ok(delta) = rx.try_recv() {
+        streamed.push_str(&delta.text);
+    }
+    assert!(streamed.ends_with('中'), "{streamed:?}");
+    assert!(!streamed.contains('\u{fffd}'), "{streamed:?}");
+}
+
+#[tokio::test]
+async fn bash_streaming_drops_chunks_instead_of_growing_a_slow_queue() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let tool = fg_tool();
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+        output: Some(tx),
+    };
+    let out = tool
+        .run(
+            &ctx,
+            BashArgs {
+                command: "python3 -c 'print(\"x\\n\"*10000, end=\"\")'".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(rx.try_recv().is_ok());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
 async fn background_bash_keeps_emitting_after_returning_task_id() {
     let dir = tempfile::tempdir().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let bridge = live_bridge(dir.path());
     let out = bridge
         .call(
@@ -601,7 +693,7 @@ async fn background_bash_keeps_emitting_after_returning_task_id() {
 #[tokio::test]
 async fn await_bash_does_not_replay_already_streamed_chunks() {
     let dir = tempfile::tempdir().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let bridge = live_bridge(dir.path());
     let started = bridge
         .call(
@@ -633,7 +725,7 @@ async fn await_bash_does_not_replay_already_streamed_chunks() {
     assert!(acc.contains("hello-streamed"), "{acc}");
     while rx.try_recv().is_ok() {}
 
-    let (await_tx, mut await_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (await_tx, mut await_rx) = tokio::sync::mpsc::channel(64);
     let snap = bridge
         .call(
             ToolContext {

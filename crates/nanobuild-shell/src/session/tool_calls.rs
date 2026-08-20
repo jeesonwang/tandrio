@@ -9,6 +9,9 @@ use tokio_util::sync::CancellationToken;
 use super::turn::persistence_outcome;
 use super::{SessionEvent, TurnCtx, TurnOutcome};
 
+// Slow UI consumers may lose preview deltas; the capped final ToolResult remains available.
+const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+
 pub(crate) enum ToolBatch {
     Continue,
     Stop(TurnOutcome),
@@ -64,7 +67,8 @@ pub(crate) async fn execute_tool_calls(
                     name: name.clone(),
                     summary,
                 });
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ToolOutputDelta>();
+                let (out_tx, mut out_rx) =
+                    mpsc::channel::<ToolOutputDelta>(TOOL_OUTPUT_CHANNEL_CAPACITY);
                 let events = ctx.events.clone();
                 let pump_name = name.clone();
                 let pump = tokio::spawn(async move {

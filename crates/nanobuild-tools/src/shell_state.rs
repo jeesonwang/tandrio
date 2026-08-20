@@ -29,7 +29,7 @@ impl ShellState {
         script.push_str(command);
         script.push('\n');
         script.push_str(&format!(
-            "status=$?\n{{ pwd; export -p; }} > {state}\nexit \"$status\"\n"
+            "status=$?\n{{ printf '%s\\0' \"$PWD\"; /usr/bin/env -0; }} > {state}\nexit \"$status\"\n"
         ));
         script
     }
@@ -47,23 +47,30 @@ impl ShellState {
         script
     }
 
-    pub fn apply_dump(&mut self, dump: &str) -> bool {
-        let mut lines = dump.lines();
-        let Some(cwd) = lines.next() else {
+    pub fn apply_dump(&mut self, dump: &[u8]) -> bool {
+        let mut fields = dump.split(|byte| *byte == 0);
+        let Some(cwd) = fields.next() else {
             return false;
         };
-        let cwd = PathBuf::from(cwd);
+        let cwd = PathBuf::from(String::from_utf8_lossy(cwd).into_owned());
         if !cwd.is_absolute() || !cwd.is_dir() {
             return false;
         }
         let mut kept = String::new();
-        for line in lines {
-            if let Some(name) = export_name(line) {
-                if DROP_EXACT.contains(&name) || name.starts_with(DROP_PREFIX) {
-                    continue;
-                }
+        for field in fields.filter(|field| !field.is_empty()) {
+            let Some((name, value)) = split_env(field) else {
+                continue;
+            };
+            if !valid_export_name(name)
+                || DROP_EXACT.contains(&name)
+                || name.starts_with(DROP_PREFIX)
+            {
+                continue;
             }
-            kept.push_str(line);
+            kept.push_str("export ");
+            kept.push_str(name);
+            kept.push('=');
+            kept.push_str(&shell_single_quote(&String::from_utf8_lossy(value)));
             kept.push('\n');
         }
         self.cwd = cwd;
@@ -83,9 +90,16 @@ pub fn private_state_file() -> std::io::Result<tempfile::NamedTempFile> {
     builder.tempfile()
 }
 
-fn export_name(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("export ")?;
-    rest.split('=').next()
+fn split_env(field: &[u8]) -> Option<(&str, &[u8])> {
+    let equals = field.iter().position(|byte| *byte == b'=')?;
+    let name = std::str::from_utf8(&field[..equals]).ok()?;
+    Some((name, &field[equals + 1..]))
+}
+
+fn valid_export_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('_' | 'a'..='z' | 'A'..='Z'))
+        && chars.all(|ch| matches!(ch, '_' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
 }
 
 fn shell_single_quote(s: &str) -> String {

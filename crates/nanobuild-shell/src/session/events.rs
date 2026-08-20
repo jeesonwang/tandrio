@@ -1,4 +1,14 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
 use super::TurnOutcome;
+
+// Tool streaming is a best-effort preview. Bound only those events so terminal
+// backpressure cannot starve critical lifecycle and error notifications.
+const MAX_PENDING_TOOL_OUTPUT_COST: usize = 256 * 1024;
+const TOOL_OUTPUT_EVENT_OVERHEAD: usize = 64;
 
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
@@ -37,7 +47,139 @@ pub enum SessionEvent {
     },
 }
 
+#[derive(Clone)]
+pub struct SessionEventSender {
+    tx: mpsc::UnboundedSender<SessionEvent>,
+    pending_tool_output_cost: Arc<AtomicUsize>,
+    max_pending_tool_output_cost: usize,
+}
+
+pub struct SessionEventReceiver {
+    rx: mpsc::UnboundedReceiver<SessionEvent>,
+    pending_tool_output_cost: Arc<AtomicUsize>,
+}
+
+pub fn session_event_channel() -> (SessionEventSender, SessionEventReceiver) {
+    session_event_channel_with_limit(MAX_PENDING_TOOL_OUTPUT_COST)
+}
+
+fn session_event_channel_with_limit(
+    max_pending_tool_output_cost: usize,
+) -> (SessionEventSender, SessionEventReceiver) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let pending_tool_output_cost = Arc::new(AtomicUsize::new(0));
+    (
+        SessionEventSender {
+            tx,
+            pending_tool_output_cost: pending_tool_output_cost.clone(),
+            max_pending_tool_output_cost,
+        },
+        SessionEventReceiver {
+            rx,
+            pending_tool_output_cost,
+        },
+    )
+}
+
+impl SessionEventSender {
+    pub fn send(&self, event: SessionEvent) -> Result<(), mpsc::error::SendError<SessionEvent>> {
+        let cost = tool_output_cost(&event);
+        if cost > 0 && !self.reserve_tool_output(cost) {
+            return Ok(());
+        }
+        match self.tx.send(event) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if cost > 0 {
+                    self.pending_tool_output_cost
+                        .fetch_sub(cost, Ordering::AcqRel);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn reserve_tool_output(&self, cost: usize) -> bool {
+        self.pending_tool_output_cost
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                pending
+                    .checked_add(cost)
+                    .filter(|next| *next <= self.max_pending_tool_output_cost)
+            })
+            .is_ok()
+    }
+}
+
+impl SessionEventReceiver {
+    pub async fn recv(&mut self) -> Option<SessionEvent> {
+        let event = self.rx.recv().await?;
+        self.release_tool_output(&event);
+        Some(event)
+    }
+
+    pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
+        let event = self.rx.try_recv()?;
+        self.release_tool_output(&event);
+        Ok(event)
+    }
+
+    fn release_tool_output(&self, event: &SessionEvent) {
+        let cost = tool_output_cost(event);
+        if cost > 0 {
+            self.pending_tool_output_cost
+                .fetch_sub(cost, Ordering::AcqRel);
+        }
+    }
+}
+
+fn tool_output_cost(event: &SessionEvent) -> usize {
+    match event {
+        SessionEvent::ToolOutputDelta { text, .. } => {
+            text.len().saturating_add(TOOL_OUTPUT_EVENT_OVERHEAD)
+        }
+        _ => 0,
+    }
+}
+
 #[derive(Debug)]
 pub enum SubscribeError {
     AlreadySubscribed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_tool_output_is_bounded_and_capacity_recovers() {
+        let (tx, mut rx) = session_event_channel_with_limit(70);
+        tx.send(SessionEvent::ToolOutputDelta {
+            name: "bash".into(),
+            text: "1234".into(),
+        })
+        .unwrap();
+        tx.send(SessionEvent::ToolOutputDelta {
+            name: "bash".into(),
+            text: "drop".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(SessionEvent::ToolOutputDelta { text, .. }) if text == "1234"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        tx.send(SessionEvent::ToolOutputDelta {
+            name: "bash".into(),
+            text: "again".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(SessionEvent::ToolOutputDelta { text, .. }) if text == "again"
+        ));
+    }
 }

@@ -13,7 +13,9 @@ use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{
     scripted_handle, SamplingError, SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
-use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
+use nanobuild_shell::{
+    AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, TurnOutcome,
+};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{AssistantItem, ConversationItem, ConversationResponse, ToolCall};
 
@@ -131,13 +133,17 @@ impl PermissionHandle for RecordingPermission {
 }
 
 fn completed_text(text: &str) -> ScriptedResponse {
-    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+    ScriptedResponse::Events(vec![completed_event(text)])
+}
+
+fn completed_event(text: &str) -> SamplingEvent {
+    SamplingEvent::Completed {
         request_id: String::new(),
         response: ConversationResponse {
             content: text.into(),
             tool_calls: vec![],
         },
-    }])
+    }
 }
 
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
@@ -198,9 +204,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
         .unwrap()
 }
 
-async fn recv_until_ended(
-    ev: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
-) -> Vec<SessionEvent> {
+async fn recv_until_ended(ev: &mut SessionEventReceiver) -> Vec<SessionEvent> {
     let mut out = Vec::new();
     while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
         let ended = matches!(event, SessionEvent::TurnEnded { .. });
@@ -884,6 +888,55 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
 }
 
 #[tokio::test]
+async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release,
+            events: vec![completed_event("unused")],
+        },
+        completed_text("after cancel"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let before = chat.items().await.unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("compact cancel ack timed out")
+        .unwrap();
+    let compacted = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact reply timed out")
+        .unwrap();
+    assert_eq!(compacted, Err("compact cancelled".into()));
+    assert_eq!(chat.items().await.unwrap(), before);
+    assert_eq!(probe.active_requests.load(Ordering::SeqCst), 0);
+
+    let outcome = prompt_and_wait(&h, "after-cancel", "continue").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after cancel".into()
+        }
+    );
+}
+
+#[tokio::test]
 async fn cancel_during_overflow_compact_keeps_history() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -1117,15 +1170,14 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_later = false;
     while tokio::time::Instant::now() < deadline {
-        match timeout(Duration::from_millis(50), ev.recv()).await {
-            Ok(Some(SessionEvent::ToolOutputDelta { name, text })) => {
-                if text.contains("later-chunk") {
-                    assert_eq!(name, "bash");
-                    saw_later = true;
-                    break;
-                }
+        if let Ok(Some(SessionEvent::ToolOutputDelta { name, text })) =
+            timeout(Duration::from_millis(50), ev.recv()).await
+        {
+            if text.contains("later-chunk") {
+                assert_eq!(name, "bash");
+                saw_later = true;
+                break;
             }
-            Ok(Some(_)) | Ok(None) | Err(_) => {}
         }
     }
     assert!(saw_later, "later chunk should stream as name=bash");

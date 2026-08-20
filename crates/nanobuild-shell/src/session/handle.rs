@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use nanobuild_tools::PermissionHandle;
 use tokio::sync::mpsc;
 
-use super::{SessionCommand, SessionEvent, SubscribeError};
+use super::{SessionCommand, SessionEventReceiver, SubscribeError};
 
 pub struct SessionHandle {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-    event_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
+    event_rx: Mutex<Option<SessionEventReceiver>>,
     session_id: String,
     cwd: PathBuf,
     session_path: PathBuf,
@@ -30,7 +30,7 @@ impl fmt::Debug for SessionHandle {
 impl SessionHandle {
     pub fn from_parts(
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-        event_rx: mpsc::UnboundedReceiver<SessionEvent>,
+        event_rx: SessionEventReceiver,
         session_id: String,
         cwd: PathBuf,
         session_path: PathBuf,
@@ -50,7 +50,7 @@ impl SessionHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<SessionEvent>, SubscribeError> {
+    pub fn subscribe(&self) -> Result<SessionEventReceiver, SubscribeError> {
         self.event_rx
             .lock()
             .expect("session subscribe")
