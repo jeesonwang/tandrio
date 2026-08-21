@@ -11,15 +11,14 @@ use tokio::time::timeout;
 use nanobuild_agent::{AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{
-    scripted_handle, SamplingError, SamplingEvent, ScriptedProbe, ScriptedResponse,
+    scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
+    ScriptedResponse,
 };
 use nanobuild_shell::{
     AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{
-    AssistantItem, ConversationItem, ConversationResponse, ResponseModelMetadata, ToolCall,
-};
+use nanobuild_types::{AssistantItem, ConversationItem, ConversationResponse, ToolCall};
 
 struct ScriptedPermission {
     bypass: AtomicBool,
@@ -166,10 +165,6 @@ fn context_overflow_error() -> SamplingError {
         message: "prompt is too long for this model".into(),
         error_code: Some("context_length_exceeded".into()),
         should_retry: Some(false),
-        model_metadata: Some(ResponseModelMetadata {
-            context_window: Some(1),
-            max_completion_tokens: Some(8_192),
-        }),
     }
 }
 
@@ -701,14 +696,7 @@ async fn spawn_session_with_chat_context(
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let (sampler, probe) = scripted_handle(scripts);
-    sampler.apply_model_metadata(
-        &ResponseModelMetadata {
-            context_window: Some(context_window),
-            max_completion_tokens: Some(8),
-        },
-        true,
-    );
+    let (sampler, probe) = scripted_handle_with_limits(scripts, context_window, 8);
     let handle = AgentHost::new_session_with_handles(
         cwd,
         AgentDefinition::builtin(),
@@ -744,13 +732,12 @@ async fn preflight_budget_compacts_before_first_user_sample() {
 }
 
 #[tokio::test]
-async fn context_error_text_without_metadata_does_not_trigger_compaction() {
+async fn context_error_without_compactable_history_returns_original_error() {
     let error = SamplingError::Api {
         status: 400,
         message: "prompt is too long for this model".into(),
         error_code: Some("context_length_exceeded".into()),
         should_retry: Some(false),
-        model_metadata: None,
     };
     assert!(error.is_context_overflow_hint());
     let (handle, probe, _) =

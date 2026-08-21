@@ -14,5 +14,6 @@ pub struct SamplerConfig {
     pub context_window: u64,
     pub context_window_overridden: bool,
     pub max_completion_tokens: u32,
+    pub max_completion_tokens_overridden: bool,
     pub auto_compact_threshold_percent: u8,
 }

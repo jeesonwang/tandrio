@@ -1,20 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
 use nanobuild_types::conversation::chat_completions::encode_chat_completions_with_options;
 use nanobuild_types::conversation::messages::encode_messages_with_options;
 use nanobuild_types::conversation::responses::encode_responses_with_options;
-use nanobuild_types::{
-    ApiBackend, ConversationRequest, ConversationResponse, ResponseModelMetadata, StopReason,
-};
+use nanobuild_types::{ApiBackend, ConversationRequest, ConversationResponse, StopReason};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::budget::{effective_max_completion_tokens, RequestTokenEstimate};
 use crate::client::{apply_auth, join_url};
 use crate::config::SamplerConfig;
 use crate::events::{SamplingError, SamplingEvent};
-use crate::handle::SamplerCommand;
+use crate::handle::{lock_runtime, SamplerCommand, SamplerRuntimeConfig};
 use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
 use crate::stream::messages::MessagesAccumulator;
@@ -22,12 +22,14 @@ use crate::stream::responses::ResponsesAccumulator;
 use crate::stream::{Delta, SseEvent, SseParser, StreamKind};
 
 pub async fn run(
-    config: SamplerConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: broadcast::Sender<SamplingEvent>,
+    runtime: Arc<Mutex<SamplerRuntimeConfig>>,
+    client: reqwest::Client,
 ) {
-    let client = reqwest::Client::new();
+    let mut config = None;
+    let mut pending_requests = VecDeque::new();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
@@ -36,29 +38,35 @@ pub async fn run(
             SamplerCommand::Submit {
                 request_id,
                 request,
-                max_completion_tokens,
+                token_estimate,
             } => {
-                let cancel = CancellationToken::new();
-                if pending_cancels.remove(&request_id) {
-                    cancel.cancel();
+                if let Some(config) = config.as_ref() {
+                    spawn_request(
+                        config,
+                        &client,
+                        request_id,
+                        request,
+                        token_estimate,
+                        &mut tokens,
+                        &mut pending_cancels,
+                        &cmd_tx,
+                        &event_tx,
+                    );
+                } else if pending_cancels.remove(&request_id) {
+                    emit_cancelled(&event_tx, request_id);
+                } else {
+                    pending_requests.push_back((request_id, request, token_estimate));
                 }
-                tokens.insert(request_id.clone(), cancel.clone());
-                let mut config = config.clone();
-                config.max_completion_tokens = max_completion_tokens;
-                let client = client.clone();
-                let event_tx = event_tx.clone();
-                let cmd_tx = cmd_tx.clone();
-                let finished_id = request_id.clone();
-                tokio::spawn(async move {
-                    run_request(config, client, request_id, request, cancel, event_tx).await;
-                    let _ = cmd_tx.send(SamplerCommand::RequestFinished {
-                        request_id: finished_id,
-                    });
-                });
             }
             SamplerCommand::Cancel { request_id } => {
                 if let Some(token) = tokens.get(&request_id) {
                     token.cancel();
+                } else if let Some(index) = pending_requests
+                    .iter()
+                    .position(|(pending_id, ..)| pending_id == &request_id)
+                {
+                    pending_requests.remove(index);
+                    emit_cancelled(&event_tx, request_id);
                 } else {
                     pending_cancels.insert(request_id);
                 }
@@ -67,8 +75,72 @@ pub async fn run(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
+            SamplerCommand::DiscoveryFinished { config: discovered } => {
+                {
+                    let mut runtime = lock_runtime(&runtime);
+                    runtime.context_window = discovered.context_window;
+                    runtime.max_completion_tokens = discovered.max_completion_tokens;
+                }
+                while let Some((request_id, request, token_estimate)) = pending_requests.pop_front()
+                {
+                    spawn_request(
+                        &discovered,
+                        &client,
+                        request_id,
+                        request,
+                        token_estimate,
+                        &mut tokens,
+                        &mut pending_cancels,
+                        &cmd_tx,
+                        &event_tx,
+                    );
+                }
+                config = Some(discovered);
+            }
         }
     }
+}
+
+fn emit_cancelled(event_tx: &broadcast::Sender<SamplingEvent>, request_id: String) {
+    let _ = event_tx.send(SamplingEvent::Error {
+        request_id,
+        error: SamplingError::Cancelled,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_request(
+    config: &SamplerConfig,
+    client: &reqwest::Client,
+    request_id: String,
+    request: ConversationRequest,
+    token_estimate: RequestTokenEstimate,
+    tokens: &mut HashMap<String, CancellationToken>,
+    pending_cancels: &mut HashSet<String>,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+    event_tx: &broadcast::Sender<SamplingEvent>,
+) {
+    let cancel = CancellationToken::new();
+    if pending_cancels.remove(&request_id) {
+        cancel.cancel();
+    }
+    tokens.insert(request_id.clone(), cancel.clone());
+    let mut config = config.clone();
+    config.max_completion_tokens = effective_max_completion_tokens(
+        token_estimate,
+        config.context_window,
+        config.max_completion_tokens,
+    );
+    let client = client.clone();
+    let event_tx = event_tx.clone();
+    let cmd_tx = cmd_tx.clone();
+    let finished_id = request_id.clone();
+    tokio::spawn(async move {
+        run_request(config, client, request_id, request, cancel, event_tx).await;
+        let _ = cmd_tx.send(SamplerCommand::RequestFinished {
+            request_id: finished_id,
+        });
+    });
 }
 
 struct Terminal {
@@ -151,7 +223,7 @@ impl StreamSession {
         }
     }
 
-    fn into_response(self, model_metadata: Option<ResponseModelMetadata>) -> ConversationResponse {
+    fn into_response(self) -> ConversationResponse {
         let mut response = match self {
             Self::Chat(acc) => acc.into_response(),
             Self::Responses(acc) => acc.into_response(),
@@ -160,7 +232,6 @@ impl StreamSession {
         if !response.tool_calls.is_empty() {
             response.stop_reason = Some(StopReason::ToolCalls);
         }
-        response.model_metadata = model_metadata;
         response
     }
 
@@ -204,25 +275,6 @@ fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool>
         Some(true)
     } else if value.eq_ignore_ascii_case("false") {
         Some(false)
-    } else {
-        None
-    }
-}
-
-fn extract_model_metadata(headers: &reqwest::header::HeaderMap) -> Option<ResponseModelMetadata> {
-    let context_window = headers
-        .get("x-grok-context-window")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    let max_completion_tokens = headers
-        .get("x-grok-max-completion-tokens")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u32>().ok());
-    if context_window.is_some() || max_completion_tokens.is_some() {
-        Some(ResponseModelMetadata {
-            context_window,
-            max_completion_tokens,
-        })
     } else {
         None
     }
@@ -340,7 +392,6 @@ async fn do_attempt(
     };
 
     let status = response.status().as_u16();
-    let model_metadata = extract_model_metadata(response.headers());
     if status != 200 {
         let retry_after = response
             .headers()
@@ -360,16 +411,7 @@ async fn do_attempt(
             retry_after.as_deref(),
             should_retry,
         );
-        let error = || {
-            to_error(
-                class,
-                status,
-                &body,
-                error_code.clone(),
-                should_retry,
-                model_metadata.clone(),
-            )
-        };
+        let error = || to_error(class, status, &body, error_code.clone(), should_retry);
         return match class {
             RetryClass::FatalAuth | RetryClass::FatalHttp => AttemptOutcome::Fatal(error()),
             RetryClass::RetryRateLimit { retry_after_ms } => AttemptOutcome::Retry {
@@ -388,13 +430,6 @@ async fn do_attempt(
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
     });
-    if let Some(metadata) = model_metadata.clone() {
-        let _ = event_tx.send(SamplingEvent::ModelMetadata {
-            request_id: request_id.to_string(),
-            metadata,
-        });
-    }
-
     let mut session = StreamSession::new(StreamKind::from_backend(config.api_backend));
     let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
@@ -424,7 +459,7 @@ async fn do_attempt(
                     return AttemptOutcome::Fatal(error);
                 }
                 if session.is_finished() {
-                    let response = session.into_response(model_metadata.clone());
+                    let response = session.into_response();
                     if matches!(
                         response.stop_reason,
                         Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
@@ -444,7 +479,7 @@ async fn do_attempt(
     }
 
     if session.is_finished() {
-        let response = session.into_response(model_metadata);
+        let response = session.into_response();
         if matches!(
             response.stop_reason,
             Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)

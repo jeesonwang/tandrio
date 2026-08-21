@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use nanobuild_chat::ChatError;
-use nanobuild_sampler::{SamplerHandle, SamplingError, SamplingEvent};
+use nanobuild_sampler::{
+    estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent,
+};
 use nanobuild_types::{AssistantItem, ConversationResponse};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -96,7 +98,8 @@ pub async fn process_conversation_turn(
             Ok(req) => req,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
-        let estimated_input_tokens = super::compact::estimate_request_tokens(&req);
+        let token_estimate = estimate_request_token_budget(&req);
+        let estimated_input_tokens = token_estimate.input_tokens();
         if !compacted
             && super::compact::should_auto_compact(
                 estimated_input_tokens,
@@ -121,7 +124,8 @@ pub async fn process_conversation_turn(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        ctx.sampler.submit(request_id.clone(), req);
+        ctx.sampler
+            .submit_with_token_estimate(request_id.clone(), req, token_estimate);
         let response = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
@@ -131,16 +135,10 @@ pub async fn process_conversation_turn(
         )
         .await
         {
-            SampleOut::Response(response) => {
-                if let Some(metadata) = response.model_metadata.as_ref() {
-                    ctx.sampler.apply_model_metadata(metadata, false);
-                }
-                response
-            }
+            SampleOut::Response(response) => response,
             SampleOut::Outcome(outcome) => return outcome,
             SampleOut::Error(error) => {
-                let should_compact = !compacted
-                    && should_compact_on_error(&ctx.sampler, &error, estimated_input_tokens);
+                let should_compact = !compacted && error.is_context_overflow_hint();
                 if !should_compact {
                     return sample_error(&ctx.events, error).into_outcome();
                 }
@@ -236,7 +234,7 @@ pub(crate) async fn drain_sample(
             }
             event = rx.recv() => match event {
                 Ok(event) => {
-                    if let Some(out) = handle_sample_event(&sampler, event, request_id, events) {
+                    if let Some(out) = handle_sample_event(event, request_id, events) {
                         return out;
                     }
                 }
@@ -256,7 +254,6 @@ pub(crate) async fn drain_sample(
 }
 
 fn handle_sample_event(
-    sampler: &SamplerHandle,
     event: SamplingEvent,
     request_id: &str,
     events: &SessionEventSender,
@@ -265,10 +262,6 @@ fn handle_sample_event(
         return None;
     }
     match event {
-        SamplingEvent::ModelMetadata { metadata, .. } => {
-            sampler.apply_model_metadata(&metadata, false);
-            None
-        }
         SamplingEvent::TextDelta { text, .. } => {
             let _ = events.send(SessionEvent::TextDelta { text });
             None
@@ -310,28 +303,9 @@ impl SampleOut {
     }
 }
 
-fn should_compact_on_error(
-    sampler: &SamplerHandle,
-    error: &SamplingError,
-    estimated_input_tokens: u64,
-) -> bool {
-    let Some(metadata) = error.model_metadata() else {
-        return false;
-    };
-    let exceeds_reported_window = metadata
-        .context_window
-        .filter(|window| *window > 0)
-        .is_some_and(|window| estimated_input_tokens > window);
-    if exceeds_reported_window {
-        sampler.apply_model_metadata(metadata, true);
-    }
-    exceeds_reported_window
-}
-
 fn sampling_request_id(event: &SamplingEvent) -> &str {
     match event {
         SamplingEvent::StreamStarted { request_id }
-        | SamplingEvent::ModelMetadata { request_id, .. }
         | SamplingEvent::TextDelta { request_id, .. }
         | SamplingEvent::ReasoningDelta { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
@@ -415,8 +389,6 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
-    use super::handle_sample_event;
-    use crate::session::session_event_channel;
     use crate::{AgentHost, SessionCommand, SessionEvent, TurnOutcome};
 
     fn completed_text(text: &str) -> ScriptedResponse {
@@ -475,28 +447,5 @@ mod tests {
                 final_text: "hi".into()
             }
         );
-    }
-
-    #[tokio::test]
-    async fn model_metadata_event_updates_runtime_before_terminal_event() {
-        let (sampler, _) = scripted_handle(vec![]);
-        let (events, _rx) = session_event_channel();
-
-        let out = handle_sample_event(
-            &sampler,
-            SamplingEvent::ModelMetadata {
-                request_id: "metadata-1".into(),
-                metadata: nanobuild_types::ResponseModelMetadata {
-                    context_window: Some(512_000),
-                    max_completion_tokens: Some(16_384),
-                },
-            },
-            "metadata-1",
-            &events,
-        );
-
-        assert!(out.is_none());
-        assert_eq!(sampler.context_window(), 512_000);
-        assert_eq!(sampler.max_completion_tokens(), 16_384);
     }
 }

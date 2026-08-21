@@ -28,8 +28,9 @@ fn test_sampler_config() -> SamplerConfig {
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         context_window: 256_000,
-        context_window_overridden: false,
+        context_window_overridden: true,
         max_completion_tokens: 8_192,
+        max_completion_tokens_overridden: true,
         auto_compact_threshold_percent: 85,
     }
 }

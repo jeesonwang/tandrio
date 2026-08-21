@@ -73,12 +73,6 @@ pub struct TokenUsage {
     pub output_tokens: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResponseModelMetadata {
-    pub context_window: Option<u64>,
-    pub max_completion_tokens: Option<u32>,
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -96,8 +90,6 @@ pub struct ConversationResponse {
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_metadata: Option<ResponseModelMetadata>,
 }
 
 pub fn wrap_system_reminder(content: &str) -> String {

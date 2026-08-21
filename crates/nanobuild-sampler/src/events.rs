@@ -1,14 +1,10 @@
-use nanobuild_types::{ConversationResponse, ResponseModelMetadata};
+use nanobuild_types::ConversationResponse;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SamplingEvent {
     StreamStarted {
         request_id: String,
-    },
-    ModelMetadata {
-        request_id: String,
-        metadata: ResponseModelMetadata,
     },
     TextDelta {
         request_id: String,
@@ -50,7 +46,6 @@ pub enum SamplingError {
         message: String,
         error_code: Option<String>,
         should_retry: Option<bool>,
-        model_metadata: Option<ResponseModelMetadata>,
     },
     #[error("model output was truncated by the token limit")]
     MaxTokensTruncation,
@@ -73,13 +68,6 @@ impl SamplingError {
             return false;
         };
         is_context_overflow_hint(message, error_code.as_deref())
-    }
-
-    pub fn model_metadata(&self) -> Option<&ResponseModelMetadata> {
-        match self {
-            Self::Api { model_metadata, .. } => model_metadata.as_ref(),
-            _ => None,
-        }
     }
 }
 

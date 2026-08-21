@@ -106,6 +106,7 @@ auto_compact_threshold_percent = 70
     assert_eq!(cfg.context_window, 300_000);
     assert!(cfg.context_window_overridden);
     assert_eq!(cfg.max_completion_tokens, 8_192);
+    assert!(cfg.max_completion_tokens_overridden);
     assert_eq!(cfg.auto_compact_threshold_percent, 80);
     assert!(Cli::try_parse_from(["nanobuild", "--auto-compact-threshold", "0"]).is_err());
 }
@@ -139,6 +140,7 @@ model = "file-model"
     assert_eq!(cfg.model, "cli-model");
     assert_eq!(cfg.auth, AuthScheme::Bearer);
     assert!(!cfg.context_window_overridden);
+    assert!(!cfg.max_completion_tokens_overridden);
 }
 
 #[test]

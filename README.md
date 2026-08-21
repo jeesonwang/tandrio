@@ -69,7 +69,7 @@ Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resum
 
 ## Configuration
 
-Priority: **CLI flags > `NANOBUILD_*` env > `~/.nanobuild/config.toml` > built-in defaults**.
+General configuration priority is **CLI flags > `NANOBUILD_*` env > `~/.nanobuild/config.toml` > built-in defaults**. For `context_window` and `max_completion_tokens`, when none of the first three layers sets a value, nanobuild first attempts discovery from `{base_url}/models` and then falls back to the built-in default.
 
 The API key is never a CLI flag. It comes from `NANOBUILD_API_KEY` or `api_key` in the toml.
 
@@ -95,7 +95,7 @@ auto_compact_threshold_percent = 85
 
 Auth: Bearer for Chat Completions and Responses; `x-api-key` for Messages.
 
-`context_window` is a local budgeting value: set it to the provider model's real total context limit. A smaller value compacts conservatively; a larger value cannot raise the server-side model limit and may compact too late. Like Grok Build, nanobuild only compacts a normal turn after an error when response metadata reports a context window and the local token estimate exceeds it. Error-message matching is only a compatibility fallback for vetoing an identical retry (and for shrinking an already-running compaction request); it does not trigger normal-turn compaction by itself. Output-side token truncation is reported separately and does not trigger history compaction.
+`context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
 
 Sessions are JSONL files:
 

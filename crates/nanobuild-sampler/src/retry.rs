@@ -1,5 +1,3 @@
-use nanobuild_types::ResponseModelMetadata;
-
 use crate::events::{is_context_overflow_hint, SamplingError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +48,6 @@ pub fn to_error(
     body: &str,
     error_code: Option<String>,
     should_retry: Option<bool>,
-    model_metadata: Option<ResponseModelMetadata>,
 ) -> SamplingError {
     match class {
         RetryClass::FatalAuth => SamplingError::Auth {
@@ -62,7 +59,6 @@ pub fn to_error(
             message: body.into(),
             error_code,
             should_retry,
-            model_metadata,
         },
     }
 }

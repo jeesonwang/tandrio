@@ -32,6 +32,18 @@ pub struct ScriptedProbe {
 }
 
 pub fn scripted_handle(scripts: Vec<ScriptedResponse>) -> (SamplerHandle, ScriptedProbe) {
+    scripted_handle_with_limits(
+        scripts,
+        crate::config::DEFAULT_CONTEXT_WINDOW,
+        crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
+    )
+}
+
+pub fn scripted_handle_with_limits(
+    scripts: Vec<ScriptedResponse>,
+    context_window: u64,
+    max_completion_tokens: u32,
+) -> (SamplerHandle, ScriptedProbe) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, _) = broadcast::channel(1024);
     let submits = Arc::new(AtomicU32::new(0));
@@ -46,7 +58,11 @@ pub fn scripted_handle(scripts: Vec<ScriptedResponse>) -> (SamplerHandle, Script
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
         subscriptions,
-        runtime: Arc::new(Mutex::new(SamplerRuntimeConfig::default())),
+        runtime: Arc::new(Mutex::new(SamplerRuntimeConfig {
+            context_window,
+            max_completion_tokens,
+            ..SamplerRuntimeConfig::default()
+        })),
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
@@ -76,7 +92,7 @@ async fn scripted_actor(
             SamplerCommand::Submit {
                 request_id,
                 request,
-                max_completion_tokens: _,
+                token_estimate: _,
             } => {
                 submits.fetch_add(1, Ordering::SeqCst);
                 active_requests.fetch_add(1, Ordering::SeqCst);
@@ -109,6 +125,7 @@ async fn scripted_actor(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
+            SamplerCommand::DiscoveryFinished { .. } => {}
         }
     }
 }
@@ -205,13 +222,6 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
     match event {
         SamplingEvent::StreamStarted { request_id: id } => SamplingEvent::StreamStarted {
             request_id: bind(id),
-        },
-        SamplingEvent::ModelMetadata {
-            request_id: id,
-            metadata,
-        } => SamplingEvent::ModelMetadata {
-            request_id: bind(id),
-            metadata,
         },
         SamplingEvent::TextDelta {
             request_id: id,

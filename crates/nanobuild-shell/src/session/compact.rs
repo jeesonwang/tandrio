@@ -44,7 +44,6 @@ pub async fn compact_chat(
             tools: vec![],
             model: ctx.model.clone(),
         };
-        let estimated_input_tokens = estimate_request_tokens(&request);
         let request_id = uuid::Uuid::now_v7().to_string();
         let current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         ctx.sampler.submit(request_id.clone(), request);
@@ -66,13 +65,7 @@ pub async fn compact_chat(
             | SampleOut::Error(nanobuild_sampler::SamplingError::Cancelled) => {
                 return Ok(CompactOutcome::Cancelled);
             }
-            SampleOut::Error(error)
-                if error.is_context_overflow_hint()
-                    || error
-                        .model_metadata()
-                        .and_then(|metadata| metadata.context_window)
-                        .is_some_and(|window| estimated_input_tokens > window) =>
-            {
+            SampleOut::Error(error) if error.is_context_overflow_hint() => {
                 continue;
             }
             SampleOut::Response(_) | SampleOut::Error(_) | SampleOut::Outcome(_) => break,
@@ -133,43 +126,10 @@ fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
     truncate_utf8_bytes(&pieces[fallback_start..].join("\n"), max_bytes)
 }
 
-pub(crate) fn estimate_request_tokens(request: &ConversationRequest) -> u64 {
-    let item_chars = request.items.iter().map(item_chars).sum::<usize>();
-    let tool_chars = request
-        .tools
-        .iter()
-        .map(|tool| {
-            tool.name.len()
-                + tool.description.len()
-                + serde_json::to_string(&tool.parameters)
-                    .map(|value| value.len())
-                    .unwrap_or(0)
-        })
-        .sum::<usize>();
-    ((item_chars.saturating_add(tool_chars).saturating_add(3)) / 4) as u64
-}
-
 fn compact_input_budget(context_window: u64) -> u64 {
     context_window
         .saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS)
         .max(1)
-}
-
-fn item_chars(item: &ConversationItem) -> usize {
-    match item {
-        ConversationItem::System(item) => item.content.len(),
-        ConversationItem::User(item) => item.content.len(),
-        ConversationItem::Assistant(item) => {
-            item.content.len()
-                + item
-                    .tool_calls
-                    .iter()
-                    .map(|call| call.name.len() + call.arguments.len())
-                    .sum::<usize>()
-        }
-        ConversationItem::ToolResult(item) => item.content.len(),
-        ConversationItem::SystemReminder(item) => item.content.len(),
-    }
 }
 
 pub(crate) fn should_auto_compact(

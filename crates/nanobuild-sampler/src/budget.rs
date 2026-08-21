@@ -1,0 +1,160 @@
+use nanobuild_types::{ConversationItem, ConversationRequest};
+
+// Token estimates intentionally stay lightweight and provider-independent. Keep
+// additional room for chat templates and tokenizer differences that are not
+// represented in ConversationRequest.
+const REQUEST_TOKEN_SAFETY_MARGIN: u64 = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTokenEstimate {
+    input_tokens: u64,
+    conservative_input_tokens: u64,
+}
+
+impl RequestTokenEstimate {
+    pub fn input_tokens(self) -> u64 {
+        self.input_tokens
+    }
+}
+
+pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTokenEstimate {
+    let mut estimate = TokenEstimateBuilder::default();
+    for item in &request.items {
+        estimate.add_item(item);
+    }
+    for tool in &request.tools {
+        estimate.add_text(&tool.name);
+        estimate.add_text(&tool.description);
+        if let Ok(parameters) = serde_json::to_string(&tool.parameters) {
+            estimate.add_text(&parameters);
+        }
+    }
+    estimate.finish()
+}
+
+pub(crate) fn effective_max_completion_tokens(
+    token_estimate: RequestTokenEstimate,
+    context_window: u64,
+    configured_max_completion_tokens: u32,
+) -> u32 {
+    if context_window == 0 || configured_max_completion_tokens == 0 {
+        return 0;
+    }
+    let available = context_window
+        .saturating_sub(token_estimate.conservative_input_tokens)
+        .saturating_sub(REQUEST_TOKEN_SAFETY_MARGIN)
+        .max(1);
+    configured_max_completion_tokens.min(available.min(u64::from(u32::MAX)) as u32)
+}
+
+#[derive(Default)]
+struct TokenEstimateBuilder {
+    bytes: usize,
+    conservative_tokens: u64,
+}
+
+impl TokenEstimateBuilder {
+    fn add_item(&mut self, item: &ConversationItem) {
+        match item {
+            ConversationItem::System(item) => self.add_text(&item.content),
+            ConversationItem::User(item) => self.add_text(&item.content),
+            ConversationItem::Assistant(item) => {
+                self.add_text(&item.content);
+                for call in &item.tool_calls {
+                    self.add_text(&call.name);
+                    self.add_text(&call.arguments);
+                }
+            }
+            ConversationItem::ToolResult(item) => self.add_text(&item.content),
+            ConversationItem::SystemReminder(item) => self.add_text(&item.content),
+        }
+    }
+
+    fn add_text(&mut self, text: &str) {
+        self.bytes = self.bytes.saturating_add(text.len());
+        let mut ascii_chars = 0u64;
+        let mut non_ascii_chars = 0u64;
+        for character in text.chars() {
+            if character.is_ascii() {
+                ascii_chars = ascii_chars.saturating_add(1);
+            } else {
+                // Provider tokenizers vary considerably for CJK, emoji, and other
+                // Unicode text. Two tokens per scalar is intentionally conservative.
+                non_ascii_chars = non_ascii_chars.saturating_add(1);
+            }
+        }
+        self.conservative_tokens = self
+            .conservative_tokens
+            .saturating_add(ascii_chars.saturating_add(3).saturating_div(4))
+            .saturating_add(non_ascii_chars.saturating_mul(2));
+    }
+
+    fn finish(self) -> RequestTokenEstimate {
+        RequestTokenEstimate {
+            input_tokens: ((self.bytes.saturating_add(3)) / 4) as u64,
+            conservative_input_tokens: self.conservative_tokens,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(content: String) -> ConversationRequest {
+        ConversationRequest {
+            items: vec![ConversationItem::user(content)],
+            tools: vec![],
+            model: "test-model".into(),
+        }
+    }
+
+    #[test]
+    fn keeps_configured_limit_when_context_has_room() {
+        let request = request("hi".into());
+        assert_eq!(
+            effective_max_completion_tokens(
+                estimate_request_token_budget(&request),
+                131_072,
+                8_192
+            ),
+            8_192
+        );
+    }
+
+    #[test]
+    fn caps_output_to_estimated_remaining_context() {
+        let request = request("hi".into());
+        assert_eq!(
+            effective_max_completion_tokens(estimate_request_token_budget(&request), 4_096, 8_192),
+            3_071
+        );
+    }
+
+    #[test]
+    fn non_ascii_input_uses_a_conservative_limit_estimate() {
+        let request = request("中".repeat(1_000));
+        assert_eq!(
+            effective_max_completion_tokens(estimate_request_token_budget(&request), 4_096, 8_192),
+            1_072
+        );
+    }
+
+    #[test]
+    fn leaves_one_output_token_when_input_exhausts_context() {
+        let request = request("x".repeat(16_384));
+        assert_eq!(
+            effective_max_completion_tokens(estimate_request_token_budget(&request), 4_096, 8_192),
+            1
+        );
+    }
+
+    #[test]
+    fn zero_limits_are_not_rewritten_to_one() {
+        let request = request("hi".into());
+        let estimate = estimate_request_token_budget(&request);
+
+        assert_eq!(effective_max_completion_tokens(estimate, 0, 8_192), 0);
+        assert_eq!(effective_max_completion_tokens(estimate, 4_096, 0), 0);
+    }
+}

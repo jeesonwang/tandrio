@@ -1,9 +1,7 @@
 use std::time::{Duration, Instant};
 
 use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingError, SamplingEvent};
-use nanobuild_types::{
-    ApiBackend, AuthScheme, ConversationRequest, ResponseModelMetadata, StopReason,
-};
+use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest, StopReason};
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -16,8 +14,9 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         context_window: 256_000,
-        context_window_overridden: false,
+        context_window_overridden: true,
         max_completion_tokens: 8_192,
+        max_completion_tokens_overridden: true,
         auto_compact_threshold_percent: 85,
     }
 }
@@ -108,7 +107,38 @@ async fn streams_text_deltas_then_completed() {
 }
 
 #[tokio::test]
-async fn preserves_usage_stop_reason_and_model_headers() {
+async fn caps_max_tokens_to_the_estimated_remaining_context() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body(&[r#"{"choices":[{"delta":{"content":"ok"}}]}"#])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut config = cfg(&server);
+    config.context_window = 4_096;
+    config.max_completion_tokens = 8_192;
+    let handle = SamplerHandle::spawn(config);
+    let mut rx = handle.subscribe();
+    handle.submit("small-context".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+
+    let received = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["max_tokens"], 3_071);
+}
+
+#[tokio::test]
+async fn preserves_usage_and_stop_reason_while_ignoring_provider_headers() {
     let server = MockServer::start().await;
     let body = sse_body(&[
         r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
@@ -133,23 +163,21 @@ async fn preserves_usage_stop_reason_and_model_headers() {
         Some(SamplingEvent::Completed { response, .. }) => {
             assert_eq!(response.usage.unwrap().input_tokens, 123);
             assert_eq!(response.stop_reason, Some(StopReason::Stop));
-            let metadata = response.model_metadata.as_ref().unwrap();
-            assert_eq!(metadata.context_window, Some(131_072));
-            assert_eq!(metadata.max_completion_tokens, Some(4_096));
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(handle.context_window(), 256_000);
+    assert_eq!(handle.max_completion_tokens(), 8_192);
 }
 
 #[tokio::test]
-async fn structured_context_error_keeps_code_and_metadata_without_retry() {
+async fn structured_context_error_keeps_code_without_retry() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
             ResponseTemplate::new(400)
                 .insert_header("x-should-retry", "false")
-                .insert_header("x-grok-context-window", "128000")
                 .set_body_string(
                     r#"{"error":{"code":"context_length_exceeded","message":"too large"}}"#,
                 ),
@@ -168,19 +196,12 @@ async fn structured_context_error_keeps_code_and_metadata_without_retry() {
                     status: 400,
                     error_code,
                     should_retry,
-                    model_metadata,
                     ..
                 },
             ..
         }) => {
             assert_eq!(error_code.as_deref(), Some("context_length_exceeded"));
             assert_eq!(*should_retry, Some(false));
-            assert_eq!(
-                model_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.context_window),
-                Some(128_000)
-            );
             assert!(error.is_context_overflow_hint());
         }
         other => panic!("{other:?}"),
@@ -230,8 +251,6 @@ async fn output_length_is_not_reported_as_prompt_overflow() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .insert_header("x-grok-context-window", "131072")
-                .insert_header("x-grok-max-completion-tokens", "4096")
                 .set_body_string(body),
         )
         .mount(&server)
@@ -240,16 +259,6 @@ async fn output_length_is_not_reported_as_prompt_overflow() {
     let mut rx = handle.subscribe();
     handle.submit("length".into(), req());
     let events = collect_until_terminal(&mut rx).await;
-    assert!(events.iter().any(|event| matches!(
-        event,
-        SamplingEvent::ModelMetadata {
-            metadata: ResponseModelMetadata {
-                context_window: Some(131_072),
-                max_completion_tokens: Some(4_096),
-            },
-            ..
-        }
-    )));
     assert!(matches!(
         events.last(),
         Some(SamplingEvent::Error {

@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub context_window: u64,
     pub context_window_overridden: bool,
     pub max_completion_tokens: u32,
+    pub max_completion_tokens_overridden: bool,
     pub auto_compact_threshold_percent: u8,
 }
 
@@ -133,12 +134,13 @@ pub fn load_config(
         .or(file.context_window)
         .filter(|value| *value > 0);
     let context_window = context_window_override.unwrap_or(DEFAULT_CONTEXT_WINDOW);
-    let max_completion_tokens = cli
+    let max_completion_tokens_override = cli
         .max_completion_tokens
         .or(env.max_completion_tokens)
         .or(file.max_completion_tokens)
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
+        .filter(|value| *value > 0);
+    let max_completion_tokens =
+        max_completion_tokens_override.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
     let auto_compact_threshold_percent = cli
         .auto_compact_threshold_percent
         .or(env.auto_compact_threshold_percent)
@@ -155,6 +157,7 @@ pub fn load_config(
         context_window,
         context_window_overridden: context_window_override.is_some(),
         max_completion_tokens,
+        max_completion_tokens_overridden: max_completion_tokens_override.is_some(),
         auto_compact_threshold_percent,
     })
 }

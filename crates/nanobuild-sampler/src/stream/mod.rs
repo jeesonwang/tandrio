@@ -63,7 +63,6 @@ pub fn into_response(
         tool_calls: tools.into_iter().map(AccumTool::into_tool_call).collect(),
         usage,
         stop_reason,
-        model_metadata: None,
     }
 }
 

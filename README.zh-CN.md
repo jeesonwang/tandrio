@@ -69,7 +69,7 @@ nanobuild --resume <id>
 
 ## 配置
 
-优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。
+一般配置优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。对于 `context_window` 和 `max_completion_tokens`，若用户未在前三层显式配置，nanobuild 会先从 `{base_url}/models` 自动发现，未发现时再使用内置默认值。
 
 API key 不走命令行，只来自 `NANOBUILD_API_KEY` 或 toml 里的 `api_key`。
 
@@ -95,7 +95,7 @@ auto_compact_threshold_percent = 85
 
 鉴权：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。
 
-`context_window` 是客户端本地预算，应设置为服务端模型真实支持的总上下文长度。设得更小会更保守地提前压缩；设得更大不能提升服务端模型上限，反而可能压缩过晚。与 Grok Build 一样，普通 turn 只有在响应元数据给出上下文窗口、且本地 token 估算已超窗时，才会因错误触发压缩。错误正文匹配仅用于阻止原请求无效重试（以及让已经开始的压缩请求降级缩短），不会单独触发普通 turn 压缩。输出侧 token 截断会单独报错，不会触发历史压缩。
+`context_window` 是客户端本地预算，应设置为服务端模型真实支持的输入与输出总长度。自动发现会按当前 `model` 匹配 OpenAI 兼容模型目录，并识别 grok-build 风格的 `contextWindow` / `context_window`、vLLM 的 `max_model_len`，以及相应的最大输出字段。会话创建不会等待自动发现；sampler 会在处理首个已排队请求前完成目录解析，同时仍会立即处理取消命令。模型目录不可用、没有匹配模型或没有能力字段时会静默回退；显式配置始终优先于自动发现。每次请求还会按估算的剩余上下文限制已配置或已发现的最大输出，并为 provider 的聊天模板保留安全余量。上下文超限错误会触发一次历史压缩，但不会从推理响应头或错误文本反向修改模型能力。输出侧 token 截断会单独报错，不会触发历史压缩。
 
 会话落盘：
 
