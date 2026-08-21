@@ -166,9 +166,11 @@ pub async fn process_conversation_turn(
         let final_text = response.text();
         let tool_calls = response.tool_calls();
         if let Err(error) = validate_provider_state_limits(&response.items) {
-            return TurnOutcome::Error {
-                message: error.to_string(),
-            };
+            let message = error.to_string();
+            let _ = ctx.events.send(SessionEvent::Error {
+                message: message.clone(),
+            });
+            return TurnOutcome::Error { message };
         }
         // 只看 items：空 CC 流 items=[] → Empty；[Reasoning] → Completed。
         // 不要用 final_text.is_empty() 兼判，以免空 Assistant 被当成 Completed。
@@ -657,6 +659,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             SessionWiring::new(scope(ApiBackend::Messages, "anthropic", "claude-test")),
         );
+        let mut events = handle.subscribe().unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
@@ -675,6 +678,21 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let mut session_error = None;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Error { message } = event {
+                assert!(!message.contains("secret-encrypted-sentinel"), "{message}");
+                assert!(
+                    !message.contains("raw-sentinel-should-not-appear"),
+                    "{message}"
+                );
+                assert!(!message.contains(&"x".repeat(32)), "{message}");
+                session_error = Some(message);
+            }
+        }
+        let session_error =
+            session_error.expect("SessionEvent::Error required on size-limit failure");
+        assert!(session_error.contains("reasoning"), "{session_error}");
         let items = chat.items().await.unwrap();
         assert!(!items
             .iter()
