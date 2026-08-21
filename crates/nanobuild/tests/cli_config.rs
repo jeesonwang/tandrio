@@ -135,7 +135,7 @@ model = "file-model"
     cli.model = Some("cli-model".into());
     let cfg = load_config(&cli, &env, Some(file)).unwrap();
     assert_eq!(cfg.api, ApiBackend::Responses);
-    assert_eq!(cfg.api_key, "env-key");
+    assert_eq!(cfg.api_key.as_deref(), Some("env-key"));
     assert_eq!(cfg.base_url, "https://env.example/v1");
     assert_eq!(cfg.model, "cli-model");
     assert_eq!(cfg.auth, AuthScheme::Bearer);
@@ -187,6 +187,175 @@ fn write_config_with_key_is_0600() {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+}
+
+#[test]
+fn auth_scheme_none_allows_missing_api_key() {
+    let file = r#"
+auth_scheme = "none"
+base_url = "http://192.168.1.107:7225/v1"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.auth, AuthScheme::None);
+    assert_eq!(cfg.api_key, None);
+}
+
+#[test]
+fn bearer_and_x_api_key_still_require_api_key() {
+    for scheme in ["bearer", "x_api_key"] {
+        let file = format!("auth_scheme = \"{scheme}\"\n");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)).unwrap_err();
+        assert!(matches!(err, ConfigError::MissingApiKey), "{scheme}: {err}");
+    }
+}
+
+#[test]
+fn messages_backend_can_use_bearer_auth() {
+    let file = "api = \"messages\"\nauth_scheme = \"bearer\"\napi_key = \"k\"\n";
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.api, ApiBackend::Messages);
+    assert_eq!(cfg.auth, AuthScheme::Bearer);
+    assert!(cfg.headers.is_empty());
+}
+
+#[test]
+fn unknown_auth_scheme_is_config_error() {
+    let file = "auth_scheme = \"magic\"\napi_key = \"k\"\n";
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::BadAuthScheme(_))
+    ));
+}
+
+#[test]
+fn messages_does_not_inject_anthropic_version_header() {
+    let mut cli = empty_cli();
+    cli.api = Some("messages".into());
+    let cfg = load_config(&cli, &key_env(), None).unwrap();
+    assert!(cfg.headers.is_empty());
+}
+
+#[test]
+fn explicit_anthropic_version_is_preserved() {
+    let file = r#"
+api = "messages"
+api_key = "k"
+extra_headers = { "anthropic-version" = "2025-01-01" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("anthropic-version".to_string(), "2025-01-01".to_string())]
+    );
+}
+
+#[test]
+fn extra_headers_and_query_params_are_parsed() {
+    let file = r#"
+api_key = "k"
+extra_headers = { "x-tenant" = "acme" }
+query_params = { "api-version" = "2024-05-01" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("x-tenant".to_string(), "acme".to_string())]
+    );
+    assert_eq!(
+        cfg.query_params,
+        vec![("api-version".to_string(), "2024-05-01".to_string())]
+    );
+}
+
+#[test]
+fn env_http_headers_resolves_from_environment() {
+    std::env::set_var("NANOBUILD_TEST_TENANT_TOKEN", "secret-token");
+    let file = r#"
+api_key = "k"
+extra_headers = { "X-Tenant-Token" = "stale-token" }
+env_http_headers = { "x-tenant-token" = "NANOBUILD_TEST_TENANT_TOKEN" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("x-tenant-token".to_string(), "secret-token".to_string())]
+    );
+    std::env::remove_var("NANOBUILD_TEST_TENANT_TOKEN");
+}
+
+#[test]
+fn env_http_headers_missing_env_var_is_config_error() {
+    std::env::remove_var("NANOBUILD_TEST_MISSING_TOKEN");
+    let file = r#"
+api_key = "k"
+env_http_headers = { "x-token" = "NANOBUILD_TEST_MISSING_TOKEN" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::MissingEnvVar { .. })
+    ));
+}
+
+#[test]
+fn env_http_headers_empty_env_var_is_config_error() {
+    std::env::set_var("NANOBUILD_TEST_EMPTY_TOKEN", "  ");
+    let file = r#"
+api_key = "k"
+env_http_headers = { "x-token" = "NANOBUILD_TEST_EMPTY_TOKEN" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::MissingEnvVar { .. })
+    ));
+    std::env::remove_var("NANOBUILD_TEST_EMPTY_TOKEN");
+}
+
+#[test]
+fn invalid_header_name_is_config_error() {
+    let file = r#"
+api_key = "k"
+extra_headers = { "bad name" = "v" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::BadHeader(_))
+    ));
+}
+
+#[test]
+fn discovery_and_stream_options_are_configurable() {
+    let file = r#"
+api_key = "k"
+model_discovery = false
+models_url = "https://catalog.example/v1/models"
+models_inherit_request_config = true
+include_stream_options = false
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert!(!cfg.model_discovery);
+    assert_eq!(
+        cfg.models_url.as_deref(),
+        Some("https://catalog.example/v1/models")
+    );
+    assert!(cfg.models_inherit_request_config);
+    assert!(!cfg.include_stream_options);
+
+    let cfg = load_config(&empty_cli(), &key_env(), None).unwrap();
+    assert!(cfg.model_discovery);
+    assert_eq!(cfg.models_url, None);
+    assert!(!cfg.models_inherit_request_config);
+    assert!(cfg.include_stream_options);
+}
+
+#[test]
+fn bad_models_url_is_config_error() {
+    for url in ["ftp://x", "https://["] {
+        let file = format!("api_key = \"k\"\nmodels_url = \"{url}\"\n");
+        assert!(matches!(
+            load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)),
+            Err(ConfigError::BadModelsUrl(_))
+        ));
     }
 }
 

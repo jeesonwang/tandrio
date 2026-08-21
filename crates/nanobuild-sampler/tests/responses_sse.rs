@@ -9,15 +9,21 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn cfg(server: &MockServer) -> SamplerConfig {
     SamplerConfig {
         base_url: server.uri(),
-        api_key: "test-key".into(),
+        api_key: Some("test-key".into()),
         model: "grok-4".into(),
         api_backend: ApiBackend::Responses,
         auth_scheme: AuthScheme::Bearer,
+        headers: Vec::new(),
+        query_params: Vec::new(),
         context_window: 256_000,
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
         auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: true,
     }
 }
 

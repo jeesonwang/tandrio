@@ -61,13 +61,19 @@ pub fn encode_responses_with_options(
         "stream": true,
         "instructions": instructions,
         "input": input,
-        "tools": req.tools.iter().map(|t| json!({
-            "type": "function",
-            "name": t.name,
-            "description": t.description,
-            "parameters": t.parameters,
-        })).collect::<Vec<_>>(),
     });
+    if !req.tools.is_empty() {
+        body["tools"] = json!(req
+            .tools
+            .iter()
+            .map(|t| json!({
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            }))
+            .collect::<Vec<_>>());
+    }
     if let Some(max_tokens) = max_completion_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }

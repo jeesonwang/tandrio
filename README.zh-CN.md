@@ -23,7 +23,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 ## 环境
 
 - Rust **1.85.0**（见 `rust-toolchain.toml`）
-- OpenAI 兼容端点或 Anthropic Messages 的 API key
+- OpenAI 兼容端点或 Anthropic Messages 的 API key（无鉴权的本地服务不需要，配置 `auth_scheme = "none"` 即可）
 
 ## 安装
 
@@ -71,7 +71,7 @@ nanobuild --resume <id>
 
 一般配置优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。对于 `context_window` 和 `max_completion_tokens`，若用户未在前三层显式配置，nanobuild 会先从 `{base_url}/models` 自动发现，未发现时再使用内置默认值。
 
-API key 不走命令行，只来自 `NANOBUILD_API_KEY` 或 toml 里的 `api_key`。
+API key 不走命令行，只来自 `NANOBUILD_API_KEY` 或 toml 里的 `api_key`。配置 `auth_scheme = "none"` 时不需要 key，也不会发送任何鉴权头。
 
 ```toml
 # ~/.nanobuild/config.toml
@@ -82,20 +82,30 @@ model = "grok-4"
 context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
+
+# 可选的 provider 兼容字段
+# auth_scheme = "bearer"          # "bearer" / "x_api_key" / "none"；默认跟随 api
+# extra_headers = { "anthropic-version" = "2023-06-01" }
+# env_http_headers = { "x-tenant-token" = "TENANT_TOKEN" }   # 请求头名 -> 环境变量名
+# query_params = { "api-version" = "2024-05-01" }            # 合并进每个端点 URL
+# model_discovery = true          # 设为 false 完全跳过 {base_url}/models
+# models_url = "https://catalog.example/v1/models"           # 独立的模型目录地址
+# models_inherit_request_config = false                       # 信任跨域目录并发送推理凭据
+# include_stream_options = true   # 拒绝 stream_options 的服务可设为 false
 ```
 
 | 环境变量 | 默认 |
 | --- | --- |
-| `NANOBUILD_API_KEY` | （必填） |
+| `NANOBUILD_API_KEY` | （`auth_scheme = "none"` 时不必填） |
 | `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
 | `NANOBUILD_MODEL` | `grok-4` |
 | `NANOBUILD_CONTEXT_WINDOW` | `256000` |
 | `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
 | `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
 
-鉴权：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。
+鉴权默认值：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。`auth_scheme` 可覆盖默认值，因此要求 Bearer 的 Messages 中转站、或非 Anthropic 的 `x-api-key` provider 都能正确接入。provider 专属请求头均需显式配置：直连 Anthropic Messages 时需设置 `extra_headers = { "anthropic-version" = "2023-06-01" }`。配置请求头会按大小写不敏感的名称覆盖自动生成的鉴权头；`env_http_headers` 也会覆盖 `extra_headers` 中同名项。它的值是启动时解析的环境变量名，变量缺失会报配置错误。配置的 query 参数会覆盖 `base_url` 中同名 key。
 
-`context_window` 是客户端本地预算，应设置为服务端模型真实支持的输入与输出总长度。自动发现会按当前 `model` 匹配 OpenAI 兼容模型目录，并识别 grok-build 风格的 `contextWindow` / `context_window`、vLLM 的 `max_model_len`，以及相应的最大输出字段。会话创建不会等待自动发现；sampler 会在处理首个已排队请求前完成目录解析，同时仍会立即处理取消命令。模型目录不可用、没有匹配模型或没有能力字段时会静默回退；显式配置始终优先于自动发现。每次请求还会按估算的剩余上下文限制已配置或已发现的最大输出，并为 provider 的聊天模板保留安全余量。上下文超限错误会触发一次历史压缩，但不会从推理响应头或错误文本反向修改模型能力。输出侧 token 截断会单独报错，不会触发历史压缩。
+`context_window` 是客户端本地预算，应设置为服务端模型真实支持的输入与输出总长度。自动发现会按当前 `model` 匹配 OpenAI 兼容模型目录，并识别 grok-build 风格的 `contextWindow` / `context_window`、vLLM 的 `max_model_len`，以及相应的最大输出字段。设置 `model_discovery = false` 可完全跳过目录请求；设置 `models_url` 可让发现请求访问与推理 `base_url` 不同的目录地址。同源目录会继承推理鉴权、请求头和 query 参数；跨域目录默认不会收到这些信息，只有确认目录可信时才应设置 `models_inherit_request_config = true`。直接写在 `models_url` 中的 query 参数始终保留。会话创建不会等待自动发现；sampler 会在处理首个已排队请求前完成目录解析，同时仍会立即处理取消命令。模型目录不可用、没有匹配模型或没有能力字段时会静默回退；显式配置始终优先于自动发现。每次请求还会按估算的剩余上下文限制已配置或已发现的最大输出，并为 provider 的聊天模板保留安全余量。上下文超限错误会触发一次历史压缩，但不会从推理响应头或错误文本反向修改模型能力。输出侧 token 截断会单独报错，不会触发历史压缩。
 
 会话落盘：
 

@@ -1,0 +1,127 @@
+use serde_json::Value;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NormalizedProviderError {
+    pub code: Option<String>,
+    pub message: Option<String>,
+}
+
+const MAX_DEPTH: u32 = 4;
+
+/// Extract a canonical code/message from provider error bodies, handling
+/// nested `error` objects and gateways that wrap the upstream JSON error
+/// as a string.
+pub(crate) fn normalize_provider_error(body: &str) -> NormalizedProviderError {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return NormalizedProviderError::default();
+    };
+    normalize_value(&value, 0)
+}
+
+fn normalize_value(value: &Value, depth: u32) -> NormalizedProviderError {
+    if depth > MAX_DEPTH {
+        return NormalizedProviderError::default();
+    }
+    match value {
+        Value::String(text) => {
+            if let Ok(inner) = serde_json::from_str::<Value>(text) {
+                if inner.is_object() {
+                    return normalize_value(&inner, depth + 1);
+                }
+            }
+            NormalizedProviderError {
+                code: None,
+                message: Some(text.clone()),
+            }
+        }
+        Value::Object(object) => {
+            let mut normalized = match object.get("error") {
+                Some(inner) => normalize_value(inner, depth + 1),
+                None => NormalizedProviderError::default(),
+            };
+            if normalized.code.is_none() {
+                normalized.code = object
+                    .get("code")
+                    .or_else(|| object.get("type"))
+                    .and_then(Value::as_str)
+                    // The Anthropic envelope's "type":"error" is not a code.
+                    .filter(|code| *code != "error")
+                    .map(str::to_string);
+            }
+            if normalized.message.is_none() {
+                normalized.message = object
+                    .get("message")
+                    .or_else(|| object.get("error_message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            normalized
+        }
+        _ => NormalizedProviderError::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_shape() {
+        let body = r#"{"error":{"message":"context_length_exceeded: too many tokens","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
+        let norm = normalize_provider_error(body);
+        assert_eq!(norm.code.as_deref(), Some("context_length_exceeded"));
+        assert!(norm.message.unwrap().contains("too many tokens"));
+    }
+
+    #[test]
+    fn parses_anthropic_shape() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#;
+        let norm = normalize_provider_error(body);
+        assert_eq!(norm.code.as_deref(), Some("invalid_request_error"));
+        assert_eq!(norm.message.as_deref(), Some("prompt is too long"));
+    }
+
+    #[test]
+    fn envelope_type_error_does_not_leak_as_code() {
+        let body = r#"{"type":"error","error":{"message":"boom"}}"#;
+        let norm = normalize_provider_error(body);
+        assert_eq!(norm.code, None);
+        assert_eq!(norm.message.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn unwraps_gateway_string_wrapped_error() {
+        let body = r#"{"error":"{\"code\":\"prompt_too_long\",\"message\":\"maximum context length exceeded\"}"}"#;
+        let norm = normalize_provider_error(body);
+        assert_eq!(norm.code.as_deref(), Some("prompt_too_long"));
+        assert!(norm.message.unwrap().contains("maximum context length"));
+    }
+
+    #[test]
+    fn unwraps_nested_object_error() {
+        let body = r#"{"error":{"error":{"code":"context_window_exceeded"}}}"#;
+        let norm = normalize_provider_error(body);
+        assert_eq!(norm.code.as_deref(), Some("context_window_exceeded"));
+    }
+
+    #[test]
+    fn top_level_code_is_used() {
+        let body = r#"{"code":"rate_limited","message":"slow down"}"#;
+        let norm = normalize_provider_error(body);
+        assert_eq!(norm.code.as_deref(), Some("rate_limited"));
+        assert_eq!(norm.message.as_deref(), Some("slow down"));
+    }
+
+    #[test]
+    fn non_json_body_returns_default() {
+        let norm = normalize_provider_error("<html>Bad Gateway</html>");
+        assert_eq!(norm, NormalizedProviderError::default());
+    }
+
+    #[test]
+    fn plain_string_error_is_message_only() {
+        let norm = normalize_provider_error(r#""something broke""#);
+        assert_eq!(norm.code, None);
+        assert_eq!(norm.message.as_deref(), Some("something broke"));
+    }
+}

@@ -9,6 +9,7 @@ default = []
 test-util = []
 
 [dependencies]
+chrono = { workspace = true }
 futures = { workspace = true }
 nanobuild-types = { path = "../nanobuild-types" }
 reqwest = { workspace = true }

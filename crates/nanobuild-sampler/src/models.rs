@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use crate::client::{apply_auth, join_url};
+use crate::client::{apply_auth, apply_headers, endpoint_url, same_origin};
 use crate::config::SamplerConfig;
 
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -22,6 +22,9 @@ pub(crate) async fn apply_discovered_model_capabilities_with_client(
     config: &mut SamplerConfig,
     client: &reqwest::Client,
 ) {
+    if !config.model_discovery {
+        return;
+    }
     if config.context_window_overridden && config.max_completion_tokens_overridden {
         return;
     }
@@ -45,15 +48,54 @@ async fn fetch_model_capabilities(
     config: &SamplerConfig,
     client: &reqwest::Client,
 ) -> Option<ModelCapabilities> {
-    let url = join_url(&config.base_url, "/models");
-    let response = apply_auth(
-        client.get(&url).timeout(MODELS_DISCOVERY_TIMEOUT),
-        config.auth_scheme,
-        &config.api_key,
-    )
-    .send()
-    .await
-    .ok()?;
+    let (models_base_url, path, inherit_request_config) = match &config.models_url {
+        Some(models_url) => {
+            let same_origin = match same_origin(&config.base_url, models_url) {
+                Ok(same_origin) => same_origin,
+                Err(message) => {
+                    tracing::debug!(message, "model discovery url invalid");
+                    return None;
+                }
+            };
+            (
+                models_url.as_str(),
+                "",
+                same_origin || config.models_inherit_request_config,
+            )
+        }
+        None => (config.base_url.as_str(), "/models", true),
+    };
+    let query_params = if inherit_request_config {
+        config.query_params.as_slice()
+    } else {
+        &[]
+    };
+    let url = endpoint_url(models_base_url, path, query_params);
+    let url = match url {
+        Ok(url) => url,
+        Err(message) => {
+            tracing::debug!(message, "model discovery url invalid");
+            return None;
+        }
+    };
+    let mut builder = client.get(&url).timeout(MODELS_DISCOVERY_TIMEOUT);
+    if inherit_request_config {
+        builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
+            Ok(builder) => builder,
+            Err(message) => {
+                tracing::debug!(message, "model discovery auth unavailable");
+                return None;
+            }
+        };
+        builder = match apply_headers(builder, &config.headers) {
+            Ok(builder) => builder,
+            Err(message) => {
+                tracing::debug!(message, "model discovery headers invalid");
+                return None;
+            }
+        };
+    }
+    let response = builder.send().await.ok()?;
     if !response.status().is_success() {
         tracing::debug!(status = %response.status(), url, "model discovery unavailable");
         return None;
@@ -138,7 +180,24 @@ fn get_positive_u64(object: &Map<String, Value>, key: &str) -> Option<u64> {
 mod tests {
     use nanobuild_types::{ApiBackend, AuthScheme};
     use serde_json::json;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Match, Request};
+
+    struct HeaderAbsent(&'static str);
+
+    impl Match for HeaderAbsent {
+        fn matches(&self, request: &Request) -> bool {
+            !request.headers.contains_key(self.0)
+        }
+    }
+
+    struct QueryParamAbsent(&'static str);
+
+    impl Match for QueryParamAbsent {
+        fn matches(&self, request: &Request) -> bool {
+            request.url.query_pairs().all(|(name, _)| name != self.0)
+        }
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -146,15 +205,21 @@ mod tests {
     fn config(server: &MockServer) -> SamplerConfig {
         SamplerConfig {
             base_url: format!("{}/v1", server.uri()),
-            api_key: "test-key".into(),
+            api_key: Some("test-key".into()),
             model: "Qwen/Qwen3-32B".into(),
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
             context_window: crate::config::DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,
             max_completion_tokens: crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
             max_completion_tokens_overridden: false,
             auto_compact_threshold_percent: crate::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: true,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
         }
     }
 
@@ -407,5 +472,131 @@ mod tests {
             config.max_completion_tokens,
             crate::config::DEFAULT_MAX_COMPLETION_TOKENS
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_disabled_makes_no_models_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut config = config(&server);
+        config.model_discovery = false;
+        apply_discovered_model_capabilities(&mut config).await;
+
+        assert_eq!(config.context_window, crate::config::DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(
+            config.max_completion_tokens,
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+    }
+
+    #[tokio::test]
+    async fn models_url_override_points_discovery_at_separate_catalog() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/catalog"))
+            .and(query_param("api-version", "preview"))
+            .and(header("authorization", "Bearer test-key"))
+            .and(header("x-tenant", "acme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 131072}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = config(&server);
+        config.models_url = Some(format!("{}/catalog", server.uri()));
+        config.query_params = vec![("api-version".to_string(), "preview".to_string())];
+        config.headers = vec![("x-tenant".to_string(), "acme".to_string())];
+        apply_discovered_model_capabilities(&mut config).await;
+
+        assert_eq!(config.context_window, 131_072);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_models_url_does_not_receive_inference_secrets_by_default() {
+        let inference = MockServer::start().await;
+        let catalog = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/catalog"))
+            .and(query_param("catalog-version", "1"))
+            .and(QueryParamAbsent("api-token"))
+            .and(HeaderAbsent("authorization"))
+            .and(HeaderAbsent("x-api-key"))
+            .and(HeaderAbsent("x-tenant"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 65536}]
+            })))
+            .expect(1)
+            .mount(&catalog)
+            .await;
+
+        let mut config = config(&inference);
+        config.models_url = Some(format!("{}/catalog?catalog-version=1", catalog.uri()));
+        config.query_params = vec![("api-token".to_string(), "secret".to_string())];
+        config.headers = vec![("x-tenant".to_string(), "secret".to_string())];
+        apply_discovered_model_capabilities(&mut config).await;
+
+        assert_eq!(config.context_window, 65_536);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_models_url_can_explicitly_inherit_request_config() {
+        let inference = MockServer::start().await;
+        let catalog = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/catalog"))
+            .and(query_param("api-version", "preview"))
+            .and(header("authorization", "Bearer test-key"))
+            .and(header("x-tenant", "acme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 65536}]
+            })))
+            .expect(1)
+            .mount(&catalog)
+            .await;
+
+        let mut config = config(&inference);
+        config.models_url = Some(format!("{}/catalog", catalog.uri()));
+        config.query_params = vec![("api-version".to_string(), "preview".to_string())];
+        config.headers = vec![("x-tenant".to_string(), "acme".to_string())];
+        config.models_inherit_request_config = true;
+        apply_discovered_model_capabilities(&mut config).await;
+
+        assert_eq!(config.context_window, 65_536);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_discovery_sends_no_auth_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(HeaderAbsent("authorization"))
+            .and(HeaderAbsent("x-api-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 4096}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = config(&server);
+        config.api_key = None;
+        config.auth_scheme = AuthScheme::None;
+        apply_discovered_model_capabilities(&mut config).await;
+
+        assert_eq!(config.context_window, 4_096);
     }
 }

@@ -5,6 +5,7 @@ mod config;
 mod events;
 mod handle;
 mod models;
+mod provider_error;
 mod retry;
 mod stream;
 
@@ -12,7 +13,7 @@ mod stream;
 pub mod scripted;
 
 pub use budget::{estimate_request_token_budget, RequestTokenEstimate};
-pub use client::join_url;
+pub use client::{endpoint_url, validate_header, validate_http_url};
 pub use config::{
     SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_COMPLETION_TOKENS,

@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum TypesError {
     #[error("unknown api backend: {0}")]
     UnknownApiBackend(String),
+    #[error("unknown auth scheme: {0}")]
+    UnknownAuthScheme(String),
     #[error("invalid conversation item: {0}")]
     InvalidItem(String),
     #[error(transparent)]

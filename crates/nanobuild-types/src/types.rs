@@ -48,6 +48,30 @@ impl ApiBackend {
 pub enum AuthScheme {
     Bearer,
     XApiKey,
+    None,
+}
+
+impl AuthScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x_api_key",
+            Self::None => "none",
+        }
+    }
+}
+
+impl FromStr for AuthScheme {
+    type Err = TypesError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "bearer" => Ok(Self::Bearer),
+            "x_api_key" => Ok(Self::XApiKey),
+            "none" => Ok(Self::None),
+            other => Err(TypesError::UnknownAuthScheme(other.to_string())),
+        }
+    }
 }
 
 pub fn default_auth_scheme(backend: ApiBackend) -> AuthScheme {

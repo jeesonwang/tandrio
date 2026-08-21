@@ -11,10 +11,11 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{effective_max_completion_tokens, RequestTokenEstimate};
-use crate::client::{apply_auth, join_url};
+use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::SamplerConfig;
 use crate::events::{SamplingError, SamplingEvent};
 use crate::handle::{lock_runtime, SamplerCommand, SamplerRuntimeConfig};
+use crate::provider_error::normalize_provider_error;
 use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
 use crate::stream::messages::MessagesAccumulator;
@@ -257,11 +258,14 @@ fn encode_body(
     backend: ApiBackend,
     request: &ConversationRequest,
     max_completion_tokens: u32,
+    include_stream_options: bool,
 ) -> serde_json::Value {
     match backend {
-        ApiBackend::ChatCompletions => {
-            encode_chat_completions_with_options(request, Some(max_completion_tokens))
-        }
+        ApiBackend::ChatCompletions => encode_chat_completions_with_options(
+            request,
+            Some(max_completion_tokens),
+            include_stream_options,
+        ),
         ApiBackend::Responses => {
             encode_responses_with_options(request, Some(max_completion_tokens))
         }
@@ -278,16 +282,6 @@ fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool>
     } else {
         None
     }
-}
-
-fn parse_error_code(body: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    value
-        .pointer("/error/code")
-        .or_else(|| value.pointer("/error/type"))
-        .or_else(|| value.get("code"))
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
 }
 
 async fn run_request(
@@ -368,13 +362,29 @@ async fn do_attempt(
     cancel: &CancellationToken,
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> AttemptOutcome {
-    let url = join_url(&config.base_url, config.api_backend.path());
-    let body = encode_body(config.api_backend, request, config.max_completion_tokens);
-    let builder = apply_auth(
-        client.post(&url).json(&body),
-        config.auth_scheme,
-        &config.api_key,
+    let url = match endpoint_url(
+        &config.base_url,
+        config.api_backend.path(),
+        &config.query_params,
+    ) {
+        Ok(url) => url,
+        Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
+    };
+    let body = encode_body(
+        config.api_backend,
+        request,
+        config.max_completion_tokens,
+        config.include_stream_options,
     );
+    let builder = client.post(&url).json(&body);
+    let builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
+        Ok(builder) => builder,
+        Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
+    };
+    let builder = match apply_headers(builder, &config.headers) {
+        Ok(builder) => builder,
+        Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
+    };
 
     let response = tokio::select! {
         _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
@@ -403,10 +413,15 @@ async fn do_attempt(
             _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
             text = response.text() => text.unwrap_or_default(),
         };
-        let error_code = parse_error_code(&body);
+        let normalized = normalize_provider_error(&body);
+        let error_code = normalized.code;
+        let hint_message = match normalized.message {
+            Some(message) => format!("{message}\n{body}"),
+            None => body.clone(),
+        };
         let class = classify_with_retry_hint(
             status,
-            &body,
+            &hint_message,
             error_code.as_deref(),
             retry_after.as_deref(),
             should_retry,

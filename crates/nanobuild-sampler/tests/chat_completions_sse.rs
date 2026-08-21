@@ -3,21 +3,44 @@ use std::time::{Duration, Instant};
 use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingError, SamplingEvent};
 use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest, StopReason};
 use tokio::time::timeout;
-use wiremock::matchers::{header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
+
+struct HeaderAbsent(&'static str);
+
+impl Match for HeaderAbsent {
+    fn matches(&self, request: &Request) -> bool {
+        !request.headers.contains_key(self.0)
+    }
+}
+
+struct BodyLacks(&'static str);
+
+impl Match for BodyLacks {
+    fn matches(&self, request: &Request) -> bool {
+        let body = String::from_utf8_lossy(&request.body);
+        !body.contains(self.0)
+    }
+}
 
 fn cfg(server: &MockServer) -> SamplerConfig {
     SamplerConfig {
         base_url: server.uri(),
-        api_key: "test-key".into(),
+        api_key: Some("test-key".into()),
         model: "grok-4".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
+        headers: Vec::new(),
+        query_params: Vec::new(),
         context_window: 256_000,
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
         auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: true,
     }
 }
 
@@ -206,6 +229,61 @@ async fn structured_context_error_keeps_code_without_retry() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn gateway_string_wrapped_overflow_error_is_still_recognized() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(
+            r#"{"error":"{\"code\":\"prompt_too_long\",\"message\":\"maximum context length exceeded\"}"}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("wrapped".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error {
+            error: error @ SamplingError::Api { error_code, .. },
+            ..
+        }) => {
+            assert_eq!(error_code.as_deref(), Some("prompt_too_long"));
+            assert!(error.is_context_overflow_hint());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn overflow_hint_outside_normalized_message_still_vetoes_retry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(
+            r#"{"error":{"code":"invalid_request_error","message":"request rejected"},"detail":"maximum context length exceeded"}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("detail-overflow".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Error { error, .. }) if error.is_context_overflow_hint()
+    ));
 }
 
 #[tokio::test]
@@ -608,13 +686,51 @@ async fn cancel_aborts_hanging_request() {
 }
 
 #[test]
-fn join_url_does_not_duplicate_v1() {
+fn endpoint_url_does_not_duplicate_v1() {
     assert_eq!(
-        nanobuild_sampler::join_url("https://api.x.ai/v1", "/chat/completions"),
+        nanobuild_sampler::endpoint_url("https://api.x.ai/v1", "/chat/completions", &[]).unwrap(),
         "https://api.x.ai/v1/chat/completions"
     );
     assert_eq!(
-        nanobuild_sampler::join_url("https://api.x.ai/v1/", "/chat/completions"),
+        nanobuild_sampler::endpoint_url("https://api.x.ai/v1/", "/chat/completions", &[]).unwrap(),
         "https://api.x.ai/v1/chat/completions"
     );
+}
+
+#[tokio::test]
+async fn unauthenticated_request_carries_headers_query_and_omits_optional_fields() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(query_param("api-version", "preview"))
+        .and(header("x-tenant", "acme"))
+        .and(HeaderAbsent("authorization"))
+        .and(HeaderAbsent("x-api-key"))
+        .and(BodyLacks("\"tools\""))
+        .and(BodyLacks("stream_options"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body(&[r#"{"choices":[{"delta":{"content":"OK"}}]}"#])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut config = cfg(&server);
+    config.base_url = format!("{}/v1", server.uri());
+    config.api_key = None;
+    config.auth_scheme = AuthScheme::None;
+    config.headers = vec![("x-tenant".to_string(), "acme".to_string())];
+    config.query_params = vec![("api-version".to_string(), "preview".to_string())];
+    config.include_stream_options = false;
+
+    let handle = SamplerHandle::spawn(config);
+    let mut rx = handle.subscribe();
+    handle.submit("r-none".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.content, "OK"),
+        other => panic!("{other:?}"),
+    }
 }

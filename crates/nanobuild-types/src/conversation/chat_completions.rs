@@ -9,8 +9,9 @@ pub fn encode_chat_completions(req: &ConversationRequest) -> Value {
 pub fn encode_chat_completions_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
+    include_usage: bool,
 ) -> Value {
-    encode_chat_completions_inner(req, max_completion_tokens, true)
+    encode_chat_completions_inner(req, max_completion_tokens, include_usage)
 }
 
 fn encode_chat_completions_inner(
@@ -22,15 +23,21 @@ fn encode_chat_completions_inner(
         "model": req.model,
         "stream": true,
         "messages": items_to_chat_messages(&req.items),
-        "tools": req.tools.iter().map(|t| json!({
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-            }
-        })).collect::<Vec<_>>(),
     });
+    if !req.tools.is_empty() {
+        body["tools"] = json!(req
+            .tools
+            .iter()
+            .map(|t| json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                }
+            }))
+            .collect::<Vec<_>>());
+    }
     if let Some(max_tokens) = max_completion_tokens {
         body["max_tokens"] = json!(max_tokens);
     }

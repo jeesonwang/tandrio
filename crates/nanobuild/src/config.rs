@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nanobuild_sampler::{
-    DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
+    validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
 use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 use serde::Deserialize;
@@ -16,13 +18,19 @@ pub struct AppConfig {
     pub api: ApiBackend,
     pub auth: AuthScheme,
     pub base_url: String,
-    pub api_key: String,
+    pub api_key: Option<String>,
     pub model: String,
+    pub headers: Vec<(String, String)>,
+    pub query_params: Vec<(String, String)>,
     pub context_window: u64,
     pub context_window_overridden: bool,
     pub max_completion_tokens: u32,
     pub max_completion_tokens_overridden: bool,
     pub auto_compact_threshold_percent: u8,
+    pub model_discovery: bool,
+    pub models_url: Option<String>,
+    pub models_inherit_request_config: bool,
+    pub include_stream_options: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -31,8 +39,18 @@ pub enum ConfigError {
     MissingApiKey,
     #[error("invalid base_url: {0}")]
     BadBaseUrl(String),
+    #[error("invalid models_url: {0}")]
+    BadModelsUrl(String),
     #[error("unknown api: {0}")]
     BadApi(String),
+    #[error("unknown auth_scheme: {0}")]
+    BadAuthScheme(String),
+    #[error("invalid header: {0}")]
+    BadHeader(String),
+    #[error(
+        "env_http_headers: environment variable {var} for header {header} is not set or is empty"
+    )]
+    MissingEnvVar { header: String, var: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,9 +79,20 @@ impl EnvSnapshot {
 #[derive(Default, Deserialize)]
 struct FileConfig {
     api: Option<String>,
+    auth_scheme: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env_http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
     context_window: Option<u64>,
     max_completion_tokens: Option<u32>,
     auto_compact_threshold_percent: Option<u8>,
@@ -108,18 +137,27 @@ pub fn load_config(
         None => ApiBackend::ChatCompletions,
     };
 
+    let auth = match file.auth_scheme.as_deref() {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| ConfigError::BadAuthScheme(raw.to_string()))?,
+        None => default_auth_scheme(api),
+    };
+
     let base_url = first_nonempty([
         cli.base_url.as_deref(),
         env.base_url.as_deref(),
         file.base_url.as_deref(),
     ])
     .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+    if validate_http_url(&base_url).is_err() {
         return Err(ConfigError::BadBaseUrl(base_url));
     }
 
-    let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()])
-        .ok_or(ConfigError::MissingApiKey)?;
+    let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()]);
+    if auth != AuthScheme::None && api_key.is_none() {
+        return Err(ConfigError::MissingApiKey);
+    }
 
     let model = first_nonempty([
         cli.model.as_deref(),
@@ -127,6 +165,17 @@ pub fn load_config(
         file.model.as_deref(),
     ])
     .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+
+    let headers = resolve_headers(&file)?;
+
+    let query_params: Vec<(String, String)> = file.query_params.into_iter().collect();
+
+    let models_url = file.models_url.and_then(|url| nonempty(Some(&url)));
+    if let Some(models_url) = &models_url {
+        if validate_http_url(models_url).is_err() {
+            return Err(ConfigError::BadModelsUrl(models_url.clone()));
+        }
+    }
 
     let context_window_override = cli
         .context_window
@@ -150,16 +199,55 @@ pub fn load_config(
 
     Ok(AppConfig {
         api,
-        auth: default_auth_scheme(api),
+        auth,
         base_url,
         api_key,
         model,
+        headers,
+        query_params,
         context_window,
         context_window_overridden: context_window_override.is_some(),
         max_completion_tokens,
         max_completion_tokens_overridden: max_completion_tokens_override.is_some(),
         auto_compact_threshold_percent,
+        model_discovery: file.model_discovery.unwrap_or(true),
+        models_url,
+        models_inherit_request_config: file.models_inherit_request_config.unwrap_or(false),
+        include_stream_options: file.include_stream_options.unwrap_or(true),
     })
+}
+
+/// Merge `extra_headers` with `env_http_headers` (header name -> env var
+/// name), validating every name and value. Nothing is silently dropped.
+fn resolve_headers(file: &FileConfig) -> Result<Vec<(String, String)>, ConfigError> {
+    let mut headers = Vec::new();
+    for (name, value) in &file.extra_headers {
+        validate_header(name, value).map_err(ConfigError::BadHeader)?;
+        upsert_header(&mut headers, name.clone(), value.clone());
+    }
+    for (name, env_var) in &file.env_http_headers {
+        let value = std::env::var(env_var)
+            .ok()
+            .and_then(|value| nonempty(Some(&value)))
+            .ok_or_else(|| ConfigError::MissingEnvVar {
+                header: name.clone(),
+                var: env_var.clone(),
+            })?;
+        validate_header(name, &value).map_err(ConfigError::BadHeader)?;
+        upsert_header(&mut headers, name.clone(), value);
+    }
+    Ok(headers)
+}
+
+fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
+    {
+        *existing = (name, value);
+    } else {
+        headers.push((name, value));
+    }
 }
 
 pub fn print_config_error(err: &ConfigError) {
@@ -168,14 +256,30 @@ pub fn print_config_error(err: &ConfigError) {
             eprintln!("missing API key");
             eprintln!();
             eprintln!("Set NANOBUILD_API_KEY, or add api_key to ~/.nanobuild/config.toml.");
+            eprintln!("For unauthenticated endpoints set auth_scheme = \"none\".");
         }
         ConfigError::BadBaseUrl(url) => {
             eprintln!("invalid base_url: {url}");
-            eprintln!("base_url must start with http:// or https://");
+            eprintln!("base_url must be a valid http:// or https:// URL");
+        }
+        ConfigError::BadModelsUrl(url) => {
+            eprintln!("invalid models_url: {url}");
+            eprintln!("models_url must be a valid http:// or https:// URL");
         }
         ConfigError::BadApi(api) => {
             eprintln!("unknown api: {api}");
             eprintln!("expected chat_completions, responses, or messages");
+        }
+        ConfigError::BadAuthScheme(scheme) => {
+            eprintln!("unknown auth_scheme: {scheme}");
+            eprintln!("expected bearer, x_api_key, or none");
+        }
+        ConfigError::BadHeader(detail) => {
+            eprintln!("invalid header: {detail}");
+        }
+        ConfigError::MissingEnvVar { header, var } => {
+            eprintln!("environment variable {var} for header {header} is not set or is empty");
+            eprintln!("env_http_headers values must name an environment variable that is set and non-empty");
         }
     }
     eprintln!();

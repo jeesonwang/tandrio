@@ -86,11 +86,17 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         model: cfg.model,
         api_backend: cfg.api,
         auth_scheme: cfg.auth,
+        headers: cfg.headers,
+        query_params: cfg.query_params,
         context_window: cfg.context_window,
         context_window_overridden: cfg.context_window_overridden,
         max_completion_tokens: cfg.max_completion_tokens,
         max_completion_tokens_overridden: cfg.max_completion_tokens_overridden,
         auto_compact_threshold_percent: cfg.auto_compact_threshold_percent,
+        model_discovery: cfg.model_discovery,
+        models_url: cfg.models_url,
+        models_inherit_request_config: cfg.models_inherit_request_config,
+        include_stream_options: cfg.include_stream_options,
     };
 
     if !plan.print {

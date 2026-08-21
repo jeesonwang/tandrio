@@ -76,8 +76,29 @@ fn system_reminder_encodes_as_wrapped_user() {
 
 #[test]
 fn runtime_options_request_usage_and_bound_output() {
-    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096));
+    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), true);
     assert_eq!(got["stream_options"]["include_usage"], true);
     assert_eq!(got["max_tokens"], 4096);
     assert!(got.get("max_completion_tokens").is_none());
+}
+
+#[test]
+fn stream_options_can_be_disabled() {
+    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), false);
+    assert!(got.get("stream_options").is_none());
+    assert_eq!(got["max_tokens"], 4096);
+}
+
+#[test]
+fn empty_tools_are_omitted() {
+    let req = ConversationRequest {
+        model: "grok-4".into(),
+        tools: vec![],
+        items: vec![ConversationItem::user("hi")],
+    };
+    let got = encode_chat_completions(&req);
+    assert!(got.get("tools").is_none());
+
+    let with_tools = encode_chat_completions(&sample_req("{}"));
+    assert!(with_tools["tools"].is_array());
 }

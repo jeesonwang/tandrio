@@ -23,7 +23,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 ## Requirements
 
 - Rust **1.85.0** (`rust-toolchain.toml`)
-- An API key for an OpenAI-compatible or Anthropic Messages endpoint
+- An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers; set `auth_scheme = "none"`)
 
 ## Install
 
@@ -71,7 +71,7 @@ Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resum
 
 General configuration priority is **CLI flags > `NANOBUILD_*` env > `~/.nanobuild/config.toml` > built-in defaults**. For `context_window` and `max_completion_tokens`, when none of the first three layers sets a value, nanobuild first attempts discovery from `{base_url}/models` and then falls back to the built-in default.
 
-The API key is never a CLI flag. It comes from `NANOBUILD_API_KEY` or `api_key` in the toml.
+The API key is never a CLI flag. It comes from `NANOBUILD_API_KEY` or `api_key` in the toml. With `auth_scheme = "none"` no key is required and no credential header is sent.
 
 ```toml
 # ~/.nanobuild/config.toml
@@ -82,20 +82,30 @@ model = "grok-4"
 context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
+
+# Optional provider compatibility fields
+# auth_scheme = "bearer"          # "bearer" / "x_api_key" / "none"; default follows api
+# extra_headers = { "anthropic-version" = "2023-06-01" }
+# env_http_headers = { "x-tenant-token" = "TENANT_TOKEN" }   # header name -> env var name
+# query_params = { "api-version" = "2024-05-01" }            # merged into every endpoint URL
+# model_discovery = true          # set false to skip {base_url}/models entirely
+# models_url = "https://catalog.example/v1/models"           # separate catalog endpoint
+# models_inherit_request_config = false                       # trust cross-origin catalog with inference credentials
+# include_stream_options = true   # set false for servers rejecting stream_options
 ```
 
 | Env | Default |
 | --- | --- |
-| `NANOBUILD_API_KEY` | (required) |
+| `NANOBUILD_API_KEY` | (required unless `auth_scheme = "none"`) |
 | `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
 | `NANOBUILD_MODEL` | `grok-4` |
 | `NANOBUILD_CONTEXT_WINDOW` | `256000` |
 | `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
 | `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
 
-Auth: Bearer for Chat Completions and Responses; `x-api-key` for Messages.
+Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `extra_headers = { "anthropic-version" = "2023-06-01" }`. Configured headers replace generated auth headers with the same case-insensitive name; `env_http_headers` also replaces a same-name `extra_headers` entry. Its value names an environment variable resolved at startup, and a missing variable is a config error. Configured query params override same-name keys already present in `base_url`.
 
-`context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
+`context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
 
 Sessions are JSONL files:
 

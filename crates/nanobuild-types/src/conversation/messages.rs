@@ -76,16 +76,23 @@ pub fn encode_messages_with_options(
     }
     flush_tools(&mut pending_tool_results, &mut messages);
 
-    json!({
+    let mut body = json!({
         "model": req.model,
         "stream": true,
         "max_tokens": max_completion_tokens.unwrap_or(MAX_TOKENS),
         "system": system,
         "messages": messages,
-        "tools": req.tools.iter().map(|t| json!({
-            "name": t.name,
-            "description": t.description,
-            "input_schema": t.parameters,
-        })).collect::<Vec<_>>(),
-    })
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = json!(req
+            .tools
+            .iter()
+            .map(|t| json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": t.parameters,
+            }))
+            .collect::<Vec<_>>());
+    }
+    body
 }

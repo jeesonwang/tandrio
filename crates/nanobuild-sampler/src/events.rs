@@ -47,6 +47,8 @@ pub enum SamplingError {
         error_code: Option<String>,
         should_retry: Option<bool>,
     },
+    #[error("sampler config: {message}")]
+    Config { message: String },
     #[error("model output was truncated by the token limit")]
     MaxTokensTruncation,
     #[error("transport: {message}")]
