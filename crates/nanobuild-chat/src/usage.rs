@@ -1,0 +1,396 @@
+use nanobuild_types::{ConversationItem, TokenUsage, UsageCompleteness};
+use serde::{Deserialize, Serialize};
+
+use crate::persist;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenLedger {
+    pub authoritative_total: Option<u64>,
+    pub estimate_at_last_response: u64,
+    pub estimated_since_model: u64,
+    pub last_usage_completeness: UsageCompleteness,
+    pub usage_anchor_item_count: u64,
+}
+
+impl TokenLedger {
+    /// completeness 由 provider adapter 给出；chat state 不从 0/缺字段猜测。
+    pub fn record_usage(
+        &mut self,
+        usage: &TokenUsage,
+        current_estimate: u64,
+        current_item_count: u64,
+    ) {
+        self.last_usage_completeness = usage.completeness;
+        self.authoritative_total = usage.authoritative_context_total();
+        self.estimate_at_last_response = current_estimate;
+        self.estimated_since_model = 0;
+        self.usage_anchor_item_count = current_item_count;
+    }
+
+    pub fn effective_input_tokens(&self, full_estimate: u64) -> u64 {
+        match self.authoritative_total {
+            Some(total) => total.saturating_add(self.estimated_since_model),
+            None => full_estimate,
+        }
+    }
+
+    /// 压缩后按 new_estimate × total ÷ base 比例重播种，上限为压缩前 total。
+    pub fn reseed_after_compaction(&mut self, new_estimate: u64, new_item_count: u64) {
+        if let Some(total) = self.authoritative_total {
+            let base = self.estimate_at_last_response;
+            let reseeded = if base == 0 {
+                new_estimate
+            } else {
+                (new_estimate as u128 * total as u128 / base as u128) as u64
+            };
+            self.authoritative_total = Some(reseeded.min(total));
+        }
+        self.estimate_at_last_response = new_estimate;
+        self.estimated_since_model = 0;
+        self.usage_anchor_item_count = new_item_count;
+    }
+
+    /// rewind：丢弃权威基线，按当前 items 纯估算。不得与 compact 共用。
+    pub fn reseeded_for_items(items: &[ConversationItem]) -> Self {
+        Self {
+            authoritative_total: None,
+            estimate_at_last_response: estimate_items_tokens(items),
+            estimated_since_model: 0,
+            last_usage_completeness: UsageCompleteness::Missing,
+            usage_anchor_item_count: items.len() as u64,
+        }
+    }
+
+    pub fn restore_against_items(&mut self, items: &[ConversationItem]) {
+        let Ok(anchor) = usize::try_from(self.usage_anchor_item_count) else {
+            self.clear_authoritative();
+            return;
+        };
+        if self.authoritative_total.is_none() || anchor > items.len() {
+            self.clear_authoritative();
+            return;
+        }
+        let tail = &items[anchor..];
+        if tail.iter().any(is_provider_output_item) {
+            self.clear_authoritative();
+            return;
+        }
+        self.estimated_since_model = estimate_delta_items(tail);
+    }
+
+    fn clear_authoritative(&mut self) {
+        self.authoritative_total = None;
+        self.estimated_since_model = 0;
+        self.last_usage_completeness = UsageCompleteness::Missing;
+        self.usage_anchor_item_count = 0;
+    }
+}
+
+pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
+    let mut bytes = 0usize;
+    for item in items {
+        match item {
+            ConversationItem::System(i) => bytes += i.content.len(),
+            ConversationItem::User(i) => bytes += i.content.len() + i.images.len() * 1_200,
+            ConversationItem::Assistant(i) => {
+                bytes += i.content.len();
+                for call in &i.tool_calls {
+                    bytes += call.name.len() + call.arguments.len();
+                }
+            }
+            ConversationItem::ToolResult(i) => bytes += i.content.len(),
+            ConversationItem::SystemReminder(i) => bytes += i.content.len(),
+            ConversationItem::Reasoning(i) => {
+                if let Some(raw) = &i.raw {
+                    bytes += raw.byte_len();
+                } else {
+                    bytes += i.text.as_deref().map(str::len).unwrap_or(0);
+                    bytes += i.encrypted.as_deref().map(str::len).unwrap_or(0);
+                }
+            }
+            ConversationItem::BackendToolCall(i) => {
+                bytes += i.raw.byte_len();
+            }
+        }
+    }
+    bytes.div_ceil(4) as u64
+}
+
+pub(crate) fn estimate_delta_items(items: &[ConversationItem]) -> u64 {
+    items
+        .iter()
+        .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+        .fold(0u64, u64::saturating_add)
+}
+
+pub(crate) fn is_provider_output_item(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::Assistant(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::BackendToolCall(_)
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub next_prompt_index: u64,
+    #[serde(default)]
+    pub jsonl_item_count: u64,
+    #[serde(default)]
+    pub usage: TokenLedger,
+}
+
+impl SessionMeta {
+    pub fn new(next_prompt_index: u64, jsonl_item_count: u64, usage: TokenLedger) -> Self {
+        Self {
+            schema_version: persist::SCHEMA_VERSION,
+            next_prompt_index,
+            jsonl_item_count,
+            usage,
+        }
+    }
+}
+
+pub fn meta_path_for(session: &std::path::Path) -> std::path::PathBuf {
+    let mut name = session.file_name().unwrap_or_default().to_os_string();
+    name.push(".meta.json");
+    session.with_file_name(name)
+}
+
+pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+    Ok(Some(meta))
+}
+
+pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // `s.jsonl.meta.json`.with_extension("meta.tmp") 会变成 `s.jsonl.meta.meta.tmp`。
+    // 与 persist.rs rewrite 一样：同目录、file_name + ".tmp"，再 rename。
+    let tmp = {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".tmp");
+        path.with_file_name(name)
+    };
+    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_usage_resets_delta_and_sets_authoritative() {
+        let mut ledger = TokenLedger::default();
+        ledger.estimated_since_model = 500;
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(10_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            9_000,
+            12,
+        );
+        assert_eq!(ledger.authoritative_total, Some(10_000));
+        assert_eq!(ledger.estimated_since_model, 0);
+        assert_eq!(ledger.estimate_at_last_response, 9_000);
+        assert_eq!(ledger.last_usage_completeness, UsageCompleteness::Complete);
+        assert_eq!(ledger.usage_anchor_item_count, 12);
+    }
+
+    #[test]
+    fn missing_usage_keeps_pure_estimation() {
+        let ledger = TokenLedger::default();
+        assert_eq!(ledger.effective_input_tokens(1_234), 1_234);
+    }
+
+    #[test]
+    fn effective_total_is_authoritative_plus_delta() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            100,
+            2,
+        );
+        ledger.estimated_since_model = 30;
+        assert_eq!(ledger.effective_input_tokens(999_999), 150); // 120 + 30
+    }
+
+    #[test]
+    fn reseed_after_compaction_uses_ratio_capped_at_pre_total() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(10_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            5_000,
+            8,
+        );
+        ledger.reseed_after_compaction(1_000, 3); // ratio 0.2 -> 2_000
+        assert_eq!(ledger.authoritative_total, Some(2_000));
+        assert_eq!(ledger.estimate_at_last_response, 1_000);
+        assert_eq!(ledger.estimated_since_model, 0);
+    }
+
+    #[test]
+    fn partial_usage_clears_authoritative_and_uses_full_estimate() {
+        let mut ledger = TokenLedger::default();
+        ledger.authoritative_total = Some(999);
+        ledger.record_usage(
+            &TokenUsage {
+                input_tokens: Some(10),
+                completeness: UsageCompleteness::Partial,
+                ..Default::default()
+            },
+            8,
+            3,
+        );
+        assert_eq!(ledger.last_usage_completeness, UsageCompleteness::Partial);
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(123), 123);
+    }
+
+    #[test]
+    fn stale_sidecar_rebuilds_delta_from_jsonl_anchor() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(1_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            800,
+            2,
+        );
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u"),
+            ConversationItem::tool_result("c", "x".repeat(400)),
+        ];
+        ledger.restore_against_items(&items);
+        assert_eq!(ledger.authoritative_total, Some(1_000));
+        assert!(ledger.estimated_since_model >= 100);
+    }
+
+    #[test]
+    fn stale_sidecar_across_provider_response_clears_authoritative() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(1_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            800,
+            2,
+        );
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u"),
+            ConversationItem::assistant("new", vec![]),
+        ];
+        ledger.restore_against_items(&items);
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(321), 321);
+    }
+
+    #[test]
+    fn invalid_anchor_falls_back_to_full_estimate() {
+        let mut ledger = TokenLedger::default();
+        ledger.authoritative_total = Some(9_999);
+        ledger.usage_anchor_item_count = 8;
+        ledger.restore_against_items(&[ConversationItem::user("only")]);
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(50), 50);
+    }
+
+    #[test]
+    fn missing_usage_after_complete_response_clears_old_authoritative_baseline() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(1_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            800,
+            2,
+        );
+        ledger.record_usage(&TokenUsage::default(), 900, 3);
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(900), 900);
+    }
+
+    #[test]
+    fn compact_reseed_keeps_scaled_complete_baseline() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(10_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            5_000,
+            8,
+        );
+        ledger.reseed_after_compaction(1_000, 3);
+        assert_eq!(ledger.authoritative_total, Some(2_000));
+    }
+
+    #[test]
+    fn reseeded_for_items_clears_authoritative_baseline() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(10_000),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            5_000,
+            4,
+        );
+        let items = vec![ConversationItem::user("keep")];
+        let rewound = TokenLedger::reseeded_for_items(&items);
+        assert_eq!(rewound.authoritative_total, None);
+        assert_eq!(rewound.last_usage_completeness, UsageCompleteness::Missing);
+        assert_eq!(rewound.usage_anchor_item_count, 1);
+        assert_eq!(ledger.authoritative_total, Some(10_000));
+    }
+
+    #[test]
+    fn session_meta_new_writes_schema_version_constant() {
+        let meta = SessionMeta::new(3, 7, TokenLedger::default());
+        assert_eq!(meta.schema_version, persist::SCHEMA_VERSION);
+        assert_ne!(meta.schema_version, 0);
+        let encoded = serde_json::to_string(&meta).unwrap();
+        assert!(encoded.contains("\"schema_version\":2"));
+        assert!(!encoded.contains("\"schema_version\":0"));
+    }
+
+    #[test]
+    fn session_meta_rejects_missing_schema_version() {
+        let raw = r#"{"next_prompt_index":1,"jsonl_item_count":2}"#;
+        assert!(serde_json::from_str::<SessionMeta>(raw).is_err());
+    }
+}

@@ -1,14 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nanobuild_types::{
-    AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ToolResultItem, ToolSpec,
+    AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::ChatCommand;
 use crate::persist;
+use crate::usage::{self, TokenLedger};
 use crate::{actor, ChatError, ChatResult};
+
+pub use crate::commands::ChatRequest;
 
 #[derive(Clone)]
 pub struct ChatStateHandle {
@@ -30,7 +33,13 @@ impl ChatStateHandle {
             path: path.clone(),
             writer: file,
         };
-        Ok(Self::start(path, persistence, vec![system]))
+        Ok(Self::start(
+            path,
+            persistence,
+            vec![system],
+            TokenLedger::default(),
+            0,
+        ))
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
@@ -38,11 +47,18 @@ impl ChatStateHandle {
         persist::apply_current_system(&mut items, current_system);
         persist::fill_missing_tool_results(&mut items);
         let file = persist::rewrite_jsonl(&path, &items).await?;
+        let (ledger, next_prompt_index) = load_validated_ledger(&path, &items);
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
         };
-        Ok(Self::start(path, persistence, items))
+        Ok(Self::start(
+            path,
+            persistence,
+            items,
+            ledger,
+            next_prompt_index,
+        ))
     }
 
     /// Inject a custom writer (tests: fail-after-N / in-memory). Production uses [`Self::spawn`].
@@ -60,6 +76,8 @@ impl ChatStateHandle {
             path,
             actor::ChatPersistence::Injected(Box::new(writer)),
             vec![system],
+            TokenLedger::default(),
+            0,
         ))
     }
 
@@ -67,9 +85,17 @@ impl ChatStateHandle {
         path: PathBuf,
         persistence: actor::ChatPersistence,
         items: Vec<ConversationItem>,
+        ledger: TokenLedger,
+        next_prompt_index: u64,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        tokio::spawn(actor::run(persistence, items, cmd_rx));
+        tokio::spawn(actor::run(
+            persistence,
+            items,
+            ledger,
+            next_prompt_index,
+            cmd_rx,
+        ));
         Self { cmd_tx, path }
     }
 
@@ -97,7 +123,7 @@ impl ChatStateHandle {
         &self,
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,
-    ) -> ChatResult<ConversationRequest> {
+    ) -> ChatResult<ChatRequest> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::BuildRequest {
@@ -125,6 +151,55 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    pub async fn record_usage(&self, usage: Option<TokenUsage>) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::RecordUsage {
+                usage: usage.unwrap_or_default(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn usage_snapshot(&self) -> ChatResult<TokenLedger> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::UsageSnapshot { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn reseed_after_compaction(&self, items: &[ConversationItem]) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ReseedAfterCompaction {
+                items: items.to_vec(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn reseed_usage_for_rewind(&self, items: &[ConversationItem]) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ReseedForRewind {
+                items: items.to_vec(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn reserve_prompt_index(&self) -> ChatResult<u64> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ReservePromptIndex { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub fn path(&self) -> PathBuf {
         self.path.clone()
     }
@@ -135,5 +210,290 @@ impl ChatStateHandle {
             .send(ChatCommand::Push { item, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+}
+
+fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedger, u64) {
+    let meta_path = usage::meta_path_for(path);
+    match usage::read_meta(&meta_path) {
+        Ok(None) => {
+            tracing::info!("session meta sidecar missing; using local token estimate");
+            (TokenLedger::default(), 0)
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "session meta sidecar unreadable; recomputing usage"
+            );
+            (TokenLedger::default(), 0)
+        }
+        Ok(Some(meta)) => {
+            if meta.schema_version != persist::SCHEMA_VERSION {
+                tracing::warn!(
+                    schema_version = meta.schema_version,
+                    expected = persist::SCHEMA_VERSION,
+                    "unsupported session meta schema; recomputing usage"
+                );
+                return (TokenLedger::default(), 0);
+            }
+            let item_count = items.len() as u64;
+            if meta.jsonl_item_count > item_count {
+                tracing::warn!(
+                    meta_items = meta.jsonl_item_count,
+                    jsonl_items = item_count,
+                    "session meta item count ahead of JSONL; recomputing usage"
+                );
+                return (TokenLedger::default(), 0);
+            }
+            if meta.usage.usage_anchor_item_count > item_count {
+                tracing::warn!(
+                    anchor = meta.usage.usage_anchor_item_count,
+                    jsonl_items = item_count,
+                    "session meta usage anchor past JSONL; recomputing usage"
+                );
+                return (TokenLedger::default(), 0);
+            }
+            let mut ledger = meta.usage;
+            ledger.restore_against_items(items);
+            (ledger, meta.next_prompt_index)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use nanobuild_types::{
+        ApiBackend, AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem,
+        UsageCompleteness,
+    };
+
+    use super::ChatStateHandle;
+    use crate::persist;
+    use crate::usage::{self, SessionMeta, TokenLedger};
+
+    fn complete_usage(total: u64) -> TokenUsage {
+        TokenUsage {
+            total_tokens: Some(total),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ledger_records_usage_and_counts_non_assistant_pushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("hello world".into()).await.unwrap(); // 增加 delta
+        chat.record_usage(Some(complete_usage(1_000)))
+            .await
+            .unwrap();
+        let ledger = chat.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, Some(1_000));
+        assert_eq!(ledger.estimated_since_model, 0);
+        chat.push_tool_result(ToolResultItem {
+            tool_call_id: "c".into(),
+            content: "x".repeat(400),
+        })
+        .await
+        .unwrap();
+        let ledger = chat.usage_snapshot().await.unwrap();
+        assert!(ledger.estimated_since_model >= 100); // 400 bytes / 4
+                                                      // meta sidecar 已写出且可恢复
+        let meta = crate::usage::read_meta(&crate::usage::meta_path_for(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.usage.authoritative_total, Some(1_000));
+    }
+
+    #[tokio::test]
+    async fn resume_restores_complete_usage_from_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(4_200)))
+            .await
+            .unwrap();
+        drop(chat);
+
+        let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let ledger = loaded.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, Some(4_200));
+        assert_eq!(ledger.last_usage_completeness, UsageCompleteness::Complete);
+    }
+
+    #[tokio::test]
+    async fn resume_rebuilds_delta_from_jsonl_tail_when_sidecar_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(1_000)))
+            .await
+            .unwrap();
+        chat.push_tool_result(ToolResultItem {
+            tool_call_id: "c".into(),
+            content: "x".repeat(400),
+        })
+        .await
+        .unwrap();
+        drop(chat);
+
+        let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let ledger = loaded.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, Some(1_000));
+        assert!(ledger.estimated_since_model >= 100);
+    }
+
+    #[tokio::test]
+    async fn resume_clears_authoritative_when_stale_tail_has_provider_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(1_000)))
+            .await
+            .unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "unrecorded".into(),
+            tool_calls: vec![],
+        })
+        .await
+        .unwrap();
+        drop(chat);
+
+        let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let ledger = loaded.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(321), 321);
+    }
+
+    #[tokio::test]
+    async fn resume_clears_authoritative_when_sidecar_item_count_is_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("hi".into()).await.unwrap();
+        drop(chat);
+
+        let mut usage = TokenLedger::default();
+        usage.authoritative_total = Some(9_999);
+        usage.usage_anchor_item_count = 8;
+        usage::write_meta_atomic(
+            &usage::meta_path_for(&path),
+            &SessionMeta::new(0, 99, usage),
+        )
+        .unwrap();
+
+        let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let ledger = loaded.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(50), 50);
+    }
+
+    #[tokio::test]
+    async fn resume_uses_full_estimate_when_sidecar_is_corrupt_future_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(1_000)))
+            .await
+            .unwrap();
+        drop(chat);
+
+        let meta_path = usage::meta_path_for(&path);
+        std::fs::write(&meta_path, "{not-json").unwrap();
+        let loaded = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.usage_snapshot().await.unwrap().authoritative_total,
+            None
+        );
+
+        let mut usage = TokenLedger::default();
+        usage.authoritative_total = Some(1_000);
+        let mut future = SessionMeta::new(0, 1, usage);
+        future.schema_version = persist::SCHEMA_VERSION + 1;
+        usage::write_meta_atomic(&meta_path, &future).unwrap();
+        let loaded = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.usage_snapshot().await.unwrap().authoritative_total,
+            None
+        );
+
+        std::fs::remove_file(&meta_path).unwrap();
+        let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let ledger = loaded.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.last_usage_completeness, UsageCompleteness::Missing);
+        assert_eq!(ledger.effective_input_tokens(77), 77);
+    }
+
+    #[tokio::test]
+    async fn reserved_prompt_index_survives_exit_without_jsonl_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let first = chat.reserve_prompt_index().await.unwrap();
+        drop(chat);
+
+        let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let second = loaded.reserve_prompt_index().await.unwrap();
+        assert!(second > first, "first={first} second={second}");
+    }
+
+    #[tokio::test]
+    async fn rewind_reseed_clears_authoritative_unlike_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+        chat.record_usage(Some(complete_usage(10_000)))
+            .await
+            .unwrap();
+        let items = vec![ConversationItem::user("keep")];
+        chat.reseed_usage_for_rewind(&items).await.unwrap();
+        let rewound = chat.usage_snapshot().await.unwrap();
+        assert_eq!(rewound.authoritative_total, None);
+        assert_eq!(rewound.last_usage_completeness, UsageCompleteness::Missing);
+
+        chat.record_usage(Some(complete_usage(10_000)))
+            .await
+            .unwrap();
+        chat.reseed_after_compaction(&items).await.unwrap();
+        let compacted = chat.usage_snapshot().await.unwrap();
+        assert!(compacted.authoritative_total.is_some());
+    }
+
+    #[tokio::test]
+    async fn build_request_includes_ledger_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+        chat.record_usage(Some(complete_usage(42))).await.unwrap();
+        let chat_request = chat
+            .build_request(
+                vec![],
+                ProviderScope::new(ApiBackend::ChatCompletions, "test", "m"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chat_request.ledger.authoritative_total, Some(42));
+        assert_eq!(chat_request.request.model, "m");
     }
 }

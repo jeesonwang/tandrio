@@ -1034,6 +1034,7 @@ name = "nanobuild-chat"
 version = "0.1.0"
 dependencies = [
  "nanobuild-types",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

@@ -81,6 +81,8 @@ pub async fn compact_chat(
     new_items.push(ConversationItem::system_reminder(summary));
     new_items.extend(split.tail);
     ctx.chat.replace_items(new_items).await?;
+    let compacted_items = ctx.chat.items().await?;
+    ctx.chat.reseed_after_compaction(&compacted_items).await?;
     Ok(CompactOutcome::Compacted)
 }
 

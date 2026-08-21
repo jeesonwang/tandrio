@@ -1,11 +1,15 @@
 use std::path::PathBuf;
 
-use nanobuild_types::ConversationItem;
+use nanobuild_types::{ConversationItem, TokenUsage};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
-use crate::commands::ChatCommand;
+use crate::commands::{ChatCommand, ChatRequest};
 use crate::persist;
+use crate::usage::{
+    estimate_items_tokens, is_provider_output_item, meta_path_for, write_meta_atomic, SessionMeta,
+    TokenLedger,
+};
 use crate::{ChatError, ChatResult};
 
 pub(crate) enum ChatPersistence {
@@ -35,19 +39,30 @@ impl ChatPersistence {
             )),
         }
     }
+
+    fn session_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::File { path, .. } => Some(path),
+            Self::Injected(_) => None,
+        }
+    }
 }
 
 pub(crate) async fn run(
     mut persistence: ChatPersistence,
     mut items: Vec<ConversationItem>,
+    mut ledger: TokenLedger,
+    mut next_prompt_index: u64,
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
 ) {
     let mut failed: Option<String> = None;
+    let mut meta_dirty = false;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             ChatCommand::Push { item, reply } => {
-                let _ = reply.send(push(&mut persistence, &mut items, &mut failed, item).await);
+                let _ = reply
+                    .send(push(&mut persistence, &mut items, &mut ledger, &mut failed, item).await);
             }
             ChatCommand::BuildRequest {
                 tools,
@@ -58,6 +73,7 @@ pub(crate) async fn run(
                     repair_and_build(
                         &mut persistence,
                         &mut items,
+                        &ledger,
                         &mut failed,
                         tools,
                         provider_scope,
@@ -71,6 +87,50 @@ pub(crate) async fn run(
             ChatCommand::Replace { items: next, reply } => {
                 let _ = reply.send(replace(&mut persistence, &mut items, &mut failed, next).await);
             }
+            ChatCommand::RecordUsage { usage, reply } => {
+                let _ = reply.send(record_usage(
+                    &persistence,
+                    &items,
+                    &mut ledger,
+                    next_prompt_index,
+                    &mut failed,
+                    &mut meta_dirty,
+                    usage,
+                ));
+            }
+            ChatCommand::UsageSnapshot { reply } => {
+                let _ = reply.send(snapshot(&failed, || ledger.clone()));
+            }
+            ChatCommand::ReseedAfterCompaction { items: next, reply } => {
+                let _ = reply.send(reseed_after_compaction(
+                    &persistence,
+                    &next,
+                    &mut ledger,
+                    next_prompt_index,
+                    &mut failed,
+                    &mut meta_dirty,
+                ));
+            }
+            ChatCommand::ReseedForRewind { items: next, reply } => {
+                let _ = reply.send(reseed_for_rewind(
+                    &persistence,
+                    &next,
+                    &mut ledger,
+                    next_prompt_index,
+                    &mut failed,
+                    &mut meta_dirty,
+                ));
+            }
+            ChatCommand::ReservePromptIndex { reply } => {
+                let _ = reply.send(reserve_prompt_index(
+                    &persistence,
+                    &items,
+                    &ledger,
+                    &mut next_prompt_index,
+                    &mut failed,
+                    &mut meta_dirty,
+                ));
+            }
         }
     }
 }
@@ -78,6 +138,7 @@ pub(crate) async fn run(
 async fn push(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     item: ConversationItem,
 ) -> ChatResult<()> {
@@ -86,6 +147,11 @@ async fn push(
     }
     match persistence.append(&item).await {
         Ok(()) => {
+            if !is_provider_output_item(&item) {
+                ledger.estimated_since_model = ledger
+                    .estimated_since_model
+                    .saturating_add(estimate_items_tokens(std::slice::from_ref(&item)));
+            }
             items.push(item);
             Ok(())
         }
@@ -126,10 +192,11 @@ fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult
 async fn repair_and_build(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
+    ledger: &TokenLedger,
     failed: &mut Option<String>,
     tools: Vec<nanobuild_types::ToolSpec>,
     provider_scope: nanobuild_types::ProviderScope,
-) -> ChatResult<nanobuild_types::ConversationRequest> {
+) -> ChatResult<ChatRequest> {
     snapshot(failed, || ())?;
     let repaired = persist::fill_missing_tool_results(items);
     if repaired > 0 {
@@ -138,11 +205,101 @@ async fn repair_and_build(
             return Err(err);
         }
     }
-    Ok(nanobuild_types::ConversationRequest::new(
-        provider_scope,
-        items.clone(),
-        tools,
-    ))
+    Ok(ChatRequest {
+        request: nanobuild_types::ConversationRequest::new(provider_scope, items.clone(), tools),
+        ledger: ledger.clone(),
+    })
+}
+
+fn record_usage(
+    persistence: &ChatPersistence,
+    items: &[ConversationItem],
+    ledger: &mut TokenLedger,
+    next_prompt_index: u64,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    usage: TokenUsage,
+) -> ChatResult<()> {
+    snapshot(failed, || ())?;
+    ledger.record_usage(&usage, estimate_items_tokens(items), items.len() as u64);
+    let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
+    Ok(())
+}
+
+fn reseed_after_compaction(
+    persistence: &ChatPersistence,
+    items: &[ConversationItem],
+    ledger: &mut TokenLedger,
+    next_prompt_index: u64,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+) -> ChatResult<()> {
+    snapshot(failed, || ())?;
+    ledger.reseed_after_compaction(estimate_items_tokens(items), items.len() as u64);
+    let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
+    Ok(())
+}
+
+fn reseed_for_rewind(
+    persistence: &ChatPersistence,
+    items: &[ConversationItem],
+    ledger: &mut TokenLedger,
+    next_prompt_index: u64,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+) -> ChatResult<()> {
+    snapshot(failed, || ())?;
+    *ledger = TokenLedger::reseeded_for_items(items);
+    let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
+    Ok(())
+}
+
+fn reserve_prompt_index(
+    persistence: &ChatPersistence,
+    items: &[ConversationItem],
+    ledger: &TokenLedger,
+    next_prompt_index: &mut u64,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+) -> ChatResult<u64> {
+    snapshot(failed, || ())?;
+    let reserved = *next_prompt_index;
+    *next_prompt_index = next_prompt_index.saturating_add(1);
+    match persist_meta(persistence, items, ledger, *next_prompt_index, meta_dirty) {
+        Ok(()) => Ok(reserved),
+        Err(error) => {
+            *next_prompt_index = reserved;
+            Err(error.into())
+        }
+    }
+}
+
+fn persist_meta(
+    persistence: &ChatPersistence,
+    items: &[ConversationItem],
+    ledger: &TokenLedger,
+    next_prompt_index: u64,
+    meta_dirty: &mut bool,
+) -> std::io::Result<()> {
+    let Some(path) = persistence.session_path() else {
+        return Ok(());
+    };
+    let meta = SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone());
+    match write_meta_atomic(&meta_path_for(path), &meta) {
+        Ok(()) => {
+            *meta_dirty = false;
+            Ok(())
+        }
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                already_dirty = *meta_dirty,
+                "failed to persist session meta sidecar"
+            );
+            *meta_dirty = true;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

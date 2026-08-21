@@ -6,6 +6,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::ChatResult;
 
+pub(crate) const SCHEMA_VERSION: u32 = 2;
+
 pub(crate) fn read_jsonl(path: &Path) -> ChatResult<Vec<ConversationItem>> {
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
@@ -26,7 +28,7 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<Vec<ConversationItem>> {
             Ok(item) => items.push(item),
             Err(err) => {
                 if has_newline {
-                    tracing::warn!(%err, line = trimmed, "skipping malformed JSONL line");
+                    tracing::warn!(%err, "skipping malformed JSONL line");
                 }
             }
         }

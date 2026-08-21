@@ -43,6 +43,17 @@ impl Drop for CurrentRequestGuard {
     }
 }
 
+async fn persist_sample_response(
+    ctx: &TurnCtx,
+    response: ConversationResponse,
+) -> Result<(), ChatError> {
+    for item in response.items {
+        ctx.chat.push_item(item).await?;
+    }
+    ctx.chat.record_usage(response.usage).await?;
+    Ok(())
+}
+
 pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError) -> TurnOutcome {
     let message = error.to_string();
     let _ = events.send(SessionEvent::Error {
@@ -94,16 +105,19 @@ pub async fn process_conversation_turn(
         }
 
         let tools = ctx.bridge.tool_definitions();
-        let req = match ctx
+        let chat_request = match ctx
             .chat
             .build_request(tools, ctx.provider_scope.clone())
             .await
         {
-            Ok(req) => req,
+            Ok(chat_request) => chat_request,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
+        let req = chat_request.request;
         let token_estimate = estimate_request_token_budget(&req);
-        let estimated_input_tokens = token_estimate.input_tokens();
+        let estimated_input_tokens = chat_request
+            .ledger
+            .effective_input_tokens(token_estimate.input_tokens());
         if !compacted
             && super::compact::should_auto_compact(
                 estimated_input_tokens,
@@ -177,10 +191,8 @@ pub async fn process_conversation_turn(
         if response.items.is_empty() {
             return TurnOutcome::Empty;
         }
-        for item in response.items {
-            if let Err(error) = ctx.chat.push_item(item).await {
-                return persistence_outcome(&ctx.events, error);
-            }
+        if let Err(error) = persist_sample_response(&ctx, response).await {
+            return persistence_outcome(&ctx.events, error);
         }
         if tool_calls.is_empty() {
             return TurnOutcome::Completed { final_text };
@@ -375,11 +387,14 @@ mod tests {
 
     use nanobuild_agent::AgentDefinition;
     use nanobuild_chat::ChatStateHandle;
-    use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+    use nanobuild_sampler::{
+        scripted_handle, scripted_handle_with_limits, SamplingEvent, ScriptedResponse,
+    };
     use nanobuild_tools::AtomicPermission;
     use nanobuild_types::{
-        ApiBackend, BackendToolCallItem, ConversationItem, ConversationResponse, ProviderRawItem,
-        ProviderScope, ReasoningItem, MAX_PROVIDER_ITEM_BYTES,
+        ApiBackend, AssistantItem, BackendToolCallItem, ConversationItem, ConversationResponse,
+        ProviderRawItem, ProviderScope, ReasoningItem, TokenUsage, UsageCompleteness,
+        MAX_PROVIDER_ITEM_BYTES,
     };
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -406,6 +421,29 @@ mod tests {
             request_id: String::new(),
             response: ConversationResponse::with_items(items),
         }])
+    }
+
+    fn completed_with_usage(text: &str, usage: Option<TokenUsage>) -> ScriptedResponse {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse {
+                items: vec![ConversationItem::assistant(text, vec![])],
+                usage,
+                stop_reason: None,
+            },
+        }])
+    }
+
+    async fn seed_user_turns(chat: &ChatStateHandle, n: usize, assistant_content: &str) {
+        for i in 1..=n {
+            chat.push_user_message(format!("u{i}")).await.unwrap();
+            chat.push_assistant(AssistantItem {
+                content: assistant_content.to_string(),
+                tool_calls: vec![],
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -697,5 +735,201 @@ mod tests {
         assert!(!items
             .iter()
             .any(|item| matches!(item, ConversationItem::Reasoning(_))));
+    }
+
+    #[tokio::test]
+    async fn complete_usage_is_recorded_after_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let usage = TokenUsage {
+            total_tokens: Some(5_000),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        };
+        let (sampler, _) = scripted_handle(vec![
+            completed_with_usage("ok", Some(usage.clone())),
+            completed_with_usage("again", Some(usage)),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "ok".into()
+            }
+        );
+        assert_eq!(
+            chat.usage_snapshot().await.unwrap().authoritative_total,
+            Some(5_000)
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p2".into(),
+            text: "more".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "again".into()
+            }
+        );
+        assert_eq!(
+            chat.usage_snapshot().await.unwrap().authoritative_total,
+            Some(5_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_missing_and_zero_usage_clear_authoritative_and_auto_compact_uses_full_estimate(
+    ) {
+        let fixtures = [
+            Some(TokenUsage {
+                input_tokens: Some(10),
+                completeness: UsageCompleteness::Partial,
+                ..Default::default()
+            }),
+            None,
+            Some(TokenUsage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                total_tokens: Some(0),
+                completeness: UsageCompleteness::Missing,
+                ..Default::default()
+            }),
+        ];
+        for usage in fixtures {
+            let dir = tempfile::tempdir().unwrap();
+            let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let (sampler, _) = scripted_handle_with_limits(
+                vec![
+                    completed_with_usage("ok", usage.clone()),
+                    completed_text("summary"),
+                    completed_text("after compact"),
+                ],
+                64,
+                8,
+            );
+            let handle = AgentHost::new_session_with_handles(
+                dir.path().to_path_buf(),
+                AgentDefinition::builtin(),
+                sampler,
+                chat.clone(),
+                Arc::new(AtomicPermission::deny_by_default()),
+                test_wiring(),
+            );
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                prompt_id: "p1".into(),
+                text: "hi".into(),
+                respond_to: tx,
+            });
+            assert_eq!(
+                timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+                TurnOutcome::Completed {
+                    final_text: "ok".into()
+                }
+            );
+            assert_eq!(
+                chat.usage_snapshot().await.unwrap().authoritative_total,
+                None
+            );
+
+            seed_user_turns(&chat, 5, &"x".repeat(400)).await;
+
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                prompt_id: "p2".into(),
+                text: "go".into(),
+                respond_to: tx,
+            });
+            assert_eq!(
+                timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+                TurnOutcome::Completed {
+                    final_text: "after compact".into()
+                }
+            );
+            let items = chat.items().await.unwrap();
+            assert!(
+                items.iter().any(|item| matches!(
+                    item,
+                    ConversationItem::SystemReminder(reminder) if reminder.content == "summary"
+                )),
+                "next round must auto-compact using the full local estimate: {items:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_after_complete_usage_keeps_scaled_authoritative_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![
+            completed_with_usage(
+                "ok",
+                Some(TokenUsage {
+                    total_tokens: Some(10_000),
+                    completeness: UsageCompleteness::Complete,
+                    ..Default::default()
+                }),
+            ),
+            completed_text("sum"),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "ok".into()
+            }
+        );
+        assert_eq!(
+            chat.usage_snapshot().await.unwrap().authoritative_total,
+            Some(10_000)
+        );
+
+        seed_user_turns(&chat, 5, "a").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact { respond_to: tx });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        let ledger = chat.usage_snapshot().await.unwrap();
+        assert!(
+            ledger.authoritative_total.is_some(),
+            "compact must keep a scaled Complete baseline, got {ledger:?}"
+        );
     }
 }

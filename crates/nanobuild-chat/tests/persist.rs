@@ -153,7 +153,8 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
             ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok"),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .request;
     match req.items.get(3) {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
@@ -216,7 +217,8 @@ async fn build_request_order_is_system_then_history() {
             ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok"),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .request;
     assert_eq!(req.model, "grok");
     assert_eq!(req.tools, tools);
     assert_eq!(
@@ -312,7 +314,11 @@ async fn same_scope_build_request_replays_opaque_items_byte_stable() {
     .unwrap();
 
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
-    let req = chat.build_request(vec![], scope.clone()).await.unwrap();
+    let req = chat
+        .build_request(vec![], scope.clone())
+        .await
+        .unwrap()
+        .request;
     assert_eq!(req.items.get(2), Some(&reasoning));
     let body = encode_messages(&req).unwrap();
     let rendered = body.to_string();
