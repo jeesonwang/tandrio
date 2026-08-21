@@ -67,11 +67,11 @@ fn reject_compact_message(compact_running: bool) -> &'static str {
     }
 }
 
-#[derive(Debug, Default)]
 pub struct SessionUiOptions {
     pub resume_path: Option<PathBuf>,
     pub first_prompt: Option<String>,
     pub max_turns: Option<u32>,
+    pub wiring: SessionWiring,
 }
 
 pub async fn run_session_ui(
@@ -83,6 +83,7 @@ pub async fn run_session_ui(
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
 ) -> i32 {
+    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     run_session_ui_with_options(
         cwd,
         definition,
@@ -93,6 +94,7 @@ pub async fn run_session_ui(
             resume_path,
             first_prompt,
             max_turns: None,
+            wiring,
         },
     )
     .await
@@ -121,6 +123,7 @@ pub async fn run_session_ui_with_input(
     first_prompt: Option<String>,
     input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
 ) -> i32 {
+    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     run_session_ui_with_input_options(
         cwd,
         definition,
@@ -131,6 +134,7 @@ pub async fn run_session_ui_with_input(
             resume_path,
             first_prompt,
             max_turns: None,
+            wiring,
         },
         input_rx,
     )
@@ -150,6 +154,7 @@ pub async fn run_session_ui_with_input_options(
         resume_path,
         first_prompt,
         max_turns,
+        wiring,
     } = options;
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
@@ -158,7 +163,7 @@ pub async fn run_session_ui_with_input_options(
         permission.clone(),
         resume_path,
         max_turns,
-        SessionWiring::new(sampler.provider_scope.clone()),
+        wiring.clone(),
     )
     .await
     {
@@ -190,6 +195,7 @@ pub async fn run_session_ui_with_input_options(
         definition,
         sampler,
         max_turns,
+        wiring,
     )
     .await
 }
@@ -205,6 +211,7 @@ pub async fn run_session_loop(
     definition: AgentDefinition,
     sampler: SamplerConfig,
 ) -> i32 {
+    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -215,6 +222,7 @@ pub async fn run_session_loop(
         definition,
         sampler,
         None,
+        wiring,
     )
     .await
 }
@@ -230,6 +238,7 @@ async fn run_session_loop_with_max_turns(
     definition: AgentDefinition,
     sampler: SamplerConfig,
     max_turns: Option<u32>,
+    wiring: SessionWiring,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
     let mut active_ask: Option<PermissionAsk> = None;
@@ -304,6 +313,7 @@ async fn run_session_loop_with_max_turns(
                         &definition,
                         &sampler,
                         max_turns,
+                        &wiring,
                     )
                     .await
                     {
@@ -336,6 +346,7 @@ async fn run_session_loop_with_max_turns(
                     &definition,
                     &sampler,
                     max_turns,
+                    &wiring,
                 )
                 .await
                 {
@@ -373,6 +384,7 @@ async fn run_session_loop_with_max_turns(
                         &definition,
                         &sampler,
                         max_turns,
+                        &wiring,
                     ).await {
                         return code;
                     }
@@ -572,6 +584,7 @@ async fn apply_after_cancel(
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
     max_turns: Option<u32>,
+    wiring: &SessionWiring,
 ) -> Option<i32> {
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
@@ -594,6 +607,7 @@ async fn apply_after_cancel(
                 sampler,
                 None,
                 max_turns,
+                wiring,
             )
             .await;
             None
@@ -613,6 +627,7 @@ async fn apply_after_cancel(
                 sampler,
                 Some(path),
                 max_turns,
+                wiring,
             )
             .await;
             None
@@ -635,12 +650,13 @@ async fn replace_session(
     sampler: &SamplerConfig,
     resume_path: Option<PathBuf>,
     max_turns: Option<u32>,
+    wiring: &SessionWiring,
 ) {
     let next_cwd = handle.cwd();
     let next_definition = definition.clone();
     let next_sampler = sampler.clone();
     let next_permission = permission.clone();
-    let next_wiring = SessionWiring::new(sampler.provider_scope.clone());
+    let next_wiring = wiring.clone();
     match handle_clear(handle, false, move || {
         AgentHost::new_session_with_max_turns(
             next_cwd,
@@ -722,6 +738,7 @@ async fn handle_line(
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
     max_turns: Option<u32>,
+    wiring: &SessionWiring,
 ) -> Option<i32> {
     if active_ask.is_some() {
         let grant = active_ask.as_ref().and_then(|ask| ask.grant.clone());
@@ -799,6 +816,7 @@ async fn handle_line(
                         definition,
                         sampler,
                         max_turns,
+                        wiring,
                     )
                     .await
                     {
@@ -835,6 +853,7 @@ async fn handle_line(
                 definition,
                 sampler,
                 max_turns,
+                wiring,
             )
             .await
             {

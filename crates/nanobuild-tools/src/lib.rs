@@ -1,9 +1,11 @@
+mod anchored;
 mod bridge;
 mod dispatch;
 pub mod implementations;
 mod paths;
 mod permission;
 mod preview;
+pub mod rules;
 mod serde_lenient;
 mod shell_state;
 mod tasks;
@@ -11,12 +13,18 @@ mod tool;
 
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
-pub use paths::resolve_path;
+pub use paths::{canonicalize_nearest_existing, normalize_path, resolve_path};
 pub use permission::{
     grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,
     PermissionHandle, AUTO_ALLOW_TOOLS,
 };
 pub use preview::preview_summary;
+pub use rules::{
+    accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,
+    ApprovalScope, ApprovedAccessSet, AskMatch, BashEnforcement, PermissionPolicy, PermissionRule,
+    PolicyCompileError, PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction,
+    RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
+};
 pub use shell_state::{private_state_file, ShellState};
 pub use tasks::{BackgroundTask, TaskRegistry, TaskSnapshot, TaskStatus};
-pub use tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
+pub use tool::{permission_denied, Tool, ToolContext, ToolOutputDelta, ToolRunResult};

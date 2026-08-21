@@ -76,8 +76,16 @@ impl Tool for GrepTool {
         let mut hits = Vec::new();
         let mut truncated = false;
 
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|g| g.blocks_read(&root, &ctx.read_phase))
+        {
+            return crate::tool::permission_denied("");
+        }
+
         if root.is_file() {
-            truncated = search_file(&root, &ctx.cwd, &regex, &mut hits);
+            truncated = search_file(ctx, &root, &ctx.cwd, &regex, &mut hits);
         } else {
             let mut builder = WalkBuilder::new(&root);
             builder
@@ -119,7 +127,7 @@ impl Tool for GrepTool {
                 {
                     continue;
                 }
-                if search_file(entry.path(), &ctx.cwd, &regex, &mut hits) {
+                if search_file(ctx, entry.path(), &ctx.cwd, &regex, &mut hits) {
                     truncated = true;
                     break;
                 }
@@ -148,7 +156,20 @@ impl Tool for GrepTool {
     }
 }
 
-fn search_file(path: &Path, cwd: &Path, regex: &Regex, hits: &mut Vec<String>) -> bool {
+fn search_file(
+    ctx: &ToolContext,
+    path: &Path,
+    cwd: &Path,
+    regex: &Regex,
+    hits: &mut Vec<String>,
+) -> bool {
+    if ctx
+        .read_guard
+        .as_ref()
+        .is_some_and(|g| g.blocks_read(path, &ctx.read_phase))
+    {
+        return false;
+    }
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -182,5 +203,74 @@ fn truncate_line(line: &str) -> String {
         truncated
     } else {
         line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::implementations::list_dir::{ListDirArgs, ListDirTool};
+    use crate::rules::{
+        PermissionPolicy, PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool,
+        SessionPolicy,
+    };
+    use crate::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    fn deny_env_session() -> SessionPolicy {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        }])
+        .unwrap();
+        SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_without_path_and_list_dir_do_not_leak_denied_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "hello public").unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let session = deny_env_session();
+        let read_guard = ReadPathGuard::from_policy(&session, dir.path().to_path_buf());
+        let grep = GrepTool;
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(read_guard.clone()),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: None,
+        };
+        let result = grep
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "SECRET|hello".into(),
+                    path: None,
+                    glob: None,
+                },
+            )
+            .await;
+        assert!(!result.prompt_text.contains("SECRET"));
+        assert!(!result.prompt_text.contains(".env"));
+        assert!(result.prompt_text.contains("public") || result.ok);
+        let list = ListDirTool;
+        let listed = list
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+        assert!(!listed.prompt_text.contains(".env"));
     }
 }

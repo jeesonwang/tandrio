@@ -5,6 +5,10 @@ use nanobuild_sampler::{
     validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
+use nanobuild_tools::{
+    canonicalize_nearest_existing, default_sensitive_rules, BashEnforcement, PermissionPolicy,
+    PermissionRule, SessionPolicy,
+};
 use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 use serde::Deserialize;
 
@@ -31,6 +35,11 @@ pub struct AppConfig {
     pub models_url: Option<String>,
     pub models_inherit_request_config: bool,
     pub include_stream_options: bool,
+    pub permission_rules: Vec<PermissionRule>,
+    pub disable_default_deny: bool,
+    pub writable_roots: Vec<PathBuf>,
+    pub enforce_workspace_boundary: bool,
+    pub bash_requires_sandbox: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -51,6 +60,10 @@ pub enum ConfigError {
         "env_http_headers: environment variable {var} for header {header} is not set or is empty"
     )]
     MissingEnvVar { header: String, var: String },
+    #[error("invalid permission rule: {0}")]
+    BadPermissionRule(String),
+    #[error("invalid writable root: {0}")]
+    BadWritableRoot(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,6 +109,42 @@ struct FileConfig {
     context_window: Option<u64>,
     max_completion_tokens: Option<u32>,
     auto_compact_threshold_percent: Option<u8>,
+    #[serde(default)]
+    permission: PermissionFileConfig,
+    #[serde(default)]
+    workspace: WorkspaceFileConfig,
+}
+
+#[derive(Default, Deserialize)]
+struct PermissionFileConfig {
+    #[serde(default)]
+    rules: Vec<PermissionRule>,
+    #[serde(default)]
+    disable_default_deny: bool,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceFileConfig {
+    #[serde(default)]
+    writable_roots: Vec<PathBuf>,
+    #[serde(default = "default_enforce_boundary")]
+    enforce_boundary: bool,
+    #[serde(default)]
+    bash_requires_sandbox: bool,
+}
+
+impl Default for WorkspaceFileConfig {
+    fn default() -> Self {
+        Self {
+            writable_roots: Vec::new(),
+            enforce_boundary: true,
+            bash_requires_sandbox: false,
+        }
+    }
+}
+
+fn default_enforce_boundary() -> bool {
+    true
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -214,7 +263,57 @@ pub fn load_config(
         models_url,
         models_inherit_request_config: file.models_inherit_request_config.unwrap_or(false),
         include_stream_options: file.include_stream_options.unwrap_or(true),
+        permission_rules: file.permission.rules,
+        disable_default_deny: file.permission.disable_default_deny,
+        writable_roots: file.workspace.writable_roots,
+        enforce_workspace_boundary: file.workspace.enforce_boundary,
+        bash_requires_sandbox: file.workspace.bash_requires_sandbox,
     })
+}
+
+/// Assemble a session policy from loaded config. Empty config keeps default
+/// sensitive deny + write boundary ON and bash Unrestricted.
+pub fn session_policy_from_app_config(
+    cfg: &AppConfig,
+    cwd: &Path,
+) -> Result<SessionPolicy, ConfigError> {
+    let mut rules = Vec::new();
+    if !cfg.disable_default_deny {
+        rules.extend(default_sensitive_rules());
+    }
+    rules.extend(cfg.permission_rules.clone());
+    let policy = PermissionPolicy::compile(&rules)
+        .map_err(|e| ConfigError::BadPermissionRule(e.to_string()))?;
+    let writable_roots = resolve_writable_roots(cwd, &cfg.writable_roots)?;
+    let bash_enforcement = if cfg.bash_requires_sandbox {
+        BashEnforcement::RequireSandbox
+    } else {
+        BashEnforcement::Unrestricted
+    };
+    Ok(SessionPolicy {
+        policy,
+        writable_roots,
+        enforce_workspace_boundary: cfg.enforce_workspace_boundary,
+        bash_enforcement,
+        sandbox_available: false,
+    })
+}
+
+fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
+    let cwd = canonicalize_nearest_existing(cwd)
+        .map_err(|err| ConfigError::BadWritableRoot(format!("cwd {}: {err}", cwd.display())))?;
+    roots
+        .iter()
+        .map(|root| {
+            let resolved = if root.is_absolute() {
+                root.clone()
+            } else {
+                cwd.join(root)
+            };
+            canonicalize_nearest_existing(&resolved)
+                .map_err(|err| ConfigError::BadWritableRoot(format!("{}: {err}", root.display())))
+        })
+        .collect()
 }
 
 /// Merge `extra_headers` with `env_http_headers` (header name -> env var
@@ -280,6 +379,12 @@ pub fn print_config_error(err: &ConfigError) {
         ConfigError::MissingEnvVar { header, var } => {
             eprintln!("environment variable {var} for header {header} is not set or is empty");
             eprintln!("env_http_headers values must name an environment variable that is set and non-empty");
+        }
+        ConfigError::BadPermissionRule(detail) => {
+            eprintln!("invalid permission rule: {detail}");
+        }
+        ConfigError::BadWritableRoot(detail) => {
+            eprintln!("invalid writable root: {detail}");
         }
     }
     eprintln!();

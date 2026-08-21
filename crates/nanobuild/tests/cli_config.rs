@@ -1,10 +1,21 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use nanobuild::{
-    launch_plan, load_config, lookup_resume_path, resolve_resume_path, run, write_config_atomic,
-    ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot, ResumeError,
+    launch_plan, load_config, lookup_resume_path, resolve_resume_path, run,
+    session_policy_from_app_config, write_config_atomic, ApiBackend, AuthScheme, Cli, ConfigError,
+    EnvSnapshot, ResumeError,
 };
+use nanobuild_agent::AgentDefinition;
+use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use nanobuild_shell::{AgentHost, SessionCommand, SessionWiring, TurnOutcome};
+use nanobuild_tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
+use nanobuild_types::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 fn empty_cli() -> Cli {
     Cli::try_parse_from(["nanobuild"]).unwrap()
@@ -440,4 +451,225 @@ fn lookup_resume_path_by_id_not_latest() {
     let err =
         lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some("zzz".into()))).unwrap_err();
     assert!(matches!(err, ResumeError::Lookup(msg) if msg.contains("no session to resume: zzz")));
+}
+
+fn empty_cfg() -> nanobuild::AppConfig {
+    load_config(&empty_cli(), &key_env(), None).unwrap()
+}
+
+#[test]
+fn empty_config_defaults_sensitive_deny_and_write_boundary() {
+    let cfg = empty_cfg();
+    assert!(!cfg.disable_default_deny);
+    assert!(cfg.enforce_workspace_boundary);
+    assert!(!cfg.bash_requires_sandbox);
+    let cwd = tempfile::tempdir().unwrap();
+    let policy = session_policy_from_app_config(&cfg, cwd.path()).unwrap();
+    assert!(policy.enforce_workspace_boundary);
+    assert!(policy.bash_verdict().is_none());
+    assert!(policy
+        .policy
+        .evaluate(&ToolAccess::Bash("echo hi".into()), cwd.path())
+        .is_none());
+    assert!(matches!(
+        policy
+            .policy
+            .evaluate(&ToolAccess::Read(Some(cwd.path().join(".env"))), cwd.path()),
+        Some(PolicyVerdict::Deny(_))
+    ));
+    assert!(!nanobuild_tools::within_write_boundary(
+        std::path::Path::new("/etc/passwd"),
+        cwd.path(),
+        &policy.writable_roots
+    ));
+}
+
+#[test]
+fn empty_config_policy_survives_wiring_clone_used_by_clear() {
+    let cfg = empty_cfg();
+    let cwd = tempfile::tempdir().unwrap();
+    let policy = session_policy_from_app_config(&cfg, cwd.path()).unwrap();
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+    .with_policy(policy);
+    let cloned = wiring.clone();
+    assert!(cloned.policy.enforce_workspace_boundary);
+    assert!(cloned.policy.bash_verdict().is_none());
+    assert!(matches!(
+        cloned
+            .policy
+            .policy
+            .evaluate(&ToolAccess::Read(Some(cwd.path().join(".env"))), cwd.path()),
+        Some(PolicyVerdict::Deny(_))
+    ));
+}
+
+#[test]
+fn invalid_permission_glob_is_config_error() {
+    let file = r#"
+api_key = "k"
+[[permission.rules]]
+action = "deny"
+tool = "read"
+pattern = "["
+"#;
+    let cfg = load_config(&empty_cli(), &key_env(), Some(file)).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let err = session_policy_from_app_config(&cfg, cwd.path()).unwrap_err();
+    assert!(matches!(err, ConfigError::BadPermissionRule(_)));
+}
+
+#[test]
+fn workspace_file_config_empty_enforces_boundary() {
+    let file = "api_key = \"k\"\n";
+    let cfg = load_config(&empty_cli(), &key_env(), Some(file)).unwrap();
+    assert!(cfg.enforce_workspace_boundary);
+    assert!(!cfg.bash_requires_sandbox);
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }])
+}
+
+fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(content, tool_calls),
+    }])
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+async fn prompt_and_wait(
+    h: &nanobuild_shell::SessionHandle,
+    prompt_id: &str,
+    text: &str,
+) -> TurnOutcome {
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: prompt_id.into(),
+        text: text.into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(8), rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap()
+}
+
+fn tool_results(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn spawn_with_policy(
+    scripts: Vec<ScriptedResponse>,
+    policy: SessionPolicy,
+    cwd: PathBuf,
+) -> (nanobuild_shell::SessionHandle, ChatStateHandle) {
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ))
+        .with_policy(policy),
+        None,
+    );
+    (handle, chat)
+}
+
+#[tokio::test]
+async fn empty_config_allows_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = empty_cfg();
+    let policy = session_policy_from_app_config(&cfg, dir.path()).unwrap();
+    assert!(policy.bash_verdict().is_none());
+    std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+    let (h, chat) = spawn_with_policy(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "bash", r#"{"command":"echo hi"}"#)],
+            ),
+            completed_with_calls(
+                "",
+                vec![tool_call("c2", "read_file", r#"{"target_file":".env"}"#)],
+            ),
+            completed_text("done"),
+        ],
+        policy,
+        dir.path().to_path_buf(),
+    )
+    .await;
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    let results = tool_results(&chat.items().await.unwrap());
+    assert!(
+        results.iter().any(|c| c.contains("hi")),
+        "bash echo hi should run: {results:?}"
+    );
+    assert!(
+        results.iter().any(|c| c.starts_with("permission denied")),
+        ".env must stay denied: {results:?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_config_enforces_write_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("escaped.txt");
+    let cfg = empty_cfg();
+    let policy = session_policy_from_app_config(&cfg, dir.path()).unwrap();
+    let args = format!(r#"{{"path":"{}","content":"nope"}}"#, target.display());
+    let (h, chat) = spawn_with_policy(
+        vec![
+            completed_with_calls("", vec![tool_call("c1", "write_file", &args)]),
+            completed_text("stopped"),
+        ],
+        policy,
+        dir.path().to_path_buf(),
+    )
+    .await;
+    let _ = prompt_and_wait(&h, "p1", "escape").await;
+    assert!(!target.exists());
+    let results = tool_results(&chat.items().await.unwrap());
+    assert!(
+        results
+            .iter()
+            .any(|c| c.contains("outside configured writable roots")),
+        "{results:?}"
+    );
 }

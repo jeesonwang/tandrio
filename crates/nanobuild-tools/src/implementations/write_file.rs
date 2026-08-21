@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::fs;
 
+use crate::anchored::write_nofollow;
 use crate::paths::resolve_path;
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
 #[derive(Debug, Deserialize)]
 pub struct WriteFileArgs {
@@ -39,20 +39,24 @@ impl Tool for WriteFileTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let path = resolve_path(&ctx.cwd, &args.path);
-        if let Some(parent) = path.parent() {
-            if let Err(err) = fs::create_dir_all(parent).await {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!(
-                        "failed to create parent dirs for {}: {err}",
-                        path.display()
-                    ),
-                    summary: "write_file failed".into(),
-                };
+        if let Some(guard) = ctx.write_guard.as_ref() {
+            if let Err(reason) = guard.check(&path) {
+                return permission_denied(&reason);
             }
         }
-
-        if let Err(err) = fs::write(&path, &args.content).await {
+        let write_result =
+            if let Some(root) = ctx.write_guard.as_ref().and_then(|g| g.write_root(&path)) {
+                write_nofollow(&root, &path, args.content.as_bytes())
+            } else if ctx
+                .write_guard
+                .as_ref()
+                .is_some_and(|g| !g.enforces_boundary())
+            {
+                std::fs::write(&path, args.content.as_bytes())
+            } else {
+                write_nofollow(&ctx.cwd, &path, args.content.as_bytes())
+            };
+        if let Err(err) = write_result {
             return ToolRunResult {
                 ok: false,
                 prompt_text: format!("failed to write {}: {err}", path.display()),
@@ -66,5 +70,51 @@ impl Tool for WriteFileTool {
             prompt_text: format!("wrote {n} lines to {}", args.path),
             summary: format!("{} ({n} lines)", args.path),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{PermissionPolicy, SessionPolicy, WritePathGuard};
+    use crate::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn write_file_calls_write_guard_before_create_dir_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("escape/nested.txt");
+        let session = SessionPolicy {
+            policy: PermissionPolicy::default(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: None,
+            read_phase: crate::rules::ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+        };
+        let result = WriteFileTool
+            .run(
+                &ctx,
+                WriteFileArgs {
+                    path: target.to_string_lossy().into_owned(),
+                    content: "nope".into(),
+                },
+            )
+            .await;
+        assert!(!result.ok);
+        assert!(result.prompt_text.starts_with("permission denied"));
+        assert!(!target.exists());
+        assert!(!outside.path().join("escape").exists());
     }
 }

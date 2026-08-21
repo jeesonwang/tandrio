@@ -12,7 +12,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
 - Seven tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `await_bash` (auto-allow)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
-- `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations
+- `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
 - Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
@@ -92,6 +92,18 @@ auto_compact_threshold_percent = 85
 # models_url = "https://catalog.example/v1/models"           # separate catalog endpoint
 # models_inherit_request_config = false                       # trust cross-origin catalog with inference credentials
 # include_stream_options = true   # set false for servers rejecting stream_options
+
+# Default: sensitive read/edit deny ON, write boundary ON, bash unrestricted (no OS sandbox).
+# [[permission.rules]]
+# action = "deny"          # default if omitted; tool = "read" with no pattern denies every read
+# tool = "bash"            # any / bash / edit / read
+# pattern = "rm *"
+# [permission]
+# disable_default_deny = false
+# [workspace]
+# writable_roots = ["/tmp/extra"]
+# enforce_boundary = true
+# bash_requires_sandbox = false  # true denies all bash when no OS sandbox exists, including --bypass
 ```
 
 | Env | Default |
@@ -227,7 +239,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-Tools run serially. Relative paths are relative to cwd; absolute paths are used as-is. There is no sandbox.
+Tools run serially. Relative paths are relative to cwd. `write_file` / `search_replace` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask grants an exact canonical path for that tool call (or call-wide only when `pattern` is omitted).
 
 ```text
 src/

@@ -1,0 +1,989 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use globset::{GlobBuilder, GlobMatcher};
+use serde::Deserialize;
+
+use crate::paths::{
+    canonicalize_nearest_existing, normalize_lexically, path_to_unix, resolve_path,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleAction {
+    #[default]
+    Deny,
+    Allow,
+    Ask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleTool {
+    Any,
+    Bash,
+    Edit,
+    Read,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PermissionRule {
+    #[serde(default)]
+    pub action: RuleAction,
+    pub tool: RuleTool,
+    pub pattern: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ToolAccess {
+    Bash(String),
+    Edit(PathBuf),
+    Read(Option<PathBuf>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyVerdict {
+    Allow,
+    Deny(String),
+    Ask(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalScope {
+    Exact(PathBuf),
+    CallWide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskMatch {
+    pub rule_index: usize,
+    pub scope: ApprovalScope,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyEvaluation {
+    pub verdict: Option<PolicyVerdict>,
+    pub ask_matches: Vec<AskMatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedAccess {
+    pub rule_index: usize,
+    pub tool_call_id: String,
+    pub tool: String,
+    pub scope: ApprovalScope,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovedAccessSet {
+    entries: Vec<ApprovedAccess>,
+}
+
+impl ApprovedAccessSet {
+    pub fn for_call(tool_call_id: &str, tool: &str, matches: &[AskMatch]) -> Self {
+        Self {
+            entries: matches
+                .iter()
+                .map(|m| ApprovedAccess {
+                    rule_index: m.rule_index,
+                    tool_call_id: tool_call_id.to_string(),
+                    tool: tool.to_string(),
+                    scope: m.scope.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn allows(&self, rule_index: usize, canonical: &Path) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.rule_index == rule_index
+                && match &entry.scope {
+                    ApprovalScope::CallWide => true,
+                    ApprovalScope::Exact(path) => path == canonical,
+                }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ReadGuardPhase {
+    Preview,
+    Execute(ApprovedAccessSet),
+}
+
+impl Default for ReadGuardPhase {
+    fn default() -> Self {
+        Self::Preview
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyCompileError {
+    #[error("invalid glob in permission rule {index}: {pattern}: {source}")]
+    InvalidGlob {
+        index: usize,
+        pattern: String,
+        #[source]
+        source: globset::Error,
+    },
+}
+
+struct CompiledRule {
+    action: RuleAction,
+    tool: RuleTool,
+    path_matchers: Vec<GlobMatcher>,
+    command_matcher: Option<GlobMatcher>,
+    raw_pattern: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct PermissionPolicy {
+    rules: Arc<Vec<CompiledRule>>,
+}
+
+impl std::fmt::Debug for PermissionPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermissionPolicy")
+            .field("rule_count", &self.rules.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BashEnforcement {
+    #[default]
+    Unrestricted,
+    RequireSandbox,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionPolicy {
+    pub policy: PermissionPolicy,
+    pub writable_roots: Vec<PathBuf>,
+    pub enforce_workspace_boundary: bool,
+    pub bash_enforcement: BashEnforcement,
+    pub sandbox_available: bool,
+}
+
+#[derive(Clone)]
+pub struct ReadPathGuard {
+    policy: PermissionPolicy,
+    cwd: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct WritePathGuard {
+    policy: PermissionPolicy,
+    cwd: PathBuf,
+    writable_roots: Vec<PathBuf>,
+    enforce_workspace_boundary: bool,
+}
+
+impl ReadPathGuard {
+    pub fn from_policy(session: &SessionPolicy, cwd: PathBuf) -> Self {
+        Self {
+            policy: session.policy.clone(),
+            cwd,
+        }
+    }
+
+    pub fn blocks_read(&self, path: &Path, phase: &ReadGuardPhase) -> bool {
+        let evaluated = self
+            .policy
+            .evaluate_path_inner(path, &self.cwd, RuleTool::Read);
+        match evaluated.verdict {
+            Some(PolicyVerdict::Deny(_)) => true,
+            Some(PolicyVerdict::Ask(_)) => match phase {
+                ReadGuardPhase::Preview => true,
+                ReadGuardPhase::Execute(set) => {
+                    let canonical = canonicalize_nearest_existing(path)
+                        .unwrap_or_else(|_| normalize_lexically(path));
+                    !evaluated
+                        .ask_matches
+                        .iter()
+                        .all(|m| set.allows(m.rule_index, &canonical))
+                }
+            },
+            Some(PolicyVerdict::Allow) | None => false,
+        }
+    }
+}
+
+impl WritePathGuard {
+    pub fn from_policy(session: &SessionPolicy, cwd: PathBuf) -> Self {
+        Self {
+            policy: session.policy.clone(),
+            cwd,
+            writable_roots: session.writable_roots.clone(),
+            enforce_workspace_boundary: session.enforce_workspace_boundary,
+        }
+    }
+
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        if let Some(PolicyVerdict::Deny(reason)) = self
+            .policy
+            .evaluate(&ToolAccess::Edit(path.to_path_buf()), &self.cwd)
+        {
+            return Err(reason);
+        }
+        if self.enforce_workspace_boundary
+            && !within_write_boundary(path, &self.cwd, &self.writable_roots)
+        {
+            return Err("path is outside configured writable roots".into());
+        }
+        Ok(())
+    }
+
+    pub fn write_root(&self, path: &Path) -> Option<PathBuf> {
+        std::iter::once(self.cwd.as_path())
+            .chain(self.writable_roots.iter().map(PathBuf::as_path))
+            .find(|root| crate::anchored::relative_to_root(root, path).is_ok())
+            .map(Path::to_path_buf)
+    }
+
+    pub fn enforces_boundary(&self) -> bool {
+        self.enforce_workspace_boundary
+    }
+}
+
+impl PermissionPolicy {
+    pub fn compile(rules: &[PermissionRule]) -> Result<Self, PolicyCompileError> {
+        let mut compiled = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            compiled.push(compile_rule(index, rule)?);
+        }
+        Ok(Self {
+            rules: Arc::new(compiled),
+        })
+    }
+
+    pub fn has_bash_deny_rules(&self) -> bool {
+        self.rules.iter().any(|r| {
+            matches!(r.action, RuleAction::Deny) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
+        })
+    }
+
+    pub fn has_bash_ask_rules(&self) -> bool {
+        self.rules.iter().any(|r| {
+            matches!(r.action, RuleAction::Ask) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
+        })
+    }
+
+    pub fn evaluate(&self, access: &ToolAccess, cwd: &Path) -> Option<PolicyVerdict> {
+        self.evaluate_all(std::slice::from_ref(access), cwd).verdict
+    }
+
+    pub fn evaluate_all(&self, accesses: &[ToolAccess], cwd: &Path) -> PolicyEvaluation {
+        let mut verdict = None;
+        let mut ask_matches = Vec::new();
+        for access in accesses {
+            let ev = match access {
+                ToolAccess::Bash(command) => PolicyEvaluation {
+                    verdict: self.evaluate_bash(command),
+                    ask_matches: Vec::new(),
+                },
+                ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
+                ToolAccess::Read(Some(path)) => self.evaluate_path_inner(path, cwd, RuleTool::Read),
+                ToolAccess::Read(None) => self.evaluate_pathless(RuleTool::Read),
+            };
+            verdict = combine_verdicts(verdict, ev.verdict);
+            ask_matches.extend(ev.ask_matches);
+        }
+        if matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+            ask_matches.clear();
+        }
+        PolicyEvaluation {
+            verdict,
+            ask_matches,
+        }
+    }
+
+    fn evaluate_path_inner(&self, path: &Path, cwd: &Path, tool: RuleTool) -> PolicyEvaluation {
+        let canonical = canonicalize_nearest_existing(path).ok();
+        let exact = canonical
+            .clone()
+            .unwrap_or_else(|| normalize_lexically(path));
+        let mut verdict = None;
+        let mut ask_matches = Vec::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !tool_applies(rule.tool, tool) {
+                continue;
+            }
+            if !path_rule_matches(rule, path, cwd, canonical.as_deref()) {
+                continue;
+            }
+            match rule.action {
+                RuleAction::Deny => {
+                    verdict = Some(PolicyVerdict::Deny(rule_reason(rule, index, "denied")));
+                }
+                RuleAction::Ask => {
+                    let scope = if rule.raw_pattern.is_none() {
+                        ApprovalScope::CallWide
+                    } else {
+                        ApprovalScope::Exact(exact.clone())
+                    };
+                    ask_matches.push(AskMatch {
+                        rule_index: index,
+                        scope,
+                    });
+                    if !matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+                        verdict = Some(PolicyVerdict::Ask(rule_reason(rule, index, "ask")));
+                    }
+                }
+                RuleAction::Allow => {
+                    if verdict.is_none() {
+                        verdict = Some(PolicyVerdict::Allow);
+                    }
+                }
+            }
+        }
+        if matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+            ask_matches.clear();
+        }
+        PolicyEvaluation {
+            verdict,
+            ask_matches,
+        }
+    }
+
+    fn evaluate_pathless(&self, tool: RuleTool) -> PolicyEvaluation {
+        let mut verdict = None;
+        let mut ask_matches = Vec::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !tool_applies(rule.tool, tool) {
+                continue;
+            }
+            if rule.raw_pattern.is_some() {
+                continue;
+            }
+            match rule.action {
+                RuleAction::Deny => {
+                    verdict = Some(PolicyVerdict::Deny(rule_reason(rule, index, "denied")));
+                }
+                RuleAction::Ask => {
+                    ask_matches.push(AskMatch {
+                        rule_index: index,
+                        scope: ApprovalScope::CallWide,
+                    });
+                    if !matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+                        verdict = Some(PolicyVerdict::Ask(rule_reason(rule, index, "ask")));
+                    }
+                }
+                RuleAction::Allow => {
+                    if verdict.is_none() {
+                        verdict = Some(PolicyVerdict::Allow);
+                    }
+                }
+            }
+        }
+        if matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+            ask_matches.clear();
+        }
+        PolicyEvaluation {
+            verdict,
+            ask_matches,
+        }
+    }
+
+    fn evaluate_bash(&self, command: &str) -> Option<PolicyVerdict> {
+        match split_shell_commands(command) {
+            None => {
+                if self.has_bash_deny_rules() {
+                    Some(PolicyVerdict::Deny("无法解析命令，fail closed".to_string()))
+                } else if self.has_bash_ask_rules() {
+                    Some(PolicyVerdict::Ask("无法解析命令".to_string()))
+                } else {
+                    None
+                }
+            }
+            Some(segments) => {
+                let mut verdict = None;
+                for segment in segments {
+                    verdict = combine_verdicts(verdict, self.evaluate_bash_segment(&segment));
+                }
+                verdict
+            }
+        }
+    }
+
+    fn evaluate_bash_segment(&self, segment: &str) -> Option<PolicyVerdict> {
+        let command = segment.trim_start();
+        let mut verdict = None;
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !matches!(rule.tool, RuleTool::Bash | RuleTool::Any) {
+                continue;
+            }
+            if !command_rule_matches(rule, command) {
+                continue;
+            }
+            match rule.action {
+                RuleAction::Deny => {
+                    return Some(PolicyVerdict::Deny(rule_reason(rule, index, "denied")));
+                }
+                RuleAction::Ask => {
+                    if !matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+                        verdict = Some(PolicyVerdict::Ask(rule_reason(rule, index, "ask")));
+                    }
+                }
+                RuleAction::Allow => {
+                    if verdict.is_none() {
+                        verdict = Some(PolicyVerdict::Allow);
+                    }
+                }
+            }
+        }
+        verdict
+    }
+}
+
+impl SessionPolicy {
+    pub fn bash_verdict(&self) -> Option<PolicyVerdict> {
+        if self.bash_enforcement == BashEnforcement::RequireSandbox && !self.sandbox_available {
+            Some(PolicyVerdict::Deny(
+                "bash disabled: bash_requires_sandbox is set and no OS sandbox is available".into(),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn compile_rule(index: usize, rule: &PermissionRule) -> Result<CompiledRule, PolicyCompileError> {
+    let Some(pattern) = rule.pattern.as_deref() else {
+        return Ok(CompiledRule {
+            action: rule.action,
+            tool: rule.tool,
+            path_matchers: Vec::new(),
+            command_matcher: None,
+            raw_pattern: None,
+        });
+    };
+    let map_err = |source| PolicyCompileError::InvalidGlob {
+        index,
+        pattern: pattern.to_string(),
+        source,
+    };
+    let mut path_matchers = Vec::new();
+    let mut command_matcher = None;
+    if matches!(rule.tool, RuleTool::Read | RuleTool::Edit | RuleTool::Any) {
+        path_matchers.push(
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(map_err)?
+                .compile_matcher(),
+        );
+        if let Some(stripped) = pattern.strip_prefix("**/") {
+            if !stripped.is_empty() {
+                path_matchers.push(
+                    GlobBuilder::new(stripped)
+                        .literal_separator(true)
+                        .build()
+                        .map_err(map_err)?
+                        .compile_matcher(),
+                );
+            }
+        }
+    }
+    if matches!(rule.tool, RuleTool::Bash | RuleTool::Any) {
+        command_matcher = Some(
+            GlobBuilder::new(pattern)
+                .literal_separator(false)
+                .build()
+                .map_err(map_err)?
+                .compile_matcher(),
+        );
+    }
+    Ok(CompiledRule {
+        action: rule.action,
+        tool: rule.tool,
+        path_matchers,
+        command_matcher,
+        raw_pattern: Some(pattern.to_string()),
+    })
+}
+
+fn tool_applies(rule: RuleTool, context: RuleTool) -> bool {
+    matches!(rule, RuleTool::Any) || rule == context
+}
+
+fn path_rule_matches(
+    rule: &CompiledRule,
+    path: &Path,
+    cwd: &Path,
+    canonical: Option<&Path>,
+) -> bool {
+    if rule.raw_pattern.is_none() {
+        return true;
+    }
+    if rule.path_matchers.is_empty() {
+        return false;
+    }
+    let mut candidates = vec![path.to_path_buf()];
+    if let Some(canon) = canonical {
+        if canon != path {
+            candidates.push(canon.to_path_buf());
+        }
+    }
+    candidates.iter().any(|candidate| {
+        path_match_forms(candidate, cwd).iter().any(|form| {
+            rule.path_matchers
+                .iter()
+                .any(|matcher| matcher.is_match(form))
+        })
+    })
+}
+
+fn command_rule_matches(rule: &CompiledRule, command: &str) -> bool {
+    match &rule.raw_pattern {
+        None => true,
+        Some(_) => rule
+            .command_matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.is_match(command)),
+    }
+}
+
+fn path_match_forms(path: &Path, cwd: &Path) -> Vec<String> {
+    let abs = canonicalize_nearest_existing(path).unwrap_or_else(|_| normalize_lexically(path));
+    let cwd_abs = canonicalize_nearest_existing(cwd).unwrap_or_else(|_| normalize_lexically(cwd));
+    let mut forms = vec![path_to_unix(&abs)];
+    if let Ok(rel) = abs.strip_prefix(&cwd_abs) {
+        let rel_s = path_to_unix(rel);
+        if rel_s.is_empty() || rel_s == "." {
+            forms.push(".".into());
+            forms.push("./".into());
+        } else {
+            forms.push(rel_s.clone());
+            forms.push(format!("./{rel_s}"));
+        }
+    }
+    forms
+}
+
+fn rule_reason(rule: &CompiledRule, index: usize, kind: &str) -> String {
+    match &rule.raw_pattern {
+        Some(pattern) => format!("{kind} by permission rule {index} ({pattern})"),
+        None => format!("{kind} by permission rule {index}"),
+    }
+}
+
+fn combine_verdicts(a: Option<PolicyVerdict>, b: Option<PolicyVerdict>) -> Option<PolicyVerdict> {
+    if verdict_rank(&b) > verdict_rank(&a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn verdict_rank(verdict: &Option<PolicyVerdict>) -> u8 {
+    match verdict {
+        None => 0,
+        Some(PolicyVerdict::Allow) => 1,
+        Some(PolicyVerdict::Ask(_)) => 2,
+        Some(PolicyVerdict::Deny(_)) => 3,
+    }
+}
+
+pub fn split_shell_commands(command: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(escaped) => {
+                    current.push(ch);
+                    current.push(escaped);
+                }
+                None => current.push(ch),
+            }
+            continue;
+        }
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+                return None;
+            }
+            current.push(ch);
+            if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            '`' => return None,
+            '$' if chars.peek() == Some(&'(') => return None,
+            ';' | '\n' | '\r' => push_segment(&mut segments, &mut current),
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                push_segment(&mut segments, &mut current);
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                push_segment(&mut segments, &mut current);
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    push_segment(&mut segments, &mut current);
+    Some(segments)
+}
+
+fn push_segment(segments: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+    current.clear();
+}
+
+pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<ToolAccess> {
+    match tool {
+        "write_file" | "delete_file" => args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|p| vec![ToolAccess::Edit(resolve_path(cwd, p))])
+            .unwrap_or_default(),
+        "search_replace" => args
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .map(|p| {
+                let path = resolve_path(cwd, p);
+                vec![ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)]
+            })
+            .unwrap_or_default(),
+        "bash" => args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(|c| vec![ToolAccess::Bash(c.to_string())])
+            .unwrap_or_default(),
+        "await_bash" => vec![],
+        "read_file" => args
+            .get("target_file")
+            .and_then(|v| v.as_str())
+            .map(|p| vec![ToolAccess::Read(Some(resolve_path(cwd, p)))])
+            .unwrap_or_default(),
+        "list_dir" => args
+            .get("target_directory")
+            .and_then(|v| v.as_str())
+            .map(|p| vec![ToolAccess::Read(Some(resolve_path(cwd, p)))])
+            .unwrap_or_default(),
+        "grep" => vec![ToolAccess::Read(
+            args.get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| resolve_path(cwd, p)),
+        )],
+        _ => vec![],
+    }
+}
+
+pub fn within_write_boundary(path: &Path, cwd: &Path, writable_roots: &[PathBuf]) -> bool {
+    let Ok(target) = canonicalize_nearest_existing(path) else {
+        return false;
+    };
+    std::iter::once(cwd)
+        .chain(writable_roots.iter().map(PathBuf::as_path))
+        .any(|root| {
+            canonicalize_nearest_existing(root)
+                .is_ok_and(|canonical_root| target.starts_with(&canonical_root))
+        })
+}
+
+pub fn default_sensitive_rules() -> Vec<PermissionRule> {
+    const PATTERNS: &[&str] = &[
+        "**/.env",
+        "**/.env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/.ssh/**",
+        "**/.aws/**",
+    ];
+    let mut rules = Vec::with_capacity(PATTERNS.len() * 2);
+    for pattern in PATTERNS {
+        for tool in [RuleTool::Read, RuleTool::Edit] {
+            rules.push(PermissionRule {
+                action: RuleAction::Deny,
+                tool,
+                pattern: Some((*pattern).to_string()),
+            });
+        }
+    }
+    rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_beats_allow_regardless_of_rule_order() {
+        let policy = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("**/*.rs".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Edit,
+                pattern: Some("**/secret.rs".into()),
+            },
+        ])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let verdict = policy.evaluate(&ToolAccess::Edit(cwd.join("src/secret.rs")), &cwd);
+        assert!(matches!(verdict, Some(PolicyVerdict::Deny(_))));
+        let verdict = policy.evaluate(&ToolAccess::Edit(cwd.join("src/main.rs")), &cwd);
+        assert!(matches!(verdict, Some(PolicyVerdict::Allow)));
+    }
+
+    #[test]
+    fn deny_applies_to_read_tools_too() {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        }])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        assert!(matches!(
+            policy.evaluate(&ToolAccess::Read(Some(cwd.join(".env"))), &cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn bash_chain_is_denied_when_any_segment_matches() {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Bash,
+            pattern: Some("rm *".into()),
+        }])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let verdict = policy.evaluate(&ToolAccess::Bash("echo ok && rm -rf /tmp/x".into()), &cwd);
+        assert!(matches!(verdict, Some(PolicyVerdict::Deny(_))));
+    }
+
+    #[test]
+    fn undecomposable_bash_with_deny_rule_fails_closed_to_deny() {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Bash,
+            pattern: Some("rm *".into()),
+        }])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let verdict = policy.evaluate(&ToolAccess::Bash("$(cat /etc/passwd)".into()), &cwd);
+        assert!(matches!(verdict, Some(PolicyVerdict::Deny(_))));
+    }
+
+    #[test]
+    fn undecomposable_bash_with_only_ask_rule_is_ask() {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Bash,
+            pattern: Some("rm *".into()),
+        }])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let verdict = policy.evaluate(&ToolAccess::Bash("$(cat /etc/passwd)".into()), &cwd);
+        assert!(matches!(verdict, Some(PolicyVerdict::Ask(_))));
+    }
+
+    #[test]
+    fn invalid_deny_glob_rejects_policy_compilation() {
+        let result = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("[".into()),
+        }]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn gitignore_glob_matches_nested_and_cwd_env() {
+        let policy = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/.env".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/*.pem".into()),
+            },
+        ])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        for path in [
+            cwd.join(".env"),
+            cwd.join("src/.env"),
+            cwd.join("a/b/.env"),
+            cwd.join("x.pem"),
+        ] {
+            assert!(
+                matches!(
+                    policy.evaluate(&ToolAccess::Read(Some(path.clone())), &cwd),
+                    Some(PolicyVerdict::Deny(_))
+                ),
+                "expected deny for {}",
+                path.display()
+            );
+        }
+        assert!(matches!(
+            policy.evaluate(&ToolAccess::Read(Some(cwd.join("./.env"))), &cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn basename_only_forms_are_not_used() {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("id_rsa".into()),
+        }])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        assert!(policy
+            .evaluate(&ToolAccess::Read(Some(cwd.join("id_rsa"))), &cwd)
+            .is_some());
+        assert!(
+            policy
+                .evaluate(&ToolAccess::Read(Some(cwd.join("src/id_rsa"))), &cwd)
+                .is_none(),
+            "must not match nested basename-only"
+        );
+    }
+
+    #[test]
+    fn default_path_policy_does_not_disable_bash() {
+        let policy = PermissionPolicy::compile(&default_sensitive_rules()).unwrap();
+        let session = SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        assert!(session.bash_verdict().is_none());
+        let cwd = std::env::temp_dir();
+        assert!(session
+            .policy
+            .evaluate(&ToolAccess::Bash("echo hi".into()), &cwd)
+            .is_none());
+        assert!(matches!(
+            session
+                .policy
+                .evaluate(&ToolAccess::Read(Some(cwd.join(".env"))), &cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_bash_requires_sandbox_denies_all_bash_without_sandbox() {
+        let session = SessionPolicy {
+            policy: PermissionPolicy::default(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: false,
+            bash_enforcement: BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        };
+        assert!(matches!(
+            session.bash_verdict(),
+            Some(PolicyVerdict::Deny(_))
+        ));
+    }
+
+    #[test]
+    fn write_boundary_contains_cwd_and_extra_roots() {
+        let cwd = std::env::temp_dir();
+        assert!(within_write_boundary(&cwd.join("a/b.rs"), &cwd, &[]));
+        assert!(!within_write_boundary(
+            std::path::Path::new("/etc/passwd"),
+            &cwd,
+            &[]
+        ));
+        assert!(within_write_boundary(
+            std::path::Path::new("/etc/hosts"),
+            &cwd,
+            &[std::path::PathBuf::from("/etc")],
+        ));
+    }
+
+    #[test]
+    fn write_boundary_rejects_dotdot_and_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        assert!(!within_write_boundary(&cwd.join("../outside.rs"), cwd, &[]));
+        let inside = cwd.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let link = cwd.join("link");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        assert!(!within_write_boundary(&link.join("passwd"), cwd, &[]));
+        let dangling = cwd.join("dangling");
+        std::os::unix::fs::symlink("/tmp/nanobuild-missing-root", &dangling).unwrap();
+        assert!(!within_write_boundary(&dangling.join("file.txt"), cwd, &[]));
+    }
+
+    #[test]
+    fn patternless_read_matches_pathless_grep_only() {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: None,
+        }])
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        assert!(matches!(
+            policy.evaluate(&ToolAccess::Read(None), &cwd),
+            Some(PolicyVerdict::Ask(_))
+        ));
+        let patterned = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        }])
+        .unwrap();
+        assert!(patterned.evaluate(&ToolAccess::Read(None), &cwd).is_none());
+    }
+
+    #[test]
+    fn search_replace_accesses_include_read_and_edit() {
+        let cwd = std::env::temp_dir();
+        let accesses = accesses_for(
+            &cwd,
+            "search_replace",
+            &serde_json::json!({"file_path": "note.txt"}),
+        );
+        assert_eq!(accesses.len(), 2);
+        assert!(matches!(accesses[0], ToolAccess::Read(Some(_))));
+        assert!(matches!(accesses[1], ToolAccess::Edit(_)));
+    }
+}

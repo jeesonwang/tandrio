@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
-use nanobuild_tools::{PermissionHandle, ToolBridge};
+use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -39,6 +39,7 @@ pub struct TurnCtx {
     pub permission: Arc<dyn PermissionHandle>,
     pub cwd: PathBuf,
     pub provider_scope: ProviderScope,
+    pub policy: SessionPolicy,
     pub events: SessionEventSender,
     pub max_turns: Option<u32>,
 }

@@ -1088,6 +1088,7 @@ name = "nanobuild-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "globset",
  "ignore",
  "libc",
  "nanobuild-types",

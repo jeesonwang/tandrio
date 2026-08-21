@@ -1,11 +1,11 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use crate::paths::resolve_path;
+use crate::paths::{normalize_path, resolve_path};
 
 pub const AUTO_ALLOW_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "await_bash"];
 
@@ -70,31 +70,6 @@ fn path_grant(cwd: &Path, tool: &str, raw: &str) -> PermissionGrant {
             .to_string_lossy()
             .into_owned(),
     }
-}
-
-fn normalize_path(path: PathBuf) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    let mut rest = Vec::new();
-    let mut cursor = path.as_path();
-    while let Some(name) = cursor.file_name() {
-        rest.push(name.to_os_string());
-        match cursor.parent() {
-            Some(parent) => {
-                if let Ok(canon) = parent.canonicalize() {
-                    let mut out = canon;
-                    for part in rest.iter().rev() {
-                        out.push(part);
-                    }
-                    return out;
-                }
-                cursor = parent;
-            }
-            None => break,
-        }
-    }
-    path
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

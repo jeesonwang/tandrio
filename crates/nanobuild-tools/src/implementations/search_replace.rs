@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use similar::TextDiff;
-use tokio::fs;
 
+use crate::anchored::{read_to_string_nofollow, write_nofollow};
 use crate::paths::resolve_path;
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
 #[derive(Debug, Deserialize)]
 pub struct SearchReplaceArgs {
@@ -57,7 +57,19 @@ impl Tool for SearchReplaceTool {
         }
 
         let path = resolve_path(&ctx.cwd, &args.file_path);
-        let src = match fs::read_to_string(&path).await {
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
+        {
+            return permission_denied("");
+        }
+        if let Some(guard) = ctx.write_guard.as_ref() {
+            if let Err(reason) = guard.check(&path) {
+                return permission_denied(&reason);
+            }
+        }
+        let src = match read_source(ctx, &path) {
             Ok(s) => s,
             Err(err) => {
                 return ToolRunResult {
@@ -92,7 +104,19 @@ impl Tool for SearchReplaceTool {
             src.replacen(&args.old_string, &args.new_string, 1)
         };
 
-        if let Err(err) = fs::write(&path, &new).await {
+        let write_result =
+            if let Some(root) = ctx.write_guard.as_ref().and_then(|g| g.write_root(&path)) {
+                write_nofollow(&root, &path, new.as_bytes())
+            } else if ctx
+                .write_guard
+                .as_ref()
+                .is_some_and(|g| !g.enforces_boundary())
+            {
+                std::fs::write(&path, new.as_bytes())
+            } else {
+                write_nofollow(&ctx.cwd, &path, new.as_bytes())
+            };
+        if let Err(err) = write_result {
             return ToolRunResult {
                 ok: false,
                 prompt_text: format!("failed to write {}: {err}", path.display()),
@@ -111,5 +135,73 @@ impl Tool for SearchReplaceTool {
             prompt_text: format!("updated {}", args.file_path),
             summary: format!("{}\n{diff}", args.file_path),
         }
+    }
+}
+
+fn read_source(ctx: &ToolContext, path: &std::path::Path) -> std::io::Result<String> {
+    if ctx.read_guard.is_some() && crate::anchored::relative_to_root(&ctx.cwd, path).is_ok() {
+        read_to_string_nofollow(&ctx.cwd, path)
+    } else {
+        std::fs::read_to_string(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{
+        PermissionPolicy, PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool,
+        SessionPolicy, WritePathGuard,
+    };
+    use crate::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn search_replace_run_does_not_read_denied_env() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        }])
+        .unwrap();
+        let session = SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+        };
+        let result = SearchReplaceTool
+            .run(
+                &ctx,
+                SearchReplaceArgs {
+                    file_path: ".env".into(),
+                    old_string: "SECRET=1".into(),
+                    new_string: "SECRET=2".into(),
+                    replace_all: false,
+                },
+            )
+            .await;
+        assert!(result.prompt_text.starts_with("permission denied"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            "SECRET=1"
+        );
     }
 }

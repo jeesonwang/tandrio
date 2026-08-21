@@ -1,6 +1,7 @@
 use serde_json::Value;
 use similar::TextDiff;
 
+use crate::anchored::read_to_string_nofollow;
 use crate::implementations::search_replace::SearchReplaceArgs;
 use crate::paths::resolve_path;
 use crate::tool::ToolContext;
@@ -40,12 +41,19 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         Err(_) => return "invalid arguments".to_string(),
     };
     let path = resolve_path(&ctx.cwd, &file_path);
+    if ctx
+        .read_guard
+        .as_ref()
+        .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
+    {
+        return format!("{file_path}: permission denied");
+    }
     if old_string.is_empty() {
         return format!(
             "{file_path}: old_string must not be empty; use write_file to replace the whole file"
         );
     }
-    let src = match tokio::fs::read_to_string(&path).await {
+    let src = match read_preview_source(ctx, &path) {
         Ok(src) => src,
         Err(_) => return file_path.to_string(),
     };
@@ -69,4 +77,12 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         .header(&file_path, &file_path)
         .to_string();
     format!("{file_path}\n{diff}")
+}
+
+fn read_preview_source(ctx: &ToolContext, path: &std::path::Path) -> std::io::Result<String> {
+    if ctx.read_guard.is_some() && crate::anchored::relative_to_root(&ctx.cwd, path).is_ok() {
+        read_to_string_nofollow(&ctx.cwd, path)
+    } else {
+        std::fs::read_to_string(path)
+    }
 }

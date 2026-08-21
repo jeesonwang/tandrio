@@ -8,11 +8,7 @@ use nanobuild_tools::implementations::bash::{clamp_timeout, BashArgs, BashTool};
 use nanobuild_tools::{BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolRunResult};
 
 fn ctx(cwd: &Path) -> ToolContext {
-    ToolContext {
-        cwd: cwd.to_path_buf(),
-        cancel: CancellationToken::new(),
-        output: None,
-    }
+    ToolContext::new(cwd.to_path_buf(), CancellationToken::new())
 }
 
 fn fg_tool() -> BashTool {
@@ -101,11 +97,7 @@ async fn cancel_kills_process_group() {
     let bridge = Arc::new(bridge);
 
     let cancel = CancellationToken::new();
-    let ctx = ToolContext {
-        cwd: std::env::temp_dir(),
-        cancel: cancel.clone(),
-        output: None,
-    };
+    let ctx = ToolContext::new(std::env::temp_dir(), cancel.clone());
 
     let start = Instant::now();
     let running = {
@@ -217,11 +209,7 @@ async fn second_call_sees_cd_and_exported_var() {
         state: state.clone(),
         tasks: Arc::new(TaskRegistry::new()),
     };
-    let ctx = ToolContext {
-        cwd: dir.path().to_path_buf(),
-        cancel: CancellationToken::new(),
-        output: None,
-    };
+    let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
     let first = tool
         .run(
             &ctx,
@@ -324,11 +312,7 @@ async fn background_returns_task_id_without_waiting() {
     let start = Instant::now();
     let out = bridge
         .call(
-            ToolContext {
-                cwd: dir.path().to_path_buf(),
-                cancel: CancellationToken::new(),
-                output: None,
-            },
+            ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
             "bash",
             serde_json::json!({"command": "sleep 30", "background": true}),
             "c-bg",
@@ -507,11 +491,8 @@ async fn block_until_background_keeps_original_deadline() {
 async fn bash_emits_output_deltas() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
-    let ctx = ToolContext {
-        cwd: std::env::temp_dir(),
-        cancel: CancellationToken::new(),
-        output: Some(tx),
-    };
+    let ctx =
+        ToolContext::new(std::env::temp_dir(), CancellationToken::new()).with_output(Some(tx));
     let out = tool
         .run(
             &ctx,
@@ -536,11 +517,8 @@ async fn bash_emits_output_deltas() {
 async fn bash_flushes_pending_bytes_at_eof() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
-    let ctx = ToolContext {
-        cwd: std::env::temp_dir(),
-        cancel: CancellationToken::new(),
-        output: Some(tx),
-    };
+    let ctx =
+        ToolContext::new(std::env::temp_dir(), CancellationToken::new()).with_output(Some(tx));
     let out = tool
         .run(
             &ctx,
@@ -565,11 +543,8 @@ async fn bash_flushes_pending_bytes_at_eof() {
 async fn bash_emits_when_pending_reaches_512_bytes() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
-    let ctx = ToolContext {
-        cwd: std::env::temp_dir(),
-        cancel: CancellationToken::new(),
-        output: Some(tx),
-    };
+    let ctx =
+        ToolContext::new(std::env::temp_dir(), CancellationToken::new()).with_output(Some(tx));
     let out = tool
         .run(
             &ctx,
@@ -597,11 +572,8 @@ async fn bash_emits_when_pending_reaches_512_bytes() {
 async fn bash_streaming_preserves_utf8_across_512_byte_boundary() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let tool = fg_tool();
-    let ctx = ToolContext {
-        cwd: std::env::temp_dir(),
-        cancel: CancellationToken::new(),
-        output: Some(tx),
-    };
+    let ctx =
+        ToolContext::new(std::env::temp_dir(), CancellationToken::new()).with_output(Some(tx));
     let out = tool
         .run(
             &ctx,
@@ -627,11 +599,8 @@ async fn bash_streaming_preserves_utf8_across_512_byte_boundary() {
 async fn bash_streaming_drops_chunks_instead_of_growing_a_slow_queue() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let tool = fg_tool();
-    let ctx = ToolContext {
-        cwd: std::env::temp_dir(),
-        cancel: CancellationToken::new(),
-        output: Some(tx),
-    };
+    let ctx =
+        ToolContext::new(std::env::temp_dir(), CancellationToken::new()).with_output(Some(tx));
     let out = tool
         .run(
             &ctx,
@@ -659,11 +628,8 @@ async fn background_bash_keeps_emitting_after_returning_task_id() {
     let bridge = live_bridge(dir.path());
     let out = bridge
         .call(
-            ToolContext {
-                cwd: dir.path().to_path_buf(),
-                cancel: CancellationToken::new(),
-                output: Some(tx),
-            },
+            ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+                .with_output(Some(tx)),
             "bash",
             serde_json::json!({
                 "command": "printf 'first\\n'; sleep 0.4; printf 'second\\n'",
@@ -697,11 +663,8 @@ async fn await_bash_does_not_replay_already_streamed_chunks() {
     let bridge = live_bridge(dir.path());
     let started = bridge
         .call(
-            ToolContext {
-                cwd: dir.path().to_path_buf(),
-                cancel: CancellationToken::new(),
-                output: Some(tx),
-            },
+            ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+                .with_output(Some(tx)),
             "bash",
             serde_json::json!({
                 "command": "printf 'hello-streamed\\n'; sleep 30",
@@ -728,11 +691,8 @@ async fn await_bash_does_not_replay_already_streamed_chunks() {
     let (await_tx, mut await_rx) = tokio::sync::mpsc::channel(64);
     let snap = bridge
         .call(
-            ToolContext {
-                cwd: dir.path().to_path_buf(),
-                cancel: CancellationToken::new(),
-                output: Some(await_tx),
-            },
+            ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+                .with_output(Some(await_tx)),
             "await_bash",
             serde_json::json!({"task_id": id, "timeout": 0}),
             "w-no-replay",

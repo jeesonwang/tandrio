@@ -12,7 +12,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
 - 七个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`await_bash`（自动放行）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
-- `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认
+- `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
 - turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
@@ -92,6 +92,18 @@ auto_compact_threshold_percent = 85
 # models_url = "https://catalog.example/v1/models"           # 独立的模型目录地址
 # models_inherit_request_config = false                       # 信任跨域目录并发送推理凭据
 # include_stream_options = true   # 拒绝 stream_options 的服务可设为 false
+
+# 默认：敏感 read/edit deny 开启、写边界开启、bash 不受限（无 OS sandbox）。
+# [[permission.rules]]
+# action = "deny"          # 缺省即 deny；只写 tool = "read" 且缺 pattern = 拒绝全部 read
+# tool = "bash"            # any / bash / edit / read
+# pattern = "rm *"
+# [permission]
+# disable_default_deny = false
+# [workspace]
+# writable_roots = ["/tmp/extra"]
+# enforce_boundary = true
+# bash_requires_sandbox = false  # true 时无 sandbox 即拒绝全部 bash，包括 --bypass
 ```
 
 | 环境变量 | 默认 |
@@ -227,7 +239,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-工具串行执行。相对路径相对 cwd；绝对路径原样使用。没有沙箱。
+工具串行执行。相对路径相对 cwd。`write_file` / `search_replace` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的批准绑定本次 call 的 canonical 精确路径（只有缺 pattern 的 Ask 才是 call-wide）。
 
 ```text
 src/

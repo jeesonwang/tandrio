@@ -5,7 +5,7 @@ use crate::session::{self, session_event_channel, SessionHandle, TurnCtx};
 use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
-use nanobuild_tools::{PermissionHandle, ToolBridge};
+use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
 
 #[derive(Debug, thiserror::Error)]
@@ -21,11 +21,20 @@ pub enum HostError {
 #[derive(Clone)]
 pub struct SessionWiring {
     pub provider_scope: ProviderScope,
+    pub policy: SessionPolicy,
 }
 
 impl SessionWiring {
     pub fn new(provider_scope: ProviderScope) -> Self {
-        Self { provider_scope }
+        Self {
+            provider_scope,
+            policy: SessionPolicy::default(),
+        }
+    }
+
+    pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 }
 
@@ -69,6 +78,7 @@ fn finish_session(
         permission,
         cwd,
         provider_scope: wiring.provider_scope,
+        policy: wiring.policy,
         events: event_tx,
         max_turns,
     };
@@ -163,5 +173,26 @@ mod tests {
     fn agent_and_turn_ctx_share_the_single_tool_bridge() {
         let built = build_agent_and_bridge(std::env::temp_dir(), AgentDefinition::builtin());
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));
+    }
+
+    #[test]
+    fn new_session_with_max_turns_keeps_caller_policy() {
+        let policy = SessionPolicy {
+            policy: Default::default(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let mut wiring = SessionWiring::new(ProviderScope::new(
+            nanobuild_types::ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ))
+        .with_policy(policy);
+        wiring.provider_scope =
+            ProviderScope::new(nanobuild_types::ApiBackend::Messages, "anthropic", "claude");
+        assert!(wiring.policy.enforce_workspace_boundary);
+        assert!(wiring.policy.bash_verdict().is_none());
     }
 }

@@ -4,8 +4,9 @@ use std::io::{BufRead, BufReader};
 use async_trait::async_trait;
 use serde::Deserialize;
 
+use crate::anchored::open_nofollow;
 use crate::paths::resolve_path;
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
 #[derive(Debug, Deserialize)]
 pub struct ReadFileArgs {
@@ -51,7 +52,14 @@ impl Tool for ReadFileTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let path = resolve_path(&ctx.cwd, &args.target_file);
-        let file = match File::open(&path) {
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
+        {
+            return permission_denied("");
+        }
+        let file = match open_read(ctx, &path) {
             Ok(file) => file,
             Err(err) => {
                 return ToolRunResult {
@@ -97,5 +105,319 @@ impl Tool for ReadFileTool {
             summary: format!("{} lines", end.saturating_sub(start)),
             prompt_text,
         }
+    }
+}
+
+fn open_read(ctx: &ToolContext, path: &std::path::Path) -> std::io::Result<File> {
+    if ctx.read_guard.is_some() && crate::anchored::relative_to_root(&ctx.cwd, path).is_ok() {
+        open_nofollow(&ctx.cwd, path)
+    } else {
+        File::open(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::implementations::search_replace::{SearchReplaceArgs, SearchReplaceTool};
+    use crate::rules::{
+        ApprovalScope, ApprovedAccessSet, AskMatch, PermissionPolicy, PermissionRule,
+        ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, WritePathGuard,
+    };
+    use crate::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    fn deny_env() -> SessionPolicy {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        }])
+        .unwrap();
+        SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_and_search_replace_run_honor_read_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let session = deny_env();
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+        };
+        let read = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: ".env".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!read.ok);
+        assert!(read.prompt_text.starts_with("permission denied"));
+        assert!(!read.prompt_text.contains("SECRET"));
+        let replaced = SearchReplaceTool
+            .run(
+                &ctx,
+                SearchReplaceArgs {
+                    file_path: ".env".into(),
+                    old_string: "SECRET=1".into(),
+                    new_string: "SECRET=2".into(),
+                    replace_all: false,
+                },
+            )
+            .await;
+        assert!(!replaced.ok);
+        assert!(replaced.prompt_text.starts_with("permission denied"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            "SECRET=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_ask_allows_exact_read_but_not_unapproved_children() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "secret-body").unwrap();
+        std::fs::write(dir.path().join("sibling.txt"), "sibling-body").unwrap();
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("**/*.txt".into()),
+        }])
+        .unwrap();
+        let session = SessionPolicy {
+            policy: policy.clone(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let secret = dir.path().join("secret.txt");
+        let preview = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: None,
+        };
+        let preview_read = ReadFileTool
+            .run(
+                &preview,
+                ReadFileArgs {
+                    target_file: "secret.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(preview_read.prompt_text.starts_with("permission denied"));
+        let canonical = crate::paths::canonicalize_nearest_existing(&secret).unwrap();
+        let eval = policy.evaluate_all(
+            &[crate::rules::ToolAccess::Read(Some(secret.clone()))],
+            dir.path(),
+        );
+        let set = ApprovedAccessSet::for_call("call-1", "read_file", &eval.ask_matches);
+        assert!(!eval.ask_matches.is_empty());
+        assert!(matches!(eval.ask_matches[0].scope, ApprovalScope::Exact(_)));
+        let execute = preview.with_read_phase(ReadGuardPhase::Execute(set.clone()));
+        let allowed = ReadFileTool
+            .run(
+                &execute,
+                ReadFileArgs {
+                    target_file: "secret.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(allowed.ok, "{}", allowed.prompt_text);
+        assert!(allowed.prompt_text.contains("secret-body"));
+        let sibling = ReadFileTool
+            .run(
+                &execute,
+                ReadFileArgs {
+                    target_file: "sibling.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(
+            sibling.prompt_text.starts_with("permission denied"),
+            "exact token must not cover sibling.txt: {}",
+            sibling.prompt_text
+        );
+        let _ = canonical;
+        let _ = AskMatch {
+            rule_index: 0,
+            scope: ApprovalScope::CallWide,
+        };
+    }
+
+    #[tokio::test]
+    async fn bypass_approves_ask_for_exact_access_but_never_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "ask-body").unwrap();
+        let ask = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("**/secret.txt".into()),
+        }])
+        .unwrap();
+        let session = SessionPolicy {
+            policy: ask.clone(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let eval = ask.evaluate_all(
+            &[crate::rules::ToolAccess::Read(Some(
+                dir.path().join("secret.txt"),
+            ))],
+            dir.path(),
+        );
+        let execute = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Execute(ApprovedAccessSet::for_call(
+                "c1",
+                "read_file",
+                &eval.ask_matches,
+            )),
+            write_guard: None,
+        };
+        let allowed = ReadFileTool
+            .run(
+                &execute,
+                ReadFileArgs {
+                    target_file: "secret.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(allowed.ok, "{}", allowed.prompt_text);
+
+        let deny = deny_env();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let denied = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(&deny, dir.path().to_path_buf())),
+            read_phase: ReadGuardPhase::Execute(ApprovedAccessSet::for_call(
+                "c1",
+                "read_file",
+                &[],
+            )),
+            write_guard: None,
+        };
+        let blocked = ReadFileTool
+            .run(
+                &denied,
+                ReadFileArgs {
+                    target_file: ".env".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(blocked.prompt_text.starts_with("permission denied"));
+        assert!(!blocked.prompt_text.contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn patternless_read_ask_is_call_wide_but_child_rule_is_still_enforced() {
+        use crate::implementations::grep::{GrepArgs, GrepTool};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "hello public").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "hello secret").unwrap();
+        let policy = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Read,
+                pattern: None,
+            },
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Read,
+                pattern: Some("**/secret.txt".into()),
+            },
+        ])
+        .unwrap();
+        let session = SessionPolicy {
+            policy: policy.clone(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let pathless = policy.evaluate_all(&[crate::rules::ToolAccess::Read(None)], dir.path());
+        assert!(matches!(
+            pathless.verdict,
+            Some(crate::rules::PolicyVerdict::Ask(_))
+        ));
+        assert!(pathless
+            .ask_matches
+            .iter()
+            .any(|m| matches!(m.scope, ApprovalScope::CallWide)));
+        let set = ApprovedAccessSet::for_call("grep-1", "grep", &pathless.ask_matches);
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Execute(set),
+            write_guard: None,
+        };
+        let result = GrepTool
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "hello".into(),
+                    path: None,
+                    glob: None,
+                },
+            )
+            .await;
+        assert!(result.prompt_text.contains("public"));
+        assert!(
+            !result.prompt_text.contains("secret"),
+            "child-specific Ask must stay skipped: {}",
+            result.prompt_text
+        );
     }
 }

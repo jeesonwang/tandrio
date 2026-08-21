@@ -7,11 +7,7 @@ use nanobuild_tools::implementations::write_file::{WriteFileArgs, WriteFileTool}
 use nanobuild_tools::{preview_summary, Tool, ToolBridge, ToolContext};
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
-    ToolContext {
-        cwd: dir.path().to_path_buf(),
-        cancel: CancellationToken::new(),
-        output: None,
-    }
+    ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
 }
 
 #[tokio::test]

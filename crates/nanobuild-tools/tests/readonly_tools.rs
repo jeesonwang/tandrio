@@ -10,11 +10,7 @@ use nanobuild_tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
 use nanobuild_tools::{Tool, ToolContext};
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
-    ToolContext {
-        cwd: dir.path().to_path_buf(),
-        cancel: CancellationToken::new(),
-        output: None,
-    }
+    ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
 }
 
 fn write_numbered_lines(path: &Path, n: usize) {

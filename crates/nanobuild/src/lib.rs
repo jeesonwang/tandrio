@@ -21,8 +21,8 @@ pub use cli::{
     ResumeError,
 };
 pub use config::{
-    config_path, load_config, print_config_error, write_config_atomic, AppConfig, ConfigError,
-    EnvSnapshot,
+    config_path, load_config, print_config_error, session_policy_from_app_config,
+    write_config_atomic, AppConfig, ConfigError, EnvSnapshot,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
@@ -88,6 +88,14 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 return 2;
             }
         };
+    let policy = match session_policy_from_app_config(&cfg, &cwd) {
+        Ok(policy) => policy,
+        Err(err) => {
+            print_config_error(&err);
+            return 2;
+        }
+    };
+    let wiring = SessionWiring::new(provider_scope.clone()).with_policy(policy);
     let sampler = SamplerConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,
@@ -126,6 +134,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 resume_path: plan.resume_path,
                 first_prompt: cli.prompt,
                 max_turns: cli.max_turns,
+                wiring: wiring.clone(),
             },
         )
         .await;
@@ -150,7 +159,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         sig.cancel();
     });
 
-    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     match AgentHost::new_session_with_max_turns(
         cwd,
         definition,

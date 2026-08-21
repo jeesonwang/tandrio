@@ -82,11 +82,7 @@ impl Tool for ContextProbeTool {
 }
 
 fn test_ctx() -> ToolContext {
-    ToolContext {
-        cwd: PathBuf::from("."),
-        cancel: CancellationToken::new(),
-        output: None,
-    }
+    ToolContext::new(PathBuf::from("."), CancellationToken::new())
 }
 
 #[tokio::test]
@@ -130,11 +126,7 @@ async fn call_forwards_cwd_and_turn_cancel_context() {
     cancel.cancel();
     let out = bridge
         .call(
-            ToolContext {
-                cwd: PathBuf::from("/tmp/session-a"),
-                cancel,
-                output: None,
-            },
+            ToolContext::new(PathBuf::from("/tmp/session-a"), cancel),
             "context_probe",
             serde_json::json!({}),
             "c-context",

@@ -1,6 +1,7 @@
 use nanobuild_tools::{
-    grant_for, is_auto_allow, is_edit_tool, preview_summary, PermissionDecision, TaskRegistry,
-    ToolContext, ToolOutputDelta,
+    accesses_for, grant_for, is_auto_allow, is_edit_tool, preview_summary, within_write_boundary,
+    ApprovedAccessSet, PermissionDecision, PolicyVerdict, ReadGuardPhase, ReadPathGuard,
+    TaskRegistry, ToolAccess, ToolContext, ToolOutputDelta, WritePathGuard,
 };
 use nanobuild_types::{ToolCall, ToolResultItem};
 use tokio::sync::mpsc;
@@ -40,28 +41,66 @@ pub(crate) async fn execute_tool_calls(
             }
         };
 
-        let tool_ctx = ToolContext {
-            cwd: ctx.cwd.clone(),
-            cancel: cancel.clone(),
-            output: None,
-        };
+        let accesses = accesses_for(&ctx.cwd, &call.name, &args);
+        let enforceability = (call.name == "bash")
+            .then(|| ctx.policy.bash_verdict())
+            .flatten();
+        let evaluated = ctx.policy.policy.evaluate_all(&accesses, &ctx.cwd);
+        let verdict = enforceability.or(evaluated.verdict.clone());
+        let outside_boundary = is_edit_tool(&call.name)
+            && ctx.policy.enforce_workspace_boundary
+            && accesses.iter().any(|a| {
+                matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, &ctx.cwd, &ctx.policy.writable_roots))
+            });
+        if let Some(PolicyVerdict::Deny(reason)) = &verdict {
+            if let Err(error) =
+                push_tool_result(ctx, &call.id, format!("permission denied: {reason}")).await
+            {
+                return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+            }
+            continue;
+        }
+        if outside_boundary {
+            if let Err(error) = push_tool_result(
+                ctx,
+                &call.id,
+                "permission denied: path is outside configured writable roots".into(),
+            )
+            .await
+            {
+                return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+            }
+            continue;
+        }
+
+        let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
         let summary = preview_summary(&tool_ctx, &call.name, &args).await;
         let grant = grant_for(&ctx.cwd, &call.name, &args);
-        let auto = is_auto_allow(&call.name)
-            || ctx.permission.bypass()
-            || (ctx.permission.accept_edits() && is_edit_tool(&call.name))
-            || grant.as_ref().is_some_and(|g| ctx.permission.is_granted(g));
-        let decision = if auto {
-            PermissionDecision::Allow
-        } else {
-            tokio::select! {
-                _ = cancel.cancelled() => PermissionDecision::Cancelled,
-                decision = ctx.permission.request(&call.name, &summary, grant) => decision,
+
+        let forced_ask = matches!(verdict, Some(PolicyVerdict::Ask(_))) && !ctx.permission.bypass();
+        let decision = match &verdict {
+            Some(PolicyVerdict::Allow) => PermissionDecision::Allow,
+            _ => {
+                let auto = !forced_ask
+                    && (is_auto_allow(&call.name)
+                        || ctx.permission.bypass()
+                        || (ctx.permission.accept_edits() && is_edit_tool(&call.name))
+                        || grant.as_ref().is_some_and(|g| ctx.permission.is_granted(g)));
+                if auto {
+                    PermissionDecision::Allow
+                } else {
+                    tokio::select! {
+                        _ = cancel.cancelled() => PermissionDecision::Cancelled,
+                        decision = ctx.permission.request(&call.name, &summary, grant) => decision,
+                    }
+                }
             }
         };
 
         match decision {
             PermissionDecision::Allow => {
+                let approved =
+                    ApprovedAccessSet::for_call(&call.id, &call.name, &evaluated.ask_matches);
                 let name = call.name.clone();
                 let _ = ctx.events.send(SessionEvent::ToolStarted {
                     name: name.clone(),
@@ -79,11 +118,12 @@ pub(crate) async fn execute_tool_calls(
                         });
                     }
                 });
-                let tool_ctx = ToolContext {
-                    cwd: ctx.cwd.clone(),
-                    cancel: cancel.clone(),
-                    output: Some(out_tx.clone()),
-                };
+                let tool_ctx = guarded_context(
+                    ctx,
+                    cancel,
+                    Some(out_tx.clone()),
+                    ReadGuardPhase::Execute(approved),
+                );
                 let result = ctx.bridge.call(tool_ctx, &call.name, args, &call.id).await;
                 drop(out_tx);
                 match background_task_id(&call.name, &result.prompt_text, &ctx.bridge.tasks) {
@@ -117,6 +157,21 @@ pub(crate) async fn execute_tool_calls(
         return ToolBatch::Stop(TurnOutcome::Cancelled);
     }
     ToolBatch::Continue
+}
+
+fn guarded_context(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
+    phase: ReadGuardPhase,
+) -> ToolContext {
+    ToolContext::new(ctx.cwd.clone(), cancel.clone())
+        .with_output(output)
+        .with_read_phase(phase)
+        .with_guards(
+            Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
+            Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
+        )
 }
 
 async fn write_cancelled(calls: &[ToolCall], ctx: &TurnCtx) -> ToolBatch {

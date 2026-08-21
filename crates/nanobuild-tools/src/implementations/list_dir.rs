@@ -42,6 +42,13 @@ impl Tool for ListDirTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let root = resolve_path(&ctx.cwd, &args.target_directory);
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|g| g.blocks_read(&root, &ctx.read_phase))
+        {
+            return crate::tool::permission_denied("");
+        }
         if !root.is_dir() {
             return ToolRunResult {
                 ok: false,
@@ -50,7 +57,7 @@ impl Tool for ListDirTool {
             };
         }
 
-        let (prompt_text, truncated) = list_bfs(&root);
+        let (prompt_text, truncated) = list_bfs(ctx, &root);
         let summary = if truncated {
             "directory listing truncated".into()
         } else {
@@ -64,11 +71,14 @@ impl Tool for ListDirTool {
     }
 }
 
-fn list_bfs(root: &Path) -> (String, bool) {
+fn list_bfs(ctx: &ToolContext, root: &Path) -> (String, bool) {
     let mut out = String::new();
     let mut queue = VecDeque::new();
 
     for child in list_children(root) {
+        if blocked(ctx, &child) {
+            continue;
+        }
         if !push_entry(&mut out, root, &child) {
             out.push_str("\n[truncated]");
             return (out, true);
@@ -79,7 +89,13 @@ fn list_bfs(root: &Path) -> (String, bool) {
     }
 
     while let Some(dir) = queue.pop_front() {
+        if blocked(ctx, &dir) {
+            continue;
+        }
         for child in list_children(&dir) {
+            if blocked(ctx, &child) {
+                continue;
+            }
             if !push_entry(&mut out, root, &child) {
                 out.push_str("\n[truncated]");
                 return (out, true);
@@ -91,6 +107,12 @@ fn list_bfs(root: &Path) -> (String, bool) {
     }
 
     (out, false)
+}
+
+fn blocked(ctx: &ToolContext, path: &Path) -> bool {
+    ctx.read_guard
+        .as_ref()
+        .is_some_and(|g| g.blocks_read(path, &ctx.read_phase))
 }
 
 fn list_children(dir: &Path) -> Vec<PathBuf> {
@@ -134,4 +156,57 @@ fn rel_display(root: &Path, path: &Path) -> String {
         display.push('/');
     }
     display
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{
+        PermissionPolicy, PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool,
+        SessionPolicy,
+    };
+    use crate::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn list_dir_skips_denied_children() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "ok").unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        }])
+        .unwrap();
+        let session = SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: None,
+        };
+        let listed = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+        assert!(listed.ok, "{}", listed.prompt_text);
+        assert!(!listed.prompt_text.contains(".env"));
+        assert!(listed.prompt_text.contains("ok.txt"));
+    }
 }

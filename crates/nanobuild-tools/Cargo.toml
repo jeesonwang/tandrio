@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+globset = { workspace = true }
 ignore = { workspace = true }
 libc = "0.2"
 nanobuild-types = { path = "../nanobuild-types" }
