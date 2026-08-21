@@ -10,13 +10,22 @@ use nanobuild::{
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
     session_event_channel, AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent,
-    SessionHandle, TurnOutcome,
+    SessionHandle, SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ToolCall};
+use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope, ToolCall};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{sleep, timeout};
 
@@ -38,28 +47,27 @@ fn test_sampler_config() -> SamplerConfig {
         models_url: None,
         models_inherit_request_config: false,
         include_stream_options: true,
+        provider_scope: derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "grok-4",
+            "https://example.invalid/v1",
+        )
+        .unwrap(),
     }
 }
 
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: text.into(),
-            tool_calls: vec![],
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(text, vec![]),
     }])
 }
 
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: content.into(),
-            tool_calls,
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(content, tool_calls),
     }])
 }
 
@@ -136,7 +144,7 @@ async fn spawn_scripted(
         sampler,
         chat,
         permission,
-        "grok-4".into(),
+        test_wiring(),
     );
     std::mem::forget(dir);
     (handle, cwd)
@@ -587,11 +595,7 @@ async fn reasoning_delta_does_not_change_final_text() {
             },
             SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse {
-                    content: "Hi".into(),
-                    tool_calls: vec![],
-                    ..Default::default()
-                },
+                response: ConversationResponse::assistant("Hi", vec![]),
             },
         ])],
         Arc::new(AtomicPermission::deny_by_default()),
@@ -703,6 +707,7 @@ async fn session_ui_new_session_receives_resume_path() {
         test_sampler_config(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(path),
+        test_wiring(),
     )
     .await
     .unwrap();

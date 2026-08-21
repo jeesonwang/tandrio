@@ -1,4 +1,4 @@
-use nanobuild_types::ConversationResponse;
+use nanobuild_types::{ConversationResponse, ProviderStateError};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,14 @@ pub enum SamplingError {
     },
     #[error("sampler config: {message}")]
     Config { message: String },
+    #[error(transparent)]
+    ProviderState(#[from] ProviderStateError),
+    #[error("protocol error ({kind}): {bytes} bytes exceeds {limit}")]
+    Protocol {
+        kind: &'static str,
+        bytes: usize,
+        limit: usize,
+    },
     #[error("model output was truncated by the token limit")]
     MaxTokensTruncation,
     #[error("transport: {message}")]
@@ -60,6 +68,20 @@ pub enum SamplingError {
 }
 
 impl SamplingError {
+    pub fn from_provider_state(err: ProviderStateError) -> Self {
+        match err {
+            ProviderStateError::ItemTooLarge {
+                kind, bytes, limit, ..
+            } => Self::Protocol { kind, bytes, limit },
+            ProviderStateError::ResponseTooLarge { bytes, limit } => Self::Protocol {
+                kind: "provider_state",
+                bytes,
+                limit,
+            },
+            other => Self::ProviderState(other),
+        }
+    }
+
     pub fn is_context_overflow_hint(&self) -> bool {
         let Self::Api {
             message,

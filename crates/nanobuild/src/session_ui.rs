@@ -7,7 +7,7 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::{
     AgentHost, HostError, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
-    TurnOutcome,
+    SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::PermissionDecision;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -158,6 +158,7 @@ pub async fn run_session_ui_with_input_options(
         permission.clone(),
         resume_path,
         max_turns,
+        SessionWiring::new(sampler.provider_scope.clone()),
     )
     .await
     {
@@ -639,6 +640,7 @@ async fn replace_session(
     let next_definition = definition.clone();
     let next_sampler = sampler.clone();
     let next_permission = permission.clone();
+    let next_wiring = SessionWiring::new(sampler.provider_scope.clone());
     match handle_clear(handle, false, move || {
         AgentHost::new_session_with_max_turns(
             next_cwd,
@@ -647,6 +649,7 @@ async fn replace_session(
             next_permission,
             resume_path,
             max_turns,
+            next_wiring,
         )
     })
     .await

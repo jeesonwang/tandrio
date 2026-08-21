@@ -36,14 +36,14 @@ pub async fn compact_chat(
     let mut summary = COMPACT_STUB.to_string();
     for divisor in COMPACT_INPUT_STEPS {
         let prefix_text = format_prefix(&split.prefix, base_budget / divisor);
-        let request = ConversationRequest {
-            items: vec![
+        let request = ConversationRequest::new(
+            ctx.provider_scope.clone(),
+            vec![
                 ConversationItem::system(COMPACT_SUMMARIZER),
                 ConversationItem::user(prefix_text),
             ],
-            tools: vec![],
-            model: ctx.model.clone(),
-        };
+            vec![],
+        );
         let request_id = uuid::Uuid::now_v7().to_string();
         let current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         ctx.sampler.submit(request_id.clone(), request);
@@ -57,8 +57,8 @@ pub async fn compact_chat(
         .await;
         drop(current);
         match sampled {
-            SampleOut::Response(response) if !response.content.is_empty() => {
-                summary = response.content;
+            SampleOut::Response(response) if !response.text().is_empty() => {
+                summary = response.text();
                 break;
             }
             SampleOut::Outcome(TurnOutcome::Cancelled)
@@ -171,6 +171,16 @@ fn format_item(item: &ConversationItem) -> String {
             format!("Tool result {}: {}", t.tool_call_id, t.content)
         }
         ConversationItem::SystemReminder(r) => format!("Reminder: {}", r.content),
+        ConversationItem::Reasoning(r) => match r.text.as_deref().filter(|text| !text.is_empty()) {
+            Some(text) => format!("[reasoning] {text}"),
+            None => "[reasoning]".to_string(),
+        },
+        ConversationItem::BackendToolCall(b) => b
+            .summary
+            .as_deref()
+            .filter(|summary| !summary.is_empty())
+            .unwrap_or(b.name.as_str())
+            .to_string(),
     }
 }
 
@@ -252,5 +262,60 @@ mod tests {
     fn auto_compact_threshold_does_not_round_down_small_windows() {
         assert!(!should_auto_compact(1, 3, 50));
         assert!(should_auto_compact(2, 3, 50));
+    }
+
+    #[test]
+    fn format_reasoning_uses_marker_and_omits_encrypted() {
+        let item = ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
+            scope: nanobuild_types::ProviderScope::new(
+                nanobuild_types::ApiBackend::Messages,
+                "anthropic",
+                "claude-test",
+            ),
+            text: Some("visible thought".into()),
+            encrypted: Some("secret-enc".into()),
+            id: None,
+            raw: None,
+        });
+        let formatted = format_item(&item);
+        assert!(formatted.contains("[reasoning]"));
+        assert!(formatted.contains("visible thought"));
+        assert!(!formatted.contains("secret-enc"));
+    }
+
+    #[test]
+    fn format_backend_tool_prefers_summary_then_name() {
+        let with_summary =
+            ConversationItem::BackendToolCall(nanobuild_types::BackendToolCallItem {
+                scope: nanobuild_types::ProviderScope::new(
+                    nanobuild_types::ApiBackend::Responses,
+                    "openai",
+                    "gpt-test",
+                ),
+                id: "ws_1".into(),
+                name: "web_search_call".into(),
+                raw: nanobuild_types::ProviderRawItem::new(
+                    r#"{"type":"web_search_call","secret":"raw-sentinel"}"#.to_string(),
+                )
+                .unwrap(),
+                summary: Some("searched rust".into()),
+            });
+        let formatted = format_item(&with_summary);
+        assert_eq!(formatted, "searched rust");
+        assert!(!formatted.contains("raw-sentinel"));
+
+        let name_only = ConversationItem::BackendToolCall(nanobuild_types::BackendToolCallItem {
+            scope: nanobuild_types::ProviderScope::new(
+                nanobuild_types::ApiBackend::Responses,
+                "openai",
+                "gpt-test",
+            ),
+            id: "ws_2".into(),
+            name: "web_search_call".into(),
+            raw: nanobuild_types::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.to_string())
+                .unwrap(),
+            summary: None,
+        });
+        assert_eq!(format_item(&name_only), "web_search_call");
     }
 }

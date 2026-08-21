@@ -7,22 +7,27 @@ use tokio::time::timeout;
 
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use nanobuild_shell::{
     AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent, SessionHandle,
-    SubscribeError, TurnOutcome,
+    SessionWiring, SubscribeError, TurnOutcome,
 };
 use nanobuild_tools::AtomicPermission;
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse};
+use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
 
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: text.into(),
-            tool_calls: vec![],
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(text, vec![]),
     }])
 }
 
@@ -38,7 +43,7 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, Script
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
-        "grok-4".into(),
+        test_wiring(),
     );
     std::mem::forget(dir);
     (handle, probe)
@@ -155,11 +160,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
         release: release.clone(),
         events: vec![SamplingEvent::Completed {
             request_id: String::new(),
-            response: ConversationResponse {
-                content: "one".into(),
-                tool_calls: vec![],
-                ..Default::default()
-            },
+            response: ConversationResponse::assistant("one", vec![]),
         }],
     }])
     .await;
@@ -222,9 +223,17 @@ async fn new_session_reports_resume_open_error() {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            provider_scope: derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "grok-4",
+                "https://example.invalid/v1",
+            )
+            .unwrap(),
         },
         Arc::new(AtomicPermission::deny_by_default()),
         Some(missing),
+        test_wiring(),
     )
     .await
     .expect_err("missing resume file must be HostError");

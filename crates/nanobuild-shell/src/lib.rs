@@ -1,7 +1,7 @@
 mod host;
 pub mod session;
 
-pub use host::{AgentHost, HostError};
+pub use host::{AgentHost, HostError, SessionWiring};
 pub use nanobuild_sampler::SamplerConfig;
 pub use session::{
     session_event_channel, RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver,

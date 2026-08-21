@@ -1,7 +1,13 @@
 use std::time::{Duration, Instant};
 
-use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingError, SamplingEvent};
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest, StopReason};
+use nanobuild_sampler::{
+    derive_provider_scope, ChatCompletionsAccumulator, SamplerConfig, SamplerHandle, SamplingError,
+    SamplingEvent,
+};
+use nanobuild_types::{
+    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
+    UsageCompleteness,
+};
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
@@ -41,15 +47,22 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         models_url: None,
         models_inherit_request_config: false,
         include_stream_options: true,
+        provider_scope: derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "grok-4",
+            &server.uri(),
+        )
+        .unwrap(),
     }
 }
 
 fn req() -> ConversationRequest {
-    ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![],
-        items: vec![nanobuild_types::ConversationItem::user("hi")],
-    }
+    ConversationRequest::new(
+        ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![nanobuild_types::ConversationItem::user("hi")],
+        vec![],
+    )
 }
 
 fn sse_body(chunks: &[&str]) -> String {
@@ -122,8 +135,8 @@ async fn streams_text_deltas_then_completed() {
             response,
         }) => {
             assert_eq!(request_id, "r1");
-            assert_eq!(response.content, "Hello");
-            assert!(response.tool_calls.is_empty());
+            assert_eq!(response.text(), "Hello");
+            assert!(response.tool_calls().is_empty());
         }
         other => panic!("{other:?}"),
     }
@@ -184,7 +197,7 @@ async fn preserves_usage_and_stop_reason_while_ignoring_provider_headers() {
     let events = collect_until_terminal(&mut rx).await;
     match events.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.usage.unwrap().input_tokens, 123);
+            assert_eq!(response.usage.as_ref().unwrap().input_tokens, Some(123));
             assert_eq!(response.stop_reason, Some(StopReason::Stop));
         }
         other => panic!("{other:?}"),
@@ -370,8 +383,8 @@ async fn output_length_with_tool_call_completes_as_tool_calls() {
     match events.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
             assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
-            assert_eq!(response.tool_calls.len(), 1);
-            assert_eq!(response.tool_calls[0].arguments, r#"{"target"#);
+            assert_eq!(response.tool_calls().len(), 1);
+            assert_eq!(response.tool_calls()[0].arguments, r#"{"target"#);
         }
         other => panic!("{other:?}"),
     }
@@ -411,8 +424,8 @@ async fn reasoning_content_emits_reasoning_and_is_excluded_from_content() {
     assert_eq!(thoughts, vec![("r-think", "secret-thought")]);
     match evs.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.content, "Hi");
-            assert!(!response.content.contains("secret-thought"));
+            assert_eq!(response.text(), "Hi");
+            assert!(!response.text().contains("secret-thought"));
         }
         other => panic!("{other:?}"),
     }
@@ -441,10 +454,10 @@ async fn accumulates_tool_arguments_by_index() {
     let evs = collect_until_terminal(&mut rx).await;
     match evs.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.tool_calls.len(), 1);
-            assert_eq!(response.tool_calls[0].id, "c1");
-            assert_eq!(response.tool_calls[0].name, "read_file");
-            assert_eq!(response.tool_calls[0].arguments, r#"{"target":"a.rs"}"#);
+            assert_eq!(response.tool_calls().len(), 1);
+            assert_eq!(response.tool_calls()[0].id, "c1");
+            assert_eq!(response.tool_calls()[0].name, "read_file");
+            assert_eq!(response.tool_calls()[0].arguments, r#"{"target":"a.rs"}"#);
         }
         other => panic!("{other:?}"),
     }
@@ -501,7 +514,7 @@ async fn retries_429_before_output_then_succeeds() {
         .iter()
         .any(|e| matches!(e, SamplingEvent::Retrying { attempt: 1, .. })));
     match evs.last() {
-        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.content, "ok"),
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "ok"),
         other => panic!("{other:?}"),
     }
 }
@@ -537,7 +550,7 @@ async fn disconnect_before_output_retries_with_fresh_accumulator() {
         .iter()
         .any(|e| matches!(e, SamplingEvent::Retrying { attempt: 1, .. })));
     match evs.last() {
-        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.content, "ok"),
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "ok"),
         other => panic!("{other:?}"),
     }
     let received = server.received_requests().await.unwrap();
@@ -571,7 +584,7 @@ async fn five_xx_before_output_retries_with_fresh_accumulator() {
         .iter()
         .any(|e| matches!(e, SamplingEvent::Retrying { attempt: 1, .. })));
     match evs.last() {
-        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.content, "ok"),
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "ok"),
         other => panic!("{other:?}"),
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -730,7 +743,124 @@ async fn unauthenticated_request_carries_headers_query_and_omits_optional_fields
     handle.submit("r-none".into(), req());
     let evs = collect_until_terminal(&mut rx).await;
     match evs.last() {
-        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.content, "OK"),
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "OK"),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn chat_scope() -> ProviderScope {
+    ProviderScope::new(ApiBackend::ChatCompletions, "xai", "grok-4")
+}
+
+#[test]
+fn empty_chat_completions_response_has_no_items() {
+    let acc = ChatCompletionsAccumulator::new(chat_scope());
+    let response = acc.into_response().unwrap();
+    assert!(response.items.is_empty());
+    assert_eq!(response.text(), "");
+    assert!(response.tool_calls().is_empty());
+}
+
+#[test]
+fn reasoning_content_is_a_reasoning_item_before_assistant() {
+    let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"reasoning_content": "secret-thought"}}]
+    }));
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"content": "Hi"}}]
+    }));
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.items.len(), 2);
+    match &response.items[0] {
+        ConversationItem::Reasoning(r) => {
+            assert_eq!(r.scope, chat_scope());
+            assert_eq!(r.text.as_deref(), Some("secret-thought"));
+            assert!(r.encrypted.is_none());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(response.text(), "Hi");
+    assert!(!response.text().contains("secret-thought"));
+}
+
+#[test]
+fn chat_completions_cache_tokens_are_not_added_into_input() {
+    let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 50,
+            "completion_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 10}
+        }
+    }));
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.input_tokens, Some(50));
+    assert_eq!(usage.output_tokens, Some(6));
+    assert_eq!(usage.cached_input_tokens, Some(10));
+    assert_eq!(usage.completeness, UsageCompleteness::Complete);
+    assert_eq!(usage.authoritative_context_total(), Some(56));
+}
+
+#[test]
+fn chat_completions_cache_and_output_without_prompt_tokens_is_partial() {
+    let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {
+            "completion_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 10}
+        }
+    }));
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert!(usage.input_tokens.is_none());
+    assert_eq!(usage.output_tokens, Some(6));
+    assert_eq!(usage.cached_input_tokens, Some(10));
+    assert_eq!(usage.completeness, UsageCompleteness::Partial);
+    assert_eq!(usage.authoritative_context_total(), None);
+}
+
+#[test]
+fn chat_completions_all_zero_usage_is_missing() {
+    let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0}
+        }
+    }));
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.completeness, UsageCompleteness::Missing);
+    assert_eq!(usage.authoritative_context_total(), None);
+}
+
+#[tokio::test]
+async fn empty_done_stream_completes_with_no_items() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("empty".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert!(response.items.is_empty());
+        }
         other => panic!("{other:?}"),
     }
 }

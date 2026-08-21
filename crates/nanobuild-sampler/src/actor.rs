@@ -6,7 +6,9 @@ use futures::StreamExt;
 use nanobuild_types::conversation::chat_completions::encode_chat_completions_with_options;
 use nanobuild_types::conversation::messages::encode_messages_with_options;
 use nanobuild_types::conversation::responses::encode_responses_with_options;
-use nanobuild_types::{ApiBackend, ConversationRequest, ConversationResponse, StopReason};
+use nanobuild_types::{
+    ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, StopReason,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +22,7 @@ use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, M
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
 use crate::stream::messages::MessagesAccumulator;
 use crate::stream::responses::ResponsesAccumulator;
-use crate::stream::{Delta, SseEvent, SseParser, StreamKind};
+use crate::stream::{Delta, ParsedSseEvent, SseParseError, SseParser, StreamKind};
 
 pub async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
@@ -186,25 +188,29 @@ enum AttemptOutcome {
 }
 
 enum StreamSession {
-    Chat(ChatCompletionsAccumulator),
-    Responses(ResponsesAccumulator),
-    Messages(MessagesAccumulator),
+    Chat(Box<ChatCompletionsAccumulator>),
+    Responses(Box<ResponsesAccumulator>),
+    Messages(Box<MessagesAccumulator>),
 }
 
 impl StreamSession {
-    fn new(kind: StreamKind) -> Self {
+    fn new(kind: StreamKind, scope: ProviderScope) -> Self {
         match kind {
-            StreamKind::ChatCompletions => Self::Chat(ChatCompletionsAccumulator::default()),
-            StreamKind::Responses => Self::Responses(ResponsesAccumulator::default()),
-            StreamKind::Messages => Self::Messages(MessagesAccumulator::default()),
+            StreamKind::ChatCompletions => {
+                Self::Chat(Box::new(ChatCompletionsAccumulator::new(scope)))
+            }
+            StreamKind::Responses => Self::Responses(Box::new(ResponsesAccumulator::new(scope))),
+            StreamKind::Messages => Self::Messages(Box::new(MessagesAccumulator::new(scope))),
         }
     }
 
-    fn apply(&mut self, ev: &SseEvent) -> Result<Vec<Delta>, SamplingError> {
+    fn apply(&mut self, ev: &ParsedSseEvent) -> Result<Vec<Delta>, SamplingError> {
         match self {
-            Self::Chat(acc) => push_sse_line(acc, &format!("data: {}", ev.data)),
-            Self::Responses(acc) => Ok(acc.apply(&ev.event, &parse_sse_data(&ev.data)?)),
-            Self::Messages(acc) => Ok(acc.apply(&ev.event, &parse_sse_data(&ev.data)?)),
+            Self::Chat(acc) => push_sse_line(acc, &format!("data: {}", ev.raw_data)),
+            Self::Responses(acc) => acc
+                .apply(&ev.event, &parse_sse_data(&ev.raw_data)?, &ev.raw_data)
+                .map_err(SamplingError::from_provider_state),
+            Self::Messages(acc) => Ok(acc.apply(&ev.event, &parse_sse_data(&ev.raw_data)?)),
         }
     }
 
@@ -224,16 +230,17 @@ impl StreamSession {
         }
     }
 
-    fn into_response(self) -> ConversationResponse {
+    fn into_response(self) -> Result<ConversationResponse, SamplingError> {
         let mut response = match self {
             Self::Chat(acc) => acc.into_response(),
             Self::Responses(acc) => acc.into_response(),
             Self::Messages(acc) => acc.into_response(),
-        };
-        if !response.tool_calls.is_empty() {
+        }
+        .map_err(SamplingError::from_provider_state)?;
+        if !response.tool_calls().is_empty() {
             response.stop_reason = Some(StopReason::ToolCalls);
         }
-        response
+        Ok(response)
     }
 
     fn incomplete_message(&self) -> &'static str {
@@ -259,7 +266,7 @@ fn encode_body(
     request: &ConversationRequest,
     max_completion_tokens: u32,
     include_stream_options: bool,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, SamplingError> {
     match backend {
         ApiBackend::ChatCompletions => encode_chat_completions_with_options(
             request,
@@ -271,6 +278,7 @@ fn encode_body(
         }
         ApiBackend::Messages => encode_messages_with_options(request, Some(max_completion_tokens)),
     }
+    .map_err(SamplingError::from)
 }
 
 fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {
@@ -292,8 +300,11 @@ async fn run_request(
     cancel: CancellationToken,
     event_tx: broadcast::Sender<SamplingEvent>,
 ) {
-    if request.model.is_empty() {
-        request.model = config.model.clone();
+    if request.provider_scope.provider_id.trim().is_empty() {
+        request.provider_scope = config.provider_scope.clone();
+        request.model = config.provider_scope.model.clone();
+    } else if request.model.is_empty() {
+        request.model = request.provider_scope.model.clone();
     }
     tracing::debug!(
         request_id = %request_id,
@@ -370,12 +381,15 @@ async fn do_attempt(
         Ok(url) => url,
         Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
     };
-    let body = encode_body(
+    let body = match encode_body(
         config.api_backend,
         request,
         config.max_completion_tokens,
         config.include_stream_options,
-    );
+    ) {
+        Ok(body) => body,
+        Err(error) => return AttemptOutcome::Fatal(error),
+    };
     let builder = client.post(&url).json(&body);
     let builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
         Ok(builder) => builder,
@@ -445,7 +459,10 @@ async fn do_attempt(
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
     });
-    let mut session = StreamSession::new(StreamKind::from_backend(config.api_backend));
+    let mut session = StreamSession::new(
+        StreamKind::from_backend(config.api_backend),
+        config.provider_scope.clone(),
+    );
     let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
 
@@ -474,34 +491,24 @@ async fn do_attempt(
                     return AttemptOutcome::Fatal(error);
                 }
                 if session.is_finished() {
-                    let response = session.into_response();
-                    if matches!(
-                        response.stop_reason,
-                        Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
-                    ) {
-                        return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
-                    }
-                    return AttemptOutcome::Success(response);
+                    return finish_session(session);
                 }
             }
         }
     }
 
-    if let Some(ev) = parser.finish() {
-        if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
-            return AttemptOutcome::Fatal(error);
+    match parser.finish() {
+        Ok(Some(ev)) => {
+            if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
+                return AttemptOutcome::Fatal(error);
+            }
         }
+        Ok(None) => {}
+        Err(error) => return AttemptOutcome::Fatal(map_sse_error(error)),
     }
 
     if session.is_finished() {
-        let response = session.into_response();
-        if matches!(
-            response.stop_reason,
-            Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
-        ) {
-            return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
-        }
-        return AttemptOutcome::Success(response);
+        return finish_session(session);
     }
     let message = session.incomplete_message().to_string();
     if session.saw_output() {
@@ -515,6 +522,38 @@ async fn do_attempt(
     }
 }
 
+fn finish_session(session: StreamSession) -> AttemptOutcome {
+    let response = match session.into_response() {
+        Ok(response) => response,
+        Err(error) => {
+            if let SamplingError::Protocol { kind, bytes, limit } = &error {
+                tracing::warn!(kind, bytes, limit, "protocol limit exceeded");
+            }
+            return AttemptOutcome::Fatal(error);
+        }
+    };
+    if matches!(
+        response.stop_reason,
+        Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
+    ) {
+        return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
+    }
+    AttemptOutcome::Success(response)
+}
+
+fn map_sse_error(error: SseParseError) -> SamplingError {
+    match error {
+        SseParseError::EventTooLarge { bytes, limit } => {
+            tracing::warn!(bytes, limit, "sse event too large");
+            SamplingError::Protocol {
+                kind: "sse_event",
+                bytes,
+                limit,
+            }
+        }
+    }
+}
+
 fn drain_sse(
     parser: &mut SseParser,
     session: &mut StreamSession,
@@ -522,7 +561,7 @@ fn drain_sse(
     request_id: &str,
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> Result<(), SamplingError> {
-    for ev in parser.push(bytes) {
+    for ev in parser.push(bytes).map_err(map_sse_error)? {
         apply_sse(session, &ev, request_id, event_tx)?;
         if session.is_finished() {
             break;
@@ -533,7 +572,7 @@ fn drain_sse(
 
 fn apply_sse(
     session: &mut StreamSession,
-    ev: &SseEvent,
+    ev: &ParsedSseEvent,
     request_id: &str,
     event_tx: &broadcast::Sender<SamplingEvent>,
 ) -> Result<(), SamplingError> {

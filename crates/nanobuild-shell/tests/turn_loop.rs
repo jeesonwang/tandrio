@@ -15,10 +15,21 @@ use nanobuild_sampler::{
     ScriptedResponse,
 };
 use nanobuild_shell::{
-    AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, TurnOutcome,
+    AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring,
+    TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{AssistantItem, ConversationItem, ConversationResponse, ToolCall};
+use nanobuild_types::{
+    ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
 
 struct ScriptedPermission {
     bypass: AtomicBool,
@@ -137,25 +148,34 @@ fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![completed_event(text)])
 }
 
+#[tokio::test]
+async fn empty_chat_completions_is_turn_empty() {
+    let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(vec![]),
+        },
+    ])])
+    .await;
+    let outcome = prompt_and_wait(&h, "p-empty", "hi").await;
+    assert_eq!(outcome, TurnOutcome::Empty);
+    let items = chat.items().await.unwrap();
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::Assistant(_))));
+}
+
 fn completed_event(text: &str) -> SamplingEvent {
     SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: text.into(),
-            tool_calls: vec![],
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(text, vec![]),
     }
 }
 
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: content.into(),
-            tool_calls,
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(content, tool_calls),
     }])
 }
 
@@ -193,7 +213,7 @@ async fn spawn_session_with(
         sampler,
         chat,
         permission,
-        "grok-4".into(),
+        test_wiring(),
     );
     std::mem::forget(dir);
     (handle, probe, cwd)
@@ -241,11 +261,7 @@ async fn plain_text_returns_full_final_text() {
         },
         SamplingEvent::Completed {
             request_id: String::new(),
-            response: ConversationResponse {
-                content: "Hello".into(),
-                tool_calls: vec![],
-                ..Default::default()
-            },
+            response: ConversationResponse::assistant("Hello", vec![]),
         },
     ])])
     .await;
@@ -435,7 +451,7 @@ async fn spawn_session_with_max_turns(
         sampler,
         chat,
         permission,
-        "grok-4".into(),
+        test_wiring(),
         max_turns,
     );
     std::mem::forget(dir);
@@ -532,11 +548,7 @@ async fn stale_request_id_is_ignored() {
         },
         SamplingEvent::Completed {
             request_id: String::new(),
-            response: ConversationResponse {
-                content: "YES".into(),
-                tool_calls: vec![],
-                ..Default::default()
-            },
+            response: ConversationResponse::assistant("YES", vec![]),
         },
     ])])
     .await;
@@ -647,7 +659,7 @@ async fn accept_edits_mode_sets_flag_on_session_start() {
         sampler,
         chat,
         perm.clone(),
-        "grok-4".into(),
+        test_wiring(),
     );
     assert!(perm.accept_edits());
 }
@@ -680,7 +692,7 @@ async fn spawn_session_with_chat(
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
-        "grok-4".into(),
+        test_wiring(),
     );
     std::mem::forget(dir);
     (handle, probe, chat)
@@ -703,7 +715,7 @@ async fn spawn_session_with_chat_context(
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
-        "grok-4".into(),
+        test_wiring(),
     );
     std::mem::forget(dir);
     (handle, probe, chat)
@@ -771,11 +783,7 @@ async fn context_overflow_compacts_once_then_resamples() {
             },
             SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse {
-                    content: "sum".into(),
-                    tool_calls: vec![],
-                    ..Default::default()
-                },
+                response: ConversationResponse::assistant("sum", vec![]),
             },
         ]),
         ScriptedResponse::Events(vec![
@@ -785,11 +793,7 @@ async fn context_overflow_compacts_once_then_resamples() {
             },
             SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse {
-                    content: "after compact".into(),
-                    tool_calls: vec![],
-                    ..Default::default()
-                },
+                response: ConversationResponse::assistant("after compact", vec![]),
             },
         ]),
     ])
@@ -892,11 +896,7 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
                 },
                 SamplingEvent::Completed {
                     request_id: String::new(),
-                    response: ConversationResponse {
-                        content: "sum".into(),
-                        tool_calls: vec![],
-                        ..Default::default()
-                    },
+                    response: ConversationResponse::assistant("sum", vec![]),
                 },
             ],
         },
@@ -1030,11 +1030,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
             release: release.clone(),
             events: vec![SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse {
-                    content: "sum".into(),
-                    tool_calls: vec![],
-                    ..Default::default()
-                },
+                response: ConversationResponse::assistant("sum", vec![]),
             }],
         },
     ])
@@ -1114,11 +1110,7 @@ async fn second_prompt_queues_and_runs_after_first() {
             release: release.clone(),
             events: vec![SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse {
-                    content: "one".into(),
-                    tool_calls: vec![],
-                    ..Default::default()
-                },
+                response: ConversationResponse::assistant("one", vec![]),
             }],
         },
         completed_text("two"),

@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nanobuild_agent::{AgentDefinition, PermissionMode};
-use nanobuild_sampler::SamplerConfig;
-use nanobuild_shell::AgentHost;
+use nanobuild_sampler::{derive_provider_scope, SamplerConfig};
+use nanobuild_shell::{AgentHost, SessionWiring};
 use nanobuild_tools::PermissionHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -80,6 +80,14 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     if cli.bypass {
         definition.permission_mode = PermissionMode::BypassPermissions;
     }
+    let provider_scope =
+        match derive_provider_scope(cfg.api, None, cfg.model.clone(), &cfg.base_url) {
+            Ok(scope) => scope,
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        };
     let sampler = SamplerConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,
@@ -97,6 +105,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         models_url: cfg.models_url,
         models_inherit_request_config: cfg.models_inherit_request_config,
         include_stream_options: cfg.include_stream_options,
+        provider_scope,
     };
 
     if !plan.print {
@@ -141,6 +150,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         sig.cancel();
     });
 
+    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     match AgentHost::new_session_with_max_turns(
         cwd,
         definition,
@@ -148,6 +158,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         permission,
         plan.resume_path,
         cli.max_turns,
+        wiring,
     )
     .await
     {

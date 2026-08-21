@@ -2,12 +2,32 @@ pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
-use nanobuild_types::{ApiBackend, ConversationResponse, StopReason, TokenUsage, ToolCall};
+use nanobuild_types::{ApiBackend, ConversationItem, TokenUsage, ToolCall, UsageCompleteness};
 
-pub struct SseEvent {
-    pub event: String, // default "message"
-    pub data: String,
+pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSseEvent {
+    pub event: String,
+    pub raw_data: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseParseError {
+    EventTooLarge { bytes: usize, limit: usize },
+}
+
+impl std::fmt::Display for SseParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EventTooLarge { bytes, limit } => {
+                write!(f, "SSE event too large: {bytes} bytes exceeds {limit}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SseParseError {}
 
 pub enum StreamKind {
     ChatCompletions,
@@ -52,17 +72,91 @@ impl AccumTool {
     }
 }
 
-pub fn into_response(
-    content: String,
-    tools: Vec<AccumTool>,
-    usage: Option<TokenUsage>,
-    stop_reason: Option<StopReason>,
-) -> ConversationResponse {
-    ConversationResponse {
-        content,
-        tool_calls: tools.into_iter().map(AccumTool::into_tool_call).collect(),
-        usage,
-        stop_reason,
+pub(crate) fn token_usage_from_fields(
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+) -> Option<TokenUsage> {
+    token_usage_from_observed(
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_input_tokens,
+        reasoning_tokens,
+        input_tokens.is_some(),
+        output_tokens.is_some(),
+        true,
+    )
+}
+
+/// Completeness follows observed required keys, not synthesized compact totals.
+/// `allow_total_complete` is for Responses/CC (`total_tokens > 0` may stand in).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn token_usage_from_observed(
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    input_observed: bool,
+    output_observed: bool,
+    allow_total_complete: bool,
+) -> Option<TokenUsage> {
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && total_tokens.is_none()
+        && cached_input_tokens.is_none()
+        && reasoning_tokens.is_none()
+    {
+        return None;
+    }
+    let appeared = [
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_input_tokens,
+        reasoning_tokens,
+    ];
+    let all_zero = appeared.into_iter().flatten().all(|value| value == 0);
+    let complete = (input_observed && output_observed)
+        || (allow_total_complete && total_tokens.is_some_and(|t| t > 0));
+    let completeness = if all_zero {
+        UsageCompleteness::Missing
+    } else if complete {
+        UsageCompleteness::Complete
+    } else {
+        UsageCompleteness::Partial
+    };
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_input_tokens,
+        reasoning_tokens,
+        completeness,
+    })
+}
+
+pub(crate) fn opt_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|value| value.as_u64())
+}
+
+pub(crate) fn pointer_u64(value: &serde_json::Value, pointer: &str) -> Option<u64> {
+    value.pointer(pointer).and_then(|value| value.as_u64())
+}
+
+pub(crate) fn flush_assistant(
+    items: &mut Vec<ConversationItem>,
+    text: &mut String,
+    tools: &mut Vec<ToolCall>,
+) {
+    if !text.is_empty() || !tools.is_empty() {
+        items.push(ConversationItem::assistant(
+            std::mem::take(text),
+            std::mem::take(tools),
+        ));
     }
 }
 
@@ -74,11 +168,42 @@ pub struct SseParser {
 }
 
 impl SseParser {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.event.clear();
+        self.data.clear();
+    }
+
+    fn too_large(bytes: usize) -> SseParseError {
+        SseParseError::EventTooLarge {
+            bytes,
+            limit: MAX_SSE_EVENT_BYTES,
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<ParsedSseEvent>, SseParseError> {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_SSE_EVENT_BYTES
+            && !self.buf.contains(&b'\n')
+            && !bytes.contains(&b'\n')
+        {
+            let n = self.buf.len().saturating_add(bytes.len());
+            self.reset();
+            return Err(Self::too_large(n));
+        }
         self.buf.extend_from_slice(bytes);
+        if self.buf.len() > MAX_SSE_EVENT_BYTES && !self.buf.contains(&b'\n') {
+            let n = self.buf.len();
+            self.reset();
+            return Err(Self::too_large(n));
+        }
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            if line.len() > MAX_SSE_EVENT_BYTES {
+                let n = line.len();
+                self.reset();
+                return Err(Self::too_large(n));
+            }
             if line.last() == Some(&b'\n') {
                 line.pop();
             }
@@ -86,45 +211,65 @@ impl SseParser {
                 line.pop();
             }
             let line = String::from_utf8_lossy(&line);
-            if let Some(ev) = self.push_line(&line) {
+            if let Some(ev) = self.push_line(&line)? {
                 out.push(ev);
             }
         }
-        out
+        if self.buf.len() > MAX_SSE_EVENT_BYTES {
+            let n = self.buf.len();
+            self.reset();
+            return Err(Self::too_large(n));
+        }
+        Ok(out)
     }
 
-    pub fn finish(&mut self) -> Option<SseEvent> {
+    pub fn finish(&mut self) -> Result<Option<ParsedSseEvent>, SseParseError> {
         if !self.buf.is_empty() {
+            if self.buf.len() > MAX_SSE_EVENT_BYTES {
+                let n = self.buf.len();
+                self.reset();
+                return Err(Self::too_large(n));
+            }
             let leftover = std::mem::take(&mut self.buf);
             let line = String::from_utf8_lossy(&leftover);
             let line = line.trim_end_matches(['\r', '\n']);
-            if let Some(ev) = self.push_line(line) {
-                return Some(ev);
+            if let Some(ev) = self.push_line(line)? {
+                return Ok(Some(ev));
             }
         }
-        self.flush()
+        Ok(self.flush())
     }
 
-    fn push_line(&mut self, line: &str) -> Option<SseEvent> {
+    fn push_line(&mut self, line: &str) -> Result<Option<ParsedSseEvent>, SseParseError> {
         if line.is_empty() {
-            return self.flush();
+            return Ok(self.flush());
         }
         if line.starts_with(':') {
-            return None;
+            return Ok(None);
         }
         if let Some(rest) = line.strip_prefix("event:") {
             self.event = strip_one_space(rest).to_string();
         } else if let Some(rest) = line.strip_prefix("data:") {
             let rest = strip_one_space(rest);
+            let extra = usize::from(!self.data.is_empty());
+            let next_len = self
+                .data
+                .len()
+                .saturating_add(extra)
+                .saturating_add(rest.len());
+            if next_len > MAX_SSE_EVENT_BYTES {
+                self.reset();
+                return Err(Self::too_large(next_len));
+            }
             if !self.data.is_empty() {
                 self.data.push('\n');
             }
             self.data.push_str(rest);
         }
-        None
+        Ok(None)
     }
 
-    fn flush(&mut self) -> Option<SseEvent> {
+    fn flush(&mut self) -> Option<ParsedSseEvent> {
         if self.event.is_empty() && self.data.is_empty() {
             return None;
         }
@@ -133,11 +278,76 @@ impl SseParser {
         } else {
             std::mem::take(&mut self.event)
         };
-        let data = std::mem::take(&mut self.data);
-        Some(SseEvent { event, data })
+        let raw_data = std::mem::take(&mut self.data);
+        Some(ParsedSseEvent { event, raw_data })
     }
 }
 
 fn strip_one_space(s: &str) -> &str {
     s.strip_prefix(' ').unwrap_or(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SENTINEL: &str = "SSE-PAYLOAD-SENTINEL-DO-NOT-ECHO";
+
+    #[test]
+    fn unterminated_buffer_over_limit_returns_typed_error_without_payload() {
+        let mut parser = SseParser::default();
+        let mut bytes = vec![b'x'; MAX_SSE_EVENT_BYTES + 1];
+        bytes[0..SENTINEL.len()].copy_from_slice(SENTINEL.as_bytes());
+        let err = parser.push(&bytes).expect_err("16 MiB+1 with no newline");
+        assert!(matches!(
+            err,
+            SseParseError::EventTooLarge {
+                bytes,
+                limit: MAX_SSE_EVENT_BYTES
+            } if bytes > MAX_SSE_EVENT_BYTES
+        ));
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        let events = parser
+            .push(b"event: message\ndata: {\"ok\":true}\n\n")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].raw_data, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn token_usage_requires_observed_input_and_output_for_complete() {
+        let missing_input = token_usage_from_fields(None, Some(2), None, Some(5), None).unwrap();
+        assert_eq!(missing_input.completeness, UsageCompleteness::Partial);
+        assert_eq!(missing_input.authoritative_context_total(), None);
+
+        let all_zero = token_usage_from_fields(Some(0), Some(0), Some(0), Some(0), None).unwrap();
+        assert_eq!(all_zero.completeness, UsageCompleteness::Missing);
+        assert_eq!(all_zero.authoritative_context_total(), None);
+
+        let zero_is_present = token_usage_from_fields(Some(0), Some(2), None, None, None).unwrap();
+        assert_eq!(zero_is_present.completeness, UsageCompleteness::Complete);
+        assert_eq!(zero_is_present.authoritative_context_total(), Some(2));
+
+        let synthesized =
+            token_usage_from_observed(Some(7), Some(2), None, Some(5), None, false, true, false)
+                .unwrap();
+        assert_eq!(synthesized.input_tokens, Some(7));
+        assert_eq!(synthesized.completeness, UsageCompleteness::Partial);
+        assert_eq!(synthesized.authoritative_context_total(), None);
+    }
+
+    #[test]
+    fn oversized_data_event_returns_typed_error_without_payload() {
+        let mut parser = SseParser::default();
+        let mut event = b"data: ".to_vec();
+        event.extend(std::iter::repeat_n(b'a', MAX_SSE_EVENT_BYTES + 1));
+        event.extend_from_slice(SENTINEL.as_bytes());
+        event.extend_from_slice(b"\n\n");
+        let err = parser.push(&event).expect_err("oversized data event");
+        assert!(matches!(err, SseParseError::EventTooLarge { .. }));
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        assert!(!rendered.contains("aaa"), "{rendered}");
+    }
 }

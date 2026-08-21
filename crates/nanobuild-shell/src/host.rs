@@ -6,6 +6,7 @@ use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
 use nanobuild_tools::{PermissionHandle, ToolBridge};
+use nanobuild_types::ProviderScope;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -15,6 +16,17 @@ pub enum HostError {
     Chat(#[from] nanobuild_chat::ChatError),
     #[error("cannot resume session: {0}")]
     Resume(String),
+}
+
+#[derive(Clone)]
+pub struct SessionWiring {
+    pub provider_scope: ProviderScope,
+}
+
+impl SessionWiring {
+    pub fn new(provider_scope: ProviderScope) -> Self {
+        Self { provider_scope }
+    }
 }
 
 pub struct AgentHost;
@@ -38,7 +50,7 @@ fn finish_session(
     sampler: SamplerHandle,
     chat: ChatStateHandle,
     permission: Arc<dyn PermissionHandle>,
-    model: String,
+    wiring: SessionWiring,
     max_turns: Option<u32>,
 ) -> SessionHandle {
     match built.agent.definition.permission_mode {
@@ -56,7 +68,7 @@ fn finish_session(
         bridge: built.bridge,
         permission,
         cwd,
-        model,
+        provider_scope: wiring.provider_scope,
         events: event_tx,
         max_turns,
     };
@@ -70,9 +82,18 @@ impl AgentHost {
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
+        wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
-        Self::new_session_with_max_turns(cwd, definition, sampler, permission, resume_path, None)
-            .await
+        Self::new_session_with_max_turns(
+            cwd,
+            definition,
+            sampler,
+            permission,
+            resume_path,
+            None,
+            wiring,
+        )
+        .await
     }
 
     pub async fn new_session_with_max_turns(
@@ -82,7 +103,9 @@ impl AgentHost {
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
         max_turns: Option<u32>,
+        mut wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
+        wiring.provider_scope = sampler.provider_scope.clone(); // 保留 caller 的 policy/rewind
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let built = build_agent_and_bridge(cwd.clone(), definition);
         let chat = match resume_path {
@@ -99,10 +122,9 @@ impl AgentHost {
                 ChatStateHandle::spawn(path, built.agent.system_prompt.clone()).await?
             }
         };
-        let model = sampler.model.clone();
         let sampler = SamplerHandle::spawn(sampler);
         Ok(finish_session(
-            cwd, built, sampler, chat, permission, model, max_turns,
+            cwd, built, sampler, chat, permission, wiring, max_turns,
         ))
     }
 
@@ -112,10 +134,10 @@ impl AgentHost {
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
-        model: String,
+        wiring: SessionWiring,
     ) -> SessionHandle {
         Self::new_session_with_handles_and_max_turns(
-            cwd, definition, sampler, chat, permission, model, None,
+            cwd, definition, sampler, chat, permission, wiring, None,
         )
     }
 
@@ -125,11 +147,11 @@ impl AgentHost {
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
-        model: String,
+        wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
         let built = build_agent_and_bridge(cwd.clone(), definition);
-        finish_session(cwd, built, sampler, chat, permission, model, max_turns)
+        finish_session(cwd, built, sampler, chat, permission, wiring, max_turns)
     }
 }
 

@@ -220,6 +220,13 @@ mod tests {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            provider_scope: crate::derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "Qwen/Qwen3-32B",
+                &format!("{}/v1", server.uri()),
+            )
+            .unwrap(),
         }
     }
 
@@ -358,11 +365,15 @@ mod tests {
         let mut events = handle.subscribe();
         handle.submit(
             "cancel-during-discovery".into(),
-            nanobuild_types::ConversationRequest {
-                items: vec![nanobuild_types::ConversationItem::user("hi")],
-                tools: vec![],
-                model: "Qwen/Qwen3-32B".into(),
-            },
+            nanobuild_types::ConversationRequest::new(
+                nanobuild_types::ProviderScope::new(
+                    nanobuild_types::ApiBackend::ChatCompletions,
+                    "test",
+                    "Qwen/Qwen3-32B",
+                ),
+                vec![nanobuild_types::ConversationItem::user("hi")],
+                vec![],
+            ),
         );
         handle.cancel("cancel-during-discovery");
 

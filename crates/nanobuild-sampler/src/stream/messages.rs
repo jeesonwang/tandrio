@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 
-use nanobuild_types::{ConversationResponse, StopReason, TokenUsage};
+use nanobuild_types::{
+    validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
+    ProviderScope, ProviderStateError, ReasoningItem, StopReason, TokenUsage, ToolCall,
+};
 
-use super::{into_response, AccumTool, Delta};
+use super::{flush_assistant, opt_u64, token_usage_from_observed, AccumTool, Delta};
 
 pub enum BlockKind {
     Text,
@@ -10,31 +13,104 @@ pub enum BlockKind {
     Thinking,
 }
 
-#[derive(Default)]
 pub struct MessagesAccumulator {
     pub content: String,
+    pub text_blocks: HashMap<u32, String>,
     pub tools: Vec<AccumTool>,
     pub blocks: HashMap<u32, BlockKind>,
-    pub tool_slots: HashMap<u32, usize>, // content block index -> tools slot
+    pub tool_slots: HashMap<u32, usize>,
+    pub thinking: HashMap<u32, String>,
+    pub signatures: HashMap<u32, String>,
+    pub block_order: Vec<u32>,
     pub saw_output: bool,
     pub stopped: bool,
     pub usage: Option<TokenUsage>,
     pub stop_reason: Option<StopReason>,
+    pub scope: ProviderScope,
+    uncached_input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_creation: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
 }
 
 impl MessagesAccumulator {
+    pub fn new(scope: ProviderScope) -> Self {
+        debug_assert_eq!(
+            scope.backend,
+            ApiBackend::Messages,
+            "MessagesAccumulator requires Messages provider_scope"
+        );
+        Self {
+            content: String::new(),
+            text_blocks: HashMap::new(),
+            tools: Vec::new(),
+            blocks: HashMap::new(),
+            tool_slots: HashMap::new(),
+            thinking: HashMap::new(),
+            signatures: HashMap::new(),
+            block_order: Vec::new(),
+            saw_output: false,
+            stopped: false,
+            usage: None,
+            stop_reason: None,
+            scope,
+            uncached_input: None,
+            cache_read: None,
+            cache_creation: None,
+            output_tokens: None,
+            total_tokens: None,
+        }
+    }
+
+    fn record_block(&mut self, index: u32) {
+        if !self.blocks.contains_key(&index) {
+            self.block_order.push(index);
+        }
+    }
+
+    fn merge_usage_object(&mut self, usage: &serde_json::Value) {
+        if let Some(value) = opt_u64(usage, "input_tokens") {
+            self.uncached_input = Some(value);
+        }
+        if let Some(value) = opt_u64(usage, "cache_read_input_tokens") {
+            self.cache_read = Some(value);
+        }
+        if let Some(value) = opt_u64(usage, "cache_creation_input_tokens") {
+            self.cache_creation = Some(value);
+        }
+        if let Some(value) = opt_u64(usage, "output_tokens") {
+            self.output_tokens = Some(value);
+        }
+        if let Some(value) = opt_u64(usage, "total_tokens") {
+            self.total_tokens = Some(value);
+        }
+        let compact_input = match (self.uncached_input, self.cache_read, self.cache_creation) {
+            (None, None, None) => None,
+            (uncached, read, created) => Some(
+                uncached
+                    .unwrap_or(0)
+                    .saturating_add(read.unwrap_or(0))
+                    .saturating_add(created.unwrap_or(0)),
+            ),
+        };
+        self.usage = token_usage_from_observed(
+            compact_input,
+            self.output_tokens,
+            self.total_tokens,
+            self.cache_read,
+            None,
+            self.uncached_input.is_some(),
+            self.output_tokens.is_some(),
+            false,
+        );
+    }
+
     pub fn apply(&mut self, event: &str, data: &serde_json::Value) -> Vec<Delta> {
         match event {
             "message_start" => {
-                let input_tokens = data
-                    .pointer("/message/usage/input_tokens")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0);
-                if input_tokens > 0 {
-                    self.usage = Some(TokenUsage {
-                        input_tokens,
-                        output_tokens: 0,
-                    });
+                if let Some(usage) = data.pointer("/message/usage") {
+                    self.merge_usage_object(usage);
                 }
                 vec![]
             }
@@ -43,6 +119,7 @@ impl MessagesAccumulator {
                 let block = &data["content_block"];
                 match block["type"].as_str() {
                     Some("tool_use") => {
+                        self.record_block(index);
                         self.blocks.insert(index, BlockKind::Tool);
                         let id = block["id"].as_str().unwrap_or("").to_string();
                         let name = block["name"].as_str().unwrap_or("").to_string();
@@ -62,11 +139,15 @@ impl MessagesAccumulator {
                         }]
                     }
                     Some("thinking") => {
+                        self.record_block(index);
                         self.blocks.insert(index, BlockKind::Thinking);
+                        self.thinking.insert(index, String::new());
                         vec![]
                     }
                     _ => {
+                        self.record_block(index);
                         self.blocks.insert(index, BlockKind::Text);
+                        self.text_blocks.entry(index).or_default();
                         vec![]
                     }
                 }
@@ -79,6 +160,7 @@ impl MessagesAccumulator {
                         let text = delta["text"].as_str().unwrap_or("");
                         self.saw_output = true;
                         self.content.push_str(text);
+                        self.text_blocks.entry(index).or_default().push_str(text);
                         vec![Delta::Text(text.to_string())]
                     }
                     Some("input_json_delta") => {
@@ -103,19 +185,25 @@ impl MessagesAccumulator {
                             return vec![];
                         }
                         self.saw_output = true;
+                        self.thinking.entry(index).or_default().push_str(text);
                         vec![Delta::Thinking(text.to_string())]
+                    }
+                    Some("signature_delta") => {
+                        let signature = delta["signature"].as_str().unwrap_or("");
+                        if !signature.is_empty() {
+                            self.signatures
+                                .entry(index)
+                                .or_default()
+                                .push_str(signature);
+                        }
+                        vec![]
                     }
                     _ => vec![],
                 }
             }
             "message_delta" => {
-                if let Some(output_tokens) = data
-                    .pointer("/usage/output_tokens")
-                    .and_then(|value| value.as_u64())
-                {
-                    self.usage
-                        .get_or_insert_with(TokenUsage::default)
-                        .output_tokens = output_tokens;
+                if let Some(usage) = data.get("usage") {
+                    self.merge_usage_object(usage);
                 }
                 if let Some(reason) = data
                     .pointer("/delta/stop_reason")
@@ -141,7 +229,64 @@ impl MessagesAccumulator {
         }
     }
 
-    pub fn into_response(self) -> ConversationResponse {
-        into_response(self.content, self.tools, self.usage, self.stop_reason)
+    pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {
+        let mut items: Vec<ConversationItem> = Vec::new();
+        let mut pending_text = String::new();
+        let mut pending_tools: Vec<ToolCall> = Vec::new();
+        for index in &self.block_order {
+            match self.blocks.get(index) {
+                Some(BlockKind::Thinking) => {
+                    flush_assistant(&mut items, &mut pending_text, &mut pending_tools);
+                    let text = self.thinking.get(index).cloned().filter(|t| !t.is_empty());
+                    let encrypted = self
+                        .signatures
+                        .get(index)
+                        .cloned()
+                        .filter(|s| !s.is_empty());
+                    if text.is_some() || encrypted.is_some() {
+                        items.push(ConversationItem::Reasoning(ReasoningItem {
+                            scope: self.scope.clone(),
+                            text,
+                            encrypted,
+                            id: None,
+                            raw: None,
+                        }));
+                    }
+                }
+                Some(BlockKind::Text) => {
+                    if let Some(text) = self.text_blocks.get(index) {
+                        pending_text.push_str(text);
+                    }
+                }
+                Some(BlockKind::Tool) => {
+                    if let Some(&slot) = self.tool_slots.get(index) {
+                        if let Some(tool) = self.tools.get(slot) {
+                            pending_tools.push(ToolCall {
+                                id: tool.id.clone(),
+                                name: tool.name.clone(),
+                                arguments: tool.arguments.clone(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_assistant(&mut items, &mut pending_text, &mut pending_tools);
+        if self.block_order.is_empty() && (!self.content.is_empty() || !self.tools.is_empty()) {
+            let tools: Vec<ToolCall> = self
+                .tools
+                .into_iter()
+                .map(AccumTool::into_tool_call)
+                .collect();
+            items.push(ConversationItem::assistant(self.content, tools));
+        }
+        let response = ConversationResponse {
+            items,
+            usage: self.usage,
+            stop_reason: self.stop_reason,
+        };
+        validate_provider_state_limits(&response.items)?;
+        Ok(response)
     }
 }

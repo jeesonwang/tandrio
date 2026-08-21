@@ -51,11 +51,18 @@ pub(crate) async fn run(
             }
             ChatCommand::BuildRequest {
                 tools,
-                model,
+                provider_scope,
                 reply,
             } => {
                 let _ = reply.send(
-                    repair_and_build(&mut persistence, &mut items, &mut failed, tools, model).await,
+                    repair_and_build(
+                        &mut persistence,
+                        &mut items,
+                        &mut failed,
+                        tools,
+                        provider_scope,
+                    )
+                    .await,
                 );
             }
             ChatCommand::Items { reply } => {
@@ -121,7 +128,7 @@ async fn repair_and_build(
     items: &mut Vec<ConversationItem>,
     failed: &mut Option<String>,
     tools: Vec<nanobuild_types::ToolSpec>,
-    model: String,
+    provider_scope: nanobuild_types::ProviderScope,
 ) -> ChatResult<nanobuild_types::ConversationRequest> {
     snapshot(failed, || ())?;
     let repaired = persist::fill_missing_tool_results(items);
@@ -131,11 +138,11 @@ async fn repair_and_build(
             return Err(err);
         }
     }
-    Ok(nanobuild_types::ConversationRequest {
-        items: items.clone(),
+    Ok(nanobuild_types::ConversationRequest::new(
+        provider_scope,
+        items.clone(),
         tools,
-        model,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -200,6 +207,16 @@ mod tests {
             err,
             ChatError::Io(_) | ChatError::PersistenceFailed(_)
         ));
-        assert!(chat.build_request(vec![], "m".into()).await.is_err());
+        assert!(chat
+            .build_request(
+                vec![],
+                nanobuild_types::ProviderScope::new(
+                    nanobuild_types::ApiBackend::ChatCompletions,
+                    "test",
+                    "m",
+                ),
+            )
+            .await
+            .is_err());
     }
 }

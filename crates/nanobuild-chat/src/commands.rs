@@ -1,4 +1,4 @@
-use nanobuild_types::{ConversationItem, ConversationRequest, ToolSpec};
+use nanobuild_types::{ConversationItem, ConversationRequest, ProviderScope, ToolSpec};
 use tokio::sync::oneshot;
 
 use crate::ChatResult;
@@ -10,7 +10,7 @@ pub(crate) enum ChatCommand {
     },
     BuildRequest {
         tools: Vec<ToolSpec>,
-        model: String,
+        provider_scope: ProviderScope,
         reply: oneshot::Sender<ChatResult<ConversationRequest>>,
     },
     Items {

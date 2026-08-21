@@ -1,8 +1,11 @@
 use serde_json::{json, Value};
 
-use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
+use super::{
+    sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
+    ProviderStateError,
+};
 
-pub fn encode_chat_completions(req: &ConversationRequest) -> Value {
+pub fn encode_chat_completions(req: &ConversationRequest) -> Result<Value, ProviderStateError> {
     encode_chat_completions_inner(req, None, false)
 }
 
@@ -10,7 +13,7 @@ pub fn encode_chat_completions_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
     include_usage: bool,
-) -> Value {
+) -> Result<Value, ProviderStateError> {
     encode_chat_completions_inner(req, max_completion_tokens, include_usage)
 }
 
@@ -18,7 +21,7 @@ fn encode_chat_completions_inner(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
     include_usage: bool,
-) -> Value {
+) -> Result<Value, ProviderStateError> {
     let mut body = json!({
         "model": req.model,
         "stream": true,
@@ -44,19 +47,19 @@ fn encode_chat_completions_inner(
     if include_usage {
         body["stream_options"] = json!({ "include_usage": true });
     }
-    body
+    Ok(body)
 }
 
 pub fn items_to_chat_messages(items: &[ConversationItem]) -> Vec<Value> {
     items
         .iter()
-        .map(|item| match item {
-            ConversationItem::System(s) => json!({"role": "system", "content": s.content}),
-            ConversationItem::User(u) => json!({"role": "user", "content": u.content}),
-            ConversationItem::SystemReminder(s) => json!({
+        .filter_map(|item| match item {
+            ConversationItem::System(s) => Some(json!({"role": "system", "content": s.content})),
+            ConversationItem::User(u) => Some(json!({"role": "user", "content": u.content})),
+            ConversationItem::SystemReminder(s) => Some(json!({
                 "role": "user",
                 "content": wrap_system_reminder(&s.content),
-            }),
+            })),
             ConversationItem::Assistant(a) => {
                 let mut msg = json!({"role": "assistant", "content": a.content});
                 if !a.tool_calls.is_empty() {
@@ -76,13 +79,14 @@ pub fn items_to_chat_messages(items: &[ConversationItem]) -> Vec<Value> {
                             .collect(),
                     );
                 }
-                msg
+                Some(msg)
             }
-            ConversationItem::ToolResult(t) => json!({
+            ConversationItem::ToolResult(t) => Some(json!({
                 "role": "tool",
                 "tool_call_id": t.tool_call_id,
                 "content": t.content,
-            }),
+            })),
+            ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_) => None,
         })
         .collect()
 }

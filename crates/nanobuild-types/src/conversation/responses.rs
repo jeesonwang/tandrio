@@ -1,15 +1,19 @@
 use serde_json::{json, Value};
 
-use super::{sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest};
+use super::{
+    sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
+    ProviderStateError,
+};
+use crate::ApiBackend;
 
-pub fn encode_responses(req: &ConversationRequest) -> Value {
+pub fn encode_responses(req: &ConversationRequest) -> Result<Value, ProviderStateError> {
     encode_responses_with_options(req, None)
 }
 
 pub fn encode_responses_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
-) -> Value {
+) -> Result<Value, ProviderStateError> {
     let mut instructions = String::new();
     let mut input = Vec::new();
 
@@ -53,6 +57,40 @@ pub fn encode_responses_with_options(
                 "call_id": t.tool_call_id,
                 "output": t.content,
             })),
+            ConversationItem::Reasoning(r) => {
+                if r.scope != req.provider_scope
+                    || r.scope.backend != ApiBackend::Responses
+                    || r.is_empty()
+                {
+                    continue;
+                }
+                let mut wire = match &r.raw {
+                    Some(raw) => raw.parse_wire_copy()?,
+                    None => {
+                        let mut item = json!({"type": "reasoning"});
+                        if let Some(id) = &r.id {
+                            item["id"] = json!(id);
+                        }
+                        if let Some(encrypted) = &r.encrypted {
+                            item["encrypted_content"] = json!(encrypted);
+                        }
+                        if let Some(text) = &r.text {
+                            item["summary"] = json!([{"type": "summary_text", "text": text}]);
+                        }
+                        item
+                    }
+                };
+                strip_responses_output_only_fields(&mut wire);
+                input.push(wire);
+            }
+            ConversationItem::BackendToolCall(b) => {
+                if b.scope != req.provider_scope || b.scope.backend != ApiBackend::Responses {
+                    continue;
+                }
+                let mut wire = b.raw.parse_wire_copy()?;
+                strip_responses_output_only_fields(&mut wire);
+                input.push(wire);
+            }
         }
     }
 
@@ -77,5 +115,12 @@ pub fn encode_responses_with_options(
     if let Some(max_tokens) = max_completion_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
-    body
+    Ok(body)
+}
+
+fn strip_responses_output_only_fields(wire: &mut Value) {
+    if let Some(obj) = wire.as_object_mut() {
+        obj.remove("status");
+        obj.remove("incomplete_details");
+    }
 }

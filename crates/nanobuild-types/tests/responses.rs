@@ -1,18 +1,18 @@
 use nanobuild_types::conversation::responses::{encode_responses, encode_responses_with_options};
 use nanobuild_types::*;
 
+fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
+    ProviderScope::new(backend, provider_id, model)
+}
+
+fn raw(json: &str) -> ProviderRawItem {
+    ProviderRawItem::new(json.to_owned()).unwrap()
+}
+
 fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
-    ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![ToolSpec {
-            name: "read_file".into(),
-            description: "Read a file".into(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": { "target_file": { "type": "string" } }
-            }),
-        }],
-        items: vec![
+    ConversationRequest::new(
+        scope(ApiBackend::Responses, "test", "grok-4"),
+        vec![
             ConversationItem::system("you are nanobuild"),
             ConversationItem::user("read a.rs"),
             ConversationItem::assistant(
@@ -25,12 +25,20 @@ fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
             ),
             ConversationItem::tool_result("c1", "fn main() {}"),
         ],
-    }
+        vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "target_file": { "type": "string" } }
+            }),
+        }],
+    )
 }
 
 #[test]
 fn encode_matches_fixture() {
-    let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, ""));
+    let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, "")).unwrap();
     let expected: serde_json::Value = serde_json::from_str(include_str!(
         "fixtures/responses/request_text_and_tools.json"
     ))
@@ -40,7 +48,7 @@ fn encode_matches_fixture() {
 
 #[test]
 fn assistant_text_emitted_before_function_call() {
-    let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, "working"));
+    let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, "working")).unwrap();
     assert_eq!(got["input"][1]["type"], "message");
     assert_eq!(got["input"][1]["role"], "assistant");
     assert_eq!(got["input"][2]["type"], "function_call");
@@ -48,26 +56,26 @@ fn assistant_text_emitted_before_function_call() {
 
 #[test]
 fn illegal_arguments_become_empty_object() {
-    let got = encode_responses(&sample_req("nope", ""));
+    let got = encode_responses(&sample_req("nope", "")).unwrap();
     assert_eq!(got["input"][1]["arguments"], "{}");
 
     for non_object in ["null", "[]", "\"text\"", "42"] {
-        let got = encode_responses(&sample_req(non_object, ""));
+        let got = encode_responses(&sample_req(non_object, "")).unwrap();
         assert_eq!(got["input"][1]["arguments"], "{}");
     }
 }
 
 #[test]
 fn system_reminder_encodes_as_wrapped_user() {
-    let req = ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![],
-        items: vec![
+    let req = ConversationRequest::new(
+        scope(ApiBackend::Responses, "test", "grok-4"),
+        vec![
             ConversationItem::system("sys"),
             ConversationItem::system_reminder("stop looping"),
         ],
-    };
-    let got = encode_responses(&req);
+        vec![],
+    );
+    let got = encode_responses(&req).unwrap();
     assert_eq!(got["input"][0]["role"], "user");
     assert_eq!(got["input"][0]["content"][0]["type"], "input_text");
     let content = got["input"][0]["content"][0]["text"].as_str().unwrap();
@@ -77,6 +85,113 @@ fn system_reminder_encodes_as_wrapped_user() {
 
 #[test]
 fn runtime_options_bound_output() {
-    let got = encode_responses_with_options(&sample_req("{}", ""), Some(4096));
+    let got = encode_responses_with_options(&sample_req("{}", ""), Some(4096)).unwrap();
     assert_eq!(got["max_output_tokens"], 4096);
+}
+
+#[test]
+fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
+    let raw_json = r#"{ "type":"reasoning", "id":"rs_1", "encrypted_content":"enc-1", "summary":[{"type":"summary_text","text":"thought"}], "status":"completed", "unknown_future_field":"keep-me" }"#;
+    let search_json = r#"{"type":"web_search_call","id":"ws_1","status":"completed","unknown_future_field":"keep-me"}"#;
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+                text: Some("thought".into()),
+                encrypted: Some("enc-1".into()),
+                id: Some("rs_1".into()),
+                raw: Some(raw(raw_json)),
+            }),
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+                id: "ws_1".into(),
+                name: "web_search_call".into(),
+                raw: raw(search_json),
+                summary: None,
+            }),
+            ConversationItem::assistant("done", vec![]),
+        ],
+        tools: vec![],
+        model: "gpt-test".into(),
+        provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+    };
+    let body = encode_responses(&req).unwrap();
+    let input = body["input"].as_array().unwrap();
+    let reasoning = &input[1];
+    assert_eq!(reasoning["type"], "reasoning");
+    assert_eq!(reasoning["encrypted_content"], "enc-1");
+    assert!(reasoning.get("status").is_none());
+    assert_eq!(reasoning["unknown_future_field"], "keep-me");
+    assert_eq!(input[2]["type"], "web_search_call");
+    assert!(input[2].get("status").is_none());
+    assert_eq!(input[2]["unknown_future_field"], "keep-me");
+
+    let persisted = &req.items[1];
+    match persisted {
+        ConversationItem::Reasoning(r) => {
+            assert_eq!(r.raw.as_ref().unwrap().as_json_str(), raw_json)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn same_backend_different_provider_or_model_is_not_replayed() {
+    let foreign_provider = ConversationItem::Reasoning(ReasoningItem {
+        scope: scope(ApiBackend::Responses, "other", "model-b"),
+        text: Some("secret-provider".into()),
+        encrypted: Some("enc-p".into()),
+        id: Some("rs_p".into()),
+        raw: Some(raw(r#"{"type":"reasoning","encrypted_content":"enc-p"}"#)),
+    });
+    let foreign_model = ConversationItem::Reasoning(ReasoningItem {
+        scope: scope(ApiBackend::Responses, "openai", "model-a"),
+        text: Some("secret-model".into()),
+        encrypted: Some("enc-m".into()),
+        id: Some("rs_m".into()),
+        raw: Some(raw(r#"{"type":"reasoning","encrypted_content":"enc-m"}"#)),
+    });
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            foreign_provider,
+            foreign_model,
+            ConversationItem::assistant("kept", vec![]),
+        ],
+        tools: vec![],
+        model: "model-b".into(),
+        provider_scope: scope(ApiBackend::Responses, "openai", "model-b"),
+    };
+    let body = encode_responses(&req).unwrap();
+    let rendered = body["input"].to_string();
+    assert!(!rendered.contains("secret-provider"));
+    assert!(!rendered.contains("secret-model"));
+    assert!(!rendered.contains("enc-p"));
+    assert!(!rendered.contains("enc-m"));
+    assert!(rendered.contains("kept"));
+}
+
+#[test]
+fn empty_id_only_reasoning_is_skipped() {
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+                text: None,
+                encrypted: None,
+                id: Some("rs_empty".into()),
+                raw: None,
+            }),
+            ConversationItem::assistant("kept", vec![]),
+        ],
+        tools: vec![],
+        model: "gpt-test".into(),
+        provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+    };
+    let body = encode_responses(&req).unwrap();
+    let rendered = body["input"].to_string();
+    assert!(!rendered.contains("rs_empty"));
+    assert!(rendered.contains("kept"));
 }

@@ -1,7 +1,13 @@
 use std::time::Duration;
 
-use nanobuild_sampler::{SamplerConfig, SamplerHandle, SamplingError, SamplingEvent};
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationRequest, StopReason};
+use nanobuild_sampler::{
+    derive_provider_scope, MessagesAccumulator, SamplerConfig, SamplerHandle, SamplingError,
+    SamplingEvent,
+};
+use nanobuild_types::{
+    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
+    UsageCompleteness,
+};
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -24,15 +30,17 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         models_url: None,
         models_inherit_request_config: false,
         include_stream_options: true,
+        provider_scope: derive_provider_scope(ApiBackend::Messages, None, "grok-4", &server.uri())
+            .unwrap(),
     }
 }
 
 fn req() -> ConversationRequest {
-    ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![],
-        items: vec![nanobuild_types::ConversationItem::user("hi")],
-    }
+    ConversationRequest::new(
+        ProviderScope::new(ApiBackend::Messages, "test", "grok-4"),
+        vec![nanobuild_types::ConversationItem::user("hi")],
+        vec![],
+    )
 }
 
 fn sse_events(events: &[(&str, &str)]) -> String {
@@ -123,9 +131,9 @@ async fn streams_text_deltas_then_completed() {
             response,
         }) => {
             assert_eq!(request_id, "r1");
-            assert_eq!(response.content, "Hi");
-            assert!(response.tool_calls.is_empty());
-            assert_eq!(response.usage.unwrap().input_tokens, 50);
+            assert_eq!(response.text(), "Hi");
+            assert!(response.tool_calls().is_empty());
+            assert_eq!(response.usage.as_ref().unwrap().input_tokens, Some(50));
         }
         other => panic!("{other:?}"),
     }
@@ -198,8 +206,8 @@ async fn model_context_window_stop_with_tool_call_completes_as_tool_calls() {
     match events.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
             assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
-            assert_eq!(response.tool_calls.len(), 1);
-            assert_eq!(response.tool_calls[0].arguments, r#"{"target"#);
+            assert_eq!(response.tool_calls().len(), 1);
+            assert_eq!(response.tool_calls()[0].arguments, r#"{"target"#);
         }
         other => panic!("{other:?}"),
     }
@@ -237,11 +245,11 @@ async fn accumulates_tool_use_arguments() {
     let evs = collect_until_terminal(&mut rx).await;
     match evs.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.tool_calls.len(), 1);
-            assert_eq!(response.tool_calls[0].id, "c1");
-            assert_eq!(response.tool_calls[0].name, "read_file");
+            assert_eq!(response.tool_calls().len(), 1);
+            assert_eq!(response.tool_calls()[0].id, "c1");
+            assert_eq!(response.tool_calls()[0].name, "read_file");
             assert_eq!(
-                response.tool_calls[0].arguments,
+                response.tool_calls()[0].arguments,
                 r#"{"target_file":"a.rs"}"#
             );
         }
@@ -299,8 +307,8 @@ async fn thinking_delta_emits_reasoning_and_is_excluded_from_content() {
     assert_eq!(thoughts, vec![("r3", "secret-thought")]);
     match evs.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.content, "Hi");
-            assert!(!response.content.contains("secret-thought"));
+            assert_eq!(response.text(), "Hi");
+            assert!(!response.text().contains("secret-thought"));
         }
         other => panic!("{other:?}"),
     }
@@ -346,19 +354,258 @@ async fn mixed_text_and_tool_blocks_do_not_pad_placeholder_tools() {
     let evs = collect_until_terminal(&mut rx).await;
     match evs.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.content, "Hi");
-            assert_eq!(response.tool_calls.len(), 1);
-            assert_eq!(response.tool_calls[0].id, "c1");
-            assert_eq!(response.tool_calls[0].name, "read_file");
+            assert_eq!(response.text(), "Hi");
+            assert_eq!(response.tool_calls().len(), 1);
+            assert_eq!(response.tool_calls()[0].id, "c1");
+            assert_eq!(response.tool_calls()[0].name, "read_file");
             assert_eq!(
-                response.tool_calls[0].arguments,
+                response.tool_calls()[0].arguments,
                 r#"{"target_file":"a.rs"}"#
             );
             assert!(response
-                .tool_calls
+                .tool_calls()
                 .iter()
                 .all(|t| !t.id.is_empty() && !t.name.is_empty()));
         }
         other => panic!("{other:?}"),
     }
+}
+
+fn messages_scope() -> ProviderScope {
+    ProviderScope::new(ApiBackend::Messages, "anthropic", "claude-test")
+}
+
+fn apply_messages(acc: &mut MessagesAccumulator, event: &str, data: &str) {
+    let value: serde_json::Value = serde_json::from_str(data).unwrap();
+    acc.apply(event, &value);
+}
+
+#[test]
+fn thinking_signature_is_captured_into_reasoning_item() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-9"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_stop",
+        r#"{"type":"content_block_stop","index":0}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "message_delta",
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.items.len(), 2);
+    match &response.items[0] {
+        ConversationItem::Reasoning(r) => {
+            assert_eq!(r.scope, messages_scope());
+            assert_eq!(r.text.as_deref(), Some("deep"));
+            assert_eq!(r.encrypted.as_deref(), Some("sig-9"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(response.text(), "answer");
+    assert!(!response.text().contains("deep"));
+}
+
+#[test]
+fn signature_delta_appends_instead_of_replacing() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"9"}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    match &response.items[0] {
+        ConversationItem::Reasoning(r) => {
+            assert_eq!(r.encrypted.as_deref(), Some("sig-9"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn text_thinking_text_keeps_provider_block_order() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"before"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"mid"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"text"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"after"}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.items.len(), 3);
+    match &response.items[0] {
+        ConversationItem::Assistant(a) => assert_eq!(a.content, "before"),
+        other => panic!("{other:?}"),
+    }
+    match &response.items[1] {
+        ConversationItem::Reasoning(r) => {
+            assert_eq!(r.text.as_deref(), Some("mid"));
+            assert_eq!(r.encrypted.as_deref(), Some("sig"));
+        }
+        other => panic!("{other:?}"),
+    }
+    match &response.items[2] {
+        ConversationItem::Assistant(a) => assert_eq!(a.content, "after"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(response.text(), "beforeafter");
+}
+
+#[test]
+fn messages_cache_tokens_are_added_into_input() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "message_start",
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "message_delta",
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.input_tokens, Some(18));
+    assert_eq!(usage.output_tokens, Some(2));
+    assert_eq!(usage.cached_input_tokens, Some(5));
+    assert_eq!(usage.completeness, UsageCompleteness::Complete);
+    assert_eq!(usage.authoritative_context_total(), Some(20));
+}
+
+#[test]
+fn messages_cache_and_output_without_input_tokens_is_partial() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "message_start",
+        r#"{"type":"message_start","message":{"usage":{"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "message_delta",
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.input_tokens, Some(8));
+    assert_eq!(usage.output_tokens, Some(2));
+    assert_eq!(usage.cached_input_tokens, Some(5));
+    assert_eq!(usage.completeness, UsageCompleteness::Partial);
+    assert_eq!(usage.authoritative_context_total(), None);
+}
+
+#[test]
+fn messages_all_zero_usage_is_missing() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "message_start",
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "message_delta",
+        r#"{"type":"message_delta","usage":{"output_tokens":0}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.input_tokens, Some(0));
+    assert_eq!(usage.output_tokens, Some(0));
+    assert_eq!(usage.completeness, UsageCompleteness::Missing);
+    assert_eq!(usage.authoritative_context_total(), None);
+}
+
+#[test]
+fn messages_only_cache_fields_is_not_complete() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "message_start",
+        r#"{"type":"message_start","message":{"usage":{"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.input_tokens, Some(8));
+    assert_eq!(usage.cached_input_tokens, Some(5));
+    assert!(usage.output_tokens.is_none());
+    assert_ne!(usage.completeness, UsageCompleteness::Complete);
+    assert_eq!(usage.completeness, UsageCompleteness::Partial);
+    assert_eq!(usage.authoritative_context_total(), None);
 }

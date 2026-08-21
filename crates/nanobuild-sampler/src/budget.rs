@@ -53,11 +53,18 @@ struct TokenEstimateBuilder {
     conservative_tokens: u64,
 }
 
+const IMAGE_ESTIMATE_CHARS: usize = 1_200;
+
 impl TokenEstimateBuilder {
     fn add_item(&mut self, item: &ConversationItem) {
         match item {
             ConversationItem::System(item) => self.add_text(&item.content),
-            ConversationItem::User(item) => self.add_text(&item.content),
+            ConversationItem::User(item) => {
+                self.add_text(&item.content);
+                for _ in &item.images {
+                    self.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
+                }
+            }
             ConversationItem::Assistant(item) => {
                 self.add_text(&item.content);
                 for call in &item.tool_calls {
@@ -67,6 +74,21 @@ impl TokenEstimateBuilder {
             }
             ConversationItem::ToolResult(item) => self.add_text(&item.content),
             ConversationItem::SystemReminder(item) => self.add_text(&item.content),
+            ConversationItem::Reasoning(item) => {
+                if let Some(raw) = &item.raw {
+                    self.add_text(raw.as_json_str());
+                } else {
+                    if let Some(text) = &item.text {
+                        self.add_text(text);
+                    }
+                    if let Some(encrypted) = &item.encrypted {
+                        self.add_text(encrypted);
+                    }
+                }
+            }
+            ConversationItem::BackendToolCall(item) => {
+                self.add_text(item.raw.as_json_str());
+            }
         }
     }
 
@@ -102,11 +124,15 @@ mod tests {
     use super::*;
 
     fn request(content: String) -> ConversationRequest {
-        ConversationRequest {
-            items: vec![ConversationItem::user(content)],
-            tools: vec![],
-            model: "test-model".into(),
-        }
+        ConversationRequest::new(
+            nanobuild_types::ProviderScope::new(
+                nanobuild_types::ApiBackend::ChatCompletions,
+                "test",
+                "test-model",
+            ),
+            vec![ConversationItem::user(content)],
+            vec![],
+        )
     }
 
     #[test]

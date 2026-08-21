@@ -75,6 +75,10 @@ impl SamplerHandle {
     /// Spawns a new sampler actor with the provided configuration and returns a
     /// handle to interact with it.
     pub fn spawn(config: SamplerConfig) -> Self {
+        debug_assert!(
+            config.validate_provider_scope().is_ok(),
+            "provider_scope must match api_backend and model"
+        );
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1024);
         let subscriptions = Arc::new(AtomicU32::new(0));

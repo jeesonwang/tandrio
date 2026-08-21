@@ -4,7 +4,7 @@ use nanobuild_chat::ChatError;
 use nanobuild_sampler::{
     estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent,
 };
-use nanobuild_types::{AssistantItem, ConversationResponse};
+use nanobuild_types::{validate_provider_state_limits, ConversationResponse};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -94,7 +94,11 @@ pub async fn process_conversation_turn(
         }
 
         let tools = ctx.bridge.tool_definitions();
-        let req = match ctx.chat.build_request(tools, ctx.model.clone()).await {
+        let req = match ctx
+            .chat
+            .build_request(tools, ctx.provider_scope.clone())
+            .await
+        {
             Ok(req) => req,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
@@ -159,49 +163,35 @@ pub async fn process_conversation_turn(
         };
         drop(_current);
 
-        if response.tool_calls.is_empty() {
-            if response.content.is_empty() {
-                return TurnOutcome::Empty;
-            }
-            if let Err(error) = ctx
-                .chat
-                .push_assistant(AssistantItem {
-                    content: response.content.clone(),
-                    tool_calls: vec![],
-                })
-                .await
-            {
-                return persistence_outcome(&ctx.events, error);
-            }
-            return TurnOutcome::Completed {
-                final_text: response.content,
+        let final_text = response.text();
+        let tool_calls = response.tool_calls();
+        if let Err(error) = validate_provider_state_limits(&response.items) {
+            return TurnOutcome::Error {
+                message: error.to_string(),
             };
         }
-
-        if let Err(error) = ctx
-            .chat
-            .push_assistant(AssistantItem {
-                content: response.content,
-                tool_calls: response.tool_calls.clone(),
-            })
-            .await
-        {
-            return persistence_outcome(&ctx.events, error);
+        // 只看 items：空 CC 流 items=[] → Empty；[Reasoning] → Completed。
+        // 不要用 final_text.is_empty() 兼判，以免空 Assistant 被当成 Completed。
+        if response.items.is_empty() {
+            return TurnOutcome::Empty;
+        }
+        for item in response.items {
+            if let Err(error) = ctx.chat.push_item(item).await {
+                return persistence_outcome(&ctx.events, error);
+            }
+        }
+        if tool_calls.is_empty() {
+            return TurnOutcome::Completed { final_text };
         }
 
-        let step_tool_name = response
-            .tool_calls
+        let step_tool_name = tool_calls
             .first()
             .map(|call| call.name.as_str())
             .unwrap_or_default();
-        let is_true_noop = is_true_noop_step(&response.tool_calls);
-        identical_tool_calls.observe(
-            &step_signature(&response.tool_calls),
-            step_tool_name,
-            is_true_noop,
-        );
+        let is_true_noop = is_true_noop_step(&tool_calls);
+        identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
-        match execute_tool_calls(response.tool_calls, &ctx, &cancel).await {
+        match execute_tool_calls(tool_calls, &ctx, &cancel).await {
             ToolBatch::Continue => {
                 let next_turn = tool_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
@@ -385,20 +375,34 @@ mod tests {
     use nanobuild_chat::ChatStateHandle;
     use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
     use nanobuild_tools::AtomicPermission;
-    use nanobuild_types::ConversationResponse;
+    use nanobuild_types::{
+        ApiBackend, BackendToolCallItem, ConversationItem, ConversationResponse, ProviderRawItem,
+        ProviderScope, ReasoningItem, MAX_PROVIDER_ITEM_BYTES,
+    };
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
-    use crate::{AgentHost, SessionCommand, SessionEvent, TurnOutcome};
+    use crate::{AgentHost, SessionCommand, SessionEvent, SessionWiring, TurnOutcome};
+
+    fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
+        ProviderScope::new(backend, provider_id, model)
+    }
+
+    fn test_wiring() -> SessionWiring {
+        SessionWiring::new(scope(ApiBackend::ChatCompletions, "test", "grok-4"))
+    }
 
     fn completed_text(text: &str) -> ScriptedResponse {
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
-            response: ConversationResponse {
-                content: text.into(),
-                tool_calls: vec![],
-                ..Default::default()
-            },
+            response: ConversationResponse::assistant(text, vec![]),
+        }])
+    }
+
+    fn scripted_items(items: Vec<ConversationItem>) -> ScriptedResponse {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(items),
         }])
     }
 
@@ -415,7 +419,7 @@ mod tests {
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
-            "grok-4".into(),
+            test_wiring(),
         );
         let mut events = handle.subscribe().unwrap();
         let (tx, rx) = oneshot::channel();
@@ -447,5 +451,233 @@ mod tests {
                 final_text: "hi".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn reasoning_items_are_persisted_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let reasoning = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+            text: Some("t".into()),
+            encrypted: Some("sig".into()),
+            id: None,
+            raw: None,
+        });
+        let (sampler, _) = scripted_handle(vec![scripted_items(vec![
+            reasoning.clone(),
+            ConversationItem::assistant("done", vec![]),
+        ])]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(scope(ApiBackend::Messages, "anthropic", "claude-test")),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "done".into()
+            }
+        );
+        let items = chat.items().await.unwrap();
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|i| match i {
+                ConversationItem::System(_) => "system",
+                ConversationItem::User(_) => "user",
+                ConversationItem::Reasoning(_) => "reasoning",
+                ConversationItem::Assistant(_) => "assistant",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["system", "user", "reasoning", "assistant"]);
+        // JSONL 重载后保持 scope 与 opaque bytes 一致
+        let reloaded = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(reloaded.items().await.unwrap(), items);
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_response_is_completed_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let reasoning = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+            text: Some("t".into()),
+            encrypted: Some("sig".into()),
+            id: None,
+            raw: None,
+        });
+        let (sampler, _) = scripted_handle(vec![scripted_items(vec![reasoning.clone()])]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(scope(ApiBackend::Messages, "anthropic", "claude-test")),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: String::new()
+            }
+        );
+        let items = chat.items().await.unwrap();
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))));
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(_))));
+    }
+
+    #[tokio::test]
+    async fn backend_tool_only_response_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let backend = ConversationItem::BackendToolCall(BackendToolCallItem {
+            scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+            id: "ws_1".into(),
+            name: "web_search_call".into(),
+            raw: ProviderRawItem::new(r#"{"type":"web_search_call","id":"ws_1"}"#.to_string())
+                .unwrap(),
+            summary: Some("searched".into()),
+        });
+        let (sampler, _) = scripted_handle(vec![scripted_items(vec![backend.clone()])]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(scope(ApiBackend::Responses, "openai", "gpt-test")),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: String::new()
+            }
+        );
+        let items = chat.items().await.unwrap();
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::BackendToolCall(_))));
+        let reloaded = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(reloaded.items().await.unwrap(), items);
+    }
+
+    #[tokio::test]
+    async fn empty_items_response_is_turn_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![scripted_items(vec![])]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Empty
+        );
+        let items = chat.items().await.unwrap();
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(_))));
+    }
+
+    #[tokio::test]
+    async fn oversized_provider_state_errors_before_any_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let small = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+            text: Some("visible".into()),
+            encrypted: Some("secret-encrypted-sentinel".into()),
+            id: Some("r1".into()),
+            raw: None,
+        });
+        let oversized = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+            text: Some("raw-sentinel-should-not-appear".into()),
+            encrypted: Some("x".repeat(MAX_PROVIDER_ITEM_BYTES + 1)),
+            id: Some("r2".into()),
+            raw: None,
+        });
+        let (sampler, _) = scripted_handle(vec![scripted_items(vec![small, oversized])]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(scope(ApiBackend::Messages, "anthropic", "claude-test")),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
+            TurnOutcome::Error { message } => {
+                assert!(!message.contains("secret-encrypted-sentinel"), "{message}");
+                assert!(
+                    !message.contains("raw-sentinel-should-not-appear"),
+                    "{message}"
+                );
+                assert!(!message.contains(&"x".repeat(32)), "{message}");
+                assert!(message.contains("reasoning"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let items = chat.items().await.unwrap();
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))));
     }
 }

@@ -65,9 +65,17 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
             .collect();
         let mut answered = std::collections::HashSet::new();
         let mut insert_at = index + 1;
-        while let Some(ConversationItem::ToolResult(result)) = items.get(insert_at) {
-            answered.insert(result.tool_call_id.clone());
-            insert_at += 1;
+        loop {
+            match items.get(insert_at) {
+                Some(ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)) => {
+                    insert_at += 1;
+                }
+                Some(ConversationItem::ToolResult(result)) => {
+                    answered.insert(result.tool_call_id.clone());
+                    insert_at += 1;
+                }
+                _ => break,
+            }
         }
         let synthesized: Vec<ConversationItem> = call_ids
             .into_iter()

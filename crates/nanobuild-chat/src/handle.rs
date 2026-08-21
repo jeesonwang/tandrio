@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use nanobuild_types::{
-    AssistantItem, ConversationItem, ConversationRequest, ToolResultItem, ToolSpec,
+    AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -81,6 +81,10 @@ impl ChatStateHandle {
         self.push(ConversationItem::system_reminder(text)).await
     }
 
+    pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
+        self.push(item).await
+    }
+
     pub async fn push_assistant(&self, item: AssistantItem) -> ChatResult<()> {
         self.push(ConversationItem::Assistant(item)).await
     }
@@ -92,13 +96,13 @@ impl ChatStateHandle {
     pub async fn build_request(
         &self,
         tools: Vec<ToolSpec>,
-        model: String,
+        provider_scope: ProviderScope,
     ) -> ChatResult<ConversationRequest> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::BuildRequest {
                 tools,
-                model,
+                provider_scope,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;

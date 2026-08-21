@@ -1,10 +1,17 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+use crate::ApiBackend;
 
 pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
 pub use chat_completions::encode_chat_completions;
+
+pub const MAX_PROVIDER_ITEM_BYTES: usize = 1024 * 1024;
+pub const MAX_PROVIDER_STATE_PER_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -14,6 +21,8 @@ pub enum ConversationItem {
     Assistant(AssistantItem),
     ToolResult(ToolResultItem),
     SystemReminder(SystemReminderItem),
+    Reasoning(ReasoningItem),
+    BackendToolCall(BackendToolCallItem),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,6 +33,10 @@ pub struct SystemItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserItem {
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_index: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,17 +73,189 @@ pub struct ToolSpec {
 
 pub type ToolDefinition = ToolSpec;
 
+/// Opaque state 的回放边界。provider_id 是非敏感稳定标识；不得放入 key、header、
+/// 带 query/userinfo 的 URL。model 纳入 scope，避免同 provider 跨模型回放私有状态。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ProviderScope {
+    pub backend: ApiBackend,
+    pub provider_id: String,
+    pub model: String,
+}
+
+impl ProviderScope {
+    pub fn new(
+        backend: ApiBackend,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        let provider_id = provider_id.into();
+        debug_assert!(
+            !provider_id.trim().is_empty(),
+            "provider_id must not be empty"
+        );
+        Self {
+            backend,
+            provider_id,
+            model: model.into(),
+        }
+    }
+}
+
+/// Provider 返回的推理状态。`text` 可展示；`encrypted` 是不可解释的 opaque
+/// state（Messages thinking signature / Responses encrypted_content）。`raw` 是
+/// provider 原始 output item 的 JSON 片段，不得在捕获或持久化阶段清洗或规范化。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct ProviderRawItem {
+    json: String,
+}
+
+impl ProviderRawItem {
+    pub fn new(json: String) -> Result<Self, ProviderStateError> {
+        let raw: &serde_json::value::RawValue =
+            serde_json::from_str(&json).map_err(|_| ProviderStateError::InvalidRawItem {
+                kind: "unknown",
+                id: None,
+            })?;
+        let value: serde_json::Value =
+            serde_json::from_str(raw.get()).map_err(|_| ProviderStateError::InvalidRawItem {
+                kind: "unknown",
+                id: None,
+            })?;
+        if !value.is_object() {
+            return Err(ProviderStateError::InvalidRawItem {
+                kind: "unknown",
+                id: None,
+            });
+        }
+        Ok(Self { json })
+    }
+
+    pub fn as_json_str(&self) -> &str {
+        &self.json
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.json.len()
+    }
+
+    pub fn parse_wire_copy(&self) -> Result<serde_json::Value, ProviderStateError> {
+        serde_json::from_str(&self.json).map_err(|_| ProviderStateError::InvalidRawItem {
+            kind: "unknown",
+            id: None,
+        })
+    }
+}
+
+impl TryFrom<String> for ProviderRawItem {
+    type Error = ProviderStateError;
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        Self::new(json)
+    }
+}
+
+impl From<ProviderRawItem> for String {
+    fn from(raw: ProviderRawItem) -> Self {
+        raw.json
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReasoningItem {
+    pub scope: ProviderScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<ProviderRawItem>,
+}
+
+impl ReasoningItem {
+    pub fn is_empty(&self) -> bool {
+        self.text.as_deref().unwrap_or("").is_empty()
+            && self.encrypted.as_deref().unwrap_or("").is_empty()
+            && self.raw.is_none()
+    }
+}
+
+/// Provider 服务端已执行的工具 item（web search / code interpreter 等）。
+/// `raw` 保存 provider 原始 item，回放时原样推给对应 backend，绝不交给本地工具执行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackendToolCallItem {
+    pub scope: ProviderScope,
+    pub id: String,
+    pub name: String,
+    pub raw: ProviderRawItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCompleteness {
+    #[default]
+    Missing,
+    Partial,
+    Complete,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    pub completeness: UsageCompleteness,
+}
+
+impl TokenUsage {
+    /// 只有 adapter 明确标记 Complete 时才建立权威上下文基线。
+    pub fn authoritative_context_total(&self) -> Option<u64> {
+        if self.completeness != UsageCompleteness::Complete {
+            return None;
+        }
+        let total = self
+            .total_tokens
+            .or_else(|| Some(self.input_tokens?.saturating_add(self.output_tokens?)))?;
+        (total > 0).then_some(total)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationRequest {
     pub items: Vec<ConversationItem>,
     pub tools: Vec<ToolSpec>,
     pub model: String,
+    pub provider_scope: ProviderScope,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TokenUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+impl ConversationRequest {
+    pub fn new(
+        provider_scope: ProviderScope,
+        items: Vec<ConversationItem>,
+        tools: Vec<ToolSpec>,
+    ) -> Self {
+        debug_assert!(
+            !provider_scope.provider_id.trim().is_empty(),
+            "provider_id must not be empty"
+        );
+        Self {
+            items,
+            tools,
+            model: provider_scope.model.clone(),
+            provider_scope,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,12 +269,152 @@ pub enum StopReason {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationResponse {
-    pub content: String,
-    pub tool_calls: Vec<ToolCall>,
+    pub items: Vec<ConversationItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+}
+
+impl ConversationResponse {
+    pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            items: vec![ConversationItem::assistant(content, tool_calls)],
+            usage: None,
+            stop_reason: None,
+        }
+    }
+
+    pub fn with_items(items: Vec<ConversationItem>) -> Self {
+        Self {
+            items,
+            usage: None,
+            stop_reason: None,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Assistant(a) if !a.content.is_empty() => Some(a.content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn tool_calls(&self) -> Vec<ToolCall> {
+        self.items
+            .iter()
+            .flat_map(|item| match item {
+                ConversationItem::Assistant(a) => a.tool_calls.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderStateError {
+    InvalidRawItem {
+        kind: &'static str,
+        id: Option<String>,
+    },
+    ItemTooLarge {
+        kind: &'static str,
+        id: Option<String>,
+        bytes: usize,
+        limit: usize,
+    },
+    ResponseTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+}
+
+impl fmt::Display for ProviderStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRawItem { kind, id } => match id {
+                Some(id) => write!(f, "invalid provider raw item ({kind} id={id})"),
+                None => write!(f, "invalid provider raw item ({kind})"),
+            },
+            Self::ItemTooLarge {
+                kind,
+                id,
+                bytes,
+                limit,
+            } => match id {
+                Some(id) => write!(
+                    f,
+                    "provider item too large ({kind} id={id}): {bytes} bytes exceeds {limit}"
+                ),
+                None => write!(
+                    f,
+                    "provider item too large ({kind}): {bytes} bytes exceeds {limit}"
+                ),
+            },
+            Self::ResponseTooLarge { bytes, limit } => {
+                write!(
+                    f,
+                    "provider state in response too large: {bytes} bytes exceeds {limit}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProviderStateError {}
+
+pub fn provider_state_size_bytes(item: &ConversationItem) -> usize {
+    match item {
+        ConversationItem::Reasoning(item) => match &item.raw {
+            Some(raw) => raw.byte_len(),
+            None => item.encrypted.as_ref().map(String::len).unwrap_or(0),
+        },
+        ConversationItem::BackendToolCall(item) => item.raw.byte_len(),
+        _ => 0,
+    }
+}
+
+pub fn validate_provider_item_limits(item: &ConversationItem) -> Result<(), ProviderStateError> {
+    let bytes = provider_state_size_bytes(item);
+    if bytes > MAX_PROVIDER_ITEM_BYTES {
+        let (kind, id) = provider_state_meta(item);
+        return Err(ProviderStateError::ItemTooLarge {
+            kind,
+            id,
+            bytes,
+            limit: MAX_PROVIDER_ITEM_BYTES,
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_provider_state_limits(
+    items: &[ConversationItem],
+) -> Result<(), ProviderStateError> {
+    let mut total = 0usize;
+    for item in items {
+        validate_provider_item_limits(item)?;
+        total = total.saturating_add(provider_state_size_bytes(item));
+        if total > MAX_PROVIDER_STATE_PER_RESPONSE_BYTES {
+            return Err(ProviderStateError::ResponseTooLarge {
+                bytes: total,
+                limit: MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn provider_state_meta(item: &ConversationItem) -> (&'static str, Option<String>) {
+    match item {
+        ConversationItem::Reasoning(item) => ("reasoning", item.id.clone()),
+        ConversationItem::BackendToolCall(item) => ("backend_tool_call", Some(item.id.clone())),
+        _ => ("unknown", None),
+    }
 }
 
 pub fn wrap_system_reminder(content: &str) -> String {
@@ -118,6 +443,15 @@ impl ConversationItem {
     pub fn user(content: impl Into<String>) -> Self {
         Self::User(UserItem {
             content: content.into(),
+            images: Vec::new(),
+            prompt_index: None,
+        })
+    }
+    pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
+        Self::User(UserItem {
+            content: content.into(),
+            images: Vec::new(),
+            prompt_index: Some(prompt_index),
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -142,6 +476,19 @@ impl ConversationItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ApiBackend;
+
+    fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
+        ProviderScope {
+            backend,
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    fn raw(json: &str) -> ProviderRawItem {
+        ProviderRawItem::new(json.to_owned()).unwrap()
+    }
 
     #[test]
     fn jsonl_tagged_roundtrip() {
@@ -149,9 +496,7 @@ mod tests {
             ConversationItem::System(SystemItem {
                 content: "sys".into(),
             }),
-            ConversationItem::User(UserItem {
-                content: "hi".into(),
-            }),
+            ConversationItem::user("hi"),
             ConversationItem::Assistant(AssistantItem {
                 content: "ok".into(),
                 tool_calls: vec![ToolCall {
@@ -205,5 +550,240 @@ mod tests {
         for non_object in ["null", "[]", "\"text\"", "42"] {
             assert_eq!(sanitize_tool_arguments("c1", "bash", non_object), "{}");
         }
+    }
+
+    #[test]
+    fn reasoning_and_backend_tool_call_roundtrip() {
+        let reasoning = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+            text: Some("let me think".into()),
+            encrypted: Some("sig-abc".into()),
+            id: None,
+            raw: None,
+        });
+        let line = serde_json::to_string(&reasoning).unwrap();
+        assert!(line.contains(r#""type":"reasoning""#));
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&line).unwrap(),
+            reasoning
+        );
+
+        let btc = ConversationItem::BackendToolCall(BackendToolCallItem {
+            scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+            id: "ws_1".into(),
+            name: "web_search_call".into(),
+            raw: raw(r#"{"type":"web_search_call","status":"completed"}"#),
+            summary: Some("searched for rust".into()),
+        });
+        let line = serde_json::to_string(&btc).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&line).unwrap(),
+            btc
+        );
+    }
+
+    #[test]
+    fn provider_state_size_limit_rejects_without_truncating() {
+        // 上限按原始 UTF-8 JSON 片段字节数计；不能先 parse/serialize 后再计算。
+        // 从构造后的 JSON 反推 pad，保证一条 <= 上限、一条 > 上限。
+        let prefix = r#"{"type":"web_search_call","pad":""#;
+        let suffix = r#""}"#;
+        let wrapper_len = prefix.len() + suffix.len();
+        let ok_pad = MAX_PROVIDER_ITEM_BYTES.saturating_sub(wrapper_len);
+        let ok_raw = raw(&format!("{prefix}{}{suffix}", "x".repeat(ok_pad)));
+        assert!(ok_raw.byte_len() <= MAX_PROVIDER_ITEM_BYTES);
+        let item = ConversationItem::BackendToolCall(BackendToolCallItem {
+            scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+            id: "ws_1".into(),
+            name: "web_search_call".into(),
+            raw: ok_raw,
+            summary: None,
+        });
+        assert!(validate_provider_state_limits(std::slice::from_ref(&item)).is_ok());
+
+        let over_pad = MAX_PROVIDER_ITEM_BYTES.saturating_sub(wrapper_len) + 1;
+        let original = raw(&format!("{prefix}{}{suffix}", "x".repeat(over_pad)));
+        assert!(original.byte_len() > MAX_PROVIDER_ITEM_BYTES);
+        let oversized = ConversationItem::BackendToolCall(BackendToolCallItem {
+            scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+            id: "ws_2".into(),
+            name: "web_search_call".into(),
+            raw: original.clone(),
+            summary: None,
+        });
+        let error = validate_provider_state_limits(std::slice::from_ref(&oversized)).unwrap_err();
+        assert!(matches!(error, ProviderStateError::ItemTooLarge { .. }));
+        match oversized {
+            ConversationItem::BackendToolCall(b) => {
+                assert_eq!(b.raw.as_json_str(), original.as_json_str())
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!error.to_string().contains("pad"));
+    }
+
+    #[test]
+    fn provider_raw_item_is_byte_stable_through_jsonl() {
+        let original = r#"{ "type":"reasoning", "n":1e+02, "z":0, "a":1 }"#;
+        let item = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+            text: None,
+            encrypted: None,
+            id: None,
+            raw: Some(raw(original)),
+        });
+        let line = serde_json::to_string(&item).unwrap();
+        let loaded: ConversationItem = serde_json::from_str(&line).unwrap();
+        match loaded {
+            ConversationItem::Reasoning(r) => {
+                assert_eq!(r.raw.unwrap().as_json_str().as_bytes(), original.as_bytes());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_raw_item_deserialize_revalidates_object_without_echoing_payload() {
+        let not_object_sentinel = "not-an-object";
+        let not_object = ProviderRawItem::new(format!("\"{not_object_sentinel}\""));
+        let not_object_err = not_object.expect_err("JSON string is not an object");
+        assert!(matches!(
+            not_object_err,
+            ProviderStateError::InvalidRawItem { .. }
+        ));
+        assert!(!not_object_err.to_string().contains(not_object_sentinel));
+
+        let array_sentinel = "ARRAY-SENTINEL";
+        let array_err = ProviderRawItem::new(format!(r#"["{array_sentinel}"]"#))
+            .expect_err("JSON array is not an object");
+        assert!(matches!(
+            array_err,
+            ProviderStateError::InvalidRawItem { .. }
+        ));
+        assert!(!array_err.to_string().contains(array_sentinel));
+
+        let corrupt_sentinel = "CORRUPT-JSON-SENTINEL";
+        let corrupt_err = ProviderRawItem::new(format!("{{ {corrupt_sentinel}"))
+            .expect_err("corrupt JSON is not an object");
+        assert!(matches!(
+            corrupt_err,
+            ProviderStateError::InvalidRawItem { .. }
+        ));
+        assert!(!corrupt_err.to_string().contains(corrupt_sentinel));
+
+        let line = serde_json::json!({
+            "type": "reasoning",
+            "scope": {
+                "backend": "responses",
+                "provider_id": "openai",
+                "model": "gpt-test"
+            },
+            "raw": format!("\"{not_object_sentinel}\""),
+        })
+        .to_string();
+        let deser_err = serde_json::from_str::<ConversationItem>(&line).unwrap_err();
+        assert!(!deser_err.to_string().contains(not_object_sentinel));
+
+        let corrupt_line = serde_json::json!({
+            "type": "reasoning",
+            "scope": {
+                "backend": "responses",
+                "provider_id": "openai",
+                "model": "gpt-test"
+            },
+            "raw": format!("{{ {corrupt_sentinel}"),
+        })
+        .to_string();
+        let deser_corrupt = serde_json::from_str::<ConversationItem>(&corrupt_line).unwrap_err();
+        assert!(!deser_corrupt.to_string().contains(corrupt_sentinel));
+    }
+
+    #[test]
+    fn user_item_deserializes_legacy_and_new_jsonl_lines() {
+        // 旧格式：content 为字符串，无 images
+        let legacy: ConversationItem =
+            serde_json::from_str(r#"{"type":"user","content":"hi"}"#).unwrap();
+        assert_eq!(legacy, ConversationItem::user("hi"));
+        // 新格式带 images
+        let with_image: ConversationItem = serde_json::from_str(
+            r#"{"type":"user","content":"look","images":["https://x/i.png"]}"#,
+        )
+        .unwrap();
+        match with_image {
+            ConversationItem::User(u) => {
+                assert_eq!(u.content, "look");
+                assert_eq!(u.images, vec!["https://x/i.png".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // images 为空时序列化不输出该字段（保持旧行稳定）
+        let line = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+        assert!(!line.contains("images"));
+        assert!(!line.contains("prompt_index"));
+        match legacy {
+            ConversationItem::User(u) => assert_eq!(u.prompt_index, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn token_usage_authoritative_total_normalization() {
+        let none = TokenUsage::default();
+        assert_eq!(none.authoritative_context_total(), None);
+        let partial = TokenUsage {
+            input_tokens: Some(10),
+            completeness: UsageCompleteness::Partial,
+            ..Default::default()
+        };
+        assert_eq!(partial.authoritative_context_total(), None);
+        let complete_without_total = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        };
+        assert_eq!(
+            complete_without_total.authoritative_context_total(),
+            Some(15)
+        );
+        let explicit = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            total_tokens: Some(42),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        };
+        assert_eq!(explicit.authoritative_context_total(), Some(42));
+    }
+
+    #[test]
+    fn conversation_response_accessors() {
+        let response = ConversationResponse::with_items(vec![
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+                text: Some("thinking".into()),
+                encrypted: None,
+                id: None,
+                raw: None,
+            }),
+            ConversationItem::assistant(
+                "done",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        ]);
+        assert_eq!(response.text(), "done");
+        assert_eq!(response.tool_calls().len(), 1);
+    }
+
+    #[test]
+    fn conversation_request_model_matches_provider_scope() {
+        let provider_scope = scope(ApiBackend::Messages, "anthropic", "claude-test");
+        let req = ConversationRequest::new(provider_scope.clone(), vec![], vec![]);
+        assert_eq!(req.model, provider_scope.model);
+        assert_eq!(req.provider_scope, provider_scope);
     }
 }

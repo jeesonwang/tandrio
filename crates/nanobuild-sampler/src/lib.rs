@@ -15,11 +15,15 @@ pub mod scripted;
 pub use budget::{estimate_request_token_budget, RequestTokenEstimate};
 pub use client::{endpoint_url, validate_header, validate_http_url};
 pub use config::{
-    SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_MAX_COMPLETION_TOKENS,
+    derive_provider_scope, ProviderScopeError, SamplerConfig,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
 pub use events::{SamplingError, SamplingEvent};
 pub use handle::SamplerHandle;
+pub use stream::chat_completions::ChatCompletionsAccumulator;
+pub use stream::messages::MessagesAccumulator;
+pub use stream::responses::ResponsesAccumulator;
+pub use stream::{ParsedSseEvent, SseParseError, SseParser, MAX_SSE_EVENT_BYTES};
 
 #[cfg(feature = "test-util")]
 pub use scripted::{scripted_handle, scripted_handle_with_limits, ScriptedProbe, ScriptedResponse};

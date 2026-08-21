@@ -114,4 +114,62 @@ mod tests {
         ];
         assert!(split_for_compact(&items, 2).is_none());
     }
+
+    fn reasoning(text: &str, encrypted: &str) -> ConversationItem {
+        ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
+            scope: nanobuild_types::ProviderScope::new(
+                nanobuild_types::ApiBackend::Messages,
+                "anthropic",
+                "claude-test",
+            ),
+            text: Some(text.into()),
+            encrypted: Some(encrypted.into()),
+            id: None,
+            raw: None,
+        })
+    }
+
+    #[test]
+    fn compact_cut_starts_tail_at_user_not_orphaned_reasoning() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+            reasoning("think-u1", "enc-u1"),
+            ConversationItem::assistant("a1", vec![]),
+            ConversationItem::user("u2"),
+            ConversationItem::assistant("a2", vec![]),
+        ];
+        let split = split_for_compact(&items, 1).unwrap();
+        assert!(matches!(split.tail[0], ConversationItem::User(_)));
+        assert!(split
+            .prefix
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))));
+
+        let mut compacted = vec![split.system, ConversationItem::system_reminder("summary")];
+        compacted.extend(split.tail);
+        assert!(matches!(compacted[0], ConversationItem::System(_)));
+        assert!(matches!(compacted[1], ConversationItem::SystemReminder(_)));
+        assert!(matches!(compacted[2], ConversationItem::User(_)));
+        assert!(!compacted
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))));
+        assert!(!compacted
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(a) if a.content == "summary")));
+    }
+
+    #[test]
+    fn reasoning_only_completed_turn_stays_after_kept_user() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+            ConversationItem::assistant("a1", vec![]),
+            ConversationItem::user("u2"),
+            reasoning("think-u2", "enc-u2"),
+        ];
+        let split = split_for_compact(&items, 1).unwrap();
+        assert!(matches!(split.tail[0], ConversationItem::User(_)));
+        assert!(matches!(split.tail[1], ConversationItem::Reasoning(_)));
+    }
 }

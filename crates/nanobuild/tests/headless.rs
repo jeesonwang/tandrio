@@ -11,9 +11,18 @@ use nanobuild::{
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SamplerConfig};
-use nanobuild_types::{ConversationResponse, ToolCall};
+use nanobuild_shell::{AgentHost, SamplerConfig, SessionWiring};
+use nanobuild_types::{ConversationResponse, ProviderScope, ToolCall};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -31,22 +40,14 @@ fn tempfile_path() -> PathBuf {
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: text.into(),
-            tool_calls: vec![],
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(text, vec![]),
     }])
 }
 
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: content.into(),
-            tool_calls,
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(content, tool_calls),
     }])
 }
 
@@ -73,7 +74,7 @@ async fn spawn_headless(
         sampler,
         chat,
         permission,
-        "grok-4".into(),
+        test_wiring(),
     );
     (handle, cwd)
 }
@@ -91,11 +92,7 @@ async fn run_captured(prompt: &str) -> (i32, String, String) {
             },
             SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse {
-                    content: "Hello world".into(),
-                    tool_calls: vec![],
-                    ..Default::default()
-                },
+                response: ConversationResponse::assistant("Hello world", vec![]),
             },
         ])],
         Arc::new(HeadlessPermission::new(false)),
@@ -130,9 +127,12 @@ async fn stdout_is_exactly_final_text_not_concatenated_deltas() {
 
 #[tokio::test]
 async fn empty_is_exit_0() {
-    // Completed content "" 且无 tool → Empty
+    // 空 items（无 reasoning / text / tools）→ Empty，stdout 为空。
     let (handle, _) = spawn_headless(
-        vec![completed_text("")],
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(vec![]),
+        }])],
         Arc::new(HeadlessPermission::new(false)),
     )
     .await;
@@ -205,9 +205,17 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            provider_scope: derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "grok-4",
+                "https://example.invalid/v1",
+            )
+            .unwrap(),
         },
         Arc::new(HeadlessPermission::new(false)),
         Some(missing),
+        test_wiring(),
     )
     .await;
 
@@ -258,7 +266,7 @@ async fn interrupt_sends_cancel_and_exits_1() {
             .await
             .unwrap(),
         Arc::new(HeadlessPermission::new(false)),
-        "grok-4".into(),
+        test_wiring(),
     );
     let interrupt = CancellationToken::new();
     let cancel_flag = interrupt.clone();

@@ -3,18 +3,18 @@ use nanobuild_types::conversation::chat_completions::{
 };
 use nanobuild_types::*;
 
+fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
+    ProviderScope::new(backend, provider_id, model)
+}
+
+fn raw(json: &str) -> ProviderRawItem {
+    ProviderRawItem::new(json.to_owned()).unwrap()
+}
+
 fn sample_req(arguments: &str) -> ConversationRequest {
-    ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![ToolSpec {
-            name: "read_file".into(),
-            description: "Read a file".into(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": { "target_file": { "type": "string" } }
-            }),
-        }],
-        items: vec![
+    ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![
             ConversationItem::system("you are nanobuild"),
             ConversationItem::user("read a.rs"),
             ConversationItem::assistant(
@@ -27,12 +27,20 @@ fn sample_req(arguments: &str) -> ConversationRequest {
             ),
             ConversationItem::tool_result("c1", "fn main() {}"),
         ],
-    }
+        vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "target_file": { "type": "string" } }
+            }),
+        }],
+    )
 }
 
 #[test]
 fn encode_system_user_assistant_tool_roundtrip() {
-    let got = encode_chat_completions(&sample_req(r#"{"target_file":"a.rs"}"#));
+    let got = encode_chat_completions(&sample_req(r#"{"target_file":"a.rs"}"#)).unwrap();
     let expected: serde_json::Value = serde_json::from_str(include_str!(
         "fixtures/chat_completions/request_text_and_tools.json"
     ))
@@ -42,14 +50,14 @@ fn encode_system_user_assistant_tool_roundtrip() {
 
 #[test]
 fn illegal_arguments_become_empty_object_on_the_wire() {
-    let got = encode_chat_completions(&sample_req("not-json{{{"));
+    let got = encode_chat_completions(&sample_req("not-json{{{")).unwrap();
     let args = got["messages"][2]["tool_calls"][0]["function"]["arguments"]
         .as_str()
         .unwrap();
     assert_eq!(args, "{}");
 
     for non_object in ["null", "[]", "\"text\"", "42"] {
-        let got = encode_chat_completions(&sample_req(non_object));
+        let got = encode_chat_completions(&sample_req(non_object)).unwrap();
         assert_eq!(
             got["messages"][2]["tool_calls"][0]["function"]["arguments"],
             "{}",
@@ -59,15 +67,15 @@ fn illegal_arguments_become_empty_object_on_the_wire() {
 
 #[test]
 fn system_reminder_encodes_as_wrapped_user() {
-    let req = ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![],
-        items: vec![
+    let req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![
             ConversationItem::system("sys"),
             ConversationItem::system_reminder("stop looping"),
         ],
-    };
-    let got = encode_chat_completions(&req);
+        vec![],
+    );
+    let got = encode_chat_completions(&req).unwrap();
     assert_eq!(got["messages"][1]["role"], "user");
     let content = got["messages"][1]["content"].as_str().unwrap();
     assert!(content.contains("<system-reminder>"));
@@ -76,7 +84,7 @@ fn system_reminder_encodes_as_wrapped_user() {
 
 #[test]
 fn runtime_options_request_usage_and_bound_output() {
-    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), true);
+    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), true).unwrap();
     assert_eq!(got["stream_options"]["include_usage"], true);
     assert_eq!(got["max_tokens"], 4096);
     assert!(got.get("max_completion_tokens").is_none());
@@ -84,21 +92,78 @@ fn runtime_options_request_usage_and_bound_output() {
 
 #[test]
 fn stream_options_can_be_disabled() {
-    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), false);
+    let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), false).unwrap();
     assert!(got.get("stream_options").is_none());
     assert_eq!(got["max_tokens"], 4096);
 }
 
 #[test]
 fn empty_tools_are_omitted() {
-    let req = ConversationRequest {
-        model: "grok-4".into(),
-        tools: vec![],
-        items: vec![ConversationItem::user("hi")],
-    };
-    let got = encode_chat_completions(&req);
+    let req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    let got = encode_chat_completions(&req).unwrap();
     assert!(got.get("tools").is_none());
 
-    let with_tools = encode_chat_completions(&sample_req("{}"));
+    let with_tools = encode_chat_completions(&sample_req("{}")).unwrap();
     assert!(with_tools["tools"].is_array());
+}
+
+#[test]
+fn opaque_items_are_skipped_entirely() {
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
+                text: Some("t".into()),
+                encrypted: None,
+                id: None,
+                raw: None,
+            }),
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+                id: "ws".into(),
+                name: "web_search_call".into(),
+                raw: raw("{}"),
+                summary: Some("s".into()),
+            }),
+            ConversationItem::assistant("a", vec![]),
+        ],
+        tools: vec![],
+        model: "m".into(),
+        provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
+    };
+    let body = encode_chat_completions(&req).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+}
+
+#[test]
+fn same_backend_different_provider_scope_is_not_replayed() {
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::ChatCompletions, "other", "m"),
+                text: Some("secret-thought".into()),
+                encrypted: Some("secret-enc".into()),
+                id: None,
+                raw: None,
+            }),
+            ConversationItem::assistant("kept", vec![]),
+        ],
+        tools: vec![],
+        model: "m".into(),
+        provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
+    };
+    let body = encode_chat_completions(&req).unwrap();
+    let rendered = body["messages"].to_string();
+    assert!(!rendered.contains("secret-thought"));
+    assert!(!rendered.contains("secret-enc"));
+    assert!(rendered.contains("kept"));
 }

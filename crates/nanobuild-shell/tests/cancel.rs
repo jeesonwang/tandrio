@@ -14,9 +14,21 @@ use tokio::time::timeout;
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
+use nanobuild_shell::{
+    AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
+};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{ConversationItem, ConversationResponse, ToolCall};
+use nanobuild_types::{
+    ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
 
 /// Each JSONL item does one `write_all` + one `flush`; count both toward `remaining_ok`.
 struct FailAfterNWriter {
@@ -131,22 +143,14 @@ impl PermissionHandle for ScriptedPermission {
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: text.into(),
-            tool_calls: vec![],
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(text, vec![]),
     }])
 }
 
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse {
-            content: content.into(),
-            tool_calls,
-            ..Default::default()
-        },
+        response: ConversationResponse::assistant(content, tool_calls),
     }])
 }
 
@@ -195,7 +199,7 @@ async fn spawn_session_with_chat(
         sampler,
         chat.clone(),
         permission,
-        "grok-4".into(),
+        test_wiring(),
     );
     Spawned { handle, chat, cwd }
 }
@@ -578,11 +582,7 @@ async fn cancel_drops_queued_prompt() {
         release: release.clone(),
         events: vec![SamplingEvent::Completed {
             request_id: String::new(),
-            response: ConversationResponse {
-                content: "one".into(),
-                tool_calls: vec![],
-                ..Default::default()
-            },
+            response: ConversationResponse::assistant("one", vec![]),
         }],
     }]);
     let spawned = spawn_session_with(sampler, Arc::new(AtomicPermission::deny_by_default())).await;

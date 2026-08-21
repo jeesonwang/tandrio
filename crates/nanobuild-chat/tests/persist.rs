@@ -1,5 +1,9 @@
 use nanobuild_chat::{create_session_file, cwd_hash, ChatStateHandle};
-use nanobuild_types::{AssistantItem, ConversationItem, ToolCall, ToolResultItem, ToolSpec};
+use nanobuild_types::conversation::messages::encode_messages;
+use nanobuild_types::{
+    ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
+    ToolCall, ToolResultItem, ToolSpec,
+};
 use sha2::{Digest, Sha256};
 
 #[test]
@@ -143,7 +147,13 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
     .unwrap();
     chat.push_user_message("later".into()).await.unwrap();
 
-    let req = chat.build_request(Vec::new(), "grok".into()).await.unwrap();
+    let req = chat
+        .build_request(
+            Vec::new(),
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok"),
+        )
+        .await
+        .unwrap();
     match req.items.get(3) {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
@@ -201,7 +211,10 @@ async fn build_request_order_is_system_then_history() {
         parameters: serde_json::json!({ "type": "object" }),
     }];
     let req = chat
-        .build_request(tools.clone(), "grok".into())
+        .build_request(
+            tools.clone(),
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok"),
+        )
         .await
         .unwrap();
     assert_eq!(req.model, "grok");
@@ -222,4 +235,124 @@ async fn build_request_order_is_system_then_history() {
             ConversationItem::tool_result("c1", "data"),
         ]
     );
+}
+
+#[tokio::test]
+async fn fill_missing_tool_results_skips_reasoning_between_assistant_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let scope = ProviderScope::new(ApiBackend::Messages, "anthropic", "claude-test");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let assistant = serde_json::to_string(&ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .unwrap();
+    let reasoning = serde_json::to_string(&ConversationItem::Reasoning(ReasoningItem {
+        scope,
+        text: Some("t".into()),
+        encrypted: Some("sig".into()),
+        id: None,
+        raw: None,
+    }))
+    .unwrap();
+    let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
+    std::fs::write(
+        &path,
+        format!("{system}\n{assistant}\n{reasoning}\n{result}\n"),
+    )
+    .unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let items = chat.items().await.unwrap();
+    let interrupted = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+            )
+        })
+        .count();
+    assert_eq!(interrupted, 0);
+    assert_eq!(items.len(), 4);
+    match items.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.tool_call_id, "c1");
+            assert_eq!(tr.content, "ok");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn same_scope_build_request_replays_opaque_items_byte_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let scope = ProviderScope::new(ApiBackend::Messages, "anthropic", "claude-test");
+    let reasoning = ConversationItem::Reasoning(ReasoningItem {
+        scope: scope.clone(),
+        text: Some("t".into()),
+        encrypted: Some("sig".into()),
+        id: None,
+        raw: None,
+    });
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+    let reasoning_line = serde_json::to_string(&reasoning).unwrap();
+    let assistant = serde_json::to_string(&ConversationItem::assistant("done", vec![])).unwrap();
+    std::fs::write(
+        &path,
+        format!("{system}\n{user}\n{reasoning_line}\n{assistant}\n"),
+    )
+    .unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let req = chat.build_request(vec![], scope.clone()).await.unwrap();
+    assert_eq!(req.items.get(2), Some(&reasoning));
+    let body = encode_messages(&req).unwrap();
+    let rendered = body.to_string();
+    assert!(rendered.contains("thinking"));
+    assert!(rendered.contains("sig"));
+    assert!(rendered.contains("hi"));
+    assert!(rendered.contains("done"));
+}
+
+#[tokio::test]
+async fn different_provider_scope_skips_opaque_but_keeps_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let original = ProviderScope::new(ApiBackend::Messages, "anthropic", "claude-test");
+    let reasoning = ConversationItem::Reasoning(ReasoningItem {
+        scope: original,
+        text: Some("secret-thought".into()),
+        encrypted: Some("secret-enc".into()),
+        id: None,
+        raw: None,
+    });
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+    let reasoning_line = serde_json::to_string(&reasoning).unwrap();
+    let assistant = serde_json::to_string(&ConversationItem::assistant("done", vec![])).unwrap();
+    std::fs::write(
+        &path,
+        format!("{system}\n{user}\n{reasoning_line}\n{assistant}\n"),
+    )
+    .unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let switched = ProviderScope::new(ApiBackend::Messages, "other-provider", "claude-test");
+    let items = chat.items().await.unwrap();
+    assert_eq!(items.get(2), Some(&reasoning));
+    let req = ConversationRequest::new(switched, items, vec![]);
+    let body = encode_messages(&req).unwrap();
+    let rendered = body.to_string();
+    assert!(!rendered.contains("secret-thought"));
+    assert!(!rendered.contains("secret-enc"));
+    assert!(rendered.contains("hi"));
+    assert!(rendered.contains("done"));
 }
