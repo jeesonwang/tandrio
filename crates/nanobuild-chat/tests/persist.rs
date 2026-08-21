@@ -63,6 +63,26 @@ async fn drops_truncated_last_line() {
 }
 
 #[tokio::test]
+async fn skips_malformed_jsonl_line_and_keeps_good_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+    const SENTINEL: &str = "SECRET_PAYLOAD_SHOULD_NOT_APPEAR";
+    std::fs::write(
+        &path,
+        format!("{system}\n{{\"type\":\"{SENTINEL}\"}}\n{user}\n"),
+    )
+    .unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let items = chat.items().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0], ConversationItem::system("sys"));
+    assert_eq!(items[1], ConversationItem::user("hi"));
+}
+
+#[tokio::test]
 async fn replaces_first_system_on_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
