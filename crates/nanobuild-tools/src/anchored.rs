@@ -93,15 +93,16 @@ pub enum SnapshotOpen {
     Unsupported(String),
 }
 
-/// Open `path` with the parent directory as anchor and `O_NOFOLLOW` on the leaf.
+/// Open `path` by walking from an already-approved `root` with `O_NOFOLLOW`.
 ///
-/// `Absent` is returned only when the parent can be opened and the leaf is
-/// `NotFound`, or when the parent itself is missing (`NotFound`). Permission
-/// errors, symlinks, and other failures are never disguised as absence.
-pub fn open_snapshot_nofollow(path: &Path) -> io::Result<SnapshotOpen> {
+/// Intermediate and leaf symlinks are never followed. `Absent` is returned
+/// only when a real directory component or the leaf is `NotFound`. Dangling
+/// or intermediate symlinks, permission errors, and paths outside `root` are
+/// never disguised as absence.
+pub fn open_snapshot_nofollow(root: &Path, path: &Path) -> io::Result<SnapshotOpen> {
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (root, path);
         return Ok(SnapshotOpen::Unsupported(
             "anchored no-follow I/O is not supported on this platform".into(),
         ));
@@ -109,35 +110,18 @@ pub fn open_snapshot_nofollow(path: &Path) -> io::Result<SnapshotOpen> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
-
-        let Some(leaf_os) = path.file_name() else {
-            return Ok(SnapshotOpen::Unsupported(
-                "path has no leaf component".into(),
-            ));
-        };
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let canon_parent = match std::fs::canonicalize(parent) {
-            Ok(parent) => parent,
+        let rel = lexical_rel_to_root(root, path)?;
+        let (parent, leaf) = match walk_rel(root, &rel, Mkdir::No) {
+            Ok(pair) => pair,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Ok(SnapshotOpen::Absent);
             }
-            Err(err) => return Err(err),
-        };
-        let leaf = std::ffi::CString::new(leaf_os.as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL")
-        })?;
-        let dir = match open_dir_nofollow(&canon_parent) {
-            Ok(dir) => dir,
             Err(err) if is_nofollow_err(&err) => {
                 return Ok(SnapshotOpen::Unsupported("symlink or reparse point".into()));
             }
             Err(err) => return Err(err),
         };
-        match openat_file(&dir, &leaf, OpenMode::Read) {
+        match openat_file(&parent, &leaf, OpenMode::Read) {
             Ok(file) => Ok(SnapshotOpen::File(file)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SnapshotOpen::Absent),
             Err(err) if is_nofollow_err(&err) => {
@@ -148,18 +132,44 @@ pub fn open_snapshot_nofollow(path: &Path) -> io::Result<SnapshotOpen> {
     }
 }
 
+/// Relative path under `root` without canonicalizing `path` (so parent
+/// directory symlinks are not followed when computing the walk).
 #[cfg(unix)]
-fn is_nofollow_err(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(libc::ELOOP)
+fn lexical_rel_to_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let path = if path.is_absolute() {
+        normalize_lexically(path)
+    } else {
+        normalize_lexically(&root.join(path))
+    };
+    let root_norm = normalize_lexically(root);
+    if let Ok(rel) = path.strip_prefix(&root_norm) {
+        return require_rel_leaf(rel);
+    }
+    let canon_root = std::fs::canonicalize(root)?;
+    path.strip_prefix(&canon_root)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path is not under the trusted root",
+            )
+        })
+        .and_then(require_rel_leaf)
 }
 
 #[cfg(unix)]
-fn open_dir_nofollow(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+fn require_rel_leaf(rel: &Path) -> io::Result<PathBuf> {
+    if rel.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no leaf component",
+        ));
+    }
+    Ok(rel.to_path_buf())
+}
+
+#[cfg(unix)]
+fn is_nofollow_err(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ELOOP)
 }
 
 #[derive(Clone, Copy)]
@@ -203,9 +213,14 @@ fn walk_under_root(
     path: &Path,
     mkdir: Mkdir,
 ) -> io::Result<(File, std::ffi::CString)> {
+    let rel = relative_to_root(root, path)?;
+    walk_rel(root, &rel, mkdir)
+}
+
+#[cfg(unix)]
+fn walk_rel(root: &Path, rel: &Path, mkdir: Mkdir) -> io::Result<(File, std::ffi::CString)> {
     use std::os::unix::ffi::OsStrExt;
 
-    let rel = relative_to_root(root, path)?;
     if rel.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -593,6 +608,51 @@ mod tests {
             "anchored unlink must fail after parent swap"
         );
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "OUTSIDE-SECRET");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_open_does_not_follow_parent_directory_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        fs::create_dir(&inside).unwrap();
+        let target = inside.join("file.txt");
+        fs::write(&target, "inside").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("file.txt");
+        fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+        fs::remove_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &inside).unwrap();
+
+        let result = open_snapshot_nofollow(dir.path(), &target);
+        match result {
+            Ok(SnapshotOpen::File(mut file)) => {
+                let mut body = String::new();
+                std::io::Read::read_to_string(&mut file, &mut body).unwrap();
+                panic!("parent directory symlink must not capture sentinel: {body}");
+            }
+            Ok(SnapshotOpen::Absent) => {
+                panic!("parent directory symlink must not look like a missing file")
+            }
+            Ok(SnapshotOpen::Unsupported(_)) | Err(_) => {}
+        }
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "OUTSIDE-SECRET");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_open_dangling_parent_symlink_is_not_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &inside).unwrap();
+        let target = inside.join("file.txt");
+        match open_snapshot_nofollow(dir.path(), &target) {
+            Ok(SnapshotOpen::Absent) => {
+                panic!("dangling parent symlink must not be treated as Absent")
+            }
+            Ok(SnapshotOpen::Unsupported(_)) | Err(_) => {}
+            Ok(SnapshotOpen::File(_)) => panic!("dangling parent symlink must not open a file"),
+        }
     }
 
     #[cfg(unix)]

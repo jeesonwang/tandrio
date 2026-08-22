@@ -2,8 +2,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use nanobuild_tools::{
-    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
-    rename_nofollow, write_nofollow, SnapshotOpen, WritePathGuard,
+    canonicalize_nearest_existing, copy_nofollow, filesystem_available_bytes,
+    open_snapshot_nofollow, relative_to_root, rename_nofollow, write_nofollow, SnapshotOpen,
+    WritePathGuard,
 };
 use serde::{Deserialize, Serialize};
 
@@ -47,9 +48,23 @@ pub enum RewindPhase {
     RollingBack,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOpPhase {
+    #[default]
+    Prepared,
+    Applying,
+    Applied,
+    RollingBack,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileOp {
     pub path: PathBuf,
+    /// Anchors no-follow file operations for this target. Empty only in
+    /// journals written before per-file roots were introduced.
+    #[serde(default)]
+    pub write_root: PathBuf,
     pub backup_path: Option<PathBuf>,
     pub staged_path: Option<PathBuf>,
     pub existed: bool,
@@ -58,6 +73,8 @@ pub struct FileOp {
     pub expected_now: FileSnapshot,
     #[serde(default)]
     pub applied: bool,
+    #[serde(default)]
+    pub phase: FileOpPhase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,20 +143,22 @@ pub async fn prepare_rewind_transaction(
         return Err(PrepareError::Taints(taints.to_vec()));
     }
 
-    let conflicts = detect_conflicts(plans).await;
+    let plan_roots = precheck_plans(plans, write_root, write_guard)?;
+    let mut conflicts = Vec::new();
+    for (plan, root) in plans.iter().zip(&plan_roots) {
+        conflicts.extend(detect_conflicts(root, std::slice::from_ref(plan)).await);
+    }
     if !conflicts.is_empty() {
         return Err(PrepareError::Conflicts(conflicts));
     }
-
-    precheck_plans(plans, write_root, write_guard)?;
-    precheck_disk_space(session_path, write_root, plans)?;
+    precheck_disk_space(session_path, &plan_roots, plans)?;
 
     let mut created: Vec<PathBuf> = Vec::new();
     let result: Result<RewindTransaction, PrepareError> = async {
         let mut file_ops = Vec::new();
         let mut staged_files = Vec::new();
-        for plan in plans {
-            let op = stage_file(write_root, &txn_id, plan)?;
+        for (plan, plan_root) in plans.iter().zip(&plan_roots) {
+            let op = stage_file(plan_root, &txn_id, plan)?;
             if let Some(path) = &op.backup_path {
                 created.push(path.clone());
             }
@@ -217,24 +236,35 @@ fn precheck_plans(
     plans: &[RewindFilePlan],
     write_root: &Path,
     write_guard: Option<&WritePathGuard>,
-) -> Result<(), PrepareError> {
+) -> Result<Vec<PathBuf>, PrepareError> {
+    let mut roots = Vec::with_capacity(plans.len());
     for plan in plans {
-        if let Some(guard) = write_guard {
+        let root = if let Some(guard) = write_guard {
             if let Err(reason) = guard.check(&plan.path) {
                 return Err(PrepareError::Policy(reason));
             }
-            if guard.enforces_boundary() && guard.write_root(&plan.path).is_none() {
+            match guard.write_root(&plan.path) {
+                Some(root) => root,
+                None if guard.enforces_boundary() => {
+                    return Err(PrepareError::Policy(format!(
+                        "path is outside configured writable roots: {}",
+                        plan.path.display()
+                    )));
+                }
+                None => {
+                    let parent = plan.path.parent().unwrap_or_else(|| Path::new("."));
+                    canonicalize_nearest_existing(parent)?
+                }
+            }
+        } else {
+            if relative_to_root(write_root, &plan.path).is_err() {
                 return Err(PrepareError::Policy(format!(
-                    "path is outside configured writable roots: {}",
+                    "path is not under the rewind write root: {}",
                     plan.path.display()
                 )));
             }
-        } else if relative_to_root(write_root, &plan.path).is_err() {
-            return Err(PrepareError::Policy(format!(
-                "path is not under the rewind write root: {}",
-                plan.path.display()
-            )));
-        }
+            write_root.to_path_buf()
+        };
         if plan.restore_to.content.is_some() {
             let parent = plan
                 .path
@@ -248,13 +278,14 @@ fn precheck_plans(
                 )));
             }
         }
+        roots.push(root);
     }
-    Ok(())
+    Ok(roots)
 }
 
 fn precheck_disk_space(
     session_path: &Path,
-    write_root: &Path,
+    write_roots: &[PathBuf],
     plans: &[RewindFilePlan],
 ) -> Result<(), PrepareError> {
     let mut needed = 0u64;
@@ -274,12 +305,14 @@ fn precheck_disk_space(
         needed = needed.saturating_add(meta.len());
     }
     needed = needed.saturating_add(64 * 1024);
-    match filesystem_available_bytes(write_root) {
-        Ok(available) if available < needed => Err(PrepareError::Other(
-            "not enough disk space for rewind".into(),
-        )),
-        Ok(_) | Err(_) => Ok(()),
+    for write_root in write_roots {
+        if matches!(filesystem_available_bytes(write_root), Ok(available) if available < needed) {
+            return Err(PrepareError::Other(
+                "not enough disk space for rewind".into(),
+            ));
+        }
     }
+    Ok(())
 }
 
 fn stage_file(
@@ -306,6 +339,7 @@ fn stage_file(
     };
     Ok(FileOp {
         path: plan.path.clone(),
+        write_root: write_root.to_path_buf(),
         backup_path,
         staged_path,
         existed,
@@ -313,6 +347,7 @@ fn stage_file(
         restore_to: plan.restore_to.clone(),
         expected_now: plan.expected_now.clone(),
         applied: false,
+        phase: FileOpPhase::Prepared,
     })
 }
 
@@ -336,10 +371,14 @@ impl RewindTransaction {
     }
 
     pub async fn apply_files(&mut self) -> Result<ApplyFiles, TxnError> {
-        let root = self.journal.write_root.clone();
         let mut result = ApplyFiles::default();
         for index in 0..self.journal.file_backups.len() {
+            self.journal.file_backups[index].phase = FileOpPhase::Applying;
+            self.persist_journal()?;
+            let root = file_op_root(&self.journal.write_root, &self.journal.file_backups[index]);
             apply_one(&root, &mut self.journal.file_backups[index]).await?;
+            self.journal.file_backups[index].applied = true;
+            self.journal.file_backups[index].phase = FileOpPhase::Applied;
             self.persist_journal()?;
             let op = &self.journal.file_backups[index];
             if op.restore_to.content.is_some() {
@@ -394,13 +433,16 @@ impl RewindTransaction {
     async fn rollback_impl(&mut self, session: SessionArtifactRestore) -> Result<(), TxnError> {
         self.journal.phase = RewindPhase::RollingBack;
         self.persist_journal()?;
-        let root = self.journal.write_root.clone();
         for index in (0..self.journal.file_backups.len()).rev() {
-            if !self.journal.file_backups[index].applied {
+            if file_op_phase(&self.journal.file_backups[index]) == FileOpPhase::Prepared {
                 continue;
             }
+            self.journal.file_backups[index].phase = FileOpPhase::RollingBack;
+            self.persist_journal()?;
+            let root = file_op_root(&self.journal.write_root, &self.journal.file_backups[index]);
             rollback_one(&root, &self.journal.file_backups[index])?;
             self.journal.file_backups[index].applied = false;
+            self.journal.file_backups[index].phase = FileOpPhase::Prepared;
             self.persist_journal()?;
         }
         if self.journal.points_applied || self.journal.points_backup.is_some() {
@@ -493,7 +535,7 @@ async fn apply_one(root: &Path, op: &mut FileOp) -> Result<(), TxnError> {
         restore_to: op.restore_to.clone(),
         expected_now: op.expected_now.clone(),
     };
-    let conflicts = detect_conflicts(std::slice::from_ref(&plan)).await;
+    let conflicts = detect_conflicts(root, std::slice::from_ref(&plan)).await;
     if let Some(conflict) = conflicts.into_iter().next() {
         return Err(TxnError::RecoveryConflict {
             path: conflict.path,
@@ -520,21 +562,27 @@ async fn apply_one(root: &Path, op: &mut FileOp) -> Result<(), TxnError> {
         }
     }
     persist::sync_parent_dir(&op.path)?;
-    op.applied = true;
     #[cfg(test)]
     txn_fault::take_after_apply(&op.path);
     Ok(())
 }
 
 fn rollback_one(root: &Path, op: &FileOp) -> Result<(), TxnError> {
-    let current = snapshot_file(&op.path);
+    let current = snapshot_file(root, &op.path);
     let SnapshotOutcome::Captured(current) = current else {
         return Err(TxnError::RecoveryConflict {
             path: op.path.clone(),
             kind: ConflictKind::ModifiedExternally,
         });
     };
-    if !written_value_matches(&current, &op.restore_to) {
+    if current.content == op.expected_now.content {
+        apply_unix_mode(root, &op.path, op.expected_now.unix_mode)?;
+        persist::sync_parent_dir(&op.path)?;
+        return Ok(());
+    }
+    if current.content != op.restore_to.content
+        || (op.applied && !written_value_matches(&current, &op.restore_to))
+    {
         let kind = match (&current.content, &op.restore_to.content) {
             (None, Some(_)) => ConflictKind::DeletedExternally,
             (Some(_), None) => ConflictKind::CreatedExternally,
@@ -575,6 +623,32 @@ fn rollback_one(root: &Path, op: &FileOp) -> Result<(), TxnError> {
     Ok(())
 }
 
+fn effects_applied(journal: &RewindJournal) -> bool {
+    journal.conversation_applied
+        && journal.meta_applied
+        && journal.points_applied
+        && journal
+            .file_backups
+            .iter()
+            .all(|op| op.applied || file_op_phase(op) == FileOpPhase::Applied)
+}
+
+fn file_op_phase(op: &FileOp) -> FileOpPhase {
+    if op.phase == FileOpPhase::Prepared && op.applied {
+        FileOpPhase::Applied
+    } else {
+        op.phase
+    }
+}
+
+fn file_op_root(journal_root: &Path, op: &FileOp) -> PathBuf {
+    if op.write_root.as_os_str().is_empty() {
+        journal_root.to_path_buf()
+    } else {
+        op.write_root.clone()
+    }
+}
+
 fn written_value_matches(current: &FileSnapshot, written: &FileSnapshot) -> bool {
     current.content == written.content
         && (!cfg!(unix) || current.unix_mode == written.unix_mode || written.unix_mode.is_none())
@@ -584,7 +658,7 @@ fn apply_unix_mode(root: &Path, path: &Path, mode: Option<u32>) -> io::Result<()
     let Some(mode) = mode else {
         return Ok(());
     };
-    let file = match open_snapshot_nofollow(path) {
+    let file = match open_snapshot_nofollow(root, path) {
         Ok(SnapshotOpen::File(file)) => file,
         Ok(_) => {
             return Err(io::Error::new(
@@ -594,7 +668,6 @@ fn apply_unix_mode(root: &Path, path: &Path, mode: Option<u32>) -> io::Result<()
         }
         Err(error) => return Err(error),
     };
-    let _ = root;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -708,6 +781,11 @@ pub async fn recover_incomplete_rewind(
     match txn.journal.phase {
         RewindPhase::Prepared => {
             txn.abort_prepared()
+                .await
+                .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
+        }
+        RewindPhase::Applying if effects_applied(&txn.journal) => {
+            txn.finish_committed()
                 .await
                 .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
         }

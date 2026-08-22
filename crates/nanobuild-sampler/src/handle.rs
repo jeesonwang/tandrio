@@ -75,7 +75,7 @@ impl SamplerHandle {
     /// Spawns a new sampler actor with the provided configuration and returns a
     /// handle to interact with it.
     pub fn spawn(config: SamplerConfig) -> Self {
-        debug_assert!(
+        assert!(
             config.validate_provider_scope().is_ok(),
             "provider_scope must match api_backend and model"
         );
@@ -160,6 +160,40 @@ impl SamplerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nanobuild_types::{ApiBackend, AuthScheme, ProviderScope};
+
+    fn sampler_config(provider_scope: ProviderScope) -> SamplerConfig {
+        SamplerConfig {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model: "expected-model".into(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            context_window_overridden: false,
+            max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+            max_completion_tokens_overridden: false,
+            auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            provider_scope,
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "provider_scope must match api_backend and model")]
+    async fn spawn_rejects_drifted_provider_scope_in_all_builds() {
+        let config = sampler_config(ProviderScope::new(
+            ApiBackend::Messages,
+            "provider",
+            "wrong-model",
+        ));
+        let _ = SamplerHandle::spawn(config);
+    }
 
     #[test]
     fn runtime_config_recovers_after_mutex_poisoning() {

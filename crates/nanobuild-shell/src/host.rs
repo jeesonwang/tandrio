@@ -77,7 +77,9 @@ fn finish_session(
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
     let mut wiring = wiring;
-    wiring.rewind = Arc::new(RewindState::new(chat.path()));
+    wiring.rewind = Arc::new(
+        RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
+    );
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,

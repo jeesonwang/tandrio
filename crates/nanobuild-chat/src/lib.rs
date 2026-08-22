@@ -31,6 +31,8 @@ pub enum ChatError {
     UnsupportedSchema { found: u32, supported: u32 },
     #[error("jsonl line {line} exceeds max {max} bytes (got {bytes}, kind=oversized)")]
     OversizedJsonlLine { line: u64, bytes: usize, max: usize },
+    #[error("jsonl item exceeds max {max} bytes (got {bytes}, kind=oversized)")]
+    OversizedJsonlItem { bytes: usize, max: usize },
     #[error("rewind points unavailable: {0}")]
     Rewind(#[from] rewind::RewindLoadError),
     #[error("rewind recovery failed: {0}")]

@@ -83,6 +83,7 @@ pub struct SessionUiOptions {
     pub wiring: SessionWiring,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_session_ui(
     cwd: PathBuf,
     definition: AgentDefinition,
@@ -91,8 +92,8 @@ pub async fn run_session_ui(
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
+    wiring: SessionWiring,
 ) -> i32 {
-    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     run_session_ui_with_options(
         cwd,
         definition,
@@ -131,8 +132,8 @@ pub async fn run_session_ui_with_input(
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
     input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    wiring: SessionWiring,
 ) -> i32 {
-    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     run_session_ui_with_input_options(
         cwd,
         definition,
@@ -219,8 +220,8 @@ pub async fn run_session_loop(
     first_prompt: Option<String>,
     definition: AgentDefinition,
     sampler: SamplerConfig,
+    wiring: SessionWiring,
 ) -> i32 {
-    let wiring = SessionWiring::new(sampler.provider_scope.clone());
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -1130,5 +1131,30 @@ mod tests {
         .await;
         assert_empty_config_policy(&handle);
         handle.send(SessionCommand::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn run_session_ui_with_input_threads_empty_config_wiring_through_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let wiring = empty_config_wiring(dir.path());
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        let code = run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission,
+            asks_rx,
+            Some(resume),
+            None,
+            Some(input_rx),
+            wiring,
+        )
+        .await;
+        assert_eq!(code, 0);
     }
 }

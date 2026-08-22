@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 use nanobuild_types::ConversationItem;
@@ -207,14 +207,17 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
     let mut seen_nonempty = false;
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        // Bound the allocation before looking for a delimiter. The extra two
+        // bytes allow a maximum-size record followed by CRLF.
+        let mut limited = reader.by_ref().take((MAX_JSONL_LINE_BYTES + 2) as u64);
+        let n = limited.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
         line += 1;
         let has_newline = buf.ends_with(b"\n");
         let content = line_content(&buf);
-        if has_newline && content.len() > MAX_JSONL_LINE_BYTES {
+        if content.len() > MAX_JSONL_LINE_BYTES {
             tracing::warn!(
                 line,
                 bytes = content.len(),
@@ -345,6 +348,12 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     item: &ConversationItem,
 ) -> ChatResult<()> {
     let mut line = serde_json::to_vec(item)?;
+    if line.len() > MAX_JSONL_LINE_BYTES {
+        return Err(ChatError::OversizedJsonlItem {
+            bytes: line.len(),
+            max: MAX_JSONL_LINE_BYTES,
+        });
+    }
     line.push(b'\n');
     writer.write_all(&line).await?;
     writer.flush().await?;
@@ -602,6 +611,56 @@ mod tests {
             .unwrap_err();
         assert!(!error.to_string().contains("xxx"));
         assert_eq!(std::fs::read_to_string(&path).unwrap().len(), line.len());
+    }
+
+    #[test]
+    fn oversized_final_jsonl_line_without_newline_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let line = "x".repeat(MAX_JSONL_LINE_BYTES + 1);
+        std::fs::write(&path, &line).unwrap();
+
+        let error = read_jsonl(&path).unwrap_err();
+        assert!(matches!(
+            error,
+            ChatError::OversizedJsonlLine { line: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_item_is_rejected_without_writing_bytes() {
+        let mut writer = Vec::new();
+        let item = ConversationItem::user("x".repeat(MAX_JSONL_LINE_BYTES + 1));
+
+        let error = write_item(&mut writer, &item).await.unwrap_err();
+        assert!(matches!(error, ChatError::OversizedJsonlItem { .. }));
+        assert!(writer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejecting_oversized_item_does_not_poison_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+
+        let error = chat
+            .push_user_message("x".repeat(MAX_JSONL_LINE_BYTES + 1))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChatError::OversizedJsonlItem { .. }));
+        chat.push_user_message("still-usable".into()).await.unwrap();
+        drop(chat);
+
+        let loaded = crate::handle::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        assert!(loaded
+            .items()
+            .await
+            .unwrap()
+            .contains(&ConversationItem::user("still-usable")));
     }
 
     #[tokio::test]

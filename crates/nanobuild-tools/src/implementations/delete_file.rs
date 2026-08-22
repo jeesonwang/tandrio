@@ -58,7 +58,12 @@ impl Tool for DeleteFileTool {
                 return refused(DELETE_REFUSED);
             }
         }
-        if let Err(reason) = ensure_restorable_regular_file(&path) {
+        let snapshot_root = ctx
+            .write_guard
+            .as_ref()
+            .and_then(|guard| guard.write_root(&path))
+            .unwrap_or_else(|| ctx.cwd.clone());
+        if let Err(reason) = ensure_restorable_regular_file(&snapshot_root, &path) {
             return refused(&reason);
         }
 
@@ -98,8 +103,8 @@ fn refused(reason: &str) -> ToolRunResult {
     }
 }
 
-fn ensure_restorable_regular_file(path: &Path) -> Result<(), String> {
-    let mut file = match open_snapshot_nofollow(path) {
+fn ensure_restorable_regular_file(root: &Path, path: &Path) -> Result<(), String> {
+    let mut file = match open_snapshot_nofollow(root, path) {
         Ok(SnapshotOpen::File(file)) => file,
         Ok(SnapshotOpen::Absent) => {
             return Err(DELETE_REFUSED.into());

@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use nanobuild_tools::{open_snapshot_nofollow, SnapshotOpen};
+use nanobuild_tools::{open_snapshot_nofollow, relative_to_root, SnapshotOpen};
 use nanobuild_types::ConversationItem;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 pub use crate::rewind_txn::{
     prepare_rewind_transaction, recover_incomplete_rewind, rewind_txn_path, sidecar_suffix,
-    ApplyFiles, FileOp, PrepareError, RecoveredRewind, RewindJournal, RewindPhase,
+    ApplyFiles, FileOp, FileOpPhase, PrepareError, RecoveredRewind, RewindJournal, RewindPhase,
     RewindTransaction, TxnError,
 };
 
@@ -190,10 +190,10 @@ pub fn plan_rewind(points: &[RewindPoint], target: u64) -> Vec<RewindFilePlan> {
         .collect()
 }
 
-pub async fn detect_conflicts(plans: &[RewindFilePlan]) -> Vec<Conflict> {
+pub async fn detect_conflicts(root: &Path, plans: &[RewindFilePlan]) -> Vec<Conflict> {
     let mut conflicts = Vec::new();
     for plan in plans {
-        let current = snapshot_file(&plan.path);
+        let current = snapshot_file(root, &plan.path);
         let SnapshotOutcome::Captured(current) = current else {
             conflicts.push(Conflict {
                 path: plan.path.clone(),
@@ -225,25 +225,21 @@ pub fn range_taints(points: &[RewindPoint], target: u64) -> Vec<CheckpointTaint>
         .collect()
 }
 
-/// Canonicalize the parent without following a leaf symlink/reparse-point.
-pub fn canonicalize_snapshot_target(path: &Path) -> std::io::Result<PathBuf> {
-    let Some(leaf) = path.file_name() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path has no leaf component",
-        ));
-    };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    match std::fs::canonicalize(parent) {
-        Ok(canon_parent) => Ok(canon_parent.join(leaf)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            nanobuild_tools::canonicalize_nearest_existing(path)
-        }
-        Err(error) => Err(error),
+/// Identity path under `root` without following parent directory symlinks.
+pub fn snapshot_target_path(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let rel = relative_to_root(root, path)?;
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Ok(root_canon.join(rel))
+}
+
+pub fn snapshot_root_for(cwd: &Path, extra_roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    if relative_to_root(cwd, path).is_ok() {
+        return Some(cwd.to_path_buf());
     }
+    extra_roots
+        .iter()
+        .find(|root| relative_to_root(root, path).is_ok())
+        .cloned()
 }
 
 pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<()> {
@@ -353,7 +349,7 @@ pub async fn repair_points_for_indexed_users(
     Ok(merged)
 }
 
-pub fn snapshot_file(path: &Path) -> SnapshotOutcome {
+pub fn snapshot_file(root: &Path, path: &Path) -> SnapshotOutcome {
     #[cfg(test)]
     if let Some(kind) = fault::take_force_open_error() {
         return SnapshotOutcome::Io(std::io::Error::new(kind, "injected snapshot open error"));
@@ -361,7 +357,7 @@ pub fn snapshot_file(path: &Path) -> SnapshotOutcome {
     #[cfg(test)]
     fault::take_before_open();
 
-    let mut file = match open_snapshot_nofollow(path) {
+    let mut file = match open_snapshot_nofollow(root, path) {
         Ok(SnapshotOpen::Absent) => {
             return SnapshotOutcome::Captured(FileSnapshot {
                 path: path.to_path_buf(),
@@ -822,7 +818,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ok = dir.path().join("ok.txt");
         std::fs::write(&ok, "hello").unwrap();
-        match snapshot_file(&ok) {
+        match snapshot_file(dir.path(), &ok) {
             SnapshotOutcome::Captured(snapshot) => {
                 assert_eq!(snapshot.content.as_deref(), Some("hello"));
                 #[cfg(unix)]
@@ -832,7 +828,7 @@ mod tests {
         }
 
         let missing = dir.path().join("missing.txt");
-        match snapshot_file(&missing) {
+        match snapshot_file(dir.path(), &missing) {
             SnapshotOutcome::Captured(snapshot) => assert!(snapshot.content.is_none()),
             other => panic!("{other:?}"),
         }
@@ -840,21 +836,21 @@ mod tests {
         let large = dir.path().join("large.txt");
         std::fs::write(&large, vec![b'x'; MAX_SNAPSHOT_BYTES + 1]).unwrap();
         assert!(matches!(
-            snapshot_file(&large),
+            snapshot_file(dir.path(), &large),
             SnapshotOutcome::Unsupported(reason) if reason.contains("1 MiB")
         ));
 
         let binary = dir.path().join("bin.txt");
         std::fs::write(&binary, [0xff, 0xfe]).unwrap();
         assert!(matches!(
-            snapshot_file(&binary),
+            snapshot_file(dir.path(), &binary),
             SnapshotOutcome::Unsupported(reason) if reason.contains("UTF-8")
         ));
 
         let nested = dir.path().join("dir");
         std::fs::create_dir(&nested).unwrap();
         assert!(matches!(
-            snapshot_file(&nested),
+            snapshot_file(dir.path(), &nested),
             SnapshotOutcome::Unsupported(_)
         ));
 
@@ -864,7 +860,7 @@ mod tests {
             std::os::unix::fs::symlink(&ok, &link).unwrap();
             assert!(
                 matches!(
-                    snapshot_file(&link),
+                    snapshot_file(dir.path(), &link),
                     SnapshotOutcome::Unsupported(_) | SnapshotOutcome::Io(_)
                 ),
                 "symlink leaf must not be captured as a regular file"
@@ -878,7 +874,7 @@ mod tests {
         let path = dir.path().join("secret.txt");
         std::fs::write(&path, "nope").unwrap();
         fault::set_force_open_error(io::ErrorKind::PermissionDenied);
-        match snapshot_file(&path) {
+        match snapshot_file(dir.path(), &path) {
             SnapshotOutcome::Io(error) => {
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             }
@@ -905,7 +901,7 @@ mod tests {
             std::fs::remove_file(&leaf_for_hook).unwrap();
             std::os::unix::fs::symlink(&sentinel_for_hook, &leaf_for_hook).unwrap();
         });
-        match snapshot_file(&leaf) {
+        match snapshot_file(dir.path(), &leaf) {
             SnapshotOutcome::Captured(snapshot) => {
                 assert_ne!(snapshot.content.as_deref(), Some("OUTSIDE-SECRET"));
                 panic!("leaf symlink race must not capture sentinel: {snapshot:?}");
@@ -924,9 +920,35 @@ mod tests {
             std::fs::write(&grow_for_hook, vec![b'z'; MAX_SNAPSHOT_BYTES + 64]).unwrap();
         });
         assert!(matches!(
-            snapshot_file(&grow),
+            snapshot_file(dir.path(), &grow),
             SnapshotOutcome::Unsupported(reason) if reason.contains("1 MiB")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_does_not_follow_parent_directory_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("file.txt"), "inside").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("file.txt");
+        std::fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+        std::fs::remove_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &nested).unwrap();
+
+        let target = nested.join("file.txt");
+        match snapshot_file(dir.path(), &target) {
+            SnapshotOutcome::Captured(snapshot) => {
+                panic!("parent directory symlink must not capture sentinel: {snapshot:?}");
+            }
+            SnapshotOutcome::Unsupported(_) | SnapshotOutcome::Io(_) => {}
+        }
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "OUTSIDE-SECRET"
+        );
     }
 
     #[test]
@@ -979,13 +1001,13 @@ mod tests {
                 unix_mode: None,
             },
         };
-        let conflicts = detect_conflicts(&[plan]).await;
+        let conflicts = detect_conflicts(dir.path(), &[plan]).await;
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].kind, ConflictKind::ModifiedExternally);
     }
 
-    fn captured(path: &Path) -> FileSnapshot {
-        match snapshot_file(path) {
+    fn captured(root: &Path, path: &Path) -> FileSnapshot {
+        match snapshot_file(root, path) {
             SnapshotOutcome::Captured(snapshot) => snapshot,
             other => panic!("{other:?}"),
         }
@@ -1022,8 +1044,8 @@ mod tests {
             path: file.clone(),
             message: "denied".into(),
         });
-        point.add_before(captured(&file));
-        point.set_after(captured(&file));
+        point.add_before(captured(dir.path(), &file));
+        point.set_after(captured(dir.path(), &file));
         let taints = range_taints(std::slice::from_ref(&point), 1);
         let plans = plan_rewind(std::slice::from_ref(&point), 1);
         let err = prepare_rewind_transaction(
@@ -1058,12 +1080,12 @@ mod tests {
         let b = dir.path().join("b.txt");
         std::fs::write(&a, "a-old").unwrap();
         std::fs::write(&b, "b-old").unwrap();
-        let restore_a = captured(&a);
-        let restore_b = captured(&b);
+        let restore_a = captured(dir.path(), &a);
+        let restore_b = captured(dir.path(), &b);
         std::fs::write(&a, "a-new").unwrap();
         std::fs::write(&b, "b-new").unwrap();
-        let expected_a = captured(&a);
-        let expected_b = captured(&b);
+        let expected_a = captured(dir.path(), &a);
+        let expected_b = captured(dir.path(), &b);
         let chat = crate::handle::ChatStateHandle::spawn(session.clone(), "sys".into())
             .await
             .unwrap();
@@ -1597,6 +1619,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_committed_persist_failure_does_not_rollback_applied_rewind_on_load() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, _before, chat, guard, mut txn) = applying_two_file_txn().await;
+        guard.commit().await.unwrap();
+        txn.mark_conversation_applied().unwrap();
+        txn.mark_meta_applied().unwrap();
+        crate::rewind_txn::txn_fault::fail_journal_persist();
+        let err = match txn.finish_committed().await {
+            Ok(()) => panic!("finish_committed must surface journal persist failure"),
+            Err(err) => err,
+        };
+        assert_error_hides_payloads(&err);
+        drop(chat);
+        drop(txn);
+
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = loaded.items().await.unwrap();
+        assert!(
+            has_prompt(&items, 1),
+            "applied rewind must keep the remaining conversation"
+        );
+        assert!(
+            !has_prompt(&items, 2),
+            "load must not roll back an already-applied rewind after finish_committed persist failure"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a-old");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b-old");
+        assert!(
+            !rewind_txn_path(&session).exists(),
+            "recover must finish the committed journal instead of leaving it behind"
+        );
+        let _keep = dir;
+    }
+
+    #[tokio::test]
     async fn load_recovers_crash_after_files_before_conversation_commit() {
         let (dir, session, a, b, plans) = two_file_session().await;
         let jsonl_before = std::fs::read(&session).unwrap();
@@ -1635,8 +1694,9 @@ mod tests {
         .unwrap();
         txn.set_phase(RewindPhase::Applying).await.unwrap();
         std::mem::forget(guard);
-        apply_one_file_for_test(&txn.journal.write_root, &mut txn.journal.file_backups[0]).await;
+        txn.journal.file_backups[0].phase = FileOpPhase::Applying;
         txn.persist_journal().unwrap();
+        apply_one_file_for_test(&txn.journal.write_root, &mut txn.journal.file_backups[0]).await;
         drop(chat);
 
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1664,7 +1724,78 @@ mod tests {
             }
             let _ = mode;
         }
-        op.applied = true;
+    }
+
+    #[tokio::test]
+    async fn load_recovers_crash_after_file_rollback_before_journal_mark() {
+        let (dir, session, a, b, before, chat, guard, mut txn) =
+            applying_files_two_file_txn().await;
+        let index = txn.journal.file_backups.len() - 1;
+        txn.journal.phase = RewindPhase::RollingBack;
+        txn.journal.file_backups[index].phase = FileOpPhase::RollingBack;
+        txn.persist_journal().unwrap();
+        let op = &txn.journal.file_backups[index];
+        let root = &op.write_root;
+        nanobuild_tools::rename_nofollow(root, op.backup_path.as_ref().unwrap(), &op.path).unwrap();
+        std::mem::forget(guard);
+        drop(chat);
+        drop(txn);
+
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_matches_pre_rewind(&session, &a, &b, &before);
+        assert!(!rewind_txn_path(&session).exists());
+        drop(loaded);
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn transaction_uses_the_matching_extra_writable_root() {
+        use nanobuild_tools::{SessionPolicy, WritePathGuard};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let session = workspace.path().join("s.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let target = extra.path().join("outside.txt");
+        std::fs::write(&target, "now").unwrap();
+        let plan = RewindFilePlan {
+            path: target.clone(),
+            restore_to: FileSnapshot {
+                path: target.clone(),
+                content: Some("before".into()),
+                unix_mode: None,
+            },
+            expected_now: captured(extra.path(), &target),
+        };
+        let policy = SessionPolicy {
+            writable_roots: vec![extra.path().to_path_buf()],
+            enforce_workspace_boundary: true,
+            ..SessionPolicy::default()
+        };
+        let write_guard = WritePathGuard::from_policy(&policy, workspace.path().to_path_buf());
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            workspace.path(),
+            "txn-extra-root".into(),
+            1,
+            &[plan],
+            &[],
+            workspace.path().join("conversation.tmp"),
+            workspace.path().join("meta.tmp"),
+            &[],
+            Some(&write_guard),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(txn.journal.file_backups[0].write_root, extra.path());
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        txn.apply_files().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+        txn.rollback().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "now");
     }
 
     #[cfg(unix)]

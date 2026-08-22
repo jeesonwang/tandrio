@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nanobuild_chat::rewind::{
-    append_point, canonicalize_snapshot_target, rewind_points_path, snapshot_file, CheckpointTaint,
-    RewindPersistError, RewindPoint, SnapshotOutcome,
+    append_point, rewind_points_path, snapshot_file, snapshot_root_for, snapshot_target_path,
+    CheckpointTaint, RewindPersistError, RewindPoint, SnapshotOutcome,
 };
 use nanobuild_tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
 
 pub struct RewindState {
     session_path: PathBuf,
+    extra_roots: Vec<PathBuf>,
+    snapshot_cwd: Mutex<Option<PathBuf>>,
     current: Mutex<Option<RewindPoint>>,
 }
 
@@ -16,8 +18,15 @@ impl RewindState {
     pub fn new(session_path: PathBuf) -> Self {
         Self {
             session_path,
+            extra_roots: Vec::new(),
+            snapshot_cwd: Mutex::new(None),
             current: Mutex::new(None),
         }
+    }
+
+    pub fn with_writable_roots(mut self, extra_roots: Vec<PathBuf>) -> Self {
+        self.extra_roots = extra_roots;
+        self
     }
 
     pub fn begin_prompt(&self, index: u64) {
@@ -29,11 +38,20 @@ impl RewindState {
         let Some(point) = current.as_mut() else {
             return CaptureStatus::Tainted;
         };
-        let path = match canonicalize_snapshot_target(&resolve_path(cwd, raw_path)) {
+        let resolved = resolve_path(cwd, raw_path);
+        *self.snapshot_cwd.lock().expect("snapshot cwd") = Some(cwd.to_path_buf());
+        let Some(root) = snapshot_root_for(cwd, &self.extra_roots, &resolved) else {
+            point.mark_taint(CheckpointTaint::SnapshotIo {
+                path: normalize_path(resolved),
+                message: "path is not under an approved snapshot root".into(),
+            });
+            return CaptureStatus::Tainted;
+        };
+        let path = match snapshot_target_path(&root, &resolved) {
             Ok(path) => path,
             Err(error) => {
                 point.mark_taint(CheckpointTaint::SnapshotIo {
-                    path: normalize_path(resolve_path(cwd, raw_path)),
+                    path: normalize_path(resolved),
                     message: error.to_string(),
                 });
                 return CaptureStatus::Tainted;
@@ -44,7 +62,7 @@ impl RewindState {
                 existed: existing.content.is_some(),
             };
         }
-        match snapshot_file(&path) {
+        match snapshot_file(&root, &path) {
             SnapshotOutcome::Captured(snapshot) => {
                 let additional = snapshot.content.as_ref().map(String::len).unwrap_or(0);
                 if point.snapshot_budget_exceeded(additional) {
@@ -88,8 +106,16 @@ impl RewindState {
             return Ok(());
         };
         let paths: Vec<PathBuf> = point.before.keys().cloned().collect();
+        let cwd = self
+            .snapshot_cwd
+            .lock()
+            .expect("snapshot cwd")
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
         for path in paths {
-            match snapshot_file(&path) {
+            let root =
+                snapshot_root_for(&cwd, &self.extra_roots, &path).unwrap_or_else(|| cwd.clone());
+            match snapshot_file(&root, &path) {
                 SnapshotOutcome::Captured(snapshot) => point.set_after(snapshot),
                 SnapshotOutcome::Unsupported(reason) => {
                     point.mark_taint(CheckpointTaint::UnsupportedFile { path, reason });
@@ -151,6 +177,48 @@ mod tests {
             CheckpointTaint::IncompleteCheckpoint { reason } if reason.contains("budget")
         )));
         assert!(loaded[0].before.len() <= 256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_before_does_not_follow_parent_directory_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(1);
+
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("file.txt"), "inside").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("file.txt");
+        std::fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+        std::fs::remove_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &nested).unwrap();
+
+        let status = state.capture_before(dir.path(), "nested/file.txt");
+        assert_eq!(status, CaptureStatus::Tainted);
+        let point = state.current.lock().expect("rewind point").clone().unwrap();
+        assert!(
+            point
+                .before
+                .values()
+                .all(|snapshot| { snapshot.content.as_deref() != Some("OUTSIDE-SECRET") }),
+            "parent directory symlink must not store sentinel content: {:?}",
+            point.before
+        );
+        assert!(
+            point.taints.iter().any(|taint| {
+                matches!(taint, CheckpointTaint::UnsupportedFile { .. })
+                    || matches!(taint, CheckpointTaint::SnapshotIo { .. })
+            }),
+            "parent directory symlink must taint the checkpoint: {:?}",
+            point.taints
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "OUTSIDE-SECRET"
+        );
     }
 
     #[test]

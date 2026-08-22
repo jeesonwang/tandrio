@@ -269,6 +269,7 @@ async fn push(
             items.push(item);
             Ok(())
         }
+        Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
         Err(err) => {
             *failed = Some(err.to_string());
             Err(err)

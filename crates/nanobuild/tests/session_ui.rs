@@ -357,6 +357,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
         Some("write it".into()),
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
 
     timeout(Duration::from_secs(2), hit.notified())
@@ -408,6 +409,7 @@ async fn permission_a_grants_path_and_allows() {
         Some("write it".into()),
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
 
     timeout(Duration::from_secs(2), hit.notified())
@@ -449,6 +451,7 @@ async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
         Some("hi".into()),
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
 
     sleep(Duration::from_millis(50)).await;
@@ -480,6 +483,7 @@ async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
         Some("hi".into()),
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
 
     sleep(Duration::from_millis(50)).await;
@@ -585,6 +589,7 @@ async fn session_actor_death_exits_nonzero() {
             None,
             AgentDefinition::builtin(),
             test_sampler_config(),
+            test_wiring(),
         ),
     )
     .await
@@ -624,6 +629,7 @@ async fn reasoning_delta_does_not_change_final_text() {
         Some("think".into()),
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
     sleep(Duration::from_millis(100)).await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
@@ -660,6 +666,7 @@ async fn injected_permission_receives_slash_always_approve() {
             Some(path),
             None,
             Some(input_rx),
+            test_wiring(),
         ),
     )
     .await
@@ -694,6 +701,7 @@ async fn injected_permission_receives_slash_accept_edits() {
             Some(path),
             None,
             Some(input_rx),
+            test_wiring(),
         ),
     )
     .await
@@ -787,6 +795,7 @@ async fn slash_resume_loads_named_session() {
             Some(path_a.clone()),
             None,
             Some(input_rx),
+            test_wiring(),
         ),
     )
     .await
@@ -888,6 +897,7 @@ async fn start_compact_ui(
         None,
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
     input_tx.send(InputEvent::Line("/compact".into())).unwrap();
     timeout(Duration::from_secs(2), latch.compact_started.notified())
@@ -1093,6 +1103,7 @@ async fn start_rewind_ui(
         None,
         AgentDefinition::builtin(),
         test_sampler_config(),
+        test_wiring(),
     ));
     input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
     timeout(Duration::from_secs(2), latch.rewind_started.notified())

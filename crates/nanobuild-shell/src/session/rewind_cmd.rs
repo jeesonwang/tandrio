@@ -63,7 +63,13 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
             ));
         }
     }
-    let conflicts = detect_conflicts(&plans).await;
+    let mut conflicts = Vec::new();
+    for plan in &plans {
+        let root = write_guard
+            .write_root(&plan.path)
+            .unwrap_or_else(|| ctx.cwd.clone());
+        conflicts.extend(detect_conflicts(&root, std::slice::from_ref(plan)).await);
+    }
     if !conflicts.is_empty() {
         return RewindReport::conflicts(target, conflicts);
     }
@@ -153,13 +159,7 @@ async fn commit_rewind(
         return rollback_live_report(chat, txn, error).await;
     }
     if let Err(error) = txn.finish_committed().await {
-        return RewindReport {
-            target: Some(target),
-            restored: files.restored,
-            deleted: files.deleted,
-            message: format!("rewind applied but cleanup failed: {error}"),
-            ..Default::default()
-        };
+        return RewindReport::error(format!("rewind recovery required: {error}"));
     }
     RewindReport {
         target: Some(target),
