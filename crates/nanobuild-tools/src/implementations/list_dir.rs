@@ -196,6 +196,7 @@ mod tests {
             )),
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
+            snapshot: None,
         };
         let listed = ListDirTool
             .run(

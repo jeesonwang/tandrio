@@ -35,6 +35,7 @@ impl AgentDefinition {
                 "grep".into(),
                 "write_file".into(),
                 "search_replace".into(),
+                "delete_file".into(),
                 "bash".into(),
                 "await_bash".into(),
             ],

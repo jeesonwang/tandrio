@@ -3,6 +3,7 @@ mod commands;
 mod compact;
 mod events;
 mod handle;
+pub mod rewind_state;
 mod spawn;
 mod stationarity;
 pub mod tool_calls;
@@ -13,6 +14,7 @@ pub use events::{
     session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender, SubscribeError,
 };
 pub use handle::SessionHandle;
+pub use rewind_state::RewindState;
 pub(crate) use spawn::spawn;
 
 use std::path::PathBuf;
@@ -42,6 +44,7 @@ pub struct TurnCtx {
     pub policy: SessionPolicy,
     pub events: SessionEventSender,
     pub max_turns: Option<u32>,
+    pub rewind: Arc<RewindState>,
 }
 
 pub struct RunningTurn {

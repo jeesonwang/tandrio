@@ -59,6 +59,9 @@ impl Tool for ReadFileTool {
         {
             return permission_denied("");
         }
+        if let Some(observer) = ctx.snapshot.as_ref() {
+            let _ = observer.capture_before(&ctx.cwd, &args.target_file);
+        }
         let file = match open_read(ctx, &path) {
             Ok(file) => file,
             Err(err) => {
@@ -161,6 +164,7 @@ mod tests {
                 &session,
                 dir.path().to_path_buf(),
             )),
+            snapshot: None,
         };
         let read = ReadFileTool
             .run(
@@ -223,6 +227,7 @@ mod tests {
             )),
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
+            snapshot: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -315,6 +320,7 @@ mod tests {
                 &eval.ask_matches,
             )),
             write_guard: None,
+            snapshot: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -341,6 +347,7 @@ mod tests {
                 &[],
             )),
             write_guard: None,
+            snapshot: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -402,6 +409,7 @@ mod tests {
             )),
             read_phase: ReadGuardPhase::Execute(set),
             write_guard: None,
+            snapshot: None,
         };
         let result = GrepTool
             .run(

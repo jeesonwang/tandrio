@@ -11,6 +11,7 @@ mod shell_state;
 mod tasks;
 mod tool;
 
+pub use anchored::{open_snapshot_nofollow, unlink_nofollow, SnapshotOpen};
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use paths::{canonicalize_nearest_existing, normalize_path, resolve_path};
@@ -27,4 +28,7 @@ pub use rules::{
 };
 pub use shell_state::{private_state_file, ShellState};
 pub use tasks::{BackgroundTask, TaskRegistry, TaskSnapshot, TaskStatus};
-pub use tool::{permission_denied, Tool, ToolContext, ToolOutputDelta, ToolRunResult};
+pub use tool::{
+    mutation_intent_for, permission_denied, CaptureStatus, MutationIntent, SnapshotObserver, Tool,
+    ToolContext, ToolOutputDelta, ToolRunResult,
+};

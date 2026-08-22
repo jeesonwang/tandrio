@@ -77,6 +77,7 @@ impl SessionActor {
             cancel.clone(),
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
+            self.turn_ctx.rewind.clone(),
         );
         self.running = Some(RunningTurn {
             prompt_id,

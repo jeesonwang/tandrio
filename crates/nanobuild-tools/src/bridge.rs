@@ -71,6 +71,7 @@ impl ToolBridge {
         b.register(crate::implementations::grep::GrepTool);
         b.register(crate::implementations::write_file::WriteFileTool);
         b.register(crate::implementations::search_replace::SearchReplaceTool);
+        b.register(crate::implementations::delete_file::DeleteFileTool);
         let bash = b.bash.clone();
         let state = b.shell_state();
         let tasks = b.tasks.clone();

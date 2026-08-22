@@ -102,6 +102,7 @@ mod tests {
                 &session,
                 dir.path().to_path_buf(),
             )),
+            snapshot: None,
         };
         let result = WriteFileTool
             .run(

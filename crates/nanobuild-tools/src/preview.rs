@@ -10,6 +10,7 @@ pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> Str
     match name {
         "write_file" => write_file_summary(args),
         "search_replace" => search_replace_summary(ctx, args).await,
+        "delete_file" => delete_file_summary(args),
         "bash" => bash_summary(args),
         _ => String::new(),
     }
@@ -20,6 +21,11 @@ fn write_file_summary(args: &Value) -> String {
     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
     let n = content.lines().count();
     format!("{path} ({n} lines)")
+}
+
+fn delete_file_summary(args: &Value) -> String {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    format!("delete {path}")
 }
 
 fn bash_summary(args: &Value) -> String {

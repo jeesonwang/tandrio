@@ -4,7 +4,9 @@ use tokio_util::sync::CancellationToken;
 
 use nanobuild_tools::implementations::search_replace::{SearchReplaceArgs, SearchReplaceTool};
 use nanobuild_tools::implementations::write_file::{WriteFileArgs, WriteFileTool};
-use nanobuild_tools::{preview_summary, Tool, ToolBridge, ToolContext};
+use nanobuild_tools::{
+    mutation_intent_for, preview_summary, MutationIntent, Tool, ToolBridge, ToolContext,
+};
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
@@ -219,4 +221,38 @@ async fn summary_contains_unified_diff() {
     assert!(out.ok, "{}", out.prompt_text);
     assert!(out.summary.contains("---"), "summary={}", out.summary);
     assert!(out.summary.contains("+++"), "summary={}", out.summary);
+}
+
+#[test]
+fn mutation_intent_covers_create_modify_and_delete() {
+    let cwd = std::path::Path::new("/tmp");
+    assert!(matches!(
+        mutation_intent_for(cwd, "write_file", &serde_json::json!({"path": "a.txt"})),
+        Some(MutationIntent::Write { raw_path }) if raw_path == "a.txt"
+    ));
+    assert!(matches!(
+        mutation_intent_for(
+            cwd,
+            "search_replace",
+            &serde_json::json!({"file_path": "b.txt"})
+        ),
+        Some(MutationIntent::Write { raw_path }) if raw_path == "b.txt"
+    ));
+    assert!(matches!(
+        mutation_intent_for(cwd, "delete_file", &serde_json::json!({"path": "c.txt"})),
+        Some(MutationIntent::Delete { raw_path }) if raw_path == "c.txt"
+    ));
+    assert!(mutation_intent_for(
+        cwd,
+        "read_file",
+        &serde_json::json!({"target_file": "a.txt"})
+    )
+    .is_none());
+    assert!(mutation_intent_for(cwd, "grep", &serde_json::json!({"pattern": "x"})).is_none());
+    assert!(mutation_intent_for(
+        cwd,
+        "list_dir",
+        &serde_json::json!({"target_directory": "."})
+    )
+    .is_none());
 }

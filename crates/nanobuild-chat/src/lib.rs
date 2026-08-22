@@ -3,6 +3,7 @@ mod commands;
 mod compact;
 mod handle;
 mod persist;
+pub mod rewind;
 mod session_id;
 pub mod usage;
 

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use nanobuild_chat::ChatError;
+use nanobuild_chat::{rewind::CheckpointTaint, ChatError};
 use nanobuild_sampler::{
     estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent,
 };
@@ -13,7 +13,9 @@ use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
 use super::tool_calls::{execute_tool_calls, ToolBatch};
-use super::{SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnOutcome};
+use super::{
+    RewindState, SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnOutcome,
+};
 
 pub(crate) struct TurnFinished {
     pub prompt_id: String,
@@ -80,7 +82,25 @@ pub async fn process_conversation_turn(
     cancel: CancellationToken,
     ctx: TurnCtx,
 ) -> TurnOutcome {
-    if let Err(error) = ctx.chat.push_user_message(user_text).await {
+    let prompt_index = match ctx.chat.reserve_prompt_index().await {
+        Ok(index) => index,
+        Err(error) => return persistence_outcome(&ctx.events, error),
+    };
+    ctx.rewind.begin_prompt(prompt_index);
+    if let Err(error) = ctx
+        .chat
+        .push_indexed_user_message(user_text, prompt_index)
+        .await
+    {
+        ctx.rewind
+            .mark_taint(CheckpointTaint::IncompleteCheckpoint {
+                reason: "indexed user persistence failed".into(),
+            });
+        if let Err(rewind_error) = ctx.rewind.finalize().await {
+            return TurnOutcome::Error {
+                message: rewind_error.to_string(),
+            };
+        }
         return persistence_outcome(&ctx.events, error);
     }
 
@@ -354,6 +374,7 @@ pub(crate) fn spawn_turn_supervisor(
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
+    rewind: Arc<RewindState>,
 ) -> (JoinHandle<()>, AbortHandle) {
     let worker = tokio::spawn(async move {
         #[cfg(test)]
@@ -373,6 +394,12 @@ pub(crate) fn spawn_turn_supervisor(
             Ok(outcome) => outcome,
             Err(error) => TurnOutcome::Error {
                 message: format!("turn task exited: {error}"),
+            },
+        };
+        let outcome = match rewind.finalize().await {
+            Ok(()) => outcome,
+            Err(error) => TurnOutcome::Error {
+                message: format!("failed to persist rewind checkpoint: {error}"),
             },
         };
         guard.finish(outcome);

@@ -1033,6 +1033,7 @@ dependencies = [
 name = "nanobuild-chat"
 version = "0.1.0"
 dependencies = [
+ "nanobuild-tools",
  "nanobuild-types",
  "serde",
  "serde_json",

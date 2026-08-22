@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::session::{self, session_event_channel, SessionHandle, TurnCtx};
+use crate::session::{self, session_event_channel, RewindState, SessionHandle, TurnCtx};
 use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
@@ -22,6 +22,7 @@ pub enum HostError {
 pub struct SessionWiring {
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
+    pub rewind: Arc<RewindState>,
 }
 
 impl SessionWiring {
@@ -29,11 +30,17 @@ impl SessionWiring {
         Self {
             provider_scope,
             policy: SessionPolicy::default(),
+            rewind: Arc::new(RewindState::new(PathBuf::from("in-memory"))),
         }
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_rewind(mut self, rewind: Arc<RewindState>) -> Self {
+        self.rewind = rewind;
         self
     }
 }
@@ -69,6 +76,8 @@ fn finish_session(
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
+    let mut wiring = wiring;
+    wiring.rewind = Arc::new(RewindState::new(chat.path()));
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -81,6 +90,7 @@ fn finish_session(
         policy: wiring.policy,
         events: event_tx,
         max_turns,
+        rewind: wiring.rewind,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }

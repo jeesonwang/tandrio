@@ -1,7 +1,9 @@
+use nanobuild_chat::rewind::CheckpointTaint;
 use nanobuild_tools::{
-    accesses_for, grant_for, is_auto_allow, is_edit_tool, preview_summary, within_write_boundary,
-    ApprovedAccessSet, PermissionDecision, PolicyVerdict, ReadGuardPhase, ReadPathGuard,
-    TaskRegistry, ToolAccess, ToolContext, ToolOutputDelta, WritePathGuard,
+    accesses_for, grant_for, is_auto_allow, is_edit_tool, mutation_intent_for, preview_summary,
+    within_write_boundary, ApprovedAccessSet, CaptureStatus, MutationIntent, PermissionDecision,
+    PolicyVerdict, ReadGuardPhase, ReadPathGuard, SnapshotObserver, TaskRegistry, ToolAccess,
+    ToolContext, ToolOutputDelta, WritePathGuard,
 };
 use nanobuild_types::{ToolCall, ToolResultItem};
 use tokio::sync::mpsc;
@@ -99,6 +101,31 @@ pub(crate) async fn execute_tool_calls(
 
         match decision {
             PermissionDecision::Allow => {
+                if call.name == "bash" {
+                    ctx.rewind.mark_taint(CheckpointTaint::BashExecuted);
+                }
+                if let Some(intent) = mutation_intent_for(&ctx.cwd, &call.name, &args) {
+                    let captured = ctx.rewind.capture_before(&ctx.cwd, intent.raw_path());
+                    if matches!(intent, MutationIntent::Delete { .. })
+                        && !matches!(
+                            captured,
+                            CaptureStatus::Captured { existed: true }
+                                | CaptureStatus::AlreadyCaptured { existed: true }
+                        )
+                    {
+                        if let Err(error) = push_tool_result(
+                            ctx,
+                            &call.id,
+                            "delete refused: a restorable before snapshot could not be captured"
+                                .into(),
+                        )
+                        .await
+                        {
+                            return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+                        }
+                        continue;
+                    }
+                }
                 let approved =
                     ApprovedAccessSet::for_call(&call.id, &call.name, &evaluated.ask_matches);
                 let name = call.name.clone();
@@ -127,7 +154,10 @@ pub(crate) async fn execute_tool_calls(
                 let result = ctx.bridge.call(tool_ctx, &call.name, args, &call.id).await;
                 drop(out_tx);
                 match background_task_id(&call.name, &result.prompt_text, &ctx.bridge.tasks) {
-                    Some(id) => ctx.bridge.tasks.attach_pump(&id, pump),
+                    Some(id) => {
+                        ctx.rewind.mark_taint(CheckpointTaint::BackgroundTask);
+                        ctx.bridge.tasks.attach_pump(&id, pump);
+                    }
                     None => {
                         let _ = pump.await;
                     }
@@ -172,6 +202,9 @@ fn guarded_context(
             Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
             Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
         )
+        .with_snapshot(Some(
+            std::sync::Arc::clone(&ctx.rewind) as std::sync::Arc<dyn SnapshotObserver>
+        ))
 }
 
 async fn write_cancelled(calls: &[ToolCall], ctx: &TurnCtx) -> ToolBatch {
@@ -357,11 +390,14 @@ mod tests {
             chat: chat.clone(),
             bridge: Arc::new(ToolBridge::mvp()),
             permission,
-            cwd,
             provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
             policy,
             events,
             max_turns: None,
+            rewind: std::sync::Arc::new(crate::session::RewindState::new(
+                cwd.join("session.jsonl"),
+            )),
+            cwd,
         };
         (ctx, chat)
     }

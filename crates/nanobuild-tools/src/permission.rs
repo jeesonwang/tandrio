@@ -14,7 +14,7 @@ pub fn is_auto_allow(name: &str) -> bool {
 }
 
 pub fn is_edit_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "search_replace")
+    matches!(name, "write_file" | "search_replace" | "delete_file")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -45,10 +45,10 @@ impl GrantKey {
 
 pub fn grant_for(cwd: &Path, name: &str, args: &serde_json::Value) -> Option<PermissionGrant> {
     match name {
-        "write_file" => args
+        "write_file" | "delete_file" => args
             .get("path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, "write_file", raw)),
+            .map(|raw| path_grant(cwd, name, raw)),
         "search_replace" => args
             .get("file_path")
             .and_then(|value| value.as_str())

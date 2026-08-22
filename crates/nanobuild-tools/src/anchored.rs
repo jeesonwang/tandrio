@@ -25,11 +25,87 @@ pub fn write_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::Result<(
     write_via_temp(&parent, &leaf, contents)
 }
 
-/// Reserved for Task 7: unlink a regular file through an anchored parent handle.
-#[allow(dead_code)]
+/// Unlink a regular file through an anchored parent handle.
 pub fn unlink_nofollow(root: &Path, path: &Path) -> io::Result<()> {
     let (parent, leaf) = walk_under_root(root, path, Mkdir::No)?;
     unlinkat_file(&parent, &leaf)
+}
+
+/// Result of opening a path for a rewind snapshot without following the leaf.
+#[derive(Debug)]
+pub enum SnapshotOpen {
+    File(File),
+    Absent,
+    Unsupported(String),
+}
+
+/// Open `path` with the parent directory as anchor and `O_NOFOLLOW` on the leaf.
+///
+/// `Absent` is returned only when the parent can be opened and the leaf is
+/// `NotFound`, or when the parent itself is missing (`NotFound`). Permission
+/// errors, symlinks, and other failures are never disguised as absence.
+pub fn open_snapshot_nofollow(path: &Path) -> io::Result<SnapshotOpen> {
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        return Ok(SnapshotOpen::Unsupported(
+            "anchored no-follow I/O is not supported on this platform".into(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(leaf_os) = path.file_name() else {
+            return Ok(SnapshotOpen::Unsupported(
+                "path has no leaf component".into(),
+            ));
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_parent = match std::fs::canonicalize(parent) {
+            Ok(parent) => parent,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(SnapshotOpen::Absent);
+            }
+            Err(err) => return Err(err),
+        };
+        let leaf = std::ffi::CString::new(leaf_os.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL")
+        })?;
+        let dir = match open_dir_nofollow(&canon_parent) {
+            Ok(dir) => dir,
+            Err(err) if is_nofollow_err(&err) => {
+                return Ok(SnapshotOpen::Unsupported("symlink or reparse point".into()));
+            }
+            Err(err) => return Err(err),
+        };
+        match openat_file(&dir, &leaf, OpenMode::Read) {
+            Ok(file) => Ok(SnapshotOpen::File(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SnapshotOpen::Absent),
+            Err(err) if is_nofollow_err(&err) => {
+                Ok(SnapshotOpen::Unsupported("symlink or reparse point".into()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_nofollow_err(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
 }
 
 #[derive(Clone, Copy)]

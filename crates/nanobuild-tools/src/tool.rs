@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -11,6 +12,59 @@ pub struct ToolOutputDelta {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStatus {
+    Captured { existed: bool },
+    AlreadyCaptured { existed: bool },
+    Tainted,
+}
+
+pub trait SnapshotObserver: Send + Sync {
+    fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutationIntent {
+    Write { raw_path: String },
+    Delete { raw_path: String },
+}
+
+impl MutationIntent {
+    pub fn raw_path(&self) -> &str {
+        match self {
+            Self::Write { raw_path } | Self::Delete { raw_path } => raw_path,
+        }
+    }
+}
+
+pub fn mutation_intent_for(
+    _cwd: &Path,
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<MutationIntent> {
+    match name {
+        "write_file" => args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(|raw_path| MutationIntent::Write {
+                raw_path: raw_path.to_string(),
+            }),
+        "search_replace" => args
+            .get("file_path")
+            .and_then(serde_json::Value::as_str)
+            .map(|raw_path| MutationIntent::Write {
+                raw_path: raw_path.to_string(),
+            }),
+        "delete_file" => args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(|raw_path| MutationIntent::Delete {
+                raw_path: raw_path.to_string(),
+            }),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
@@ -19,6 +73,7 @@ pub struct ToolContext {
     pub read_guard: Option<ReadPathGuard>,
     pub read_phase: ReadGuardPhase,
     pub write_guard: Option<WritePathGuard>,
+    pub snapshot: Option<Arc<dyn SnapshotObserver>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -28,6 +83,7 @@ impl std::fmt::Debug for ToolContext {
             .field("read_phase", &format_args!("{:?}", self.read_phase))
             .field("has_read_guard", &self.read_guard.is_some())
             .field("has_write_guard", &self.write_guard.is_some())
+            .field("has_snapshot", &self.snapshot.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -41,6 +97,7 @@ impl ToolContext {
             read_guard: None,
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
+            snapshot: None,
         }
     }
 
@@ -64,6 +121,11 @@ impl ToolContext {
     ) -> Self {
         self.read_guard = read_guard;
         self.write_guard = write_guard;
+        self
+    }
+
+    pub fn with_snapshot(mut self, snapshot: Option<Arc<dyn SnapshotObserver>>) -> Self {
+        self.snapshot = snapshot;
         self
     }
 }

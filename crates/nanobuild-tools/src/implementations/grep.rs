@@ -248,6 +248,7 @@ mod tests {
             read_guard: Some(read_guard.clone()),
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
+            snapshot: None,
         };
         let result = grep
             .run(

@@ -35,7 +35,7 @@ impl ChatStateHandle {
             persistence,
             vec![system],
             TokenLedger::default(),
-            0,
+            1,
         ))
     }
 
@@ -54,7 +54,8 @@ impl ChatStateHandle {
                 persist::PersistenceFormat::from_schema_version(version),
             )
         };
-        let (ledger, next_prompt_index) = load_validated_ledger(&path, &items);
+        let (ledger, meta_next) = load_validated_ledger(&path, &items);
+        let next_prompt_index = reconcile_prompt_index(&path, &items, &ledger, meta_next).await;
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
@@ -85,7 +86,7 @@ impl ChatStateHandle {
             actor::ChatPersistence::Injected(Box::new(writer)),
             vec![system],
             TokenLedger::default(),
-            0,
+            1,
         ))
     }
 
@@ -109,6 +110,10 @@ impl ChatStateHandle {
 
     pub async fn push_user_message(&self, text: String) -> ChatResult<()> {
         self.push(ConversationItem::user(text)).await
+    }
+
+    pub async fn push_indexed_user_message(&self, text: String, index: u64) -> ChatResult<()> {
+        self.push(ConversationItem::indexed_user(text, index)).await
     }
 
     pub async fn push_system_reminder(&self, text: String) -> ChatResult<()> {
@@ -226,14 +231,14 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
     match usage::read_meta(&meta_path) {
         Ok(None) => {
             tracing::info!("session meta sidecar missing; using local token estimate");
-            (TokenLedger::default(), 0)
+            (TokenLedger::default(), 1)
         }
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "session meta sidecar unreadable; recomputing usage"
             );
-            (TokenLedger::default(), 0)
+            (TokenLedger::default(), 1)
         }
         Ok(Some(meta)) => {
             if meta.schema_version != persist::SCHEMA_VERSION {
@@ -242,7 +247,7 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
                     expected = persist::SCHEMA_VERSION,
                     "unsupported session meta schema; recomputing usage"
                 );
-                return (TokenLedger::default(), 0);
+                return (TokenLedger::default(), 1);
             }
             let item_count = items.len() as u64;
             if meta.jsonl_item_count > item_count {
@@ -251,7 +256,7 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
                     jsonl_items = item_count,
                     "session meta item count ahead of JSONL; recomputing usage"
                 );
-                return (TokenLedger::default(), 0);
+                return (TokenLedger::default(), 1);
             }
             if meta.usage.usage_anchor_item_count > item_count {
                 tracing::warn!(
@@ -259,13 +264,40 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
                     jsonl_items = item_count,
                     "session meta usage anchor past JSONL; recomputing usage"
                 );
-                return (TokenLedger::default(), 0);
+                return (TokenLedger::default(), 1);
             }
             let mut ledger = meta.usage;
             ledger.restore_against_items(items);
-            (ledger, meta.next_prompt_index)
+            (ledger, meta.next_prompt_index.max(1))
         }
     }
+}
+
+async fn reconcile_prompt_index(
+    path: &Path,
+    items: &[ConversationItem],
+    ledger: &TokenLedger,
+    meta_next: u64,
+) -> u64 {
+    let jsonl_next = crate::rewind::next_index_from_items(items);
+    let rewind_path = crate::rewind::rewind_points_path(path);
+    let rewind_next = match crate::rewind::repair_points_for_indexed_users(
+        &rewind_path,
+        &crate::rewind::indexed_prompt_indices(items),
+    )
+    .await
+    {
+        Ok(points) => crate::rewind::next_index_from_points(&points),
+        Err(_) => 1,
+    };
+    let next = meta_next.max(jsonl_next).max(rewind_next).max(1);
+    if next != meta_next {
+        let _ = usage::write_meta_atomic(
+            &usage::meta_path_for(path),
+            &usage::SessionMeta::new(next, items.len() as u64, ledger.clone()),
+        );
+    }
+    next
 }
 
 #[cfg(test)]
@@ -459,11 +491,13 @@ mod tests {
             .await
             .unwrap();
         let first = chat.reserve_prompt_index().await.unwrap();
+        assert_eq!(first, 1);
         drop(chat);
 
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
         let second = loaded.reserve_prompt_index().await.unwrap();
         assert!(second > first, "first={first} second={second}");
+        assert_ne!(second, 0);
     }
 
     #[tokio::test]
