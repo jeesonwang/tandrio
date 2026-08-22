@@ -4,7 +4,7 @@ use nanobuild_types::{ConversationItem, TokenUsage};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
-use crate::commands::{ChatCommand, ChatRequest};
+use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::persist;
 use crate::usage::{
     estimate_items_tokens, is_provider_output_item, meta_path_for, write_meta_atomic, SessionMeta,
@@ -21,7 +21,27 @@ pub(crate) enum ChatPersistence {
     Injected(Box<dyn AsyncWrite + Unpin + Send>),
 }
 
+struct RewindPause {
+    txn_id: String,
+    conversation_tmp: PathBuf,
+    meta_tmp: PathBuf,
+    new_items: Vec<ConversationItem>,
+    new_ledger: TokenLedger,
+}
+
 impl ChatPersistence {
+    async fn flush_sync(&mut self) -> ChatResult<()> {
+        match self {
+            Self::File { writer, .. } => {
+                use tokio::io::AsyncWriteExt;
+                writer.flush().await?;
+                writer.sync_data().await?;
+                Ok(())
+            }
+            Self::Injected(_) => Ok(()),
+        }
+    }
+
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
         match self {
             Self::File { writer, format, .. } => match *format {
@@ -67,12 +87,22 @@ pub(crate) async fn run(
 ) {
     let mut failed: Option<String> = None;
     let mut meta_dirty = false;
+    let mut rewind_pause: Option<RewindPause> = None;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             ChatCommand::Push { item, reply } => {
-                let _ = reply
-                    .send(push(&mut persistence, &mut items, &mut ledger, &mut failed, item).await);
+                let _ = reply.send(
+                    push(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        item,
+                    )
+                    .await,
+                );
             }
             ChatCommand::BuildRequest {
                 tools,
@@ -85,6 +115,7 @@ pub(crate) async fn run(
                         &mut items,
                         &ledger,
                         &mut failed,
+                        &rewind_pause,
                         tools,
                         provider_scope,
                     )
@@ -95,7 +126,16 @@ pub(crate) async fn run(
                 let _ = reply.send(snapshot(&failed, || items.clone()));
             }
             ChatCommand::Replace { items: next, reply } => {
-                let _ = reply.send(replace(&mut persistence, &mut items, &mut failed, next).await);
+                let _ = reply.send(
+                    replace(
+                        &mut persistence,
+                        &mut items,
+                        &mut failed,
+                        &rewind_pause,
+                        next,
+                    )
+                    .await,
+                );
             }
             ChatCommand::RecordUsage { usage, reply } => {
                 let _ = reply.send(record_usage(
@@ -105,6 +145,7 @@ pub(crate) async fn run(
                     next_prompt_index,
                     &mut failed,
                     &mut meta_dirty,
+                    &rewind_pause,
                     usage,
                 ));
             }
@@ -119,6 +160,7 @@ pub(crate) async fn run(
                     next_prompt_index,
                     &mut failed,
                     &mut meta_dirty,
+                    &rewind_pause,
                 ));
             }
             ChatCommand::ReseedForRewind { items: next, reply } => {
@@ -129,6 +171,7 @@ pub(crate) async fn run(
                     next_prompt_index,
                     &mut failed,
                     &mut meta_dirty,
+                    &rewind_pause,
                 ));
             }
             ChatCommand::ReservePromptIndex { reply } => {
@@ -139,9 +182,55 @@ pub(crate) async fn run(
                     &mut next_prompt_index,
                     &mut failed,
                     &mut meta_dirty,
+                    &rewind_pause,
                 ));
             }
+            ChatCommand::PrepareRewind {
+                items: next,
+                ledger: next_ledger,
+                txn_id,
+                reply,
+            } => {
+                let _ = reply.send(
+                    prepare_rewind(
+                        &mut persistence,
+                        &items,
+                        &ledger,
+                        next_prompt_index,
+                        &mut failed,
+                        &mut rewind_pause,
+                        next,
+                        next_ledger,
+                        txn_id,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::CommitRewind { txn_id, reply } => {
+                let _ = reply.send(
+                    commit_rewind(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut rewind_pause,
+                        txn_id,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::AbortRewind { txn_id, reply } => {
+                let _ = reply.send(abort_rewind(&mut rewind_pause, txn_id).await);
+            }
         }
+    }
+}
+
+fn rewind_blocked(pause: &Option<RewindPause>) -> ChatResult<()> {
+    if pause.is_some() {
+        Err(ChatError::PersistenceFailed("rewind in progress".into()))
+    } else {
+        Ok(())
     }
 }
 
@@ -150,8 +239,10 @@ async fn push(
     items: &mut Vec<ConversationItem>,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
     item: ConversationItem,
 ) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
@@ -176,8 +267,10 @@ async fn replace(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
     failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
     next: Vec<ConversationItem>,
 ) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     match persistence.rewrite(&next).await {
         Ok(()) => {
@@ -204,9 +297,11 @@ async fn repair_and_build(
     items: &mut Vec<ConversationItem>,
     ledger: &TokenLedger,
     failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
     tools: Vec<nanobuild_types::ToolSpec>,
     provider_scope: nanobuild_types::ProviderScope,
 ) -> ChatResult<ChatRequest> {
+    rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let repaired = persist::fill_missing_tool_results(items);
     if repaired > 0 {
@@ -221,6 +316,7 @@ async fn repair_and_build(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_usage(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
@@ -228,8 +324,10 @@ fn record_usage(
     next_prompt_index: u64,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
     usage: TokenUsage,
 ) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     ledger.record_usage(&usage, estimate_items_tokens(items), items.len() as u64);
     let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
@@ -243,7 +341,9 @@ fn reseed_after_compaction(
     next_prompt_index: u64,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
 ) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     ledger.reseed_after_compaction(estimate_items_tokens(items), items.len() as u64);
     let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
@@ -257,7 +357,9 @@ fn reseed_for_rewind(
     next_prompt_index: u64,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
 ) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     *ledger = TokenLedger::reseeded_for_items(items);
     let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
@@ -271,7 +373,9 @@ fn reserve_prompt_index(
     next_prompt_index: &mut u64,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
 ) -> ChatResult<u64> {
+    rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let reserved = *next_prompt_index;
     *next_prompt_index = next_prompt_index.saturating_add(1);
@@ -282,6 +386,139 @@ fn reserve_prompt_index(
             Err(error.into())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_rewind(
+    persistence: &mut ChatPersistence,
+    items: &[ConversationItem],
+    ledger: &TokenLedger,
+    next_prompt_index: u64,
+    failed: &mut Option<String>,
+    rewind_pause: &mut Option<RewindPause>,
+    new_items: Vec<ConversationItem>,
+    new_ledger: TokenLedger,
+    txn_id: String,
+) -> ChatResult<RewindPrepareInfo> {
+    snapshot(failed, || ())?;
+    rewind_blocked(rewind_pause)?;
+    let Some(path) = persistence.session_path().map(PathBuf::from) else {
+        return Err(ChatError::PersistenceFailed(
+            "cannot rewind an injected append-only writer".into(),
+        ));
+    };
+    persistence.flush_sync().await?;
+    let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
+    persist::write_jsonl_file(&conversation_tmp, &new_items).await?;
+    let meta_tmp = sidecar_suffix(
+        &crate::usage::meta_path_for(&path),
+        &format!(".rewind-{txn_id}.tmp"),
+    );
+    let meta = SessionMeta::new(
+        next_prompt_index,
+        new_items.len() as u64,
+        new_ledger.clone(),
+    );
+    crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
+    *rewind_pause = Some(RewindPause {
+        txn_id,
+        conversation_tmp: conversation_tmp.clone(),
+        meta_tmp: meta_tmp.clone(),
+        new_items,
+        new_ledger,
+    });
+    let _ = items;
+    let _ = ledger;
+    Ok(RewindPrepareInfo {
+        conversation_tmp,
+        meta_tmp,
+    })
+}
+
+async fn commit_rewind(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    rewind_pause: &mut Option<RewindPause>,
+    txn_id: String,
+) -> ChatResult<()> {
+    snapshot(failed, || ())?;
+    let pause = rewind_pause.take().ok_or_else(|| {
+        ChatError::PersistenceFailed("no rewind transaction is in progress".into())
+    })?;
+    if pause.txn_id != txn_id {
+        *rewind_pause = Some(pause);
+        return Err(ChatError::PersistenceFailed(
+            "rewind transaction id mismatch".into(),
+        ));
+    }
+    #[cfg(test)]
+    if crate::rewind_txn::txn_fault::take_fail_conversation() {
+        *rewind_pause = Some(pause);
+        return Err(ChatError::PersistenceFailed(
+            "injected conversation rename failure".into(),
+        ));
+    }
+    let ChatPersistence::File {
+        path,
+        writer,
+        format,
+    } = persistence
+    else {
+        *rewind_pause = Some(pause);
+        return Err(ChatError::PersistenceFailed(
+            "cannot rewind an injected append-only writer".into(),
+        ));
+    };
+    let session_path = path.clone();
+    if let Err(error) = tokio::fs::rename(&pause.conversation_tmp, &session_path).await {
+        *rewind_pause = Some(pause);
+        return Err(error.into());
+    }
+    persist::tighten_file_mode(&session_path)?;
+    match persist::open_private_append(&session_path).await {
+        Ok(new_writer) => {
+            *writer = new_writer;
+            *format = persist::PersistenceFormat::SchemaV2;
+        }
+        Err(error) => {
+            *failed = Some(error.to_string());
+            return Err(error.into());
+        }
+    }
+    if let Err(error) =
+        tokio::fs::rename(&pause.meta_tmp, &crate::usage::meta_path_for(&session_path)).await
+    {
+        tracing::error!(error = %error, "rewind meta rename failed after conversation commit");
+        return Err(error.into());
+    }
+    persist::tighten_file_mode(&crate::usage::meta_path_for(&session_path))?;
+    persist::sync_parent_dir(&session_path)?;
+    *items = pause.new_items;
+    *ledger = pause.new_ledger;
+    Ok(())
+}
+
+async fn abort_rewind(rewind_pause: &mut Option<RewindPause>, txn_id: String) -> ChatResult<()> {
+    let Some(pause) = rewind_pause.take() else {
+        return Ok(());
+    };
+    if pause.txn_id != txn_id && !txn_id.is_empty() {
+        *rewind_pause = Some(pause);
+        return Err(ChatError::PersistenceFailed(
+            "rewind transaction id mismatch".into(),
+        ));
+    }
+    let _ = tokio::fs::remove_file(&pause.conversation_tmp).await;
+    let _ = tokio::fs::remove_file(&pause.meta_tmp).await;
+    Ok(())
+}
+
+fn sidecar_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
 }
 
 fn persist_meta(

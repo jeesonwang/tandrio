@@ -11,7 +11,10 @@ mod shell_state;
 mod tasks;
 mod tool;
 
-pub use anchored::{open_snapshot_nofollow, unlink_nofollow, SnapshotOpen};
+pub use anchored::{
+    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
+    rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
+};
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use paths::{canonicalize_nearest_existing, normalize_path, resolve_path};

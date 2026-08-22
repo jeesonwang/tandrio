@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use nanobuild_types::{ConversationItem, ConversationRequest, ProviderScope, TokenUsage, ToolSpec};
 use tokio::sync::oneshot;
 
@@ -8,6 +10,12 @@ use crate::ChatResult;
 pub struct ChatRequest {
     pub request: ConversationRequest,
     pub ledger: TokenLedger,
+}
+
+#[derive(Debug, Clone)]
+pub struct RewindPrepareInfo {
+    pub conversation_tmp: PathBuf,
+    pub meta_tmp: PathBuf,
 }
 
 pub(crate) enum ChatCommand {
@@ -44,5 +52,19 @@ pub(crate) enum ChatCommand {
     },
     ReservePromptIndex {
         reply: oneshot::Sender<ChatResult<u64>>,
+    },
+    PrepareRewind {
+        items: Vec<ConversationItem>,
+        ledger: TokenLedger,
+        txn_id: String,
+        reply: oneshot::Sender<ChatResult<RewindPrepareInfo>>,
+    },
+    CommitRewind {
+        txn_id: String,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    AbortRewind {
+        txn_id: String,
+        reply: oneshot::Sender<ChatResult<()>>,
     },
 }

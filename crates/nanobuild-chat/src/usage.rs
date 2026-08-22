@@ -170,6 +170,14 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>>
     Ok(Some(meta))
 }
 
+pub fn write_meta_file(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    persist::write_private_bytes(path, &bytes)
+}
+
 pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

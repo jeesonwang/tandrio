@@ -3,13 +3,14 @@ mod commands;
 mod compact;
 mod events;
 mod handle;
+mod rewind_cmd;
 pub mod rewind_state;
 mod spawn;
 mod stationarity;
 pub mod tool_calls;
 pub mod turn;
 
-pub use commands::{SessionCommand, TurnOutcome};
+pub use commands::{RewindReport, SessionCommand, TurnOutcome};
 pub use events::{
     session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender, SubscribeError,
 };

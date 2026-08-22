@@ -439,8 +439,9 @@ async fn remaining_calls_get_cancelled_results() {
 #[tokio::test]
 async fn cancel_persist_failure_is_error_not_cancelled() {
     // system + user + assistant = 3 items × (write + flush); next push (cancelled ToolResult) fails
+    let dir = tempfile::tempdir().unwrap();
     let chat = ChatStateHandle::spawn_with_writer(
-        PathBuf::from("/tmp/unused-cancel-persist.jsonl"),
+        dir.path().join("unused-cancel-persist.jsonl"),
         FailAfterNWriter { remaining_ok: 6 },
         "sys".into(),
     )
@@ -455,7 +456,6 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
             r#"{"path":"tmp/x","content":"secret"}"#,
         )],
     )]);
-    let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::mem::forget(dir);
     let spawned = spawn_session_with_chat(sampler, perm.clone(), chat, cwd).await;

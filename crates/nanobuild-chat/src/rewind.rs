@@ -7,6 +7,12 @@ use nanobuild_types::ConversationItem;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
+pub use crate::rewind_txn::{
+    prepare_rewind_transaction, recover_incomplete_rewind, rewind_txn_path, sidecar_suffix,
+    ApplyFiles, FileOp, PrepareError, RecoveredRewind, RewindJournal, RewindPhase,
+    RewindTransaction, TxnError,
+};
+
 pub const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub const MAX_SNAPSHOT_FILES_PER_PROMPT: usize = 256;
 pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -140,6 +146,85 @@ pub fn next_index_from_items(items: &[ConversationItem]) -> u64 {
         .unwrap_or(1)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindFilePlan {
+    pub path: PathBuf,
+    pub restore_to: FileSnapshot,
+    pub expected_now: FileSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    ModifiedExternally,
+    DeletedExternally,
+    CreatedExternally,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub path: PathBuf,
+    pub kind: ConflictKind,
+}
+
+pub fn plan_rewind(points: &[RewindPoint], target: u64) -> Vec<RewindFilePlan> {
+    let mut restore: BTreeMap<PathBuf, FileSnapshot> = BTreeMap::new();
+    let mut expected: BTreeMap<PathBuf, FileSnapshot> = BTreeMap::new();
+    for point in points.iter().filter(|p| p.prompt_index >= target) {
+        for (path, snap) in &point.before {
+            restore.entry(path.clone()).or_insert_with(|| snap.clone());
+        }
+        for (path, snap) in &point.after {
+            expected.insert(path.clone(), snap.clone());
+        }
+    }
+    restore
+        .into_iter()
+        .map(|(path, restore_to)| RewindFilePlan {
+            expected_now: expected
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| restore_to.clone()),
+            path,
+            restore_to,
+        })
+        .collect()
+}
+
+pub async fn detect_conflicts(plans: &[RewindFilePlan]) -> Vec<Conflict> {
+    let mut conflicts = Vec::new();
+    for plan in plans {
+        let current = snapshot_file(&plan.path);
+        let SnapshotOutcome::Captured(current) = current else {
+            conflicts.push(Conflict {
+                path: plan.path.clone(),
+                kind: ConflictKind::ModifiedExternally,
+            });
+            continue;
+        };
+        let mode_changed = cfg!(unix) && current.unix_mode != plan.expected_now.unix_mode;
+        if current.content != plan.expected_now.content || mode_changed {
+            let kind = match (&current.content, &plan.expected_now.content) {
+                (None, Some(_)) => ConflictKind::DeletedExternally,
+                (Some(_), None) => ConflictKind::CreatedExternally,
+                _ => ConflictKind::ModifiedExternally,
+            };
+            conflicts.push(Conflict {
+                path: plan.path.clone(),
+                kind,
+            });
+        }
+    }
+    conflicts
+}
+
+pub fn range_taints(points: &[RewindPoint], target: u64) -> Vec<CheckpointTaint> {
+    points
+        .iter()
+        .filter(|point| point.prompt_index >= target)
+        .flat_map(|point| point.taints.clone())
+        .collect()
+}
+
 /// Canonicalize the parent without following a leaf symlink/reparse-point.
 pub fn canonicalize_snapshot_target(path: &Path) -> std::io::Result<PathBuf> {
     let Some(leaf) = path.file_name() else {
@@ -171,6 +256,20 @@ pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<(
     file.sync_data().await
 }
 
+pub async fn write_points_file(path: &Path, points: &[RewindPoint]) -> std::io::Result<()> {
+    validate_strictly_increasing(points)?;
+    let mut file = crate::persist::open_private_create(path).await?;
+    for point in points {
+        let mut line = serde_json::to_vec(point).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        file.write_all(&line).await?;
+    }
+    file.flush().await?;
+    file.sync_data().await?;
+    crate::persist::tighten_file_mode(path)?;
+    Ok(())
+}
+
 pub async fn rewrite_points_atomic(path: &Path, points: &[RewindPoint]) -> std::io::Result<()> {
     validate_strictly_increasing(points)?;
     let tmp = {
@@ -179,15 +278,7 @@ pub async fn rewrite_points_atomic(path: &Path, points: &[RewindPoint]) -> std::
         path.with_file_name(name)
     };
     let result: std::io::Result<()> = async {
-        let mut file = crate::persist::open_private_create(&tmp).await?;
-        for point in points {
-            let mut line = serde_json::to_vec(point).map_err(std::io::Error::other)?;
-            line.push(b'\n');
-            file.write_all(&line).await?;
-        }
-        file.flush().await?;
-        file.sync_data().await?;
-        drop(file);
+        write_points_file(&tmp, points).await?;
         #[cfg(test)]
         fault::take_before_rewrite_rename(&tmp);
         #[cfg(test)]
@@ -196,11 +287,7 @@ pub async fn rewrite_points_atomic(path: &Path, points: &[RewindPoint]) -> std::
         }
         tokio::fs::rename(&tmp, path).await?;
         crate::persist::tighten_file_mode(path)?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = tokio::fs::File::open(parent).await {
-                let _ = dir.sync_data().await;
-            }
-        }
+        crate::persist::sync_parent_dir(path)?;
         Ok(())
     }
     .await;
@@ -465,6 +552,7 @@ async fn validate_and_repair_append_tail(path: &Path, next_index: u64) -> std::i
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(crate) mod fault {
     use std::io;
     use std::path::{Path, PathBuf};
@@ -839,6 +927,435 @@ mod tests {
             snapshot_file(&grow),
             SnapshotOutcome::Unsupported(reason) if reason.contains("1 MiB")
         ));
+    }
+
+    #[test]
+    fn plan_uses_earliest_before_and_latest_after_across_points() {
+        let mut p1 = RewindPoint::new(1);
+        p1.add_before(FileSnapshot {
+            path: "f".into(),
+            content: Some("v1".into()),
+            unix_mode: Some(0o644),
+        });
+        p1.set_after(FileSnapshot {
+            path: "f".into(),
+            content: Some("v2".into()),
+            unix_mode: Some(0o644),
+        });
+        let mut p2 = RewindPoint::new(2);
+        p2.add_before(FileSnapshot {
+            path: "f".into(),
+            content: Some("v2".into()),
+            unix_mode: Some(0o644),
+        });
+        p2.set_after(FileSnapshot {
+            path: "f".into(),
+            content: Some("v3".into()),
+            unix_mode: Some(0o644),
+        });
+        let plans = plan_rewind(&[p1.clone(), p2.clone()], 1);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].restore_to.content.as_deref(), Some("v1"));
+        assert_eq!(plans[0].expected_now.content.as_deref(), Some("v3"));
+        let plans = plan_rewind(&[p1, p2], 2);
+        assert_eq!(plans[0].restore_to.content.as_deref(), Some("v2"));
+    }
+
+    #[tokio::test]
+    async fn conflict_detected_when_file_changed_after_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "external-edit").unwrap();
+        let plan = RewindFilePlan {
+            path: path.clone(),
+            restore_to: FileSnapshot {
+                path: path.clone(),
+                content: Some("v1".into()),
+                unix_mode: None,
+            },
+            expected_now: FileSnapshot {
+                path: path.clone(),
+                content: Some("agent-v2".into()),
+                unix_mode: None,
+            },
+        };
+        let conflicts = detect_conflicts(&[plan]).await;
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].kind, ConflictKind::ModifiedExternally);
+    }
+
+    fn captured(path: &Path) -> FileSnapshot {
+        match snapshot_file(path) {
+            SnapshotOutcome::Captured(snapshot) => snapshot,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tainted_range_refuses_file_rewind() {
+        let mut p1 = RewindPoint::new(1);
+        p1.mark_taint(CheckpointTaint::BashExecuted);
+        let mut p2 = RewindPoint::new(2);
+        p2.mark_taint(CheckpointTaint::UnsupportedFile {
+            path: "x".into(),
+            reason: "symlink".into(),
+        });
+        let taints = range_taints(&[p1, p2], 1);
+        assert!(taints
+            .iter()
+            .any(|t| matches!(t, CheckpointTaint::BashExecuted)));
+        assert!(taints
+            .iter()
+            .any(|t| matches!(t, CheckpointTaint::UnsupportedFile { .. })));
+    }
+
+    #[tokio::test]
+    async fn tainted_prepare_does_not_create_journal_or_touch_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "now").unwrap();
+        let original = std::fs::read(&file).unwrap();
+        let mut point = RewindPoint::new(1);
+        point.mark_taint(CheckpointTaint::SnapshotIo {
+            path: file.clone(),
+            message: "denied".into(),
+        });
+        point.add_before(captured(&file));
+        point.set_after(captured(&file));
+        let taints = range_taints(std::slice::from_ref(&point), 1);
+        let plans = plan_rewind(std::slice::from_ref(&point), 1);
+        let err = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-taint".into(),
+            1,
+            &plans,
+            &[],
+            sidecar_suffix(&session, ".dummy-conv"),
+            sidecar_suffix(&session, ".dummy-meta"),
+            &taints,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PrepareError::Taints(_)));
+        assert!(!rewind_txn_path(&session).exists());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    async fn two_file_session() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Vec<RewindFilePlan>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a-old").unwrap();
+        std::fs::write(&b, "b-old").unwrap();
+        let restore_a = captured(&a);
+        let restore_b = captured(&b);
+        std::fs::write(&a, "a-new").unwrap();
+        std::fs::write(&b, "b-new").unwrap();
+        let expected_a = captured(&a);
+        let expected_b = captured(&b);
+        let chat = crate::handle::ChatStateHandle::spawn(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("one".into(), 1)
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("two".into(), 2)
+            .await
+            .unwrap();
+        drop(chat);
+        let plans = vec![
+            RewindFilePlan {
+                path: a.clone(),
+                restore_to: restore_a,
+                expected_now: expected_a,
+            },
+            RewindFilePlan {
+                path: b.clone(),
+                restore_to: restore_b,
+                expected_now: expected_b,
+            },
+        ];
+        (dir, session, a, b, plans)
+    }
+
+    #[tokio::test]
+    async fn transaction_rolls_back_when_second_file_or_conversation_replace_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, plans) = two_file_session().await;
+        let a_before = std::fs::read(&a).unwrap();
+        let b_before = std::fs::read(&b).unwrap();
+
+        crate::rewind_txn::txn_fault::fail_apply_for(b.clone());
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let jsonl_before = std::fs::read(&session).unwrap();
+        let meta_path = crate::usage::meta_path_for(&session);
+        let meta_before = std::fs::read(&meta_path).ok();
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-files".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-files".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        assert!(txn.apply_files().await.is_err());
+        txn.rollback().await.unwrap();
+        let _ = guard.abort().await;
+        assert_eq!(std::fs::read(&a).unwrap(), a_before);
+        assert_eq!(std::fs::read(&b).unwrap(), b_before);
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        assert_eq!(std::fs::read(&meta_path).ok(), meta_before);
+
+        crate::rewind_txn::txn_fault::fail_conversation_rename();
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-conv".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-conv".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        txn.apply_files().await.unwrap();
+        assert!(guard.commit().await.is_err());
+        txn.rollback().await.unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), a_before);
+        assert_eq!(std::fs::read(&b).unwrap(), b_before);
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        assert_eq!(std::fs::read(&meta_path).ok(), meta_before);
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_overwrite_external_edit_made_during_transaction() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, plans) = two_file_session().await;
+        crate::rewind_txn::txn_fault::fail_apply_for(b.clone());
+        let a_for_hook = a.clone();
+        crate::rewind_txn::txn_fault::set_after_apply(move |_| {
+            std::fs::write(&a_for_hook, "user-edit-during-txn").unwrap();
+        });
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-ext".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-ext".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        assert!(txn.apply_files().await.is_err());
+        let err = txn.rollback().await.unwrap_err();
+        assert!(matches!(err, TxnError::RecoveryConflict { .. }), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "user-edit-during-txn");
+        assert!(rewind_txn_path(&session).exists());
+        let backup = txn.journal.file_backups[0]
+            .backup_path
+            .as_ref()
+            .expect("backup retained");
+        assert!(backup.exists());
+        let _ = guard.abort().await;
+    }
+
+    #[tokio::test]
+    async fn load_recovers_crash_after_files_before_conversation_commit() {
+        let (dir, session, a, b, plans) = two_file_session().await;
+        let jsonl_before = std::fs::read(&session).unwrap();
+        let a_before = std::fs::read(&a).unwrap();
+        let b_before = std::fs::read(&b).unwrap();
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-crash".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-crash".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        std::mem::forget(guard);
+        apply_one_file_for_test(&txn.journal.write_root, &mut txn.journal.file_backups[0]).await;
+        txn.persist_journal().unwrap();
+        drop(chat);
+
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), a_before);
+        assert_eq!(std::fs::read(&b).unwrap(), b_before);
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        assert!(!rewind_txn_path(&session).exists());
+        let items = loaded.items().await.unwrap();
+        assert!(items.iter().any(|item| {
+            matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2))
+        }));
+    }
+
+    async fn apply_one_file_for_test(root: &Path, op: &mut FileOp) {
+        nanobuild_tools::rename_nofollow(root, op.staged_path.as_ref().unwrap(), &op.path).unwrap();
+        if let Some(mode) = op.unix_mode {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&op.path).unwrap().permissions();
+                perms.set_mode(mode);
+                std::fs::set_permissions(&op.path, perms).unwrap();
+            }
+            let _ = mode;
+        }
+        op.applied = true;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transaction_journal_staging_and_backups_are_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, session, _a, _b, plans) = two_file_session().await;
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-mode".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-mode".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_of(&rewind_txn_path(&session)), 0o600);
+        assert_eq!(mode_of(guard.conversation_tmp()), 0o600);
+        assert_eq!(mode_of(guard.meta_tmp()), 0o600);
+        assert_eq!(mode_of(&txn.journal.points_tmp), 0o600);
+        for op in &txn.journal.file_backups {
+            if let Some(path) = &op.backup_path {
+                assert_eq!(mode_of(path), 0o600, "{}", path.display());
+            }
+            if let Some(path) = &op.staged_path {
+                assert_eq!(mode_of(path), 0o600, "{}", path.display());
+            }
+        }
+        txn.abort_prepared().await.unwrap();
+        let _ = guard.abort().await;
+        assert!(!rewind_txn_path(&session).exists());
     }
 
     #[test]

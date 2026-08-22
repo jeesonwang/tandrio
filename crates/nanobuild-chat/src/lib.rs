@@ -4,11 +4,12 @@ mod compact;
 mod handle;
 mod persist;
 pub mod rewind;
+mod rewind_txn;
 mod session_id;
 pub mod usage;
 
 pub use compact::{split_for_compact, CompactSplit};
-pub use handle::{ChatRequest, ChatStateHandle};
+pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use nanobuild_types::UsageCompleteness;
 pub use persist::ensure_private_session_dir;
 pub use session_id::{
@@ -32,6 +33,8 @@ pub enum ChatError {
     OversizedJsonlLine { line: u64, bytes: usize, max: usize },
     #[error("rewind points unavailable: {0}")]
     Rewind(#[from] rewind::RewindLoadError),
+    #[error("rewind recovery failed: {0}")]
+    RewindRecovery(String),
 }
 
 pub type ChatResult<T> = Result<T, ChatError>;

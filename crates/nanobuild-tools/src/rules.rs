@@ -105,16 +105,11 @@ impl ApprovedAccessSet {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum ReadGuardPhase {
+    #[default]
     Preview,
     Execute(ApprovedAccessSet),
-}
-
-impl Default for ReadGuardPhase {
-    fn default() -> Self {
-        Self::Preview
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -13,6 +13,71 @@ use crate::{actor, ChatError, ChatResult};
 
 pub use crate::commands::ChatRequest;
 
+pub struct ChatRewindGuard {
+    cmd_tx: mpsc::UnboundedSender<ChatCommand>,
+    txn_id: String,
+    conversation_tmp: PathBuf,
+    meta_tmp: PathBuf,
+    finished: bool,
+}
+
+impl ChatRewindGuard {
+    pub fn conversation_tmp(&self) -> &Path {
+        &self.conversation_tmp
+    }
+
+    pub fn meta_tmp(&self) -> &Path {
+        &self.meta_tmp
+    }
+
+    pub fn txn_id(&self) -> &str {
+        &self.txn_id
+    }
+
+    pub async fn commit(mut self) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::CommitRewind {
+                txn_id: self.txn_id.clone(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        let result = rx.await.map_err(|_| ChatError::ActorClosed)?;
+        if result.is_ok() {
+            self.finished = true;
+        }
+        result
+    }
+
+    pub async fn abort(mut self) -> ChatResult<()> {
+        self.finished = true;
+        self.send_abort().await
+    }
+
+    async fn send_abort(&self) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AbortRewind {
+                txn_id: self.txn_id.clone(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+}
+
+impl Drop for ChatRewindGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let (reply, _rx) = oneshot::channel();
+            let _ = self.cmd_tx.send(ChatCommand::AbortRewind {
+                txn_id: self.txn_id.clone(),
+                reply,
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ChatStateHandle {
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
@@ -40,6 +105,7 @@ impl ChatStateHandle {
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
+        crate::rewind::recover_incomplete_rewind(&path).await?;
         let (version, mut items) = persist::read_jsonl(&path)?;
         let system_changed = persist::apply_current_system(&mut items, current_system);
         let repaired = persist::fill_missing_tool_results(&mut items);
@@ -211,6 +277,31 @@ impl ChatStateHandle {
             .send(ChatCommand::ReservePromptIndex { reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn prepare_rewind(
+        &self,
+        new_items: Vec<nanobuild_types::ConversationItem>,
+        new_ledger: TokenLedger,
+        txn_id: String,
+    ) -> ChatResult<ChatRewindGuard> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PrepareRewind {
+                items: new_items,
+                ledger: new_ledger,
+                txn_id: txn_id.clone(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        let info = rx.await.map_err(|_| ChatError::ActorClosed)??;
+        Ok(ChatRewindGuard {
+            cmd_tx: self.cmd_tx.clone(),
+            txn_id,
+            conversation_tmp: info.conversation_tmp,
+            meta_tmp: info.meta_tmp,
+            finished: false,
+        })
     }
 
     pub fn path(&self) -> PathBuf {

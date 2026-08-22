@@ -21,8 +21,60 @@ pub fn read_to_string_nofollow(root: &Path, path: &Path) -> io::Result<String> {
 /// Create parent directories (no-follow), write a sibling temp file, fsync, then
 /// rename over the leaf. Does not follow a swapped parent or leaf symlink.
 pub fn write_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_nofollow_with_mode(root, path, contents, None)
+}
+
+/// Like [`write_nofollow`], then `fchmod` the staged inode to `unix_mode` before rename.
+pub fn write_nofollow_with_mode(
+    root: &Path,
+    path: &Path,
+    contents: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
     let (parent, leaf) = walk_under_root(root, path, Mkdir::Yes)?;
-    write_via_temp(&parent, &leaf, contents)
+    write_via_temp(&parent, &leaf, contents, unix_mode)
+}
+
+/// Rename `from` to `to` through anchored parent handles (`renameat`, no-follow).
+pub fn rename_nofollow(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::take_before_rename(from, to);
+    #[cfg(test)]
+    if fault::take_fail_rename(from) || fault::take_fail_rename(to) {
+        return Err(io::Error::other("injected rename failure"));
+    }
+    let (from_parent, from_leaf) = walk_under_root(root, from, Mkdir::No)?;
+    let (to_parent, to_leaf) = walk_under_root(root, to, Mkdir::No)?;
+    renameat_between(&from_parent, &from_leaf, &to_parent, &to_leaf)
+}
+
+/// Copy a regular file via no-follow open + staged write. Destination mode is `0600`.
+pub fn copy_nofollow(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    let mut file = open_nofollow(root, from)?;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(&mut file, &mut buf)?;
+    write_nofollow(root, to, &buf)
+}
+
+/// Available bytes on the filesystem that contains `path` (`statvfs`).
+pub fn filesystem_available_bytes(path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(unsupported())
+    }
 }
 
 /// Unlink a regular file through an anchored parent handle.
@@ -122,7 +174,7 @@ enum OpenMode {
     CreateExclusive,
 }
 
-pub(crate) fn relative_to_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
+pub fn relative_to_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let path = if path.is_absolute() {
         normalize_lexically(path)
     } else {
@@ -272,7 +324,12 @@ fn openat_file(_parent: &File, _leaf: &std::ffi::CStr, _mode: OpenMode) -> io::R
 }
 
 #[cfg(unix)]
-fn write_via_temp(parent: &File, leaf: &std::ffi::CStr, contents: &[u8]) -> io::Result<()> {
+fn write_via_temp(
+    parent: &File,
+    leaf: &std::ffi::CStr,
+    contents: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let tmp_name = format!(".nanobuild-tmp-{}", uuid::Uuid::now_v7());
     let tmp_c = std::ffi::CString::new(tmp_name.into_bytes())
@@ -282,6 +339,9 @@ fn write_via_temp(parent: &File, leaf: &std::ffi::CStr, contents: &[u8]) -> io::
         tmp.write_all(contents)?;
         tmp.flush()?;
         tmp.sync_all()?;
+        if let Some(mode) = unix_mode {
+            fchmod(&tmp, mode)?;
+        }
         renameat(parent, &tmp_c, leaf)?;
         Ok(())
     })();
@@ -292,25 +352,61 @@ fn write_via_temp(parent: &File, leaf: &std::ffi::CStr, contents: &[u8]) -> io::
 }
 
 #[cfg(not(unix))]
-fn write_via_temp(_parent: &File, _leaf: &std::ffi::CStr, _contents: &[u8]) -> io::Result<()> {
+fn write_via_temp(
+    _parent: &File,
+    _leaf: &std::ffi::CStr,
+    _contents: &[u8],
+    _unix_mode: Option<u32>,
+) -> io::Result<()> {
     Err(unsupported())
 }
 
 #[cfg(unix)]
+fn fchmod(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn renameat(parent: &File, tmp: &std::ffi::CStr, leaf: &std::ffi::CStr) -> io::Result<()> {
+    renameat_between(parent, tmp, parent, leaf)
+}
+
+#[cfg(unix)]
+fn renameat_between(
+    from_parent: &File,
+    from_leaf: &std::ffi::CStr,
+    to_parent: &File,
+    to_leaf: &std::ffi::CStr,
+) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let rc = unsafe {
         libc::renameat(
-            parent.as_raw_fd(),
-            tmp.as_ptr(),
-            parent.as_raw_fd(),
-            leaf.as_ptr(),
+            from_parent.as_raw_fd(),
+            from_leaf.as_ptr(),
+            to_parent.as_raw_fd(),
+            to_leaf.as_ptr(),
         )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn renameat_between(
+    _from_parent: &File,
+    _from_leaf: &std::ffi::CStr,
+    _to_parent: &File,
+    _to_leaf: &std::ffi::CStr,
+) -> io::Result<()> {
+    Err(unsupported())
 }
 
 #[cfg(unix)]
@@ -373,11 +469,14 @@ fn unsupported() -> io::Error {
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity, dead_code)]
 pub(crate) mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     static BEFORE_UNLINK: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
+    static BEFORE_RENAME: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
+    static FAIL_RENAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn set_before_unlink_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
         BEFORE_UNLINK
@@ -396,6 +495,40 @@ pub(crate) mod fault {
         };
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    pub fn set_before_rename_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        BEFORE_RENAME
+            .lock()
+            .expect("rename fault")
+            .push((path, Box::new(hook)));
+    }
+
+    pub fn take_before_rename(from: &Path, to: &Path) {
+        let hook = {
+            let mut pending = BEFORE_RENAME.lock().expect("rename fault");
+            pending
+                .iter()
+                .position(|(p, _)| p == from || p == to)
+                .map(|index| pending.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub fn fail_rename_for(path: PathBuf) {
+        FAIL_RENAME.lock().expect("rename fault").push(path);
+    }
+
+    pub fn take_fail_rename(path: &Path) -> bool {
+        let mut pending = FAIL_RENAME.lock().expect("rename fault");
+        if let Some(index) = pending.iter().position(|p| p == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
         }
     }
 }

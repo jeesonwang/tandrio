@@ -360,16 +360,45 @@ pub(crate) async fn rewrite_jsonl(
         name.push(".tmp");
         path.with_file_name(name)
     };
-    {
-        let mut file = open_private_create(&tmp).await?;
-        write_header(&mut file).await?;
-        for item in items {
-            write_item(&mut file, item).await?;
-        }
-    }
+    write_jsonl_file(&tmp, items).await?;
     tokio::fs::rename(&tmp, path).await?;
     tighten_file_mode(path)?;
     Ok(open_private_append(path).await?)
+}
+
+pub(crate) async fn write_jsonl_file(path: &Path, items: &[ConversationItem]) -> ChatResult<()> {
+    let mut file = open_private_create(path).await?;
+    write_header(&mut file).await?;
+    for item in items {
+        write_item(&mut file, item).await?;
+    }
+    file.flush().await?;
+    file.sync_data().await?;
+    tighten_file_mode(path)?;
+    Ok(())
+}
+
+pub(crate) fn write_private_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = open_private_create_sync(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
+    tighten_file_mode(path)?;
+    Ok(())
+}
+
+pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
+    let bytes = std::fs::read(from)?;
+    write_private_bytes(to, &bytes)
+}
+
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let dir = std::fs::File::open(parent)?;
+    dir.sync_all()
 }
 
 #[cfg(test)]

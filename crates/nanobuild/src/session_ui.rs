@@ -6,8 +6,8 @@ use std::sync::Arc;
 use nanobuild_agent::AgentDefinition;
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::{
-    AgentHost, HostError, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
-    SessionWiring, TurnOutcome,
+    AgentHost, HostError, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
+    SessionHandle, SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::PermissionDecision;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -55,13 +55,22 @@ impl PromptQueueView {
 fn session_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
 ) -> bool {
-    queue.busy() || compact_rx.is_some()
+    queue.busy() || compact_rx.is_some() || rewind_rx.is_some()
 }
 
 fn reject_compact_message(compact_running: bool) -> &'static str {
     if compact_running {
         "compact is already running"
+    } else {
+        "a turn or queued prompt is already pending"
+    }
+}
+
+fn reject_rewind_message(rewind_running: bool) -> &'static str {
+    if rewind_running {
+        "rewind is already running"
     } else {
         "a turn or queued prompt is already pending"
     }
@@ -244,6 +253,7 @@ async fn run_session_loop_with_max_turns(
     let mut active_ask: Option<PermissionAsk> = None;
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
     let mut compact_rx: Option<oneshot::Receiver<Result<bool, String>>> = None;
+    let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
     let mut streamed = false;
@@ -309,6 +319,7 @@ async fn run_session_loop_with_max_turns(
                         &mut active_ask,
                         &mut cancel_ack,
                         &mut compact_rx,
+                        &mut rewind_rx,
                         &mut pending_line,
                         &definition,
                         &sampler,
@@ -342,6 +353,7 @@ async fn run_session_loop_with_max_turns(
                     &mut active_ask,
                     &mut cancel_ack,
                     &mut compact_rx,
+                    &mut rewind_rx,
                     &mut pending_line,
                     &definition,
                     &sampler,
@@ -367,6 +379,18 @@ async fn run_session_loop_with_max_turns(
                     Some(Err(_)) | None => eprintln!("compact failed"),
                 }
             },
+            rewind = async {
+                match rewind_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rewind_rx.is_some() => {
+                rewind_rx = None;
+                match rewind {
+                    Some(Ok(report)) => print_rewind_report(&report),
+                    Some(Err(_)) | None => eprintln!("rewind failed"),
+                }
+            },
             input = input_rx.recv() => match input {
                 Some(InputEvent::Line(line)) => {
                     if let Some(code) = handle_line(
@@ -379,6 +403,7 @@ async fn run_session_loop_with_max_turns(
                         &mut active_ask,
                         &mut cancel_ack,
                         &mut compact_rx,
+                        &mut rewind_rx,
                         &mut after_cancel,
                         &mut pending_line,
                         &definition,
@@ -394,18 +419,18 @@ async fn run_session_loop_with_max_turns(
                         &handle,
                         &mut active_ask,
                         &mut cancel_ack,
-                        session_busy(&queue, &compact_rx),
+                        session_busy(&queue, &compact_rx, &rewind_rx),
                     ) {
                         return code;
                     }
                 }
                 Some(InputEvent::Eof) | None => {
-                    handle_exit(&handle, session_busy(&queue, &compact_rx)).await;
+                    handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
                     return 0;
                 }
                 Some(InputEvent::Error(message)) => {
                     eprintln!("{message}");
-                    handle_exit(&handle, session_busy(&queue, &compact_rx)).await;
+                    handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
                     return 1;
                 }
             },
@@ -511,7 +536,46 @@ fn print_help() {
     println!("  /resume [id]     list sessions, or switch to one");
     println!("  /clear           start a new session (keeps the old JSONL)");
     println!("  /compact         summarize older turns");
+    println!("  /rewind [N]      restore files and conversation to prompt N (latest if omitted)");
+    println!("                   no /fork; use /clear to start a new session");
     println!("  /exit            exit");
+}
+
+fn print_rewind_report(report: &RewindReport) {
+    if !report.message.is_empty() {
+        println!("{}", report.message);
+    }
+    if let Some(target) = report.target {
+        println!("rewind target: {target}");
+    }
+    if !report.restored.is_empty() {
+        println!("restored:");
+        for path in &report.restored {
+            println!("  {}", path.display());
+        }
+    }
+    if !report.deleted.is_empty() {
+        println!("deleted:");
+        for path in &report.deleted {
+            println!("  {}", path.display());
+        }
+    }
+    if !report.conflicts.is_empty() {
+        println!("conflicts (files were not changed):");
+        for conflict in &report.conflicts {
+            println!("  {} ({:?})", conflict.path.display(), conflict.kind);
+        }
+    }
+    if !report.taints.is_empty() {
+        println!("tainted checkpoints (files were not changed):");
+        for taint in &report.taints {
+            println!("  {taint:?}");
+        }
+        println!("this plan does not provide /fork; use /clear to start a new session");
+    }
+    if report.recovered_transaction {
+        println!("recovered an incomplete rewind transaction");
+    }
 }
 
 pub fn resolve_slash_resume(current: &Path, id: &str) -> Result<PathBuf, String> {
@@ -580,6 +644,7 @@ async fn apply_after_cancel(
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
@@ -602,6 +667,7 @@ async fn apply_after_cancel(
                 active_ask,
                 cancel_ack,
                 compact_rx,
+                rewind_rx,
                 pending_line,
                 definition,
                 sampler,
@@ -622,6 +688,7 @@ async fn apply_after_cancel(
                 active_ask,
                 cancel_ack,
                 compact_rx,
+                rewind_rx,
                 pending_line,
                 definition,
                 sampler,
@@ -645,6 +712,7 @@ async fn replace_session(
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
     sampler: &SamplerConfig,
@@ -677,6 +745,7 @@ async fn replace_session(
             *active_ask = None;
             *cancel_ack = None;
             *compact_rx = None;
+            *rewind_rx = None;
             *pending_line = None;
             while asks_rx.try_recv().is_ok() {}
             print_banner(handle, sampler);
@@ -733,6 +802,7 @@ async fn handle_line(
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
@@ -778,6 +848,10 @@ async fn handle_line(
     match parse_input(&text) {
         ParsedInput::Empty => {}
         ParsedInput::Prompt(text) => {
+            if rewind_rx.is_some() {
+                eprintln!("{}", reject_rewind_message(true));
+                return None;
+            }
             let prompt_id = send_prompt(handle, text);
             queue.mark_submitted(prompt_id);
         }
@@ -799,7 +873,7 @@ async fn handle_line(
                     println!("already on {id}");
                 }
                 Ok(path) => {
-                    if session_busy(queue, compact_rx) {
+                    if session_busy(queue, compact_rx, rewind_rx) {
                         request_cancel(handle, cancel_ack);
                         *after_cancel = AfterCancel::Resume(path);
                     } else if let Some(code) = apply_after_cancel(
@@ -812,6 +886,7 @@ async fn handle_line(
                         active_ask,
                         cancel_ack,
                         compact_rx,
+                        rewind_rx,
                         pending_line,
                         definition,
                         sampler,
@@ -827,7 +902,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Compact) => {
-            if session_busy(queue, compact_rx) {
+            if session_busy(queue, compact_rx, rewind_rx) {
                 eprintln!("{}", reject_compact_message(compact_rx.is_some()));
                 return None;
             }
@@ -835,8 +910,30 @@ async fn handle_line(
             handle.send(SessionCommand::Compact { respond_to: tx });
             *compact_rx = Some(rx);
         }
+        ParsedInput::Slash(SlashCommand::Rewind { target }) => {
+            if session_busy(queue, compact_rx, rewind_rx) {
+                eprintln!("{}", reject_rewind_message(rewind_rx.is_some()));
+                return None;
+            }
+            let target = match target {
+                None => None,
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        println!("unknown command: /rewind");
+                        return None;
+                    }
+                },
+            };
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Rewind {
+                target,
+                respond_to: tx,
+            });
+            *rewind_rx = Some(rx);
+        }
         ParsedInput::Slash(SlashCommand::Clear) => {
-            if session_busy(queue, compact_rx) {
+            if session_busy(queue, compact_rx, rewind_rx) {
                 request_cancel(handle, cancel_ack);
                 *after_cancel = AfterCancel::Clear;
             } else if let Some(code) = apply_after_cancel(
@@ -849,6 +946,7 @@ async fn handle_line(
                 active_ask,
                 cancel_ack,
                 compact_rx,
+                rewind_rx,
                 pending_line,
                 definition,
                 sampler,
@@ -861,7 +959,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Exit) => {
-            if session_busy(queue, compact_rx) {
+            if session_busy(queue, compact_rx, rewind_rx) {
                 request_cancel(handle, cancel_ack);
                 *after_cancel = AfterCancel::Exit;
             } else {
@@ -899,11 +997,20 @@ mod tests {
     #[test]
     fn session_busy_includes_in_flight_compact() {
         let queue = PromptQueueView::default();
-        let idle: Option<oneshot::Receiver<Result<bool, String>>> = None;
-        assert!(!session_busy(&queue, &idle));
+        let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
+        let idle_rewind: Option<oneshot::Receiver<RewindReport>> = None;
+        assert!(!session_busy(&queue, &idle_compact, &idle_rewind));
 
         let (_tx, rx) = oneshot::channel();
-        assert!(session_busy(&queue, &Some(rx)));
+        assert!(session_busy(&queue, &Some(rx), &idle_rewind));
+    }
+
+    #[test]
+    fn session_busy_includes_in_flight_rewind() {
+        let queue = PromptQueueView::default();
+        let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
+        let (_tx, rx) = oneshot::channel::<RewindReport>();
+        assert!(session_busy(&queue, &idle_compact, &Some(rx)));
     }
 
     fn unused_sampler_config() -> SamplerConfig {
@@ -1001,6 +1108,7 @@ mod tests {
         let mut active_ask = None;
         let mut cancel_ack = None;
         let mut compact_rx = None;
+        let mut rewind_rx = None;
         let mut pending_line = None;
         replace_session(
             &mut handle,
@@ -1011,6 +1119,7 @@ mod tests {
             &mut active_ask,
             &mut cancel_ack,
             &mut compact_rx,
+            &mut rewind_rx,
             &mut pending_line,
             &AgentDefinition::builtin(),
             &unused_sampler_config(),

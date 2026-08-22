@@ -13,8 +13,8 @@ use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    session_event_channel, AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent,
-    SessionHandle, SessionWiring, TurnOutcome,
+    session_event_channel, AgentHost, HostError, RewindReport, SamplerConfig, SessionCommand,
+    SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope, ToolCall};
@@ -108,6 +108,9 @@ fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
                 SessionCommand::Shutdown => break,
                 SessionCommand::Compact { respond_to } => {
                     let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
                 }
                 SessionCommand::Prompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
@@ -218,6 +221,14 @@ fn parse_slash_commands() {
     assert!(matches!(
         parse_input("/compact"),
         ParsedInput::Slash(SlashCommand::Compact)
+    ));
+    assert!(matches!(
+        parse_input("/rewind"),
+        ParsedInput::Slash(SlashCommand::Rewind { target: None })
+    ));
+    assert!(matches!(
+        parse_input("/rewind 3"),
+        ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "3"
     ));
     assert!(matches!(
         parse_input("/resume"),
@@ -822,6 +833,9 @@ fn spawn_latched_compact_handle(
                     compact_started.notify_waiters();
                     compact_respond = Some(respond_to);
                 }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::error("compact is already running"));
+                }
                 SessionCommand::Cancel { respond_to } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     if let Some(rx) = gate.take() {
@@ -988,6 +1002,138 @@ async fn second_compact_while_running_is_rejected() {
     input_tx.send(InputEvent::Line("/compact".into())).unwrap();
     sleep(Duration::from_millis(50)).await;
     assert_eq!(latch.compact_count.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+struct RewindLatch {
+    rewind_started: Arc<Notify>,
+    rewind_count: Arc<AtomicUsize>,
+    prompt_count: Arc<AtomicUsize>,
+}
+
+fn spawn_latched_rewind_handle(cancel_open: oneshot::Receiver<()>) -> (SessionHandle, RewindLatch) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let rewind_started = Arc::new(Notify::new());
+    let rewind_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let latch = RewindLatch {
+        rewind_started: rewind_started.clone(),
+        rewind_count: rewind_count.clone(),
+        prompt_count: prompt_count.clone(),
+    };
+    tokio::spawn(async move {
+        let mut gate = Some(cancel_open);
+        let mut rewind_respond = None;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Rewind { respond_to, .. } => {
+                    rewind_count.fetch_add(1, Ordering::SeqCst);
+                    rewind_started.notify_waiters();
+                    rewind_respond = Some(respond_to);
+                }
+                SessionCommand::Cancel { respond_to } => {
+                    if let Some(rx) = gate.take() {
+                        let _ = rx.await;
+                    }
+                    drop(rewind_respond.take());
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    prompt_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Err("rewind is already running".into()));
+                }
+                SessionCommand::Shutdown => break,
+            }
+        }
+        drop(event_tx);
+    });
+    (
+        SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "rewind-latch".into(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/rewind-latch.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        ),
+        latch,
+    )
+}
+
+async fn start_rewind_ui(
+    cancel_open: oneshot::Receiver<()>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    RewindLatch,
+) {
+    let (handle, latch) = spawn_latched_rewind_handle(cancel_open);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        None,
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+    ));
+    input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
+    timeout(Duration::from_secs(2), latch.rewind_started.notified())
+        .await
+        .expect("rewind should start");
+    (ui, input_tx, latch)
+}
+
+#[tokio::test]
+async fn rewind_does_not_block_prompt_input() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (mut ui, input_tx, latch) = start_rewind_ui(open_rx).await;
+
+    input_tx
+        .send(InputEvent::Line("hello while rewind".into()))
+        .unwrap();
+    assert_ui_still_running(&mut ui, "prompt during rewind").await;
+    assert_eq!(latch.prompt_count.load(Ordering::SeqCst), 0);
+    assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rewind_in_flight_is_busy() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch) = start_rewind_ui(open_rx).await;
+
+    input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
+    input_tx
+        .send(InputEvent::Line("queued? no".into()))
+        .unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 1);
+    assert_eq!(latch.prompt_count.load(Ordering::SeqCst), 0);
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let _ = open_tx.send(());

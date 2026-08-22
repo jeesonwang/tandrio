@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::rewind::{
-    load_points, rewind_points_path, CheckpointTaint, FileSnapshot, RewindPoint,
+    load_points, rewind_points_path, CheckpointTaint, ConflictKind, FileSnapshot, RewindPoint,
 };
 use nanobuild_chat::{list_session_paths, ChatStateHandle};
 use nanobuild_sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SessionCommand, SessionWiring, TurnOutcome};
+use nanobuild_shell::{AgentHost, RewindReport, SessionCommand, SessionWiring, TurnOutcome};
 use nanobuild_tools::AtomicPermission;
 use nanobuild_types::{
     ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
@@ -93,6 +93,31 @@ fn session_path(cwd: &std::path::Path) -> PathBuf {
     cwd.join("session.jsonl")
 }
 
+async fn rewind_and_wait(
+    handle: &nanobuild_shell::SessionHandle,
+    target: Option<u64>,
+) -> RewindReport {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(8), rx)
+        .await
+        .expect("rewind oneshot timed out")
+        .unwrap()
+}
+
+fn user_indices(items: &[ConversationItem]) -> Vec<u64> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => user.prompt_index,
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn write_file_persists_before_none_and_after_content() {
     let spawned = spawn_allowed(vec![
@@ -117,7 +142,7 @@ async fn write_file_persists_before_none_and_after_content() {
     let points_path = rewind_points_path(&session_path(&spawned.cwd));
     assert!(points_path.exists());
     assert!(
-        !points_path.extension().is_some_and(|ext| ext == "jsonl"),
+        points_path.extension().is_none_or(|ext| ext != "jsonl"),
         "{}",
         points_path.display()
     );
@@ -406,4 +431,220 @@ async fn rewind_sidecar_is_not_listed_as_session() {
         .unwrap();
     let listed = list_session_paths(dir.path()).unwrap();
     assert_eq!(listed, vec![session]);
+}
+
+#[tokio::test]
+async fn rewind_restores_files_and_truncates_conversation() {
+    let spawned = spawn_allowed(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"one"}"#,
+            )],
+        ),
+        completed_text("wrote one"),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c2",
+                "write_file",
+                r#"{"path":"a.txt","content":"two"}"#,
+            )],
+        ),
+        completed_text("wrote two"),
+        completed_text("after rewind"),
+    ])
+    .await;
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p1", "write one").await,
+        TurnOutcome::Completed {
+            final_text: "wrote one".into()
+        }
+    );
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p2", "write two").await,
+        TurnOutcome::Completed {
+            final_text: "wrote two".into()
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
+        "two"
+    );
+
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert!(
+        report.conflicts.is_empty() && report.taints.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.target, Some(2));
+    assert!(
+        report
+            .restored
+            .iter()
+            .any(|path| path.file_name() == spawned.cwd.join("a.txt").file_name()),
+        "{:?}",
+        report.restored
+    );
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
+        "one"
+    );
+    let items = spawned.chat.items().await.unwrap();
+    assert_eq!(user_indices(&items), vec![1]);
+    assert!(!items.iter().any(|item| {
+        matches!(item, ConversationItem::User(user) if user.prompt_index == Some(2))
+    }));
+
+    let next = spawned.chat.reserve_prompt_index().await.unwrap();
+    assert!(
+        next > 2,
+        "next_prompt_index must stay monotonic, got {next}"
+    );
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p3", "continue").await,
+        TurnOutcome::Completed {
+            final_text: "after rewind".into()
+        }
+    );
+    let items = spawned.chat.items().await.unwrap();
+    let users = user_indices(&items);
+    assert!(users.contains(&1));
+    assert!(!users.contains(&2));
+    assert!(users.iter().any(|index| *index >= 3), "{users:?}");
+}
+
+#[tokio::test]
+async fn rewind_restores_file_deleted_by_delete_file() {
+    let spawned = spawn_allowed(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"keep-me"}"#,
+            )],
+        ),
+        completed_text("created"),
+        completed_with_calls(
+            "",
+            vec![tool_call("c2", "delete_file", r#"{"path":"a.txt"}"#)],
+        ),
+        completed_text("deleted"),
+    ])
+    .await;
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p1", "create").await,
+        TurnOutcome::Completed {
+            final_text: "created".into()
+        }
+    );
+    let path = spawned.cwd.join("a.txt");
+    #[cfg(unix)]
+    let original_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path).unwrap().permissions().mode()
+    };
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p2", "delete").await,
+        TurnOutcome::Completed {
+            final_text: "deleted".into()
+        }
+    );
+    assert!(!path.exists());
+
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep-me");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode(),
+            original_mode
+        );
+    }
+    let items = spawned.chat.items().await.unwrap();
+    assert_eq!(user_indices(&items), vec![1]);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "external-recreate").unwrap();
+    let spawned = spawn_allowed(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"keep-me"}"#,
+            )],
+        ),
+        completed_text("created"),
+        completed_with_calls(
+            "",
+            vec![tool_call("c2", "delete_file", r#"{"path":"a.txt"}"#)],
+        ),
+        completed_text("deleted"),
+    ])
+    .await;
+    prompt_and_wait(&spawned.handle, "p1", "create").await;
+    prompt_and_wait(&spawned.handle, "p2", "delete").await;
+    std::fs::write(spawned.cwd.join("a.txt"), "external-recreate").unwrap();
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.kind == ConflictKind::CreatedExternally
+                || conflict.kind == ConflictKind::ModifiedExternally),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
+        "external-recreate"
+    );
+}
+
+#[tokio::test]
+async fn rewind_refuses_when_file_modified_externally() {
+    let spawned = spawn_allowed(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"one"}"#,
+            )],
+        ),
+        completed_text("wrote one"),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c2",
+                "write_file",
+                r#"{"path":"a.txt","content":"two"}"#,
+            )],
+        ),
+        completed_text("wrote two"),
+    ])
+    .await;
+    prompt_and_wait(&spawned.handle, "p1", "write one").await;
+    prompt_and_wait(&spawned.handle, "p2", "write two").await;
+    std::fs::write(spawned.cwd.join("a.txt"), "external-edit").unwrap();
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert!(
+        !report.conflicts.is_empty()
+            && report
+                .conflicts
+                .iter()
+                .any(|conflict| conflict.kind == ConflictKind::ModifiedExternally),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
+        "external-edit"
+    );
+    let items = spawned.chat.items().await.unwrap();
+    assert_eq!(user_indices(&items), vec![1, 2]);
 }

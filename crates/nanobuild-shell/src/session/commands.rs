@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+
+use nanobuild_chat::rewind::{CheckpointTaint, Conflict};
 use tokio::sync::oneshot;
 
 pub enum SessionCommand {
@@ -12,7 +15,40 @@ pub enum SessionCommand {
     Compact {
         respond_to: oneshot::Sender<Result<bool, String>>,
     },
+    Rewind {
+        target: Option<u64>,
+        respond_to: oneshot::Sender<RewindReport>,
+    },
     Shutdown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RewindReport {
+    pub target: Option<u64>,
+    pub restored: Vec<PathBuf>,
+    pub deleted: Vec<PathBuf>,
+    pub conflicts: Vec<Conflict>,
+    pub taints: Vec<CheckpointTaint>,
+    pub recovered_transaction: bool,
+    pub message: String,
+}
+
+impl RewindReport {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn conflicts(target: u64, conflicts: Vec<Conflict>) -> Self {
+        Self {
+            target: Some(target),
+            conflicts,
+            message: "rewind refused: files were modified outside the session".into(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

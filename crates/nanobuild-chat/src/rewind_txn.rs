@@ -1,0 +1,681 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use nanobuild_tools::{
+    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
+    rename_nofollow, write_nofollow, SnapshotOpen, WritePathGuard,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::persist;
+use crate::rewind::{
+    detect_conflicts, rewind_points_path, snapshot_file, write_points_file, CheckpointTaint,
+    Conflict, ConflictKind, FileSnapshot, RewindFilePlan, RewindPoint, SnapshotOutcome,
+};
+use crate::usage;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrepareError {
+    #[error("rewind conflicts detected")]
+    Conflicts(Vec<Conflict>),
+    #[error("rewind refused because the checkpoint range is tainted")]
+    Taints(Vec<CheckpointTaint>),
+    #[error("{0}")]
+    Policy(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TxnError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("rewind recovery conflict at {}: {kind:?}", path.display())]
+    RecoveryConflict { path: PathBuf, kind: ConflictKind },
+    #[error("{0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindPhase {
+    Prepared,
+    Applying,
+    Committed,
+    RollingBack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileOp {
+    pub path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub staged_path: Option<PathBuf>,
+    pub existed: bool,
+    pub unix_mode: Option<u32>,
+    pub restore_to: FileSnapshot,
+    pub expected_now: FileSnapshot,
+    #[serde(default)]
+    pub applied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RewindJournal {
+    pub id: String,
+    pub target: u64,
+    pub phase: RewindPhase,
+    pub write_root: PathBuf,
+    pub session_path: PathBuf,
+    pub file_backups: Vec<FileOp>,
+    pub staged_files: Vec<PathBuf>,
+    pub conversation_tmp: PathBuf,
+    pub meta_tmp: PathBuf,
+    pub points_tmp: PathBuf,
+    pub conversation_backup: Option<PathBuf>,
+    pub meta_backup: Option<PathBuf>,
+    pub points_backup: Option<PathBuf>,
+    #[serde(default)]
+    pub conversation_applied: bool,
+    #[serde(default)]
+    pub points_applied: bool,
+}
+
+#[derive(Debug)]
+pub struct RewindTransaction {
+    pub journal: RewindJournal,
+}
+
+#[derive(Debug, Default)]
+pub struct ApplyFiles {
+    pub restored: Vec<PathBuf>,
+    pub deleted: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveredRewind {
+    pub recovered: bool,
+}
+
+pub fn rewind_txn_path(session: &Path) -> PathBuf {
+    sidecar_suffix(session, ".rewind_txn.json")
+}
+
+pub fn sidecar_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_rewind_transaction(
+    session_path: &Path,
+    write_root: &Path,
+    txn_id: String,
+    target: u64,
+    plans: &[RewindFilePlan],
+    remaining_points: &[RewindPoint],
+    conversation_tmp: PathBuf,
+    meta_tmp: PathBuf,
+    taints: &[CheckpointTaint],
+    write_guard: Option<&WritePathGuard>,
+) -> Result<RewindTransaction, PrepareError> {
+    if !taints.is_empty() {
+        return Err(PrepareError::Taints(taints.to_vec()));
+    }
+
+    let conflicts = detect_conflicts(plans).await;
+    if !conflicts.is_empty() {
+        return Err(PrepareError::Conflicts(conflicts));
+    }
+
+    precheck_plans(plans, write_root, write_guard)?;
+    precheck_disk_space(session_path, write_root, plans)?;
+
+    let mut created: Vec<PathBuf> = Vec::new();
+    let result: Result<RewindTransaction, PrepareError> = async {
+        let mut file_ops = Vec::new();
+        let mut staged_files = Vec::new();
+        for plan in plans {
+            let op = stage_file(write_root, &txn_id, plan)?;
+            if let Some(path) = &op.backup_path {
+                created.push(path.clone());
+            }
+            if let Some(path) = &op.staged_path {
+                created.push(path.clone());
+                staged_files.push(path.clone());
+            }
+            file_ops.push(op);
+        }
+
+        let points_path = rewind_points_path(session_path);
+        let points_tmp = sidecar_suffix(&points_path, &format!(".rewind-{txn_id}.tmp"));
+        write_points_file(&points_tmp, remaining_points).await?;
+        created.push(points_tmp.clone());
+
+        let conversation_backup = if session_path.exists() {
+            let backup = sidecar_suffix(session_path, &format!(".rewind-{txn_id}.bak"));
+            persist::copy_private_file(session_path, &backup)?;
+            created.push(backup.clone());
+            Some(backup)
+        } else {
+            None
+        };
+        let meta_path = usage::meta_path_for(session_path);
+        let meta_backup = if meta_path.exists() {
+            let backup = sidecar_suffix(&meta_path, &format!(".rewind-{txn_id}.bak"));
+            persist::copy_private_file(&meta_path, &backup)?;
+            created.push(backup.clone());
+            Some(backup)
+        } else {
+            None
+        };
+        let points_backup = if points_path.exists() {
+            let backup = sidecar_suffix(&points_path, &format!(".rewind-{txn_id}.bak"));
+            persist::copy_private_file(&points_path, &backup)?;
+            created.push(backup.clone());
+            Some(backup)
+        } else {
+            None
+        };
+
+        let journal = RewindJournal {
+            id: txn_id,
+            target,
+            phase: RewindPhase::Prepared,
+            write_root: write_root.to_path_buf(),
+            session_path: session_path.to_path_buf(),
+            file_backups: file_ops,
+            staged_files,
+            conversation_tmp,
+            meta_tmp,
+            points_tmp,
+            conversation_backup,
+            meta_backup,
+            points_backup,
+            conversation_applied: false,
+            points_applied: false,
+        };
+        let txn = RewindTransaction { journal };
+        txn.persist_journal()?;
+        Ok(txn)
+    }
+    .await;
+
+    if result.is_err() {
+        for path in created {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    result
+}
+
+fn precheck_plans(
+    plans: &[RewindFilePlan],
+    write_root: &Path,
+    write_guard: Option<&WritePathGuard>,
+) -> Result<(), PrepareError> {
+    for plan in plans {
+        if let Some(guard) = write_guard {
+            if let Err(reason) = guard.check(&plan.path) {
+                return Err(PrepareError::Policy(reason));
+            }
+            if guard.enforces_boundary() && guard.write_root(&plan.path).is_none() {
+                return Err(PrepareError::Policy(format!(
+                    "path is outside configured writable roots: {}",
+                    plan.path.display()
+                )));
+            }
+        } else if relative_to_root(write_root, &plan.path).is_err() {
+            return Err(PrepareError::Policy(format!(
+                "path is not under the rewind write root: {}",
+                plan.path.display()
+            )));
+        }
+        if plan.restore_to.content.is_some() {
+            let parent = plan
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if !parent.exists() {
+                return Err(PrepareError::Other(format!(
+                    "parent directory missing for {}",
+                    plan.path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn precheck_disk_space(
+    session_path: &Path,
+    write_root: &Path,
+    plans: &[RewindFilePlan],
+) -> Result<(), PrepareError> {
+    let mut needed = 0u64;
+    for plan in plans {
+        if let Some(content) = &plan.expected_now.content {
+            needed = needed.saturating_add(content.len() as u64);
+        }
+        if let Some(content) = &plan.restore_to.content {
+            needed = needed.saturating_add(content.len() as u64);
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(session_path) {
+        needed = needed.saturating_add(meta.len());
+    }
+    let points = rewind_points_path(session_path);
+    if let Ok(meta) = std::fs::metadata(points) {
+        needed = needed.saturating_add(meta.len());
+    }
+    needed = needed.saturating_add(64 * 1024);
+    match filesystem_available_bytes(write_root) {
+        Ok(available) if available < needed => Err(PrepareError::Other(
+            "not enough disk space for rewind".into(),
+        )),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+fn stage_file(
+    write_root: &Path,
+    txn_id: &str,
+    plan: &RewindFilePlan,
+) -> Result<FileOp, PrepareError> {
+    let existed = plan.expected_now.content.is_some();
+    let backup_path = if existed {
+        let backup = sidecar_suffix(&plan.path, &format!(".rewind-bak-{txn_id}"));
+        copy_nofollow(write_root, &plan.path, &backup)?;
+        persist::tighten_file_mode(&backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    let staged_path = if let Some(content) = &plan.restore_to.content {
+        let staged = sidecar_suffix(&plan.path, &format!(".rewind-stg-{txn_id}"));
+        write_nofollow(write_root, &staged, content.as_bytes())?;
+        persist::tighten_file_mode(&staged)?;
+        Some(staged)
+    } else {
+        None
+    };
+    Ok(FileOp {
+        path: plan.path.clone(),
+        backup_path,
+        staged_path,
+        existed,
+        unix_mode: plan.restore_to.unix_mode,
+        restore_to: plan.restore_to.clone(),
+        expected_now: plan.expected_now.clone(),
+        applied: false,
+    })
+}
+
+impl RewindTransaction {
+    pub fn persist_journal(&self) -> io::Result<()> {
+        let path = rewind_txn_path(&self.journal.session_path);
+        let bytes = serde_json::to_vec_pretty(&self.journal).map_err(io::Error::other)?;
+        persist::write_private_bytes(&path, &bytes)?;
+        persist::sync_parent_dir(&path)?;
+        Ok(())
+    }
+
+    pub async fn set_phase(&mut self, phase: RewindPhase) -> Result<(), TxnError> {
+        self.journal.phase = phase;
+        self.persist_journal()?;
+        Ok(())
+    }
+
+    pub async fn apply_files(&mut self) -> Result<ApplyFiles, TxnError> {
+        let root = self.journal.write_root.clone();
+        let mut result = ApplyFiles::default();
+        for index in 0..self.journal.file_backups.len() {
+            apply_one(&root, &mut self.journal.file_backups[index]).await?;
+            self.persist_journal()?;
+            let op = &self.journal.file_backups[index];
+            if op.restore_to.content.is_some() {
+                result.restored.push(op.path.clone());
+            } else {
+                result.deleted.push(op.path.clone());
+            }
+        }
+        Ok(result)
+    }
+
+    pub async fn apply_points(&mut self) -> Result<(), TxnError> {
+        let dest = rewind_points_path(&self.journal.session_path);
+        #[cfg(test)]
+        if txn_fault::take_fail_points() {
+            return Err(TxnError::Other("injected points rename failure".into()));
+        }
+        tokio::fs::rename(&self.journal.points_tmp, &dest).await?;
+        persist::tighten_file_mode(&dest)?;
+        persist::sync_parent_dir(&dest)?;
+        self.journal.points_applied = true;
+        self.persist_journal()?;
+        Ok(())
+    }
+
+    pub fn mark_conversation_applied(&mut self) -> Result<(), TxnError> {
+        self.journal.conversation_applied = true;
+        self.persist_journal()?;
+        Ok(())
+    }
+
+    pub async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.journal.phase = RewindPhase::RollingBack;
+        self.persist_journal()?;
+        let root = self.journal.write_root.clone();
+        for index in (0..self.journal.file_backups.len()).rev() {
+            if !self.journal.file_backups[index].applied {
+                continue;
+            }
+            rollback_one(&root, &self.journal.file_backups[index])?;
+            self.journal.file_backups[index].applied = false;
+            self.persist_journal()?;
+        }
+        if self.journal.points_applied {
+            restore_session_artifact(
+                rewind_points_path(&self.journal.session_path),
+                self.journal.points_backup.as_deref(),
+            )?;
+            self.journal.points_applied = false;
+            self.persist_journal()?;
+        }
+        if self.journal.conversation_applied {
+            restore_session_artifact(
+                self.journal.session_path.clone(),
+                self.journal.conversation_backup.as_deref(),
+            )?;
+            if let Some(meta_backup) = &self.journal.meta_backup {
+                restore_session_artifact(
+                    usage::meta_path_for(&self.journal.session_path),
+                    Some(meta_backup),
+                )?;
+            }
+            self.journal.conversation_applied = false;
+            self.persist_journal()?;
+        }
+        self.cleanup_staging().await?;
+        let _ = tokio::fs::remove_file(rewind_txn_path(&self.journal.session_path)).await;
+        Ok(())
+    }
+
+    pub async fn abort_prepared(&mut self) -> Result<(), TxnError> {
+        self.cleanup_staging().await?;
+        let _ = tokio::fs::remove_file(rewind_txn_path(&self.journal.session_path)).await;
+        Ok(())
+    }
+
+    pub async fn cleanup_staging(&mut self) -> Result<(), TxnError> {
+        for op in &self.journal.file_backups {
+            if let Some(path) = &op.staged_path {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(path) = &op.backup_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = tokio::fs::remove_file(&self.journal.points_tmp).await;
+        let _ = tokio::fs::remove_file(&self.journal.conversation_tmp).await;
+        let _ = tokio::fs::remove_file(&self.journal.meta_tmp).await;
+        if let Some(path) = &self.journal.conversation_backup {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        if let Some(path) = &self.journal.meta_backup {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        if let Some(path) = &self.journal.points_backup {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        Ok(())
+    }
+
+    pub async fn finish_committed(&mut self) -> Result<(), TxnError> {
+        self.journal.phase = RewindPhase::Committed;
+        self.persist_journal()?;
+        self.cleanup_staging().await?;
+        let _ = tokio::fs::remove_file(rewind_txn_path(&self.journal.session_path)).await;
+        Ok(())
+    }
+}
+
+async fn apply_one(root: &Path, op: &mut FileOp) -> Result<(), TxnError> {
+    #[cfg(test)]
+    if txn_fault::take_fail_apply(&op.path) {
+        return Err(TxnError::Other("injected file apply failure".into()));
+    }
+    let plan = RewindFilePlan {
+        path: op.path.clone(),
+        restore_to: op.restore_to.clone(),
+        expected_now: op.expected_now.clone(),
+    };
+    let conflicts = detect_conflicts(std::slice::from_ref(&plan)).await;
+    if let Some(conflict) = conflicts.into_iter().next() {
+        return Err(TxnError::RecoveryConflict {
+            path: conflict.path,
+            kind: conflict.kind,
+        });
+    }
+    match &op.restore_to.content {
+        Some(_) => {
+            let staged = op
+                .staged_path
+                .as_ref()
+                .ok_or_else(|| TxnError::Other("missing staged restore file".into()))?;
+            rename_nofollow(root, staged, &op.path)?;
+            apply_unix_mode(root, &op.path, op.unix_mode)?;
+        }
+        None => {
+            if op.existed {
+                let backup = op
+                    .backup_path
+                    .as_ref()
+                    .ok_or_else(|| TxnError::Other("missing backup for delete".into()))?;
+                rename_nofollow(root, &op.path, backup)?;
+            }
+        }
+    }
+    persist::sync_parent_dir(&op.path)?;
+    op.applied = true;
+    #[cfg(test)]
+    txn_fault::take_after_apply(&op.path);
+    Ok(())
+}
+
+fn rollback_one(root: &Path, op: &FileOp) -> Result<(), TxnError> {
+    let current = snapshot_file(&op.path);
+    let SnapshotOutcome::Captured(current) = current else {
+        return Err(TxnError::RecoveryConflict {
+            path: op.path.clone(),
+            kind: ConflictKind::ModifiedExternally,
+        });
+    };
+    if !written_value_matches(&current, &op.restore_to) {
+        let kind = match (&current.content, &op.restore_to.content) {
+            (None, Some(_)) => ConflictKind::DeletedExternally,
+            (Some(_), None) => ConflictKind::CreatedExternally,
+            _ => ConflictKind::ModifiedExternally,
+        };
+        return Err(TxnError::RecoveryConflict {
+            path: op.path.clone(),
+            kind,
+        });
+    }
+    match &op.restore_to.content {
+        Some(_) => {
+            if op.existed {
+                let backup = op
+                    .backup_path
+                    .as_ref()
+                    .ok_or_else(|| TxnError::Other("missing backup for rollback".into()))?;
+                rename_nofollow(root, backup, &op.path)?;
+                apply_unix_mode(root, &op.path, op.expected_now.unix_mode)?;
+            } else {
+                let trash = sidecar_suffix(&op.path, ".rewind-rollback-trash");
+                rename_nofollow(root, &op.path, &trash)?;
+                let _ = std::fs::remove_file(&trash);
+            }
+        }
+        None => {
+            if op.existed {
+                let backup = op
+                    .backup_path
+                    .as_ref()
+                    .ok_or_else(|| TxnError::Other("missing backup for rollback".into()))?;
+                rename_nofollow(root, backup, &op.path)?;
+                apply_unix_mode(root, &op.path, op.expected_now.unix_mode)?;
+            }
+        }
+    }
+    persist::sync_parent_dir(&op.path)?;
+    Ok(())
+}
+
+fn written_value_matches(current: &FileSnapshot, written: &FileSnapshot) -> bool {
+    current.content == written.content
+        && (!cfg!(unix) || current.unix_mode == written.unix_mode || written.unix_mode.is_none())
+}
+
+fn apply_unix_mode(root: &Path, path: &Path, mode: Option<u32>) -> io::Result<()> {
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    let file = match open_snapshot_nofollow(path) {
+        Ok(SnapshotOpen::File(file)) => file,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "cannot chmod missing rewind target",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let _ = root;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = file.metadata()?.permissions();
+        perms.set_mode(mode);
+        file.set_permissions(perms)?;
+    }
+    Ok(())
+}
+
+fn restore_session_artifact(dest: PathBuf, backup: Option<&Path>) -> Result<(), TxnError> {
+    match backup {
+        Some(backup) => {
+            std::fs::rename(backup, &dest)?;
+            persist::tighten_file_mode(&dest)?;
+            persist::sync_parent_dir(&dest)?;
+        }
+        None => {
+            let _ = std::fs::remove_file(&dest);
+        }
+    }
+    Ok(())
+}
+
+pub async fn recover_incomplete_rewind(
+    session_path: &Path,
+) -> Result<RecoveredRewind, crate::ChatError> {
+    let path = rewind_txn_path(session_path);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RecoveredRewind { recovered: false });
+        }
+        Err(error) => {
+            return Err(crate::ChatError::RewindRecovery(error.to_string()));
+        }
+    };
+    let journal: RewindJournal = serde_json::from_slice(&raw).map_err(|error| {
+        crate::ChatError::RewindRecovery(format!("invalid rewind journal: {error}"))
+    })?;
+    let mut txn = RewindTransaction { journal };
+    match txn.journal.phase {
+        RewindPhase::Prepared => {
+            txn.abort_prepared()
+                .await
+                .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
+        }
+        RewindPhase::Applying | RewindPhase::RollingBack => {
+            txn.rollback()
+                .await
+                .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
+        }
+        RewindPhase::Committed => {
+            txn.cleanup_staging()
+                .await
+                .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+    Ok(RecoveredRewind { recovered: true })
+}
+
+#[cfg(test)]
+#[allow(clippy::type_complexity, dead_code)]
+pub(crate) mod txn_fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static FAIL_APPLY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static AFTER_APPLY: Mutex<Option<Box<dyn FnOnce(PathBuf) + Send>>> = Mutex::new(None);
+    static FAIL_POINTS: Mutex<bool> = Mutex::new(false);
+    static FAIL_CONVERSATION: Mutex<bool> = Mutex::new(false);
+
+    pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
+        FAULT_LOCK.lock().await
+    }
+
+    pub fn fail_apply_for(path: PathBuf) {
+        FAIL_APPLY.lock().expect("txn fault").push(path);
+    }
+
+    pub fn take_fail_apply(path: &Path) -> bool {
+        let mut pending = FAIL_APPLY.lock().expect("txn fault");
+        if let Some(index) = pending.iter().position(|p| p == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_after_apply(hook: impl FnOnce(PathBuf) + Send + 'static) {
+        *AFTER_APPLY.lock().expect("txn fault") = Some(Box::new(hook));
+    }
+
+    pub fn take_after_apply(path: &Path) {
+        if let Some(hook) = AFTER_APPLY.lock().expect("txn fault").take() {
+            hook(path.to_path_buf());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn fail_points_rename() {
+        *FAIL_POINTS.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_points() -> bool {
+        let mut flag = FAIL_POINTS.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_conversation_rename() {
+        *FAIL_CONVERSATION.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_conversation() -> bool {
+        let mut flag = FAIL_CONVERSATION.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+}

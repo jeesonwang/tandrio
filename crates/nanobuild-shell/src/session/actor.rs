@@ -5,8 +5,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::compact::{compact_chat, CompactOutcome};
+use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
-use super::{RunningTurn, SessionCommand, SessionEvent, TurnCtx, TurnOutcome};
+use super::{RewindReport, RunningTurn, SessionCommand, SessionEvent, TurnCtx, TurnOutcome};
 
 struct QueuedPrompt {
     prompt_id: String,
@@ -197,6 +198,9 @@ impl SessionActor {
                     Some(SessionCommand::Compact { respond_to }) => {
                         let _ = respond_to.send(Err("compact is already running".into()));
                     }
+                    Some(SessionCommand::Rewind { respond_to, .. }) => {
+                        let _ = respond_to.send(RewindReport::error("compact is already running"));
+                    }
                 },
             }
         };
@@ -251,6 +255,16 @@ impl SessionActor {
                         if self.run_manual_compact(respond_to).await {
                             break;
                         }
+                    }
+                    Some(SessionCommand::Rewind { target, respond_to }) => {
+                        if self.running.is_some() || !self.queued.is_empty() {
+                            let _ = respond_to.send(RewindReport::error(
+                                "a turn or queued prompt is already pending",
+                            ));
+                            continue;
+                        }
+                        let report = run_rewind(&self.turn_ctx, target).await;
+                        let _ = respond_to.send(report);
                     }
                     Some(SessionCommand::Cancel { respond_to }) => {
                         self.fail_queue(TurnOutcome::Cancelled);

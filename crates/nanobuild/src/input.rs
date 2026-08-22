@@ -5,6 +5,7 @@ pub enum SlashCommand {
     AcceptEdits,
     Clear,
     Compact,
+    Rewind { target: Option<String> },
     Resume { id: Option<String> },
     Unknown(String),
 }
@@ -30,6 +31,9 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/accept-edits" => SlashCommand::AcceptEdits,
             "/clear" => SlashCommand::Clear,
             "/compact" => SlashCommand::Compact,
+            "/rewind" => SlashCommand::Rewind {
+                target: parts.next().map(str::to_string),
+            },
             "/resume" => SlashCommand::Resume {
                 id: parts.next().map(str::to_string),
             },
@@ -50,5 +54,26 @@ pub struct InputPolicy {
 impl InputPolicy {
     pub fn can_submit(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rewind_optional_target() {
+        assert!(matches!(
+            parse_input("/rewind"),
+            ParsedInput::Slash(SlashCommand::Rewind { target: None })
+        ));
+        assert!(matches!(
+            parse_input("/rewind 3"),
+            ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "3"
+        ));
+        assert!(matches!(
+            parse_input("/rewind abc"),
+            ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "abc"
+        ));
     }
 }
