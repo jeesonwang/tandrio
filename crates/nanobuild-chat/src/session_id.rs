@@ -1,10 +1,11 @@
-use std::fs::OpenOptions;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::persist;
 
 pub fn cwd_hash(cwd: &Path) -> io::Result<String> {
     let canonical = cwd.canonicalize()?;
@@ -33,7 +34,7 @@ fn create_session_file_with(
     loop {
         let id = next_id().to_string();
         let path = dir.join(format!("{id}.jsonl"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match persist::open_private_create_new_sync(&path) {
             Ok(_) => return Ok((id, path)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -66,13 +67,23 @@ fn scan_session_entries(dir: &Path) -> io::Result<Vec<(PathBuf, SystemTime)>> {
     for ent in read_dir {
         let ent = ent?;
         let path = ent.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        if !is_session_jsonl(&path) {
             continue;
         }
         let modified = ent.metadata()?.modified()?;
         entries.push((path, modified));
     }
     Ok(entries)
+}
+
+fn is_session_jsonl(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    Uuid::parse_str(stem).is_ok()
 }
 
 fn rank_session(entry: (PathBuf, SystemTime)) -> (u128, std::ffi::OsString, PathBuf) {
@@ -153,10 +164,18 @@ mod tests {
     #[test]
     fn list_session_paths_newest_first_skips_non_jsonl() {
         let dir = tempfile::tempdir().unwrap();
-        let older = dir.path().join("older.jsonl");
-        let newer = dir.path().join("newer.jsonl");
+        let older_id = Uuid::now_v7();
+        let newer_id = loop {
+            let id = Uuid::now_v7();
+            if id != older_id {
+                break id;
+            }
+        };
+        let older = dir.path().join(format!("{older_id}.jsonl"));
+        let newer = dir.path().join(format!("{newer_id}.jsonl"));
         std::fs::write(&older, "").unwrap();
         std::fs::write(dir.path().join("skip.txt"), "").unwrap();
+        std::fs::write(dir.path().join("older.jsonl"), "").unwrap();
         let listed = loop {
             std::thread::sleep(Duration::from_millis(2));
             std::fs::write(&newer, "").unwrap();
@@ -166,5 +185,19 @@ mod tests {
             }
         };
         assert_eq!(listed, vec![newer, older]);
+    }
+
+    #[tokio::test]
+    async fn session_scan_ignores_rewind_and_meta_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::now_v7();
+        let session = dir.path().join(format!("{id}.jsonl"));
+        std::fs::write(&session, "").unwrap();
+        std::fs::write(dir.path().join(format!("{id}.jsonl.rewind_points")), "").unwrap();
+        std::fs::write(dir.path().join(format!("{id}.jsonl.meta.json")), "").unwrap();
+        std::fs::write(dir.path().join(format!("{id}.jsonl.tmp")), "").unwrap();
+        std::fs::write(dir.path().join("older.jsonl"), "").unwrap();
+        let listed = list_session_paths(dir.path()).unwrap();
+        assert_eq!(listed, vec![session]);
     }
 }

@@ -127,7 +127,7 @@ impl AgentHost {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "home directory not found")
                 })?;
                 let dir = nanobuild_chat::sessions_dir(&home, &cwd)?;
-                tokio::fs::create_dir_all(&dir).await?;
+                nanobuild_chat::ensure_private_session_dir(&dir)?;
                 let (_id, path) = nanobuild_chat::create_session_file(&dir)?;
                 ChatStateHandle::spawn(path, built.agent.system_prompt.clone()).await?
             }

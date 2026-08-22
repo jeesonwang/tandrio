@@ -9,6 +9,7 @@ pub mod usage;
 pub use compact::{split_for_compact, CompactSplit};
 pub use handle::{ChatRequest, ChatStateHandle};
 pub use nanobuild_types::UsageCompleteness;
+pub use persist::ensure_private_session_dir;
 pub use session_id::{
     create_session_file, cwd_hash, latest_session_path, list_session_paths, sessions_dir,
 };
@@ -24,6 +25,10 @@ pub enum ChatError {
     ActorClosed,
     #[error("chat state persistence failed: {0}")]
     PersistenceFailed(String),
+    #[error("UnsupportedSchema: session JSONL schema version {found} exceeds supported version {supported}")]
+    UnsupportedSchema { found: u32, supported: u32 },
+    #[error("jsonl line {line} exceeds max {max} bytes (got {bytes}, kind=oversized)")]
+    OversizedJsonlLine { line: u64, bytes: usize, max: usize },
 }
 
 pub type ChatResult<T> = Result<T, ChatError>;

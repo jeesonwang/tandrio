@@ -21,17 +21,14 @@ pub struct ChatStateHandle {
 
 impl ChatStateHandle {
     pub async fn spawn(path: PathBuf, initial_system: String) -> ChatResult<Self> {
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .await?;
+        let mut file = persist::open_private_create(&path).await?;
+        persist::write_header(&mut file).await?;
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut file, &system).await?;
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
+            format: persist::PersistenceFormat::SchemaV2,
         };
         Ok(Self::start(
             path,
@@ -43,14 +40,25 @@ impl ChatStateHandle {
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
-        let mut items = persist::read_jsonl(&path)?;
-        persist::apply_current_system(&mut items, current_system);
-        persist::fill_missing_tool_results(&mut items);
-        let file = persist::rewrite_jsonl(&path, &items).await?;
+        let (version, mut items) = persist::read_jsonl(&path)?;
+        let system_changed = persist::apply_current_system(&mut items, current_system);
+        let repaired = persist::fill_missing_tool_results(&mut items);
+        let (file, format) = if system_changed || repaired > 0 {
+            (
+                persist::rewrite_jsonl(&path, &items).await?,
+                persist::PersistenceFormat::SchemaV2,
+            )
+        } else {
+            (
+                persist::open_private_append(&path).await?,
+                persist::PersistenceFormat::from_schema_version(version),
+            )
+        };
         let (ledger, next_prompt_index) = load_validated_ledger(&path, &items);
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
+            format,
         };
         Ok(Self::start(
             path,

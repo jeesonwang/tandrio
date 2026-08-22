@@ -424,8 +424,10 @@ fn lookup_resume_path_by_id_not_latest() {
     let cwd = tempfile::tempdir().unwrap();
     let dir = nanobuild_chat::sessions_dir(home.path(), cwd.path()).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
-    let older = dir.join("aaa.jsonl");
-    let newer = dir.join("bbb.jsonl");
+    let older_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let newer_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let older = dir.join(format!("{older_id}.jsonl"));
+    let newer = dir.join(format!("{newer_id}.jsonl"));
     std::fs::write(&older, "").unwrap();
     let listed = loop {
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -441,7 +443,7 @@ fn lookup_resume_path_by_id_not_latest() {
     assert_eq!(latest, Some(newer));
 
     let by_id =
-        lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some("aaa".into()))).unwrap();
+        lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some(older_id.into()))).unwrap();
     assert_eq!(by_id, Some(older));
 
     let err =

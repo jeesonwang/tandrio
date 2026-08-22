@@ -16,6 +16,7 @@ pub(crate) enum ChatPersistence {
     File {
         path: PathBuf,
         writer: tokio::fs::File,
+        format: persist::PersistenceFormat,
     },
     Injected(Box<dyn AsyncWrite + Unpin + Send>),
 }
@@ -23,15 +24,24 @@ pub(crate) enum ChatPersistence {
 impl ChatPersistence {
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
         match self {
-            Self::File { writer, .. } => persist::write_item(writer, item).await,
+            Self::File { writer, format, .. } => match *format {
+                persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2 => {
+                    persist::write_item(writer, item).await
+                }
+            },
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
     }
 
     async fn rewrite(&mut self, items: &[ConversationItem]) -> ChatResult<()> {
         match self {
-            Self::File { path, writer } => {
+            Self::File {
+                path,
+                writer,
+                format,
+            } => {
                 *writer = persist::rewrite_jsonl(path, items).await?;
+                *format = persist::PersistenceFormat::SchemaV2;
                 Ok(())
             }
             Self::Injected(_) => Err(ChatError::PersistenceFailed(

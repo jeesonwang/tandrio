@@ -182,8 +182,14 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
         path.with_file_name(name)
     };
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, bytes)?;
+    {
+        use std::io::Write;
+        let mut file = persist::open_private_create_sync(&tmp)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+    }
     std::fs::rename(&tmp, path)?;
+    persist::tighten_file_mode(path)?;
     Ok(())
 }
 

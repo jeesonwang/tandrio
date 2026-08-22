@@ -6,6 +6,20 @@ use nanobuild_types::{
 };
 use sha2::{Digest, Sha256};
 
+fn conversation_items_on_disk(path: &std::path::Path) -> Vec<ConversationItem> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines = text.lines().filter(|line| !line.is_empty()).peekable();
+    if lines
+        .peek()
+        .is_some_and(|line| line.starts_with(r#"{"schema_version""#))
+    {
+        lines.next();
+    }
+    lines
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 #[test]
 fn cwd_hash_is_16_hex_of_canonical_sha256() {
     let dir = tempfile::tempdir().unwrap();
@@ -36,9 +50,10 @@ async fn appends_one_json_object_per_item_and_flushes() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], r#"{"schema_version":2}"#);
 
-    let items: Vec<ConversationItem> = lines
+    let items: Vec<ConversationItem> = lines[1..]
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -132,12 +147,7 @@ async fn fills_missing_tool_results_with_interrupted() {
         other => panic!("{other:?}"),
     }
 
-    let on_disk: Vec<ConversationItem> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let on_disk = conversation_items_on_disk(&path);
     match on_disk.last() {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
@@ -184,12 +194,7 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
     }
     assert_eq!(req.items.get(4), Some(&ConversationItem::user("later")));
 
-    let on_disk: Vec<ConversationItem> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let on_disk = conversation_items_on_disk(&path);
     assert_eq!(on_disk, req.items, "disk order must match request order");
 }
 

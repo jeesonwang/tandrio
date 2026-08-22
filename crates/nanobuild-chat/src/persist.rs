@@ -1,13 +1,131 @@
 use std::fmt;
-use std::io::BufRead;
+use std::io::{self, BufRead};
 use std::path::Path;
 
 use nanobuild_types::ConversationItem;
+use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::ChatResult;
+use crate::{ChatError, ChatResult};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+const UNIX_FILE_MODE: u32 = 0o600;
+const UNIX_DIR_MODE: u32 = 0o700;
+
+/// On-disk JSONL layout. Append never writes a schema header; only spawn and
+/// atomic rewrite emit `{"schema_version":2}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistenceFormat {
+    LegacyV1,
+    SchemaV2,
+}
+
+impl PersistenceFormat {
+    pub(crate) fn from_schema_version(version: u32) -> Self {
+        if version <= 1 {
+            Self::LegacyV1
+        } else {
+            Self::SchemaV2
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SchemaHeader {
+    schema_version: u32,
+}
+
+/// Create a session directory.
+///
+/// Unix mode is `0700`. Windows keeps the platform ACL default (this crate is
+/// not a first-class Windows target).
+pub fn ensure_private_session_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    tighten_dir_mode(path)
+}
+
+/// Create/truncate a session artifact at `0600` (Unix). Windows: platform ACL.
+pub(crate) async fn open_private_create(path: &Path) -> io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(UNIX_FILE_MODE);
+    let file = opts.open(path).await?;
+    tighten_file_mode(path)?;
+    Ok(file)
+}
+
+/// Append a session artifact, creating it at `0600` if needed (Unix).
+pub(crate) async fn open_private_append(path: &Path) -> io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).write(true).append(true);
+    #[cfg(unix)]
+    opts.mode(UNIX_FILE_MODE);
+    let file = opts.open(path).await?;
+    tighten_file_mode(path)?;
+    Ok(file)
+}
+
+pub(crate) fn open_private_create_sync(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(UNIX_FILE_MODE);
+    }
+    let file = opts.open(path)?;
+    tighten_file_mode(path)?;
+    Ok(file)
+}
+
+pub(crate) fn open_private_create_new_sync(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(UNIX_FILE_MODE);
+    }
+    let file = opts.open(path)?;
+    tighten_file_mode(path)?;
+    Ok(file)
+}
+
+pub(crate) fn tighten_file_mode(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(UNIX_FILE_MODE);
+        std::fs::set_permissions(path, perms)?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn tighten_dir_mode(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(UNIX_DIR_MODE);
+        std::fs::set_permissions(path, perms)?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) async fn write_header<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W) -> ChatResult<()> {
+    let mut line = serde_json::to_vec(&SchemaHeader {
+        schema_version: SCHEMA_VERSION,
+    })?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JsonlErrorKind {
@@ -58,23 +176,35 @@ impl fmt::Display for MalformedJsonlSkip {
     }
 }
 
-fn parse_jsonl_line(raw: &[u8]) -> Result<Option<ConversationItem>, JsonlErrorKind> {
-    let text = std::str::from_utf8(raw).map_err(|_| JsonlErrorKind::Utf8)?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+fn line_content(buf: &[u8]) -> &[u8] {
+    let mut content = buf;
+    if let Some(stripped) = content.strip_suffix(b"\n") {
+        content = stripped;
     }
-    serde_json::from_str(trimmed)
-        .map(Some)
-        .map_err(|_| JsonlErrorKind::Json)
+    if let Some(stripped) = content.strip_suffix(b"\r") {
+        content = stripped;
+    }
+    content
 }
 
-pub(crate) fn read_jsonl(path: &Path) -> ChatResult<Vec<ConversationItem>> {
+fn parse_schema_header(trimmed: &str) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let n = obj.get("schema_version")?.as_u64()?;
+    u32::try_from(n).ok()
+}
+
+pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)> {
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
     let mut items = Vec::new();
     let mut buf = Vec::new();
     let mut line = 0u64;
+    let mut version = 1u32;
+    let mut seen_nonempty = false;
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
@@ -82,27 +212,80 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<Vec<ConversationItem>> {
             break;
         }
         line += 1;
-        let has_newline = buf.ends_with(&[b'\n']);
-        match parse_jsonl_line(&buf) {
-            Ok(None) => {}
-            Ok(Some(item)) => items.push(item),
-            Err(kind) => {
+        let has_newline = buf.ends_with(b"\n");
+        let content = line_content(&buf);
+        if has_newline && content.len() > MAX_JSONL_LINE_BYTES {
+            tracing::warn!(
+                line,
+                bytes = content.len(),
+                kind = "oversized",
+                "rejecting oversized JSONL line"
+            );
+            return Err(ChatError::OversizedJsonlLine {
+                line,
+                bytes: content.len(),
+                max: MAX_JSONL_LINE_BYTES,
+            });
+        }
+        let text = match std::str::from_utf8(content) {
+            Ok(text) => text,
+            Err(_) => {
                 if has_newline {
-                    MalformedJsonlSkip::new(line, n, kind).warn();
+                    MalformedJsonlSkip::new(line, n, JsonlErrorKind::Utf8).warn();
+                }
+                continue;
+            }
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !seen_nonempty {
+            seen_nonempty = true;
+            if let Some(found) = parse_schema_header(trimmed) {
+                if found > SCHEMA_VERSION {
+                    return Err(ChatError::UnsupportedSchema {
+                        found,
+                        supported: SCHEMA_VERSION,
+                    });
+                }
+                version = found;
+                continue;
+            }
+        }
+        match serde_json::from_str(trimmed) {
+            Ok(item) => items.push(item),
+            Err(_) => {
+                if has_newline {
+                    MalformedJsonlSkip::new(line, n, JsonlErrorKind::Json).warn();
                 }
             }
         }
     }
-    Ok(items)
+    Ok((version, items))
 }
 
-pub(crate) fn apply_current_system(items: &mut Vec<ConversationItem>, current_system: String) {
+pub(crate) fn apply_current_system(
+    items: &mut Vec<ConversationItem>,
+    current_system: String,
+) -> bool {
     match items
         .iter_mut()
         .find(|item| matches!(item, ConversationItem::System(_)))
     {
-        Some(slot) => *slot = ConversationItem::system(current_system),
-        None => items.insert(0, ConversationItem::system(current_system)),
+        Some(slot) => {
+            if let ConversationItem::System(existing) = slot {
+                if existing.content == current_system {
+                    return false;
+                }
+            }
+            *slot = ConversationItem::system(current_system);
+            true
+        }
+        None => {
+            items.insert(0, ConversationItem::system(current_system));
+            true
+        }
     }
 }
 
@@ -172,24 +355,21 @@ pub(crate) async fn rewrite_jsonl(
     path: &Path,
     items: &[ConversationItem],
 ) -> ChatResult<tokio::fs::File> {
-    let tmp = path.with_extension("jsonl.tmp");
+    let tmp = {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".tmp");
+        path.with_file_name(name)
+    };
     {
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)
-            .await?;
+        let mut file = open_private_create(&tmp).await?;
+        write_header(&mut file).await?;
         for item in items {
             write_item(&mut file, item).await?;
         }
     }
     tokio::fs::rename(&tmp, path).await?;
-    Ok(tokio::fs::OpenOptions::new()
-        .write(true)
-        .append(true)
-        .open(path)
-        .await?)
+    tighten_file_mode(path)?;
+    Ok(open_private_append(path).await?)
 }
 
 #[cfg(test)]
@@ -197,6 +377,17 @@ mod tests {
     use super::*;
 
     const SENTINEL: &str = "SECRET_PAYLOAD_SHOULD_NOT_APPEAR";
+
+    fn parse_jsonl_line(raw: &[u8]) -> Result<Option<ConversationItem>, JsonlErrorKind> {
+        let text = std::str::from_utf8(raw).map_err(|_| JsonlErrorKind::Utf8)?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(trimmed)
+            .map(Some)
+            .map_err(|_| JsonlErrorKind::Json)
+    }
 
     #[test]
     fn malformed_jsonl_log_fields_omit_payload() {
@@ -226,6 +417,233 @@ mod tests {
         assert!(!skip.to_string().contains(SENTINEL));
     }
 
+    #[tokio::test]
+    async fn new_session_starts_with_schema_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+        let first = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(first, r#"{"schema_version":2}"#);
+    }
+
+    #[tokio::test]
+    async fn legacy_file_without_header_loads_as_version_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+        let assistant =
+            serde_json::to_string(&ConversationItem::assistant("ok", Vec::new())).unwrap();
+        std::fs::write(&path, format!("{user}\n{assistant}\n")).unwrap();
+
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(
+            items,
+            vec![
+                ConversationItem::user("hi"),
+                ConversationItem::assistant("ok", Vec::new()),
+            ]
+        );
+
+        let path = dir.path().join("legacy.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let original = format!("{system}\n{user}\n{{\"type\":\"skip-me\"}}\n");
+        std::fs::write(&path, &original).unwrap();
+        let chat = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn legacy_append_stays_headerless_until_first_atomic_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+        std::fs::write(&path, format!("{system}\n{user}\n")).unwrap();
+
+        let chat = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_assistant(nanobuild_types::AssistantItem {
+            content: "ok".into(),
+            tool_calls: vec![],
+        })
+        .await
+        .unwrap();
+
+        let after_append = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after_append.lines().next().unwrap(), system.as_str());
+        assert!(!after_append.starts_with(r#"{"schema_version""#));
+
+        chat.replace_items(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            ConversationItem::assistant("ok", Vec::new()),
+        ])
+        .await
+        .unwrap();
+        drop(chat);
+
+        let first = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(first, r#"{"schema_version":2}"#);
+    }
+
+    #[tokio::test]
+    async fn rewrite_preserves_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.replace_items(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+        ])
+        .await
+        .unwrap();
+        drop(chat);
+
+        let first = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(first, r#"{"schema_version":2}"#);
+
+        let loaded = crate::handle::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        let items = loaded.items().await.unwrap();
+        assert_eq!(
+            items,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("hi"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn future_schema_is_rejected_without_rewriting_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let original = format!(
+            "{{\"schema_version\":{}}}\n{{\"type\":\"user\",\"content\":\"hi\"}}\n",
+            SCHEMA_VERSION + 1
+        );
+        std::fs::write(&path, &original).unwrap();
+        let error = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("UnsupportedSchema")
+                || error.to_string().contains("unsupported")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn oversized_jsonl_line_is_rejected_before_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut line = "x".repeat(MAX_JSONL_LINE_BYTES + 1);
+        line.push('\n');
+        std::fs::write(&path, &line).unwrap();
+        let error = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(!error.to_string().contains("xxx"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().len(), line.len());
+    }
+
+    #[tokio::test]
+    async fn schema_header_is_not_counted_as_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.record_usage(Some(nanobuild_types::TokenUsage {
+            total_tokens: Some(1),
+            completeness: nanobuild_types::UsageCompleteness::Complete,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        drop(chat);
+
+        let meta = crate::usage::read_meta(&crate::usage::meta_path_for(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.jsonl_item_count, 1);
+        let lines = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count();
+        assert_eq!(lines, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_artifacts_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        ensure_private_session_dir(&session_dir).unwrap();
+        let dir_mode = std::fs::metadata(&session_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let path = session_dir.join("s.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.record_usage(Some(nanobuild_types::TokenUsage {
+            total_tokens: Some(1),
+            completeness: nanobuild_types::UsageCompleteness::Complete,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        chat.replace_items(vec![ConversationItem::system("sys")])
+            .await
+            .unwrap();
+        drop(chat);
+
+        let jsonl_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(jsonl_mode, 0o600);
+        let meta_mode = std::fs::metadata(crate::usage::meta_path_for(&path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(meta_mode, 0o600);
+    }
+
     #[test]
     fn read_jsonl_skips_malformed_line_and_keeps_good_items() {
         let dir = tempfile::tempdir().unwrap();
@@ -238,7 +656,8 @@ mod tests {
         )
         .unwrap();
 
-        let items = read_jsonl(&path).unwrap();
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 1);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0], ConversationItem::system("sys"));
         assert_eq!(items[1], ConversationItem::user("hi"));

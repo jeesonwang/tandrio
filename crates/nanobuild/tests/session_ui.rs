@@ -720,18 +720,24 @@ async fn session_ui_new_session_receives_resume_path() {
 #[test]
 fn resolve_slash_resume_exact_prefix_and_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("aaa111.jsonl");
-    let b = dir.path().join("aaa222.jsonl");
-    let c = dir.path().join("bbb333.jsonl");
+    let a_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let b_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab";
+    let c_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let a = dir.path().join(format!("{a_id}.jsonl"));
+    let b = dir.path().join(format!("{b_id}.jsonl"));
+    let c = dir.path().join(format!("{c_id}.jsonl"));
     std::fs::write(&a, "").unwrap();
     std::fs::write(&b, "").unwrap();
     std::fs::write(&c, "").unwrap();
 
-    assert_eq!(resolve_slash_resume(&a, "bbb333").unwrap(), c);
-    assert_eq!(resolve_slash_resume(&a, "bbb333.jsonl").unwrap(), c);
-    assert_eq!(resolve_slash_resume(&a, "bbb").unwrap(), c);
-    assert_eq!(resolve_slash_resume(&a, "aaa111").unwrap(), a);
-    let err = resolve_slash_resume(&a, "aaa").unwrap_err();
+    assert_eq!(resolve_slash_resume(&a, c_id).unwrap(), c);
+    assert_eq!(
+        resolve_slash_resume(&a, &format!("{c_id}.jsonl")).unwrap(),
+        c
+    );
+    assert_eq!(resolve_slash_resume(&a, "bbbb").unwrap(), c);
+    assert_eq!(resolve_slash_resume(&a, a_id).unwrap(), a);
+    let err = resolve_slash_resume(&a, "aaaaaaaa").unwrap_err();
     assert!(err.contains("ambiguous"), "{err}");
     let err = resolve_slash_resume(&a, "zzz").unwrap_err();
     assert!(err.contains("no session"), "{err}");
