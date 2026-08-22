@@ -476,6 +476,17 @@ async fn commit_rewind(
         *rewind_pause = Some(pause);
         return Err(error.into());
     }
+    #[cfg(test)]
+    if crate::rewind_txn::txn_fault::take_fail_after_conversation() {
+        *failed = Some("injected conversation failure after rename".into());
+        return Err(ChatError::PersistenceFailed(
+            "injected conversation rename failure after apply".into(),
+        ));
+    }
+    if let Err(error) = crate::rewind_txn::persist_conversation_applied(&session_path) {
+        *failed = Some("rewind journal update failed".into());
+        return Err(ChatError::PersistenceFailed(error.to_string()));
+    }
     persist::tighten_file_mode(&session_path)?;
     match persist::open_private_append(&session_path).await {
         Ok(new_writer) => {
@@ -487,11 +498,23 @@ async fn commit_rewind(
             return Err(error.into());
         }
     }
+    #[cfg(test)]
+    if crate::rewind_txn::txn_fault::take_fail_meta_rename() {
+        *failed = Some("injected meta rename failure".into());
+        return Err(ChatError::PersistenceFailed(
+            "injected meta rename failure".into(),
+        ));
+    }
     if let Err(error) =
         tokio::fs::rename(&pause.meta_tmp, &crate::usage::meta_path_for(&session_path)).await
     {
         tracing::error!(error = %error, "rewind meta rename failed after conversation commit");
+        *failed = Some(error.to_string());
         return Err(error.into());
+    }
+    if let Err(error) = crate::rewind_txn::persist_meta_applied(&session_path) {
+        *failed = Some("rewind journal update failed".into());
+        return Err(ChatError::PersistenceFailed(error.to_string()));
     }
     persist::tighten_file_mode(&crate::usage::meta_path_for(&session_path))?;
     persist::sync_parent_dir(&session_path)?;

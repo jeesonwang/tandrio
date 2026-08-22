@@ -143,13 +143,10 @@ async fn commit_rewind(mut txn: RewindTransaction, guard: ChatRewindGuard) -> Re
         return rollback_report_without_guard(txn, error).await;
     }
     if let Err(error) = txn.mark_conversation_applied() {
-        return RewindReport {
-            target: Some(target),
-            restored: files.restored,
-            deleted: files.deleted,
-            message: format!("rewind applied but journal update failed: {error}"),
-            ..Default::default()
-        };
+        return rollback_report_without_guard(txn, error).await;
+    }
+    if let Err(error) = txn.mark_meta_applied() {
+        return rollback_report_without_guard(txn, error).await;
     }
     if let Err(error) = txn.finish_committed().await {
         return RewindReport {

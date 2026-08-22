@@ -78,6 +78,8 @@ pub struct RewindJournal {
     #[serde(default)]
     pub conversation_applied: bool,
     #[serde(default)]
+    pub meta_applied: bool,
+    #[serde(default)]
     pub points_applied: bool,
 }
 
@@ -194,6 +196,7 @@ pub async fn prepare_rewind_transaction(
             meta_backup,
             points_backup,
             conversation_applied: false,
+            meta_applied: false,
             points_applied: false,
         };
         let txn = RewindTransaction { journal };
@@ -315,6 +318,10 @@ fn stage_file(
 
 impl RewindTransaction {
     pub fn persist_journal(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if txn_fault::take_fail_persist() {
+            return Err(io::Error::other("injected journal persist failure"));
+        }
         let path = rewind_txn_path(&self.journal.session_path);
         let bytes = serde_json::to_vec_pretty(&self.journal).map_err(io::Error::other)?;
         persist::write_private_bytes(&path, &bytes)?;
@@ -364,6 +371,12 @@ impl RewindTransaction {
         Ok(())
     }
 
+    pub fn mark_meta_applied(&mut self) -> Result<(), TxnError> {
+        self.journal.meta_applied = true;
+        self.persist_journal()?;
+        Ok(())
+    }
+
     pub async fn rollback(&mut self) -> Result<(), TxnError> {
         self.journal.phase = RewindPhase::RollingBack;
         self.persist_journal()?;
@@ -384,18 +397,20 @@ impl RewindTransaction {
             self.journal.points_applied = false;
             self.persist_journal()?;
         }
-        if self.journal.conversation_applied {
+        if self.journal.conversation_applied || self.journal.conversation_backup.is_some() {
             restore_session_artifact(
                 self.journal.session_path.clone(),
                 self.journal.conversation_backup.as_deref(),
             )?;
-            if let Some(meta_backup) = &self.journal.meta_backup {
-                restore_session_artifact(
-                    usage::meta_path_for(&self.journal.session_path),
-                    Some(meta_backup),
-                )?;
-            }
             self.journal.conversation_applied = false;
+            self.persist_journal()?;
+        }
+        if self.journal.meta_applied || self.journal.meta_backup.is_some() {
+            restore_session_artifact(
+                usage::meta_path_for(&self.journal.session_path),
+                self.journal.meta_backup.as_deref(),
+            )?;
+            self.journal.meta_applied = false;
             self.persist_journal()?;
         }
         self.cleanup_staging().await?;
@@ -564,6 +579,35 @@ fn apply_unix_mode(root: &Path, path: &Path, mode: Option<u32>) -> io::Result<()
     Ok(())
 }
 
+pub(crate) fn persist_conversation_applied(session_path: &Path) -> Result<(), TxnError> {
+    update_journal_on_disk(session_path, |journal| {
+        journal.conversation_applied = true;
+    })
+}
+
+pub(crate) fn persist_meta_applied(session_path: &Path) -> Result<(), TxnError> {
+    update_journal_on_disk(session_path, |journal| {
+        journal.meta_applied = true;
+    })
+}
+
+fn update_journal_on_disk(
+    session_path: &Path,
+    update: impl FnOnce(&mut RewindJournal),
+) -> Result<(), TxnError> {
+    let path = rewind_txn_path(session_path);
+    let raw = std::fs::read(&path)?;
+    let mut journal: RewindJournal = serde_json::from_slice(&raw).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid rewind journal: {error}"),
+        )
+    })?;
+    update(&mut journal);
+    RewindTransaction { journal }.persist_journal()?;
+    Ok(())
+}
+
 fn restore_session_artifact(dest: PathBuf, backup: Option<&Path>) -> Result<(), TxnError> {
     match backup {
         Some(backup) => {
@@ -627,6 +671,9 @@ pub(crate) mod txn_fault {
     static AFTER_APPLY: Mutex<Option<Box<dyn FnOnce(PathBuf) + Send>>> = Mutex::new(None);
     static FAIL_POINTS: Mutex<bool> = Mutex::new(false);
     static FAIL_CONVERSATION: Mutex<bool> = Mutex::new(false);
+    static FAIL_AFTER_CONVERSATION: Mutex<bool> = Mutex::new(false);
+    static FAIL_META_RENAME: Mutex<bool> = Mutex::new(false);
+    static FAIL_PERSIST: Mutex<bool> = Mutex::new(false);
 
     pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
         FAULT_LOCK.lock().await
@@ -674,6 +721,39 @@ pub(crate) mod txn_fault {
 
     pub fn take_fail_conversation() -> bool {
         let mut flag = FAIL_CONVERSATION.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_after_conversation_rename() {
+        *FAIL_AFTER_CONVERSATION.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_after_conversation() -> bool {
+        let mut flag = FAIL_AFTER_CONVERSATION.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_meta_rename() {
+        *FAIL_META_RENAME.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_meta_rename() -> bool {
+        let mut flag = FAIL_META_RENAME.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_journal_persist() {
+        *FAIL_PERSIST.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_persist() -> bool {
+        let mut flag = FAIL_PERSIST.lock().expect("txn fault");
         let set = *flag;
         *flag = false;
         set
