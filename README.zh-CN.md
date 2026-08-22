@@ -10,13 +10,14 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 - 会话界面（终端原生滚动 + 底部输入）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
-- 七个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`await_bash`（自动放行）
+- 八个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`delete_file`、`bash`（需确认）；`await_bash`（自动放行）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
 - turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
 - `/compact`；按 token 预算在窗口耗尽前自动压缩，prompt 超限时再压缩一次并重新采样
+- `/rewind [N]` 按稳定 prompt index 恢复文件与会话；本版本不提供 `/fork` 或 rename 工具
 - `--resume` 按当前工作目录续上最近一份 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
 
@@ -65,7 +66,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-会话内斜杠命令：`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/exit`。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝。
+会话内斜杠命令：`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝。本版本不提供 `/fork`。
 
 ## 配置
 
@@ -125,7 +126,15 @@ auto_compact_threshold_percent = 85
 ~/.nanobuild/sessions/<cwd-sha256 前 16 位十六进制>/<uuidv7>.jsonl
 ```
 
-`--resume` 按 mtime 取该目录最新文件；`--resume <id>` 按完整 stem 或唯一前缀选会话。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 列出该 cwd 已保存的会话；`/resume <id>` 切换到指定会话。
+`--resume` 按 mtime 取该目录最新文件；`--resume <id>` 按完整 stem 或唯一前缀选会话。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 列出该 cwd 已保存的会话；`/resume <id>` 切换到指定会话。rewind sidecar（`*.jsonl.rewind_points`）不是会话。
+
+JSONL 会话与 usage meta sidecar 共用 `SCHEMA_VERSION = 2`。legacy v1（无 header）的 load/append 不改写文件；第一次原子 repair / replace / compact / rewind 才升级。未来 schema 版本会拒绝读取且不改写该文件。
+
+Token usage：只有 **Complete** 的 provider 用量才建立权威上下文基线。**Partial** 或 **Missing**（包括全 0 的 Complete）回退本地估算。`/compact` 后仍保留按比例缩放的 Complete 基线（`Some`）；rewind 按剩余 items 重播种并丢掉基线。
+
+Provider opaque state（Messages thinking signature、Responses 原始 output item）按原始词法字节持久化，且只对同一 provider scope（backend + provider id + model）回放。同 backend 换 provider 或 model 不会回放外来 reasoning。
+
+`/rewind [N]` 定位 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。快照只覆盖 UTF-8、不超过 1 MiB 的文件；unsupported 或 tainted checkpoint 会拒绝文件 rewind；被 `/compact` 丢掉的 target 明确拒绝。未完成的 rewind 事务从 journal 恢复。本版本不提供 `/fork` 或 rename 工具。
 
 ## 仓库目录
 
@@ -197,7 +206,7 @@ flowchart BT
 | --- | --- |
 | `nanobuild-types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
-| `nanobuild-tools` | `Tool` trait、`ToolBridge`、七个工具、`PermissionHandle` |
+| `nanobuild-tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
 | `nanobuild-agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
 | `nanobuild-shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
@@ -239,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-工具串行执行。相对路径相对 cwd。`write_file` / `search_replace` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的批准绑定本次 call 的 canonical 精确路径（只有缺 pattern 的 Ask 才是 call-wide）。
+工具串行执行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` / `delete_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`delete_file` 是 edit 工具（敏感 edit deny 生效），可用 `/rewind` 恢复内容与 mode。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
 
 ```text
 src/
@@ -248,7 +257,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / bash.rs / await_bash.rs
+    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / await_bash.rs
     └── mod.rs
 ```
 
@@ -264,13 +273,14 @@ src/
 
 ### `crates/nanobuild-chat`
 
-一个会话一个 actor。每条 item 在 flush 成功后追加到 JSONL。缺 `ToolResult` 的 `tool_calls` 在加载和每次 `build_request` 时补成 `interrupted`。
+一个会话一个 actor。每条 item 在 flush 成功后追加到 JSONL。缺 `ToolResult` 的 `tool_calls` 在加载和每次 `build_request` 时补成 `interrupted`。JSONL 与 usage meta 共用 `SCHEMA_VERSION = 2`。
 
 ```text
 src/
 ├── handle.rs / actor.rs / commands.rs
-├── persist.rs / compact.rs
-└── session_id.rs   # cwd 哈希、UUIDv7 文件名、按 mtime 取最新
+├── persist.rs / compact.rs / usage.rs
+├── rewind.rs / rewind_txn.rs
+└── session_id.rs   # cwd 哈希、UUIDv7 文件名、按 mtime 取最新；跳过 rewind sidecar
 ```
 
 ### `crates/nanobuild-shell`
@@ -283,6 +293,7 @@ src/
 └── session/
     ├── actor.rs / handle.rs / commands.rs / events.rs
     ├── spawn.rs / turn.rs / tool_calls.rs / compact.rs
+    ├── rewind_cmd.rs / rewind_state.rs
     └── mod.rs      # RunningTurn、TurnCtx
 ```
 
@@ -325,6 +336,7 @@ CLI  ─┬─ 无 -p → SessionUi
 └── sessions/
     └── <cwd 哈希 16 位十六进制>/
         └── <uuidv7>.jsonl
+            （另有 <uuidv7>.jsonl.rewind_points sidecar，不列入会话列表）
 ```
 
 从 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。不扫描 `Claude.md` 或其他规则目录。

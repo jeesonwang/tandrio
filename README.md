@@ -10,13 +10,14 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 
 - Session UI (native terminal scroll + bottom input) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
-- Seven tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `await_bash` (auto-allow)
+- Eight tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `delete_file`, `bash` (confirm); `await_bash` (auto-allow)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
 - Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
 - `/compact`; token-budgeted auto-compaction before the window fills, plus one compact-and-resample recovery on prompt overflow
+- `/rewind [N]` restores files and conversation to a stable prompt index; this version does not provide `/fork` or a rename tool
 - `--resume` resumes the latest JSONL session for the current working directory
 - macOS / Linux (Windows is not a first-class target)
 
@@ -65,7 +66,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/exit`. Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission prompt: `y` once / `a` this session / `n` deny.
+Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`. Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission prompt: `y` once / `a` this session / `n` deny. This version does not provide `/fork`.
 
 ## Configuration
 
@@ -125,7 +126,15 @@ Sessions are JSONL files:
 ~/.nanobuild/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
 ```
 
-`--resume` picks the newest file in that directory by mtime; `--resume <id>` selects by exact stem or unique prefix. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd; `/resume <id>` switches to one.
+`--resume` picks the newest file in that directory by mtime; `--resume <id>` selects by exact stem or unique prefix. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd; `/resume <id>` switches to one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
+
+JSONL conversation files and the usage meta sidecar share `SCHEMA_VERSION = 2`. Legacy v1 (headerless) load/append does not rewrite the file; the first atomic repair / replace / compact / rewind upgrades it. A future schema version is refused and the file is left untouched.
+
+Token usage: only a **Complete** provider usage report establishes an authoritative context baseline. **Partial** or **Missing** (including all-zero Complete) falls back to the local estimate. After `/compact`, a Complete baseline is scaled and kept (`Some`); rewind reseeds from the remaining items and drops the baseline.
+
+Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
+
+`/rewind [N]` targets `User.prompt_index` (starting at 1), not “the Nth remaining user”. Snapshots are UTF-8 files up to 1 MiB; unsupported or tainted checkpoints refuse file rewind; a target removed by `/compact` is refused. Incomplete rewind transactions are recovered from a journal. This version does not provide `/fork` or a rename tool.
 
 ## Repository layout
 
@@ -197,7 +206,7 @@ flowchart BT
 | --- | --- |
 | `nanobuild-types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
-| `nanobuild-tools` | `Tool` trait, `ToolBridge`, seven tools, `PermissionHandle` |
+| `nanobuild-tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
 | `nanobuild-agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
 | `nanobuild-shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
@@ -239,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-Tools run serially. Relative paths are relative to cwd. `write_file` / `search_replace` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask grants an exact canonical path for that tool call (or call-wide only when `pattern` is omitted).
+Tools run serially. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `search_replace` / `delete_file` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `delete_file` is an edit tool (sensitive edit deny applies) and `/rewind` can restore its content and mode. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
 
 ```text
 src/
@@ -248,7 +257,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / bash.rs / await_bash.rs
+    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / await_bash.rs
     └── mod.rs
 ```
 
@@ -264,13 +273,14 @@ src/
 
 ### `crates/nanobuild-chat`
 
-One actor per session. Every item is appended to JSONL after a successful flush. Missing `ToolResult`s for dangling `tool_calls` are filled as `interrupted` on load and on every `build_request`.
+One actor per session. Every item is appended to JSONL after a successful flush. Missing `ToolResult`s for dangling `tool_calls` are filled as `interrupted` on load and on every `build_request`. JSONL and usage meta share `SCHEMA_VERSION = 2`.
 
 ```text
 src/
 ├── handle.rs / actor.rs / commands.rs
-├── persist.rs / compact.rs
-└── session_id.rs   # cwd hash, UUIDv7 filenames, latest-by-mtime
+├── persist.rs / compact.rs / usage.rs
+├── rewind.rs / rewind_txn.rs
+└── session_id.rs   # cwd hash, UUIDv7 filenames, latest-by-mtime; rewind sidecar skipped
 ```
 
 ### `crates/nanobuild-shell`
@@ -283,6 +293,7 @@ src/
 └── session/
     ├── actor.rs / handle.rs / commands.rs / events.rs
     ├── spawn.rs / turn.rs / tool_calls.rs / compact.rs
+    ├── rewind_cmd.rs / rewind_state.rs
     └── mod.rs      # RunningTurn, TurnCtx
 ```
 
@@ -325,6 +336,7 @@ CLI  ─┬─ (no -p) → SessionUi
 └── sessions/
     └── <16-hex cwd hash>/
         └── <uuidv7>.jsonl
+            (+ <uuidv7>.jsonl.rewind_points sidecar, not listed as a session)
 ```
 
 `AGENTS.md` files from the git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). `Claude.md` / extra rule dirs are not scanned.

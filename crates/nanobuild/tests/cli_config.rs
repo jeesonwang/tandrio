@@ -8,10 +8,13 @@ use nanobuild::{
     EnvSnapshot, ResumeError,
 };
 use nanobuild_agent::AgentDefinition;
-use nanobuild_sampler::derive_provider_scope;
-use nanobuild_shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring};
+use nanobuild_chat::ChatStateHandle;
+use nanobuild_sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use nanobuild_shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
 use nanobuild_tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
-use nanobuild_types::ProviderScope;
+use nanobuild_types::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
+use tokio::sync::oneshot;
+use tokio::time::{timeout, Duration};
 
 fn empty_cli() -> Cli {
     Cli::try_parse_from(["nanobuild"]).unwrap()
@@ -635,5 +638,127 @@ async fn empty_config_enforces_write_boundary() {
         &handle.policy().writable_roots
     ));
     assert!(!target.exists());
+    handle.send(SessionCommand::Shutdown);
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }])
+}
+
+fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(content, tool_calls),
+    }])
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+async fn prompt_and_wait(
+    handle: &nanobuild_shell::SessionHandle,
+    prompt_id: &str,
+    text: &str,
+) -> TurnOutcome {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: prompt_id.into(),
+        text: text.into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(8), rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "NANOBUILD_TEST_MARKER=1").unwrap();
+    let wiring_handle = spawn_empty_config_host(dir.path().to_path_buf()).await;
+    assert_empty_config_session_policy(wiring_handle.policy(), &wiring_handle.cwd());
+    wiring_handle.send(SessionCommand::Shutdown);
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("escaped.txt");
+    let write_args = format!(r#"{{"path":"{}","content":"escaped"}}"#, target.display());
+    let cwd = dir.path().to_path_buf();
+    let policy = session_policy_from_app_config(&empty_cfg(), &cwd).unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("empty-exec.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![
+                tool_call("c1", "bash", r#"{"command":"echo hi"}"#),
+                tool_call("c2", "read_file", r#"{"target_file":".env"}"#),
+                tool_call("c3", "write_file", &write_args),
+            ],
+        ),
+        completed_text("done"),
+    ]);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_config_wiring(&cwd),
+        None,
+    );
+    assert_empty_config_session_policy(handle.policy(), &handle.cwd());
+    assert!(handle.policy().bash_verdict().is_none());
+    assert!(policy.bash_verdict().is_none());
+    let outcome = prompt_and_wait(&handle, "p1", "probe defaults").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    let results: Vec<String> = chat
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        results.iter().any(|content| content.contains("hi")),
+        "empty-config bash echo hi must run: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|content| content.starts_with("permission denied")
+                && (content.contains(".env") || content.contains("denied"))),
+        "read .env must Deny: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|content| content.contains("permission denied")
+                && (content.contains("writable")
+                    || content.contains("outside")
+                    || content.contains("denied"))),
+        "cwd-outside write_file must Deny: {results:?}"
+    );
+    assert!(
+        !target.exists(),
+        "denied write_file must not create the file"
+    );
     handle.send(SessionCommand::Shutdown);
 }
