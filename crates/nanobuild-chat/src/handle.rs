@@ -55,7 +55,7 @@ impl ChatStateHandle {
             )
         };
         let (ledger, meta_next) = load_validated_ledger(&path, &items);
-        let next_prompt_index = reconcile_prompt_index(&path, &items, &ledger, meta_next).await;
+        let next_prompt_index = reconcile_prompt_index(&path, &items, &ledger, meta_next).await?;
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
@@ -278,26 +278,32 @@ async fn reconcile_prompt_index(
     items: &[ConversationItem],
     ledger: &TokenLedger,
     meta_next: u64,
-) -> u64 {
+) -> ChatResult<u64> {
     let jsonl_next = crate::rewind::next_index_from_items(items);
     let rewind_path = crate::rewind::rewind_points_path(path);
-    let rewind_next = match crate::rewind::repair_points_for_indexed_users(
+    let points = match crate::rewind::repair_points_for_indexed_users(
         &rewind_path,
         &crate::rewind::indexed_prompt_indices(items),
     )
     .await
     {
-        Ok(points) => crate::rewind::next_index_from_points(&points),
-        Err(_) => 1,
+        Ok(points) => points,
+        Err(error) => {
+            tracing::error!(error = %error, "rewind point repair failed; session not usable");
+            return Err(error.into());
+        }
     };
+    let rewind_next = crate::rewind::next_index_from_points(&points);
     let next = meta_next.max(jsonl_next).max(rewind_next).max(1);
     if next != meta_next {
-        let _ = usage::write_meta_atomic(
+        if let Err(error) = usage::write_meta_atomic(
             &usage::meta_path_for(path),
             &usage::SessionMeta::new(next, items.len() as u64, ledger.clone()),
-        );
+        ) {
+            tracing::warn!(error = %error, "failed to persist reconciled prompt index");
+        }
     }
-    next
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -520,6 +526,80 @@ mod tests {
         chat.reseed_after_compaction(&items).await.unwrap();
         let compacted = chat.usage_snapshot().await.unwrap();
         assert!(compacted.authoritative_total.is_some());
+    }
+
+    #[tokio::test]
+    async fn load_fails_closed_when_rewind_rewrite_cannot_repair_missing_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("one".into(), 1)
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("two".into(), 2)
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("three".into(), 3)
+            .await
+            .unwrap();
+        drop(chat);
+
+        let rewind_path = crate::rewind::rewind_points_path(&path);
+        crate::rewind::append_point(&rewind_path, &crate::rewind::RewindPoint::new(1))
+            .await
+            .unwrap();
+        crate::rewind::append_point(&rewind_path, &crate::rewind::RewindPoint::new(3))
+            .await
+            .unwrap();
+
+        crate::rewind::fault::fail_rewrite_rename_for(rewind_path.clone());
+
+        let err = match ChatStateHandle::load(path.clone(), "sys".into()).await {
+            Ok(_) => panic!("load must fail when missing rewind points cannot be rewritten"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("one") && !msg.contains("two") && !msg.contains("three"),
+            "repair error must not dump payloads: {msg}"
+        );
+        let loaded = crate::rewind::load_points(&rewind_path).await.unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|point| point.prompt_index)
+                .collect::<Vec<_>>(),
+            vec![1, 3],
+            "failed rewrite must leave the hole at index 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_fails_closed_when_rewind_points_path_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("keep".into(), 1)
+            .await
+            .unwrap();
+        drop(chat);
+
+        let rewind_path = crate::rewind::rewind_points_path(&path);
+        std::fs::create_dir(&rewind_path).unwrap();
+
+        let err = match ChatStateHandle::load(path, "sys".into()).await {
+            Ok(_) => panic!("load must fail when rewind repair cannot read points"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("keep"),
+            "repair error must not dump payloads: {msg}"
+        );
     }
 
     #[tokio::test]

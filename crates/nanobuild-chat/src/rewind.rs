@@ -190,6 +190,10 @@ pub async fn rewrite_points_atomic(path: &Path, points: &[RewindPoint]) -> std::
         drop(file);
         #[cfg(test)]
         fault::take_before_rewrite_rename(&tmp);
+        #[cfg(test)]
+        if fault::take_fail_rewrite(path) {
+            return Err(std::io::Error::other("injected rewrite failure"));
+        }
         tokio::fs::rename(&tmp, path).await?;
         crate::persist::tighten_file_mode(path)?;
         if let Some(parent) = path.parent() {
@@ -461,7 +465,7 @@ async fn validate_and_repair_append_tail(path: &Path, next_index: u64) -> std::i
 }
 
 #[cfg(test)]
-mod fault {
+pub(crate) mod fault {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -469,6 +473,7 @@ mod fault {
     static BEFORE_OPEN: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
     static AFTER_METADATA: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
     static BEFORE_REWRITE_RENAME: Mutex<Option<Box<dyn FnOnce(PathBuf) + Send>>> = Mutex::new(None);
+    static FAIL_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FORCE_OPEN_ERROR: Mutex<Option<io::ErrorKind>> = Mutex::new(None);
 
     pub fn set_before_open(hook: impl FnOnce() + Send + 'static) {
@@ -481,6 +486,20 @@ mod fault {
 
     pub fn set_before_rewrite_rename(hook: impl FnOnce(PathBuf) + Send + 'static) {
         *BEFORE_REWRITE_RENAME.lock().expect("rewind fault") = Some(Box::new(hook));
+    }
+
+    pub fn fail_rewrite_rename_for(path: PathBuf) {
+        FAIL_REWRITE.lock().expect("rewind fault").push(path);
+    }
+
+    pub fn take_fail_rewrite(path: &Path) -> bool {
+        let mut pending = FAIL_REWRITE.lock().expect("rewind fault");
+        if let Some(index) = pending.iter().position(|p| p == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_force_open_error(kind: io::ErrorKind) {

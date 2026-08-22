@@ -311,4 +311,99 @@ mod tests {
         assert!(out.prompt_text.contains("delete refused"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_file_parent_swap_before_unlink_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(inside.join("note.txt"), "inside").unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&inside, &alias).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("note.txt");
+        std::fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+
+        let alias_for_hook = alias.clone();
+        let outside_for_hook = outside.path().to_path_buf();
+        crate::anchored::fault::set_before_unlink_for(
+            dir.path().join("alias/note.txt"),
+            move || {
+                std::fs::remove_file(&alias_for_hook).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, &alias_for_hook).unwrap();
+            },
+        );
+
+        let session = bounded_session(&dir);
+        let ctx = ctx_at(
+            &dir,
+            Some(existed_observer()),
+            Some(WritePathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+        );
+        let out = DeleteFileTool
+            .run(
+                &ctx,
+                DeleteFileArgs {
+                    path: "alias/note.txt".into(),
+                },
+            )
+            .await;
+        assert!(!out.ok, "{}", out.prompt_text);
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "OUTSIDE-SECRET"
+        );
+        assert!(inside.join("note.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_file_leaf_swap_before_unlink_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "hello").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("leaked.txt");
+        std::fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+
+        let target_for_hook = target.clone();
+        let sentinel_for_hook = sentinel.clone();
+        crate::anchored::fault::set_before_unlink_for(target.clone(), move || {
+            std::fs::remove_file(&target_for_hook).unwrap();
+            std::os::unix::fs::symlink(&sentinel_for_hook, &target_for_hook).unwrap();
+        });
+
+        let session = bounded_session(&dir);
+        let ctx = ctx_at(
+            &dir,
+            Some(existed_observer()),
+            Some(WritePathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+        );
+        let out = DeleteFileTool
+            .run(
+                &ctx,
+                DeleteFileArgs {
+                    path: "note.txt".into(),
+                },
+            )
+            .await;
+        assert!(!out.ok, "{}", out.prompt_text);
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "OUTSIDE-SECRET"
+        );
+        assert!(
+            target
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink()),
+            "fail closed must not unlink the swapped leaf"
+        );
+    }
 }

@@ -503,6 +503,123 @@ async fn write_file_use_time_guard_catches_symlink_swap() {
     std::mem::forget(dir);
 }
 
+#[tokio::test]
+async fn delete_file_use_time_guard_catches_symlink_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let inside = cwd.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(inside.join("pwned.txt"), "inside").unwrap();
+    let link = cwd.join("alias");
+    std::os::unix::fs::symlink(&inside, &link).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("pwned.txt");
+    std::fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+    let permission = Arc::new(SwapThenAllow {
+        link: link.clone(),
+        outside: outside.path().to_path_buf(),
+        swapped: AtomicBool::new(false),
+    });
+    let session = SessionPolicy {
+        policy: PermissionPolicy::default(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "delete_file",
+                r#"{"path":"alias/pwned.txt"}"#,
+            )],
+        ),
+        completed_text("done"),
+    ]);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        permission,
+        test_wiring().with_policy(session),
+        None,
+    );
+    let _ = prompt_and_wait(&handle, "p1", "swap-delete").await;
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "OUTSIDE-SECRET"
+    );
+    let results = tool_results(&chat.items().await.unwrap());
+    assert!(
+        results.iter().any(|c| c.starts_with("permission denied")
+            || c.contains("delete refused")
+            || c.contains("failed to delete")),
+        "{results:?}"
+    );
+    std::mem::forget(dir);
+}
+
+#[tokio::test]
+async fn delete_file_use_time_guard_catches_leaf_symlink_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let victim = cwd.join("victim.txt");
+    std::fs::write(&victim, "inside").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("leaked.txt");
+    std::fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+    let permission = Arc::new(SwapThenAllow {
+        link: victim.clone(),
+        outside: sentinel.clone(),
+        swapped: AtomicBool::new(false),
+    });
+    let session = SessionPolicy {
+        policy: PermissionPolicy::default(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call("c1", "delete_file", r#"{"path":"victim.txt"}"#)],
+        ),
+        completed_text("done"),
+    ]);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        permission,
+        test_wiring().with_policy(session),
+        None,
+    );
+    let _ = prompt_and_wait(&handle, "p1", "swap-leaf-delete").await;
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "OUTSIDE-SECRET"
+    );
+    let results = tool_results(&chat.items().await.unwrap());
+    assert!(
+        results.iter().any(|c| c.starts_with("permission denied")
+            || c.contains("delete refused")
+            || c.contains("failed to delete")),
+        "{results:?}"
+    );
+    std::mem::forget(dir);
+}
+
 #[test]
 fn empty_session_policy_allows_echo_hi() {
     let session = SessionPolicy::default();

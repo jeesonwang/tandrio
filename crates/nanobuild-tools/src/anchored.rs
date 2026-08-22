@@ -27,6 +27,8 @@ pub fn write_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::Result<(
 
 /// Unlink a regular file through an anchored parent handle.
 pub fn unlink_nofollow(root: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::take_before_unlink(root, path);
     let (parent, leaf) = walk_under_root(root, path, Mkdir::No)?;
     unlinkat_file(&parent, &leaf)
 }
@@ -323,6 +325,24 @@ fn unlinkat(dirfd: i32, name: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(unix)]
 fn unlinkat_file(parent: &File, leaf: &std::ffi::CStr) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     unlinkat(parent.as_raw_fd(), leaf)
 }
 
@@ -350,6 +370,34 @@ fn unsupported() -> io::Error {
         io::ErrorKind::Unsupported,
         "anchored no-follow I/O is not supported on this platform",
     )
+}
+
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static BEFORE_UNLINK: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
+
+    pub fn set_before_unlink_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        BEFORE_UNLINK
+            .lock()
+            .expect("unlink fault")
+            .push((path, Box::new(hook)));
+    }
+
+    pub fn take_before_unlink(_root: &Path, path: &Path) {
+        let hook = {
+            let mut pending = BEFORE_UNLINK.lock().expect("unlink fault");
+            pending
+                .iter()
+                .position(|(p, _)| p == path)
+                .map(|index| pending.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -391,5 +439,47 @@ mod tests {
         std::os::unix::fs::symlink(&outside_file, &leaf).unwrap();
         let result = open_nofollow(dir.path(), &leaf);
         assert!(result.is_err(), "anchored read must fail after leaf swap");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_after_parent_symlink_swap_does_not_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        fs::create_dir(&inside).unwrap();
+        let target = inside.join("file.txt");
+        fs::write(&target, "ok").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("file.txt");
+        fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+        fs::remove_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &inside).unwrap();
+        let result = unlink_nofollow(dir.path(), &target);
+        assert!(
+            result.is_err(),
+            "anchored unlink must fail after parent swap"
+        );
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "OUTSIDE-SECRET");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_after_leaf_symlink_swap_does_not_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("victim.txt");
+        fs::write(&leaf, "inside").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("leaked.txt");
+        fs::write(&sentinel, "OUTSIDE-SECRET").unwrap();
+        fs::remove_file(&leaf).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &leaf).unwrap();
+        let result = unlink_nofollow(dir.path(), &leaf);
+        assert!(result.is_err(), "anchored unlink must fail after leaf swap");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "OUTSIDE-SECRET");
+        assert!(
+            leaf.symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink()),
+            "fail closed must not unlink the swapped leaf"
+        );
     }
 }
