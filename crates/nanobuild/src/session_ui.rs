@@ -879,6 +879,13 @@ async fn handle_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        load_config, session_policy_from_app_config, ApiBackend, AuthScheme, Cli, EnvSnapshot,
+    };
+    use clap::Parser;
+    use nanobuild_sampler::derive_provider_scope;
+    use nanobuild_tools::{PolicyVerdict, ToolAccess};
+    use nanobuild_types::ProviderScope;
 
     #[test]
     fn reject_compact_message_matches_actor() {
@@ -897,5 +904,122 @@ mod tests {
 
         let (_tx, rx) = oneshot::channel();
         assert!(session_busy(&queue, &Some(rx)));
+    }
+
+    fn unused_sampler_config() -> SamplerConfig {
+        SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: "grok-4".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            provider_scope: derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "grok-4",
+                "https://example.invalid/v1",
+            )
+            .unwrap(),
+        }
+    }
+
+    fn write_resume_jsonl(path: &Path) {
+        std::fs::write(path, "{\"type\":\"system\",\"content\":\"sys\"}\n").unwrap();
+    }
+
+    fn empty_config_wiring(cwd: &Path) -> SessionWiring {
+        let cfg = load_config(
+            &Cli::try_parse_from(["nanobuild"]).unwrap(),
+            &EnvSnapshot {
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let policy = session_policy_from_app_config(&cfg, cwd).unwrap();
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ))
+        .with_policy(policy)
+    }
+
+    fn assert_empty_config_policy(handle: &SessionHandle) {
+        let policy = handle.policy();
+        let cwd = handle.cwd();
+        assert!(policy.enforce_workspace_boundary);
+        assert!(policy.bash_verdict().is_none());
+        assert!(policy
+            .policy
+            .evaluate(&ToolAccess::Bash("echo hi".into()), &cwd)
+            .is_none());
+        assert!(matches!(
+            policy
+                .policy
+                .evaluate(&ToolAccess::Read(Some(cwd.join(".env"))), &cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn replace_session_keeps_empty_config_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let wiring = empty_config_wiring(dir.path());
+        let (permission, mut asks_rx) = InteractivePermission::pair();
+        let mut handle = AgentHost::new_session_with_max_turns(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission.clone(),
+            Some(resume),
+            None,
+            wiring.clone(),
+        )
+        .await
+        .unwrap();
+        let mut events = handle.subscribe().unwrap();
+        assert_empty_config_policy(&handle);
+
+        let next_resume = dir.path().join("cleared.jsonl");
+        write_resume_jsonl(&next_resume);
+        let mut queue = PromptQueueView::default();
+        let mut active_ask = None;
+        let mut cancel_ack = None;
+        let mut compact_rx = None;
+        let mut pending_line = None;
+        replace_session(
+            &mut handle,
+            &mut events,
+            &permission,
+            &mut asks_rx,
+            &mut queue,
+            &mut active_ask,
+            &mut cancel_ack,
+            &mut compact_rx,
+            &mut pending_line,
+            &AgentDefinition::builtin(),
+            &unused_sampler_config(),
+            Some(next_resume),
+            None,
+            &wiring,
+        )
+        .await;
+        assert_empty_config_policy(&handle);
+        handle.send(SessionCommand::Shutdown);
     }
 }

@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use nanobuild_tools::PermissionHandle;
+use nanobuild_tools::{PermissionHandle, SessionPolicy};
 use tokio::sync::mpsc;
 
 use super::{SessionCommand, SessionEventReceiver, SubscribeError};
@@ -15,6 +15,7 @@ pub struct SessionHandle {
     session_path: PathBuf,
     #[allow(dead_code)]
     permission: Arc<dyn PermissionHandle>,
+    policy: SessionPolicy,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -43,7 +44,17 @@ impl SessionHandle {
             cwd,
             session_path,
             permission,
+            policy: SessionPolicy::default(),
         }
+    }
+
+    pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn policy(&self) -> &SessionPolicy {
+        &self.policy
     }
 
     pub fn send(&self, cmd: SessionCommand) {

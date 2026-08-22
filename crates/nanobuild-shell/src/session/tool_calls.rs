@@ -217,3 +217,285 @@ async fn push_tool_result(
         })
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use nanobuild_chat::ChatStateHandle;
+    use nanobuild_sampler::scripted_handle;
+    use nanobuild_tools::{
+        PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy, PermissionRule,
+        RuleAction, RuleTool, SessionPolicy, ToolBridge,
+    };
+    use nanobuild_types::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
+    use tokio_util::sync::CancellationToken;
+
+    use super::execute_tool_calls;
+    use crate::session::{session_event_channel, TurnCtx};
+
+    struct ScriptedPermission {
+        bypass: AtomicBool,
+        accept_edits: AtomicBool,
+        grants: Mutex<Vec<PermissionGrant>>,
+        decisions: Mutex<VecDeque<PermissionDecision>>,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ScriptedPermission {
+        fn new(decisions: impl IntoIterator<Item = PermissionDecision>) -> Self {
+            Self {
+                bypass: AtomicBool::new(false),
+                accept_edits: AtomicBool::new(false),
+                grants: Mutex::new(Vec::new()),
+                decisions: Mutex::new(decisions.into_iter().collect()),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PermissionHandle for ScriptedPermission {
+        async fn request(
+            &self,
+            name: &str,
+            summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.seen
+                .lock()
+                .expect("scripted permission seen")
+                .push((name.to_string(), summary.to_string()));
+            self.decisions
+                .lock()
+                .expect("scripted permission decisions")
+                .pop_front()
+                .unwrap_or(PermissionDecision::Deny)
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.bypass.store(on, Ordering::SeqCst);
+        }
+
+        fn bypass(&self) -> bool {
+            self.bypass.load(Ordering::SeqCst)
+        }
+
+        fn set_accept_edits(&self, on: bool) {
+            self.accept_edits.store(on, Ordering::SeqCst);
+        }
+
+        fn accept_edits(&self) -> bool {
+            self.accept_edits.load(Ordering::SeqCst)
+        }
+
+        fn grant(&self, grant: PermissionGrant) {
+            self.grants.lock().expect("scripted grants").push(grant);
+        }
+
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.grants
+                .lock()
+                .expect("scripted grants")
+                .iter()
+                .any(|stored| stored == grant)
+        }
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    fn tool_results(items: &[ConversationItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(result) => Some(result.content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ask_txt_policy() -> SessionPolicy {
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("**/*.txt".into()),
+        }])
+        .unwrap();
+        SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        }
+    }
+
+    async fn turn_ctx(
+        cwd: PathBuf,
+        permission: Arc<dyn PermissionHandle>,
+        policy: SessionPolicy,
+    ) -> (TurnCtx, ChatStateHandle) {
+        let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![]);
+        let (events, _rx) = session_event_channel();
+        let ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(std::sync::Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(ToolBridge::mvp()),
+            permission,
+            cwd,
+            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy,
+            events,
+            max_turns: None,
+        };
+        (ctx, chat)
+    }
+
+    #[tokio::test]
+    async fn approved_ask_allows_exact_read_but_not_unapproved_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("secret.txt"), "alpha-classified-42").unwrap();
+        std::fs::write(docs.join("sibling.txt"), "beta-neighbor-99").unwrap();
+        std::fs::write(docs.join("public.rs"), "pub fn ok() {}").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([
+            PermissionDecision::Allow,
+            PermissionDecision::Deny,
+            PermissionDecision::Deny,
+            PermissionDecision::Deny,
+        ]));
+        let (ctx, chat) = turn_ctx(
+            dir.path().to_path_buf(),
+            permission.clone(),
+            ask_txt_policy(),
+        )
+        .await;
+        execute_tool_calls(
+            vec![
+                tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
+                tool_call("c2", "read_file", r#"{"target_file":"docs/sibling.txt"}"#),
+                tool_call(
+                    "c3",
+                    "grep",
+                    r#"{"pattern":"alpha-classified|beta-neighbor","path":"docs"}"#,
+                ),
+                tool_call("c4", "list_dir", r#"{"target_directory":"docs"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        let seen = permission.seen.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|(name, summary)| name == "read_file"
+                    && !summary.contains("alpha-classified-42")),
+            "preview must not read content: {seen:?}"
+        );
+        let results = tool_results(&chat.items().await.unwrap());
+        assert!(
+            results.iter().any(|c| c.contains("alpha-classified-42")),
+            "Allow must execute the approved canonical path: {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|c| c.contains("permission denied") || c == "permission denied"),
+            "unapproved later call must stay denied: {results:?}"
+        );
+        assert!(
+            !results.iter().any(|c| c.contains("beta-neighbor-99")),
+            "exact token must not authorize sibling.txt: {results:?}"
+        );
+        let grep_and_list = results
+            .iter()
+            .filter(|c| !c.contains("alpha-classified-42"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            !grep_and_list.iter().any(|c| c.contains("alpha-classified")),
+            "unapproved grep/list child must not leak secret: {grep_and_list:?}"
+        );
+        assert!(
+            !grep_and_list
+                .iter()
+                .any(|c| c.contains("sibling.txt") && !c.contains("permission denied")),
+            "list/grep must not expose unapproved sibling: {grep_and_list:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bypass_approves_ask_for_exact_access_but_never_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("secret.txt"), "ask-body").unwrap();
+        std::fs::write(docs.join(".env"), "SECRET=1").unwrap();
+        let ask = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Read,
+                pattern: Some("**/secret.txt".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/.env".into()),
+            },
+        ])
+        .unwrap();
+        let session = SessionPolicy {
+            policy: ask,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let permission = Arc::new(ScriptedPermission::new([]));
+        permission.set_bypass(true);
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission.clone(), session).await;
+        execute_tool_calls(
+            vec![
+                tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
+                tool_call("c2", "read_file", r#"{"target_file":"docs/.env"}"#),
+                tool_call("c3", "grep", r#"{"pattern":"SECRET","path":"docs"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            permission.seen.lock().unwrap().is_empty(),
+            "--bypass must skip Ask prompt"
+        );
+        let results = tool_results(&chat.items().await.unwrap());
+        assert!(
+            results.iter().any(|c| c.contains("ask-body")),
+            "bypass must execute Ask exact read: {results:?}"
+        );
+        assert!(
+            results.iter().any(|c| c.starts_with("permission denied")),
+            "deny must stay hard-deny under bypass: {results:?}"
+        );
+        assert!(
+            !results.iter().any(|c| c.contains("SECRET")),
+            "denied path must not leak content: {results:?}"
+        );
+    }
+}

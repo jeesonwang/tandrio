@@ -168,6 +168,37 @@ impl AgentHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SessionCommand;
+    use nanobuild_agent::AgentDefinition;
+    use nanobuild_tools::AtomicPermission;
+    use nanobuild_types::{ApiBackend, AuthScheme, ConversationItem};
+
+    fn unused_sampler(provider_scope: ProviderScope) -> SamplerConfig {
+        SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: provider_scope.model.clone(),
+            api_backend: provider_scope.backend,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            provider_scope,
+        }
+    }
+
+    fn write_resume_jsonl(path: &std::path::Path) {
+        let line = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        std::fs::write(path, format!("{line}\n")).unwrap();
+    }
 
     #[test]
     fn agent_and_turn_ctx_share_the_single_tool_bridge() {
@@ -175,8 +206,11 @@ mod tests {
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));
     }
 
-    #[test]
-    fn new_session_with_max_turns_keeps_caller_policy() {
+    #[tokio::test]
+    async fn new_session_with_max_turns_keeps_caller_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
         let policy = SessionPolicy {
             policy: Default::default(),
             writable_roots: vec![],
@@ -184,15 +218,30 @@ mod tests {
             bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
             sandbox_available: false,
         };
-        let mut wiring = SessionWiring::new(ProviderScope::new(
-            nanobuild_types::ApiBackend::ChatCompletions,
-            "test",
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
             "grok-4",
         ))
         .with_policy(policy);
-        wiring.provider_scope =
-            ProviderScope::new(nanobuild_types::ApiBackend::Messages, "anthropic", "claude");
-        assert!(wiring.policy.enforce_workspace_boundary);
-        assert!(wiring.policy.bash_verdict().is_none());
+        let sampler = unused_sampler(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "overlay-scope",
+            "grok-4",
+        ));
+        let handle = AgentHost::new_session_with_max_turns(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            Arc::new(AtomicPermission::allow_all()),
+            Some(resume),
+            None,
+            wiring,
+        )
+        .await
+        .expect("new_session_with_max_turns should spawn without sampling");
+        assert!(handle.policy().enforce_workspace_boundary);
+        assert!(handle.policy().bash_verdict().is_none());
+        handle.send(SessionCommand::Shutdown);
     }
 }
