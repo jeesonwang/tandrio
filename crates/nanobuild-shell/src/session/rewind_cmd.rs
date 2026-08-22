@@ -3,7 +3,7 @@ use nanobuild_chat::rewind::{
     recover_incomplete_rewind, PrepareError, RewindPhase, RewindTransaction,
 };
 use nanobuild_chat::usage::TokenLedger;
-use nanobuild_chat::ChatRewindGuard;
+use nanobuild_chat::{ChatRewindGuard, ChatStateHandle};
 use nanobuild_tools::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 use nanobuild_types::ConversationItem;
 
@@ -120,12 +120,16 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         }
     };
 
-    let mut report = commit_rewind(txn, chat_guard).await;
+    let mut report = commit_rewind(&ctx.chat, txn, chat_guard).await;
     report.recovered_transaction |= recovered_transaction;
     report
 }
 
-async fn commit_rewind(mut txn: RewindTransaction, guard: ChatRewindGuard) -> RewindReport {
+async fn commit_rewind(
+    chat: &ChatStateHandle,
+    mut txn: RewindTransaction,
+    guard: ChatRewindGuard,
+) -> RewindReport {
     let target = txn.journal.target;
     if let Err(error) = txn.set_phase(RewindPhase::Applying).await {
         let _ = guard.abort().await;
@@ -134,19 +138,19 @@ async fn commit_rewind(mut txn: RewindTransaction, guard: ChatRewindGuard) -> Re
     }
     let files = match txn.apply_files().await {
         Ok(files) => files,
-        Err(error) => return rollback_report(txn, guard, error).await,
+        Err(error) => return rollback_report(chat, txn, guard, error).await,
     };
     if let Err(error) = txn.apply_points().await {
-        return rollback_report(txn, guard, error).await;
+        return rollback_report(chat, txn, guard, error).await;
     }
     if let Err(error) = guard.commit().await {
-        return rollback_report_without_guard(txn, error).await;
+        return rollback_live_report(chat, txn, error).await;
     }
     if let Err(error) = txn.mark_conversation_applied() {
-        return rollback_report_without_guard(txn, error).await;
+        return rollback_live_report(chat, txn, error).await;
     }
     if let Err(error) = txn.mark_meta_applied() {
-        return rollback_report_without_guard(txn, error).await;
+        return rollback_live_report(chat, txn, error).await;
     }
     if let Err(error) = txn.finish_committed().await {
         return RewindReport {
@@ -167,27 +171,36 @@ async fn commit_rewind(mut txn: RewindTransaction, guard: ChatRewindGuard) -> Re
 }
 
 async fn rollback_report(
+    chat: &ChatStateHandle,
     mut txn: RewindTransaction,
     guard: ChatRewindGuard,
     error: impl ToString,
 ) -> RewindReport {
     let error = error.to_string();
     let _ = guard.abort().await;
-    match txn.rollback().await {
-        Ok(()) => RewindReport::error(format!("rewind failed and was rolled back: {error}")),
-        Err(rollback) => RewindReport::error(format!(
-            "rewind recovery required: commit={error}; rollback={rollback}"
-        )),
-    }
+    finish_live_rollback(chat, &mut txn, error).await
 }
 
-async fn rollback_report_without_guard(
+async fn rollback_live_report(
+    chat: &ChatStateHandle,
     mut txn: RewindTransaction,
     error: impl ToString,
 ) -> RewindReport {
-    let error = error.to_string();
-    match txn.rollback().await {
-        Ok(()) => RewindReport::error(format!("rewind failed and was rolled back: {error}")),
+    finish_live_rollback(chat, &mut txn, error.to_string()).await
+}
+
+async fn finish_live_rollback(
+    chat: &ChatStateHandle,
+    txn: &mut RewindTransaction,
+    error: String,
+) -> RewindReport {
+    match txn.rollback_live().await {
+        Ok(()) => match chat.restore_after_rewind_rollback().await {
+            Ok(()) => RewindReport::error(format!("rewind failed and was rolled back: {error}")),
+            Err(restore) => RewindReport::error(format!(
+                "rewind recovery required: commit={error}; restore={restore}"
+            )),
+        },
         Err(rollback) => RewindReport::error(format!(
             "rewind recovery required: commit={error}; rollback={rollback}"
         )),

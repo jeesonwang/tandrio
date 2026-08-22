@@ -304,6 +304,14 @@ impl ChatStateHandle {
         })
     }
 
+    pub async fn restore_after_rewind_rollback(&self) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::RestoreAfterRewindRollback { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub fn path(&self) -> PathBuf {
         self.path.clone()
     }

@@ -1291,7 +1291,7 @@ mod tests {
         );
     }
 
-    async fn applying_two_file_txn() -> (
+    async fn applying_files_two_file_txn() -> (
         tempfile::TempDir,
         PathBuf,
         PathBuf,
@@ -1342,6 +1342,21 @@ mod tests {
         .unwrap();
         txn.set_phase(RewindPhase::Applying).await.unwrap();
         txn.apply_files().await.unwrap();
+        (dir, session, a, b, before, chat, guard, txn)
+    }
+
+    async fn applying_two_file_txn() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        SessionBytes,
+        crate::handle::ChatStateHandle,
+        crate::handle::ChatRewindGuard,
+        RewindTransaction,
+    ) {
+        let (dir, session, a, b, before, chat, guard, mut txn) =
+            applying_files_two_file_txn().await;
         txn.apply_points().await.unwrap();
         (dir, session, a, b, before, chat, guard, txn)
     }
@@ -1396,6 +1411,160 @@ mod tests {
         assert!(items.iter().any(|item| {
             matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2))
         }));
+    }
+
+    fn has_prompt(items: &[nanobuild_types::ConversationItem], index: u64) -> bool {
+        items.iter().any(|item| {
+            matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(index))
+        })
+    }
+
+    fn jsonl_has_content(path: &Path, needle: &str) -> bool {
+        std::fs::read_to_string(path)
+            .map(|text| text.contains(needle))
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn file_ino(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().ino()
+    }
+
+    #[tokio::test]
+    async fn live_handle_keeps_items_and_named_jsonl_when_mark_after_commit_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, before, chat, guard, mut txn) = applying_two_file_txn().await;
+        guard.commit().await.unwrap();
+        crate::rewind_txn::txn_fault::fail_journal_persist();
+        let err = match txn.mark_conversation_applied() {
+            Ok(()) => panic!("journal mark must surface persist failure"),
+            Err(err) => err,
+        };
+        assert_error_hides_payloads(&err);
+        txn.rollback_live().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+        let items = chat.items().await.unwrap();
+        assert!(
+            has_prompt(&items, 2),
+            "live items must still contain the rewind target after rollback"
+        );
+        assert_matches_pre_rewind(&session, &a, &b, &before);
+        chat.push_indexed_user_message("after-rollback".into(), 3)
+            .await
+            .unwrap();
+        assert!(
+            jsonl_has_content(&session, "after-rollback"),
+            "push after live rollback must land in the named JSONL"
+        );
+        drop(chat);
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let loaded_items = loaded.items().await.unwrap();
+        assert!(has_prompt(&loaded_items, 2));
+        assert!(has_prompt(&loaded_items, 3));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn live_handle_keeps_writer_inode_when_apply_files_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, plans) = two_file_session().await;
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let jsonl_before = std::fs::read(&session).unwrap();
+        #[cfg(unix)]
+        let ino_before = file_ino(&session);
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, nanobuild_types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-live-files".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-live-files".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        crate::rewind_txn::txn_fault::fail_apply_for(b.clone());
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        assert!(txn.apply_files().await.is_err());
+        let _ = guard.abort().await;
+        txn.rollback_live().await.unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            file_ino(&session),
+            ino_before,
+            "live rollback must not replace the JSONL inode still held by the actor"
+        );
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        chat.push_indexed_user_message("after-rollback".into(), 3)
+            .await
+            .unwrap();
+        assert!(
+            jsonl_has_content(&session, "after-rollback"),
+            "push after apply-files rollback must land in the named JSONL"
+        );
+        drop(chat);
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let loaded_items = loaded.items().await.unwrap();
+        assert!(has_prompt(&loaded_items, 2));
+        assert!(has_prompt(&loaded_items, 3));
+        assert_eq!(std::fs::read(&a).unwrap(), b"a-new");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b-new");
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn transaction_rolls_back_points_when_journal_fails_after_points_rename() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, before, chat, guard, mut txn) =
+            applying_files_two_file_txn().await;
+        crate::rewind_txn::txn_fault::fail_after_points_rename();
+        let err = match txn.apply_points().await {
+            Ok(()) => panic!("apply_points must fail after rename before journal mark"),
+            Err(err) => err,
+        };
+        assert_error_hides_payloads(&err);
+        assert!(
+            !txn.journal.points_applied,
+            "in-memory journal must still be unmarked when persist has not run"
+        );
+        let rollback = txn.rollback().await;
+        if let Err(rollback_err) = &rollback {
+            assert_error_hides_payloads(rollback_err);
+        }
+        rollback.unwrap();
+        let _ = guard.abort().await;
+        assert_eq!(
+            std::fs::read(&rewind_points_path(&session)).unwrap(),
+            before.points,
+            "points must be restored after post-rename journal failure"
+        );
+        assert_matches_pre_rewind(&session, &a, &b, &before);
+        drop(chat);
+        let _keep = dir;
     }
 
     #[tokio::test]

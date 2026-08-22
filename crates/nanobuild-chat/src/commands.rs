@@ -67,4 +67,7 @@ pub(crate) enum ChatCommand {
         txn_id: String,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    RestoreAfterRewindRollback {
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
 }

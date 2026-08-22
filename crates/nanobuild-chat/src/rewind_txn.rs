@@ -358,10 +358,16 @@ impl RewindTransaction {
             return Err(TxnError::Other("injected points rename failure".into()));
         }
         tokio::fs::rename(&self.journal.points_tmp, &dest).await?;
-        persist::tighten_file_mode(&dest)?;
-        persist::sync_parent_dir(&dest)?;
+        #[cfg(test)]
+        if txn_fault::take_fail_after_points() {
+            return Err(TxnError::Other(
+                "injected points failure after rename".into(),
+            ));
+        }
         self.journal.points_applied = true;
         self.persist_journal()?;
+        persist::tighten_file_mode(&dest)?;
+        persist::sync_parent_dir(&dest)?;
         Ok(())
     }
 
@@ -378,6 +384,14 @@ impl RewindTransaction {
     }
 
     pub async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.rollback_impl(SessionArtifactRestore::Crash).await
+    }
+
+    pub async fn rollback_live(&mut self) -> Result<(), TxnError> {
+        self.rollback_impl(SessionArtifactRestore::Live).await
+    }
+
+    async fn rollback_impl(&mut self, session: SessionArtifactRestore) -> Result<(), TxnError> {
         self.journal.phase = RewindPhase::RollingBack;
         self.persist_journal()?;
         let root = self.journal.write_root.clone();
@@ -389,7 +403,7 @@ impl RewindTransaction {
             self.journal.file_backups[index].applied = false;
             self.persist_journal()?;
         }
-        if self.journal.points_applied {
+        if self.journal.points_applied || self.journal.points_backup.is_some() {
             restore_session_artifact(
                 rewind_points_path(&self.journal.session_path),
                 self.journal.points_backup.as_deref(),
@@ -397,7 +411,13 @@ impl RewindTransaction {
             self.journal.points_applied = false;
             self.persist_journal()?;
         }
-        if self.journal.conversation_applied || self.journal.conversation_backup.is_some() {
+        if should_restore_session_artifact(
+            session,
+            self.journal.conversation_applied,
+            &self.journal.session_path,
+            self.journal.conversation_backup.as_deref(),
+            &self.journal.conversation_tmp,
+        ) {
             restore_session_artifact(
                 self.journal.session_path.clone(),
                 self.journal.conversation_backup.as_deref(),
@@ -405,7 +425,13 @@ impl RewindTransaction {
             self.journal.conversation_applied = false;
             self.persist_journal()?;
         }
-        if self.journal.meta_applied || self.journal.meta_backup.is_some() {
+        if should_restore_session_artifact(
+            session,
+            self.journal.meta_applied,
+            &usage::meta_path_for(&self.journal.session_path),
+            self.journal.meta_backup.as_deref(),
+            &self.journal.meta_tmp,
+        ) {
             restore_session_artifact(
                 usage::meta_path_for(&self.journal.session_path),
                 self.journal.meta_backup.as_deref(),
@@ -608,6 +634,46 @@ fn update_journal_on_disk(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum SessionArtifactRestore {
+    Crash,
+    Live,
+}
+
+fn should_restore_session_artifact(
+    mode: SessionArtifactRestore,
+    applied: bool,
+    dest: &Path,
+    backup: Option<&Path>,
+    tmp: &Path,
+) -> bool {
+    match mode {
+        SessionArtifactRestore::Crash => applied || backup.is_some(),
+        SessionArtifactRestore::Live => {
+            applied || session_artifact_already_replaced(dest, backup, tmp)
+        }
+    }
+}
+
+fn session_artifact_already_replaced(dest: &Path, backup: Option<&Path>, tmp: &Path) -> bool {
+    if tmp.exists() {
+        return false;
+    }
+    match backup {
+        Some(backup) if backup.exists() => session_bytes_differ(dest, backup),
+        None => dest.exists(),
+        Some(_) => false,
+    }
+}
+
+fn session_bytes_differ(dest: &Path, backup: &Path) -> bool {
+    match (std::fs::read(dest), std::fs::read(backup)) {
+        (Ok(dest_bytes), Ok(backup_bytes)) => dest_bytes != backup_bytes,
+        (Err(_), Ok(_)) => true,
+        _ => false,
+    }
+}
+
 fn restore_session_artifact(dest: PathBuf, backup: Option<&Path>) -> Result<(), TxnError> {
     match backup {
         Some(backup) => {
@@ -670,6 +736,7 @@ pub(crate) mod txn_fault {
     static FAIL_APPLY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static AFTER_APPLY: Mutex<Option<Box<dyn FnOnce(PathBuf) + Send>>> = Mutex::new(None);
     static FAIL_POINTS: Mutex<bool> = Mutex::new(false);
+    static FAIL_AFTER_POINTS: Mutex<bool> = Mutex::new(false);
     static FAIL_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_AFTER_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_META_RENAME: Mutex<bool> = Mutex::new(false);
@@ -710,6 +777,17 @@ pub(crate) mod txn_fault {
 
     pub fn take_fail_points() -> bool {
         let mut flag = FAIL_POINTS.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_after_points_rename() {
+        *FAIL_AFTER_POINTS.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_after_points() -> bool {
+        let mut flag = FAIL_AFTER_POINTS.lock().expect("txn fault");
         let set = *flag;
         *flag = false;
         set

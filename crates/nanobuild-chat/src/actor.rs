@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::persist;
 use crate::usage::{
-    estimate_items_tokens, is_provider_output_item, meta_path_for, write_meta_atomic, SessionMeta,
-    TokenLedger,
+    estimate_items_tokens, is_provider_output_item, meta_path_for, read_meta, write_meta_atomic,
+    SessionMeta, TokenLedger,
 };
 use crate::{ChatError, ChatResult};
 
@@ -221,6 +221,19 @@ pub(crate) async fn run(
             }
             ChatCommand::AbortRewind { txn_id, reply } => {
                 let _ = reply.send(abort_rewind(&mut rewind_pause, txn_id).await);
+            }
+            ChatCommand::RestoreAfterRewindRollback { reply } => {
+                let _ = reply.send(
+                    restore_after_rewind_rollback(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut next_prompt_index,
+                        &mut failed,
+                        &mut rewind_pause,
+                    )
+                    .await,
+                );
             }
         }
     }
@@ -521,6 +534,66 @@ async fn commit_rewind(
     *items = pause.new_items;
     *ledger = pause.new_ledger;
     Ok(())
+}
+
+async fn restore_after_rewind_rollback(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    next_prompt_index: &mut u64,
+    failed: &mut Option<String>,
+    rewind_pause: &mut Option<RewindPause>,
+) -> ChatResult<()> {
+    if let Some(pause) = rewind_pause.take() {
+        let _ = tokio::fs::remove_file(&pause.conversation_tmp).await;
+        let _ = tokio::fs::remove_file(&pause.meta_tmp).await;
+    }
+    let ChatPersistence::File {
+        path,
+        writer,
+        format,
+    } = persistence
+    else {
+        *failed = Some("rewind rollback restore failed".into());
+        return Err(ChatError::PersistenceFailed(
+            "cannot restore an injected append-only writer".into(),
+        ));
+    };
+    let session_path = path.clone();
+    let (version, loaded) = match persist::read_jsonl(&session_path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            *failed = Some("rewind rollback restore failed".into());
+            return Err(error);
+        }
+    };
+    match persist::open_private_append(&session_path).await {
+        Ok(new_writer) => {
+            *writer = new_writer;
+            *format = persist::PersistenceFormat::from_schema_version(version);
+        }
+        Err(error) => {
+            *failed = Some("rewind rollback restore failed".into());
+            return Err(error.into());
+        }
+    }
+    *items = loaded;
+    *ledger = ledger_from_disk(&session_path, items);
+    let jsonl_next = crate::rewind::next_index_from_items(items);
+    *next_prompt_index = (*next_prompt_index).max(jsonl_next).max(1);
+    *failed = None;
+    Ok(())
+}
+
+fn ledger_from_disk(path: &std::path::Path, items: &[ConversationItem]) -> TokenLedger {
+    match read_meta(&meta_path_for(path)) {
+        Ok(Some(meta)) if meta.schema_version == persist::SCHEMA_VERSION => {
+            let mut restored = meta.usage;
+            restored.restore_against_items(items);
+            restored
+        }
+        _ => TokenLedger::reseeded_for_items(items),
+    }
 }
 
 async fn abort_rewind(rewind_pause: &mut Option<RewindPause>, txn_id: String) -> ChatResult<()> {
