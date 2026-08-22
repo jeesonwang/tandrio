@@ -1243,8 +1243,8 @@ mod tests {
     fn read_session_bytes(session: &Path, a: &Path, b: &Path) -> SessionBytes {
         SessionBytes {
             jsonl: std::fs::read(session).unwrap(),
-            meta: std::fs::read(&crate::usage::meta_path_for(session)).unwrap(),
-            points: std::fs::read(&rewind_points_path(session)).unwrap(),
+            meta: std::fs::read(crate::usage::meta_path_for(session)).unwrap(),
+            points: std::fs::read(rewind_points_path(session)).unwrap(),
             a: std::fs::read(a).unwrap(),
             b: std::fs::read(b).unwrap(),
         }
@@ -1257,12 +1257,12 @@ mod tests {
             "conversation jsonl mixed"
         );
         assert_eq!(
-            std::fs::read(&crate::usage::meta_path_for(session)).unwrap(),
+            std::fs::read(crate::usage::meta_path_for(session)).unwrap(),
             before.meta,
             "session meta mixed"
         );
         assert_eq!(
-            std::fs::read(&rewind_points_path(session)).unwrap(),
+            std::fs::read(rewind_points_path(session)).unwrap(),
             before.points,
             "rewind points mixed"
         );
@@ -1558,7 +1558,7 @@ mod tests {
         rollback.unwrap();
         let _ = guard.abort().await;
         assert_eq!(
-            std::fs::read(&rewind_points_path(&session)).unwrap(),
+            std::fs::read(rewind_points_path(&session)).unwrap(),
             before.points,
             "points must be restored after post-rename journal failure"
         );
