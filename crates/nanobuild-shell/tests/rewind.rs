@@ -5,6 +5,7 @@ use std::time::Duration;
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::rewind::{
     load_points, rewind_points_path, CheckpointTaint, ConflictKind, FileSnapshot, RewindPoint,
+    MAX_SNAPSHOT_BYTES,
 };
 use nanobuild_chat::{list_session_paths, ChatStateHandle};
 use nanobuild_sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
@@ -314,6 +315,72 @@ async fn read_file_captures_first_wins_before_write() {
     let target = spawned.cwd.join("note.txt").canonicalize().unwrap();
     assert_eq!(loaded[0].before[&target].content.as_deref(), Some("v1"));
     assert_eq!(loaded[0].after[&target].content.as_deref(), Some("v2"));
+}
+
+#[tokio::test]
+async fn read_file_of_oversized_file_does_not_block_unrelated_rewind() {
+    let spawned = spawn_allowed(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"note.txt","content":"v1"}"#,
+            )],
+        ),
+        completed_text("wrote v1"),
+        completed_with_calls(
+            "",
+            vec![
+                tool_call("c2", "read_file", r#"{"target_file":"big.txt"}"#),
+                tool_call("c3", "write_file", r#"{"path":"note.txt","content":"v2"}"#),
+            ],
+        ),
+        completed_text("read then edit"),
+    ])
+    .await;
+    std::fs::write(
+        spawned.cwd.join("big.txt"),
+        vec![b'a'; MAX_SNAPSHOT_BYTES + 1],
+    )
+    .unwrap();
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p1", "create").await,
+        TurnOutcome::Completed {
+            final_text: "wrote v1".into()
+        }
+    );
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p2", "read big then edit").await,
+        TurnOutcome::Completed {
+            final_text: "read then edit".into()
+        }
+    );
+    let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
+        .await
+        .unwrap();
+    let point = loaded
+        .iter()
+        .find(|point| point.prompt_index == 2)
+        .expect("prompt 2 checkpoint");
+    assert!(
+        point.taints.is_empty(),
+        "oversized read_file must not taint checkpoint: {:?}",
+        point.taints
+    );
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("note.txt")).unwrap(),
+        "v2"
+    );
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert!(
+        report.conflicts.is_empty() && report.taints.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("note.txt")).unwrap(),
+        "v1"
+    );
 }
 
 #[tokio::test]

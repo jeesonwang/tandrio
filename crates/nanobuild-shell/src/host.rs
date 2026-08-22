@@ -22,7 +22,6 @@ pub enum HostError {
 pub struct SessionWiring {
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
-    pub rewind: Arc<RewindState>,
 }
 
 impl SessionWiring {
@@ -30,17 +29,11 @@ impl SessionWiring {
         Self {
             provider_scope,
             policy: SessionPolicy::default(),
-            rewind: Arc::new(RewindState::new(PathBuf::from("in-memory"))),
         }
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
-        self
-    }
-
-    pub fn with_rewind(mut self, rewind: Arc<RewindState>) -> Self {
-        self.rewind = rewind;
         self
     }
 }
@@ -76,8 +69,8 @@ fn finish_session(
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
-    let mut wiring = wiring;
-    wiring.rewind = Arc::new(
+    // Snapshots live next to the session file; extra roots come from policy, not a caller dummy path.
+    let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
     let turn_ctx = TurnCtx {
@@ -92,7 +85,7 @@ fn finish_session(
         policy: wiring.policy,
         events: event_tx,
         max_turns,
-        rewind: wiring.rewind,
+        rewind,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }
@@ -127,7 +120,7 @@ impl AgentHost {
         max_turns: Option<u32>,
         mut wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
-        wiring.provider_scope = sampler.provider_scope.clone(); // 保留 caller 的 policy/rewind
+        wiring.provider_scope = sampler.provider_scope.clone();
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let built = build_agent_and_bridge(cwd.clone(), definition);
         let chat = match resume_path {

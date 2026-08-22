@@ -60,7 +60,7 @@ impl Tool for ReadFileTool {
             return permission_denied("");
         }
         if let Some(observer) = ctx.snapshot.as_ref() {
-            let _ = observer.capture_before(&ctx.cwd, &args.target_file);
+            let _ = observer.capture_read(&ctx.cwd, &args.target_file);
         }
         let file = match open_read(ctx, &path) {
             Ok(file) => file,

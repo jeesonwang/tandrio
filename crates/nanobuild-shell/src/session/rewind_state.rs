@@ -34,6 +34,14 @@ impl RewindState {
     }
 
     pub fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
+        self.capture(cwd, raw_path, true)
+    }
+
+    pub fn capture_read(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
+        self.capture(cwd, raw_path, false)
+    }
+
+    fn capture(&self, cwd: &Path, raw_path: &str, taint_on_failure: bool) -> CaptureStatus {
         let mut current = self.current.lock().expect("rewind point");
         let Some(point) = current.as_mut() else {
             return CaptureStatus::Tainted;
@@ -41,20 +49,26 @@ impl RewindState {
         let resolved = resolve_path(cwd, raw_path);
         *self.snapshot_cwd.lock().expect("snapshot cwd") = Some(cwd.to_path_buf());
         let Some(root) = snapshot_root_for(cwd, &self.extra_roots, &resolved) else {
-            point.mark_taint(CheckpointTaint::SnapshotIo {
-                path: normalize_path(resolved),
-                message: "path is not under an approved snapshot root".into(),
-            });
-            return CaptureStatus::Tainted;
+            return Self::capture_fail(
+                point,
+                taint_on_failure,
+                CheckpointTaint::SnapshotIo {
+                    path: normalize_path(resolved),
+                    message: "path is not under an approved snapshot root".into(),
+                },
+            );
         };
         let path = match snapshot_target_path(&root, &resolved) {
             Ok(path) => path,
             Err(error) => {
-                point.mark_taint(CheckpointTaint::SnapshotIo {
-                    path: normalize_path(resolved),
-                    message: error.to_string(),
-                });
-                return CaptureStatus::Tainted;
+                return Self::capture_fail(
+                    point,
+                    taint_on_failure,
+                    CheckpointTaint::SnapshotIo {
+                        path: normalize_path(resolved),
+                        message: error.to_string(),
+                    },
+                );
             }
         };
         if let Some(existing) = point.before.get(&path) {
@@ -66,27 +80,43 @@ impl RewindState {
             SnapshotOutcome::Captured(snapshot) => {
                 let additional = snapshot.content.as_ref().map(String::len).unwrap_or(0);
                 if point.snapshot_budget_exceeded(additional) {
-                    point.mark_taint(CheckpointTaint::IncompleteCheckpoint {
-                        reason: "snapshot budget exceeded".into(),
-                    });
-                    return CaptureStatus::Tainted;
+                    return Self::capture_fail(
+                        point,
+                        taint_on_failure,
+                        CheckpointTaint::IncompleteCheckpoint {
+                            reason: "snapshot budget exceeded".into(),
+                        },
+                    );
                 }
                 let existed = snapshot.content.is_some();
                 point.add_before(snapshot);
                 CaptureStatus::Captured { existed }
             }
-            SnapshotOutcome::Unsupported(reason) => {
-                point.mark_taint(CheckpointTaint::UnsupportedFile { path, reason });
-                CaptureStatus::Tainted
-            }
-            SnapshotOutcome::Io(error) => {
-                point.mark_taint(CheckpointTaint::SnapshotIo {
+            SnapshotOutcome::Unsupported(reason) => Self::capture_fail(
+                point,
+                taint_on_failure,
+                CheckpointTaint::UnsupportedFile { path, reason },
+            ),
+            SnapshotOutcome::Io(error) => Self::capture_fail(
+                point,
+                taint_on_failure,
+                CheckpointTaint::SnapshotIo {
                     path,
                     message: error.to_string(),
-                });
-                CaptureStatus::Tainted
-            }
+                },
+            ),
         }
+    }
+
+    fn capture_fail(
+        point: &mut RewindPoint,
+        taint_on_failure: bool,
+        taint: CheckpointTaint,
+    ) -> CaptureStatus {
+        if taint_on_failure {
+            point.mark_taint(taint);
+        }
+        CaptureStatus::Tainted
     }
 
     pub fn mark_taint(&self, taint: CheckpointTaint) {
@@ -136,6 +166,10 @@ impl RewindState {
 impl SnapshotObserver for RewindState {
     fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
         RewindState::capture_before(self, cwd, raw_path)
+    }
+
+    fn capture_read(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
+        RewindState::capture_read(self, cwd, raw_path)
     }
 }
 
@@ -236,5 +270,47 @@ mod tests {
             state.capture_before(dir.path(), "big.txt"),
             CaptureStatus::Tainted
         );
+    }
+
+    #[test]
+    fn capture_read_of_regular_file_is_first_wins_for_later_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(1);
+        std::fs::write(dir.path().join("note.txt"), "v1").unwrap();
+        assert_eq!(
+            state.capture_read(dir.path(), "note.txt"),
+            CaptureStatus::Captured { existed: true }
+        );
+        std::fs::write(dir.path().join("note.txt"), "v2").unwrap();
+        assert_eq!(
+            state.capture_before(dir.path(), "note.txt"),
+            CaptureStatus::AlreadyCaptured { existed: true }
+        );
+        let point = state.current.lock().expect("rewind point").clone().unwrap();
+        let snap = point.before.values().next().expect("before snapshot");
+        assert_eq!(snap.content.as_deref(), Some("v1"));
+        assert!(point.taints.is_empty(), "{:?}", point.taints);
+    }
+
+    #[test]
+    fn capture_read_of_large_file_does_not_taint() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(1);
+        std::fs::write(
+            dir.path().join("big.txt"),
+            vec![b'a'; MAX_SNAPSHOT_BYTES + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            state.capture_read(dir.path(), "big.txt"),
+            CaptureStatus::Tainted
+        );
+        let point = state.current.lock().expect("rewind point").clone().unwrap();
+        assert!(point.taints.is_empty(), "{:?}", point.taints);
+        assert!(point.before.is_empty(), "{:?}", point.before);
     }
 }

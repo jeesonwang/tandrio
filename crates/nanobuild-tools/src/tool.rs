@@ -21,6 +21,12 @@ pub enum CaptureStatus {
 
 pub trait SnapshotObserver: Send + Sync {
     fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus;
+
+    /// First-wins before-image for a read. Must not taint: a later mutation
+    /// still captures, and a failed read must not refuse rewind of other files.
+    fn capture_read(&self, _cwd: &Path, _raw_path: &str) -> CaptureStatus {
+        CaptureStatus::Tainted
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
