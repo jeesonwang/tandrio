@@ -437,4 +437,55 @@ mod tests {
         );
         assert_eq!(result.summary, "0 matches");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_outside_roots_does_not_follow_leaf_swapped_to_denied_env() {
+        use crate::rules::WritePathGuard;
+
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join(".env"), "SECRET=1").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("public.txt");
+        std::fs::write(&target, "safe").unwrap();
+        let session = deny_env_session();
+        let ctx = ToolContext {
+            cwd: cwd.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            snapshot: None,
+        };
+        let swap_target = target.clone();
+        let env_path = cwd.path().join(".env");
+        crate::anchored::fault::set_before_open_for(target.clone(), move || {
+            std::fs::remove_file(&swap_target).unwrap();
+            std::os::unix::fs::symlink(&env_path, &swap_target).unwrap();
+        });
+        let result = GrepTool
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "SECRET".into(),
+                    path: Some(target.to_string_lossy().into_owned()),
+                    glob: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert!(
+            !result.prompt_text.contains("SECRET"),
+            "out-of-root grep must not follow a swapped leaf to a denied path: {}",
+            result.prompt_text
+        );
+        assert_eq!(result.summary, "0 matches");
+    }
 }

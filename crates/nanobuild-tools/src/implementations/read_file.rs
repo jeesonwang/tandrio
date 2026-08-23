@@ -472,4 +472,92 @@ mod tests {
             result.prompt_text
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_outside_roots_does_not_follow_leaf_swapped_to_denied_env() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join(".env"), "SECRET=1").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("public.txt");
+        std::fs::write(&target, "safe").unwrap();
+        let session = deny_env();
+        let ctx = ToolContext {
+            cwd: cwd.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            snapshot: None,
+        };
+        let swap_target = target.clone();
+        let env_path = cwd.path().join(".env");
+        crate::anchored::fault::set_before_open_for(target.clone(), move || {
+            std::fs::remove_file(&swap_target).unwrap();
+            std::os::unix::fs::symlink(&env_path, &swap_target).unwrap();
+        });
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: target.to_string_lossy().into_owned(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(
+            !result.prompt_text.contains("SECRET"),
+            "out-of-root read_file must not follow a swapped leaf to a denied path: {}",
+            result.prompt_text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_outside_roots_still_reads_a_regular_file() {
+        let cwd = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("note.txt");
+        std::fs::write(&target, "hello-outside").unwrap();
+        let session = deny_env();
+        let ctx = ToolContext {
+            cwd: cwd.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            snapshot: None,
+        };
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: target.to_string_lossy().into_owned(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert!(
+            result.prompt_text.contains("hello-outside"),
+            "{}",
+            result.prompt_text
+        );
+    }
 }

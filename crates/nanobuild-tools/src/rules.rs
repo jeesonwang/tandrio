@@ -236,6 +236,13 @@ impl WritePathGuard {
             .map(Path::to_path_buf)
     }
 
+    pub fn lexical_write_root(&self, path: &Path) -> Option<PathBuf> {
+        std::iter::once(self.cwd.as_path())
+            .chain(self.writable_roots.iter().map(PathBuf::as_path))
+            .find(|root| crate::anchored::is_lexical_under(root, path))
+            .map(Path::to_path_buf)
+    }
+
     pub fn enforces_boundary(&self) -> bool {
         self.enforce_workspace_boundary
     }

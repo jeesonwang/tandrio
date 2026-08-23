@@ -136,27 +136,45 @@ impl ToolContext {
         self
     }
 
-    /// Open via `O_NOFOLLOW` from cwd or an extra writable root so a post-check
-    /// symlink cannot escape. `File::open` only when no approved root applies.
+    /// Open without following a trailing symlink when a read/write guard is set.
+    /// Anchored paths walk from cwd or an extra writable root; others use leaf
+    /// `O_NOFOLLOW` so intermediate dir symlinks (e.g. `/var`) still resolve.
     pub fn open_guarded(&self, path: &Path) -> std::io::Result<File> {
-        match self.approved_open_root(path) {
-            Some(root) => crate::anchored::open_nofollow(&root, path),
-            None => File::open(path),
+        let result = if let Some(root) = self.anchored_open_root(path) {
+            crate::anchored::open_nofollow(&root, path)
+        } else if self.has_path_guard() {
+            crate::anchored::open_leaf_nofollow(path)
+        } else {
+            #[cfg(test)]
+            crate::anchored::fault::take_before_open(path);
+            return File::open(path);
+        };
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => File::open(path),
+            other => other,
         }
     }
 
     pub fn read_to_string_guarded(&self, path: &Path) -> std::io::Result<String> {
-        match self.approved_open_root(path) {
-            Some(root) => crate::anchored::read_to_string_nofollow(&root, path),
-            None => std::fs::read_to_string(path),
-        }
+        let mut file = self.open_guarded(path)?;
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut file, &mut buf)?;
+        Ok(buf)
     }
 
-    fn approved_open_root(&self, path: &Path) -> Option<PathBuf> {
-        if let Some(root) = self.write_guard.as_ref().and_then(|g| g.write_root(path)) {
+    fn has_path_guard(&self) -> bool {
+        self.read_guard.is_some() || self.write_guard.is_some()
+    }
+
+    fn anchored_open_root(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(root) = self
+            .write_guard
+            .as_ref()
+            .and_then(|g| g.lexical_write_root(path))
+        {
             return Some(root);
         }
-        if self.read_guard.is_some() && crate::anchored::relative_to_root(&self.cwd, path).is_ok() {
+        if self.read_guard.is_some() && crate::anchored::is_lexical_under(&self.cwd, path) {
             return Some(self.cwd.clone());
         }
         None

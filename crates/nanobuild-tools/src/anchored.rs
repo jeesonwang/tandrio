@@ -13,11 +13,24 @@ pub fn open_nofollow(root: &Path, path: &Path) -> io::Result<File> {
     openat_file(&parent, &leaf, OpenMode::Read)
 }
 
-pub fn read_to_string_nofollow(root: &Path, path: &Path) -> io::Result<String> {
-    let mut file = open_nofollow(root, path)?;
-    let mut buf = String::new();
-    io::Read::read_to_string(&mut file, &mut buf)?;
-    Ok(buf)
+/// Open `path` without following a trailing symlink. Intermediate directory
+/// components are resolved as usual (`/var` → `/private/var` on macOS).
+pub fn open_leaf_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    fault::take_before_open(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(unsupported())
+    }
 }
 
 /// Create parent directories (no-follow), write a sibling temp file, fsync, then
@@ -184,6 +197,18 @@ enum Mkdir {
 enum OpenMode {
     Read,
     CreateExclusive,
+}
+
+/// True when `path` is lexically under `root` (no canonicalize, so a swapped
+/// symlink leaf cannot retarget the path into another root).
+pub fn is_lexical_under(root: &Path, path: &Path) -> bool {
+    let path = if path.is_absolute() {
+        normalize_lexically(path)
+    } else {
+        normalize_lexically(&root.join(path))
+    };
+    let root = normalize_lexically(root);
+    path.starts_with(&root)
 }
 
 pub fn relative_to_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
