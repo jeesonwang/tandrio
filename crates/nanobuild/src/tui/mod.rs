@@ -1,6 +1,10 @@
+mod input_box;
 mod markdown;
+mod slash;
 mod transcript;
 mod wrap;
+pub use input_box::*;
 pub use markdown::*;
+pub use slash::*;
 pub use transcript::*;
 pub use wrap::*;

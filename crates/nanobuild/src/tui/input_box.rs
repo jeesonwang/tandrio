@@ -1,0 +1,237 @@
+use std::collections::VecDeque;
+
+use super::{slash_matches, slash_visible, SlashEntry};
+use crate::input::split_continuation;
+
+const HISTORY_CAP: usize = 256;
+
+#[derive(Default)]
+pub struct InputBox {
+    buffer: String,
+    cursor: usize,
+    history: VecDeque<String>,
+    hist_idx: Option<usize>,
+    slash_idx: usize,
+    pending_cont: Option<String>,
+    slash_dismissed: bool,
+    hist_draft: Option<String>,
+}
+
+impl InputBox {
+    pub fn insert(&mut self, ch: char) {
+        self.edit_live();
+        self.buffer.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+        self.after_edit();
+    }
+
+    pub fn backspace(&mut self) {
+        self.edit_live();
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.buffer[..self.cursor]
+            .chars()
+            .next_back()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        let start = self.cursor - prev;
+        self.buffer.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        self.after_edit();
+    }
+
+    pub fn tab_complete(&mut self) {
+        let Some(entry) = self.selected_slash() else {
+            return;
+        };
+        self.edit_live();
+        self.buffer = entry.tab.to_string();
+        self.cursor = self.buffer.len();
+        self.slash_idx = 0;
+        self.slash_dismissed = false;
+    }
+
+    pub fn move_slash(&mut self, delta: i32) {
+        if !self.overlay_open() {
+            return;
+        }
+        let n = slash_matches(&self.buffer).len() as i32;
+        if n == 0 {
+            return;
+        }
+        self.slash_idx = (self.slash_idx as i32 + delta).clamp(0, n - 1) as usize;
+    }
+
+    pub fn history(&mut self, delta: i32) {
+        if self.overlay_open() || self.history.is_empty() || delta == 0 {
+            return;
+        }
+        let len = self.history.len();
+        match self.hist_idx {
+            None => {
+                if delta > 0 {
+                    return;
+                }
+                self.hist_draft = Some(self.buffer.clone());
+                let back = (-delta) as usize;
+                self.hist_idx = Some(len.saturating_sub(back).min(len - 1));
+            }
+            Some(idx) => {
+                let next = idx as i32 + delta;
+                if next >= len as i32 {
+                    self.hist_idx = None;
+                    self.buffer = self.hist_draft.take().unwrap_or_default();
+                    self.cursor = self.buffer.len();
+                    return;
+                }
+                self.hist_idx = Some(next.max(0) as usize);
+            }
+        }
+        if let Some(idx) = self.hist_idx {
+            if let Some(line) = self.history.get(idx) {
+                self.buffer = line.clone();
+                self.cursor = self.buffer.len();
+            }
+        }
+    }
+
+    pub fn submit(&mut self) -> Option<String> {
+        let raw = std::mem::take(&mut self.buffer);
+        self.cursor = 0;
+        self.hist_idx = None;
+        self.hist_draft = None;
+
+        let line = if !self.slash_dismissed && slash_visible(&raw) {
+            match self.entry_for(&raw) {
+                Some(entry) => entry.command.to_string(),
+                None => raw,
+            }
+        } else {
+            raw
+        };
+        self.slash_idx = 0;
+        self.slash_dismissed = false;
+
+        if let Some(part) = split_continuation(&line) {
+            self.pending_cont = Some(match self.pending_cont.take() {
+                Some(buf) => format!("{buf}\n{part}"),
+                None => part,
+            });
+            return None;
+        }
+
+        let text = match self.pending_cont.take() {
+            Some(buf) => format!("{buf}\n{line}"),
+            None => line,
+        };
+        if !text.is_empty() {
+            self.remember(text.clone());
+        }
+        Some(text)
+    }
+
+    pub fn dismiss_slash(&mut self) {
+        self.slash_dismissed = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+        self.hist_idx = None;
+        self.hist_draft = None;
+        self.slash_idx = 0;
+        self.slash_dismissed = false;
+    }
+
+    pub fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    pub fn selected_slash(&self) -> Option<&'static SlashEntry> {
+        if self.slash_dismissed {
+            return None;
+        }
+        self.entry_for(&self.buffer)
+    }
+
+    pub fn remember(&mut self, prompt: String) {
+        if prompt.is_empty() {
+            return;
+        }
+        self.history.push_back(prompt);
+        while self.history.len() > HISTORY_CAP {
+            self.history.pop_front();
+        }
+    }
+
+    fn overlay_open(&self) -> bool {
+        !self.slash_dismissed && slash_visible(&self.buffer)
+    }
+
+    fn entry_for(&self, buffer: &str) -> Option<&'static SlashEntry> {
+        let matches = slash_matches(buffer);
+        if matches.is_empty() {
+            return None;
+        }
+        matches.get(self.slash_idx.min(matches.len() - 1)).copied()
+    }
+
+    fn edit_live(&mut self) {
+        self.hist_idx = None;
+        self.hist_draft = None;
+    }
+
+    fn after_edit(&mut self) {
+        self.slash_dismissed = false;
+        let n = slash_matches(&self.buffer).len();
+        if n == 0 {
+            self.slash_idx = 0;
+        } else if self.slash_idx >= n {
+            self.slash_idx = n - 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_resume_adds_space_enter_does_not() {
+        let mut box_ = InputBox::default();
+        for c in "/res".chars() {
+            box_.insert(c);
+        }
+        box_.tab_complete();
+        assert_eq!(box_.buffer(), "/resume ");
+        let mut box_ = InputBox::default();
+        for c in "/ex".chars() {
+            box_.insert(c);
+        }
+        let line = box_.submit().unwrap();
+        assert_eq!(line, "/exit");
+    }
+
+    #[test]
+    fn bare_slash_enter_sends_help() {
+        let mut box_ = InputBox::default();
+        box_.insert('/');
+        assert_eq!(box_.submit().as_deref(), Some("/help"));
+    }
+
+    #[test]
+    fn continuation_and_history_skip_permission_keys() {
+        let mut box_ = InputBox::default();
+        for c in "hello\\".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.submit().is_none());
+        for c in "world".chars() {
+            box_.insert(c);
+        }
+        assert_eq!(box_.submit().as_deref(), Some("hello\nworld"));
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "hello\nworld");
+    }
+}
