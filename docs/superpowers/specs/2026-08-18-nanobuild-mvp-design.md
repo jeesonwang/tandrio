@@ -19,7 +19,7 @@
 
 ### 非目标（第一版不做）
 
-- 全屏 TUI、ACP、MCP、子 Agent、workflow
+- ACP、MCP、子 Agent、workflow（全屏会话 TUI 见 `2026-08-23-session-tui-design.md`）
 - skills / plugins / hooks / marketplace
 - 会话分叉、workspace daemon、沙箱 / worktree
 - OIDC、遥测、hosted tools
@@ -32,14 +32,14 @@
 | --- | --- | --- |
 | 仓库位置 | 独立 repo，与 grok-build 并列 | grok-build 根 `Cargo.toml` 是生成物，crate 绑 proto / 遥测 / ACP，链进去无法保持轻量 |
 | 实现策略 | 按 grok 骨架重写，不复用其 crate | 职责和循环对齐，符号简化，依赖面可控 |
-| 产品裁剪 | 跟原版 Pi：7 工具、短 prompt、原生滚动 | 日常够用；全屏 TUI / MCP / 子 Agent 不进 MVP。第七工具是自动放行的 `await_bash` |
+| 产品裁剪 | 跟原版 Pi：7 工具、短 prompt、轻量会话 TUI | 日常够用；MCP / 子 Agent 不进 MVP。会话 UI 见 `2026-08-23-session-tui-design.md`。第七工具是自动放行的 `await_bash` |
 | 只读探索 | `read_file` + `list_dir` + `grep` 一等工具，自动放行 | 无头 `-p` 不靠 bash 也能看仓库；否则 Default 会 Deny 掉 `ls`/`rg` |
 | 权限 | `Default` / `AcceptEdits`（`--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认）/ `--bypass` → `BypassPermissions` | grok 还有 `Auto` / `DontAsk` / `Plan`，故意裁掉。确认输入 `y` 一次 / `a` 本会话这条 / `n` 拒绝 |
 | 权限往返 | 只走 `PermissionHandle::request` → `Allow` / `Deny` / `Cancelled` | 普通 `Deny` 继续 turn；权限提问中的 Ctrl-C 必须是独立的 `Cancelled`，不能压成 `Deny`。不设 `PermissionRequest` 事件 |
 | `/always-approve` | `PermissionHandle::set_bypass(true)` | 不重写已经构建好的 `AgentDefinition`；从下一个工具起生效 |
 | 模型接入 | `base_url` + `api_key` + `model` + `api` | 一个端点配置；协议形状三选一 |
 | 内部表示 | `ConversationItem` 与协议无关 | 与 grok 相同：session 不分支，转换关在 sampler |
-| 会话 UI | 原生滚动 + 底部输入，不用 ratatui 全屏 | 产品行为像 Pi / `grok --minimal`：历史交给终端。不复用 `xai-grok-pager-minimal`（那是 TUI overlay，不是会话壳） |
+| 会话 UI | 轻量全屏 TUI（ratatui）；`-p` 仍无头 | 原「原生滚动 + reedline」已被 `2026-08-23-session-tui-design.md` 取代。不复用 `xai-grok-pager-minimal` |
 | 写文件 | 独立 `write_file`；`search_replace` 空 `old_string` 非法 | grok 用空串当整文件写，日常易误伤 |
 | 同轮 tool call | **有意串行** | 降低文件竞态，更好测。grok 权限通过后并行 dispatch，这里不学 |
 | 回 `n` vs Ctrl-C | `n` 只拒当前这次并继续 loop；Ctrl-C 结束整个 turn 并丢队列 | §11-3 要求模型看到 deny 的 tool result |
@@ -621,21 +621,21 @@ nanobuild --resume -p "..."    → 无头，在最近 JSONL 上再跑一轮
 
 ### 会话界面（默认）
 
-内容写入终端原生滚动区，底部小输入区。不使用 alt-screen / ratatui 全屏。输入用 `reedline`（或同等物）。
+交互会话为全屏轻量 TUI（alt-screen / ratatui）。布局、事件合同、斜杠浮层和测试见 `2026-08-23-session-tui-design.md`。交互模式需要 TTY，否则退出码 2 并提示使用 `-p`。`-p` 仍无头。不复用 `xai-grok-pager-minimal`。
 
-启动顺序：创建 `InteractivePermission` pair → `new_session().await` → **立刻且只调用一次 `subscribe()`** → 启动唯一的 Reedline `spawn_blocking` 输入生产者 → 打印 `model` / `api` / `cwd` / `session id` → 若有首条消息再 `Prompt` → 进入单一异步协调循环。协调循环同时消费 `SessionEvent`、权限请求、输入事件和 Prompt 完成通知；不再启动另一个事件 drain task，也不让多个任务分别修改 UI 状态。
+启动顺序：先确认 stdin **和** stdout 都是 TTY（测试注入输入则跳过）→ 创建 `InteractivePermission` pair → `new_session().await` → **立刻且只调用一次 `subscribe()`** → `GetItems` 回放历史 → 进入 TUI → 若有首条消息再 `Prompt` → 进入单一异步协调循环。缺 TTY 时不要 `new_session`（避免空 JSONL），stderr 提示 `nanobuild interactive UI requires a TTY; use -p`，退出码 2。不维护第二套行式交互 UI。协调循环同时消费 `SessionEvent`、权限请求、输入事件和 Prompt 完成通知；不再启动另一个事件 drain task，也不让多个任务分别修改 UI 状态。
 
 第一版：
 
 - 多轮对话，流式助手文本（`SessionEvent::TextDelta`）
 - 工具一行摘要；`search_replace` 确认前打 unified diff
 - 权限提问由 `PermissionHandle::request` 打到滚动区并收 `y` / `a` / `n`；提问期间输入区只收这些键
-- 多行：行尾 `\` 换行并继续编辑；`Shift+Enter` 能识别则同样换行，不能识别则当 Enter 发送
-- `Enter` 发送；**turn 进行中再提交则入队**（打印 `queued`），不 interject 当前采样。Ctrl-C 取消当前 turn 并丢队列
-- 斜杠命令：`/help` `/exit` `/always-approve` `/accept-edits` `/resume [id]` `/clear` `/compact`
+- 多行：行尾 `\` 换行并继续编辑；不专项 `Shift+Enter`
+- `Enter` 发送；**turn 进行中再提交则入队**（footer `queued N`，不再为 `PromptQueued` 打一行），不 interject 当前采样。Ctrl-C 取消当前 turn 并丢队列
+- 斜杠命令：`/help` `/exit` `/always-approve` `/accept-edits` `/resume [id]` `/clear` `/compact` `/rewind [N]`
 - `/always-approve`：立刻 `set_bypass(true)`，turn 中也生效（下一个工具起）
 - `/accept-edits`：立刻 `set_accept_edits(true)`
-- `/compact`：仅 idle（无 running turn 且队列为空）时在 actor 内串行摘要；成功打印 `compacted`，无事可压打印 `nothing to compact`
+- `/compact`：仅 idle（无 running turn 且队列为空）时在 actor 内串行摘要；成功 System `compacted`，无事可压 System `nothing to compact`
 - `/clear`、`/exit`：若 turn 进行中，先 `Cancel` 并等待 ack，丢队列并杀后台，再开新文件或退出
 - `/clear` 开新会话文件，旧 JSONL 保留
 - `/always-approve` 不改磁盘上的定义、不改 config.toml
@@ -721,7 +721,7 @@ CLI：`--api`、`--base-url`、`--model`、`--accept-edits`、`--bypass`（别�
 - `--output json`、RPC / ACP
 - 会话分叉与标题
 - thinking 签名往返、json_schema
-- MCP、子 Agent、全屏 TUI
+- MCP、子 Agent、transcript pager / 多 pane
 - 更细的权限规则（只确认破坏性 bash，只读命令自动过）
 - 扫描 `Claude.md` / rules 目录，以及把 AGENTS.md 注入第一条 user 消息
 - 中途 interject（把新输入插进当前采样循环）
