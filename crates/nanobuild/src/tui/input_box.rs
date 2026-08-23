@@ -83,6 +83,7 @@ impl InputBox {
                     self.hist_idx = None;
                     self.buffer = self.hist_draft.take().unwrap_or_default();
                     self.cursor = self.buffer.len();
+                    self.slash_dismissed = true;
                     return;
                 }
                 self.hist_idx = Some(next.max(0) as usize);
@@ -92,6 +93,7 @@ impl InputBox {
             if let Some(line) = self.history.get(idx) {
                 self.buffer = line.clone();
                 self.cursor = self.buffer.len();
+                self.slash_dismissed = true;
             }
         }
     }
@@ -142,6 +144,7 @@ impl InputBox {
         self.hist_draft = None;
         self.slash_idx = 0;
         self.slash_dismissed = false;
+        self.pending_cont = None;
     }
 
     pub fn buffer(&self) -> &str {
@@ -233,5 +236,42 @@ mod tests {
         assert_eq!(box_.submit().as_deref(), Some("hello\nworld"));
         box_.history(-1);
         assert_eq!(box_.buffer(), "hello\nworld");
+    }
+
+    #[test]
+    fn clear_drops_pending_continuation() {
+        let mut box_ = InputBox::default();
+        for c in "hello\\".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.submit().is_none());
+        box_.clear();
+        for c in "world".chars() {
+            box_.insert(c);
+        }
+        assert_eq!(box_.submit().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn history_load_dismisses_slash_overlay() {
+        let mut box_ = InputBox::default();
+        for c in "/help".chars() {
+            box_.insert(c);
+        }
+        assert_eq!(box_.submit().as_deref(), Some("/help"));
+        for c in "hi".chars() {
+            box_.insert(c);
+        }
+        assert_eq!(box_.submit().as_deref(), Some("hi"));
+
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "hi");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "/help");
+        assert!(box_.selected_slash().is_none());
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "/help");
+        box_.history(1);
+        assert_eq!(box_.buffer(), "hi");
     }
 }
