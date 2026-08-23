@@ -1001,6 +1001,7 @@ name = "nanobuild"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "clap",
  "dirs",
  "nanobuild-agent",
@@ -1011,6 +1012,7 @@ dependencies = [
  "nanobuild-types",
  "reedline",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
