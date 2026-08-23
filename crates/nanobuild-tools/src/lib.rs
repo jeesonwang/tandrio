@@ -2,6 +2,7 @@ mod agents_md;
 mod anchored;
 mod bridge;
 mod dispatch;
+mod file_op_lock;
 pub mod implementations;
 mod paths;
 mod permission;
@@ -22,6 +23,7 @@ pub use anchored::{
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
+pub use file_op_lock::{FileOpLock, FileOpLockGuard};
 pub use paths::{canonicalize_nearest_existing, normalize_path, resolve_path};
 pub use permission::{
     grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,

@@ -248,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-工具串行执行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` / `delete_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`delete_file` 是 edit 工具（敏感 edit deny 生效），可用 `/rewind` 恢复内容与 mode。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
+权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换/删除会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` / `delete_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`delete_file` 是 edit 工具（敏感 edit deny 生效），可用 `/rewind` 恢复内容与 mode。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
 
 ```text
 src/

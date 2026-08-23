@@ -8,6 +8,7 @@ use ignore::gitignore::Gitignore;
 
 use crate::agents_md::AgentsMdTracker;
 use crate::dispatch::{ErasedTool, ToolAdapter};
+use crate::file_op_lock::FileOpLock;
 use crate::shell_state::ShellState;
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
@@ -52,6 +53,7 @@ pub struct ToolBridge {
     pub tasks: Arc<TaskRegistry>,
     shell_state: Arc<Mutex<ShellState>>,
     agents_md: Arc<Mutex<AgentsMdTracker>>,
+    file_op_lock: FileOpLock,
 }
 
 impl ToolBridge {
@@ -62,7 +64,12 @@ impl ToolBridge {
             tasks: Arc::new(TaskRegistry::new()),
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
+            file_op_lock: FileOpLock::new(),
         }
+    }
+
+    pub fn file_op_lock(&self) -> &FileOpLock {
+        &self.file_op_lock
     }
 
     pub fn seed_agents_md(
