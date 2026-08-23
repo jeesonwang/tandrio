@@ -8,7 +8,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 
 ## Features
 
-- Session UI (native terminal scroll + bottom input) and headless `-p`
+- Session UI (fullscreen TUI: slash overlay, Tab complete, single-key permission, token header; requires a TTY) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
 - Eight tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `delete_file`, `bash` (confirm); `await_bash` (auto-allow)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
@@ -66,7 +66,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive slash commands: `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`. Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission prompt: `y` once / `a` this session / `n` deny. This version does not provide `/fork`.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission overlay: `y` once / `a` this session / `n` deny (no Enter). The header shows used / window tokens once usage arrives. This version does not provide `/fork`.
 
 ## Configuration
 

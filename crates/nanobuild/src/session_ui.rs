@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use nanobuild_agent::AgentDefinition;
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::{
@@ -9,12 +11,28 @@ use nanobuild_shell::{
     SessionHandle, SessionWiring,
 };
 use nanobuild_tools::PermissionDecision;
-use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
-use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind};
+use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind, TuiView};
+
+trait TerminalEvents {
+    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+        let _ = event;
+        None
+    }
+}
+
+impl TerminalEvents for NullView {}
+
+impl TerminalEvents for TuiView {
+    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+        let out = self.handle_crossterm(event);
+        let _ = self.draw();
+        out
+    }
+}
 
 pub enum InputEvent {
     Line(String),
@@ -195,26 +213,51 @@ pub async fn run_session_ui_with_input_options(
             return 2;
         }
     };
-    let input_rx = match input_rx {
-        Some(rx) => rx,
-        None => spawn_reedline_input(),
-    };
-    let mut view = NullView::default();
-    view.replace_items(&handle.items().await.unwrap_or_default());
-    run_session_loop_with_max_turns(
-        handle,
-        events,
-        permission,
-        asks_rx,
-        input_rx,
-        first_prompt,
-        definition,
-        sampler,
-        max_turns,
-        wiring,
-        &mut view,
-    )
-    .await
+    let items = handle.items().await.unwrap_or_default();
+    if let Some(input_rx) = input_rx {
+        let mut view = NullView::default();
+        view.replace_items(&items);
+        run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            Some(input_rx),
+            None,
+            first_prompt,
+            definition,
+            sampler,
+            max_turns,
+            wiring,
+            &mut view,
+        )
+        .await
+    } else {
+        let mut view = match TuiView::enter() {
+            Ok(view) => view,
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        };
+        view.replace_items(&items);
+        let term_rx = spawn_crossterm_events();
+        run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            None,
+            Some(term_rx),
+            first_prompt,
+            definition,
+            sampler,
+            max_turns,
+            wiring,
+            &mut view,
+        )
+        .await
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -235,7 +278,8 @@ pub async fn run_session_loop(
         events,
         permission,
         asks_rx,
-        input_rx,
+        Some(input_rx),
+        None,
         first_prompt,
         definition,
         sampler,
@@ -246,19 +290,38 @@ pub async fn run_session_loop(
     .await
 }
 
+fn spawn_crossterm_events() -> mpsc::UnboundedReceiver<crossterm::event::Event> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut stream = crossterm::event::EventStream::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(ev) => {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_session_loop_with_max_turns(
+async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     mut handle: SessionHandle,
     mut events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
-    mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    mut input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    mut term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
     first_prompt: Option<String>,
     definition: AgentDefinition,
     sampler: SamplerConfig,
     max_turns: Option<u32>,
     wiring: SessionWiring,
-    view: &mut dyn SessionView,
+    view: &mut V,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
     let mut active_ask: Option<PermissionAsk> = None;
@@ -267,6 +330,8 @@ async fn run_session_loop_with_max_turns(
     let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
+    let mut ticks = tokio::time::interval(Duration::from_millis(100));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     view.set_model(&sampler.model);
     view.set_header(git_branch(&handle.cwd()).as_deref(), &handle.cwd());
@@ -393,10 +458,15 @@ async fn run_session_loop_with_max_turns(
                     Some(Err(_)) | None => view.system("rewind failed", SystemKind::Error),
                 }
             },
-            input = input_rx.recv() => match input {
-                Some(InputEvent::Line(line)) => {
-                    if let Some(code) = handle_line(
-                        line,
+            input = async {
+                match input_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if input_rx.is_some() => match input {
+                Some(ev) => {
+                    if let Some(code) = dispatch_input(
+                        ev,
                         &mut handle,
                         &mut events,
                         &permission,
@@ -413,37 +483,56 @@ async fn run_session_loop_with_max_turns(
                         max_turns,
                         &wiring,
                         view,
-                    ).await {
+                    )
+                    .await
+                    {
                         return code;
                     }
                 }
-                Some(InputEvent::CtrlC) => {
-                    let had_ask = active_ask.is_some();
-                    let busy = session_busy(&queue, &compact_rx, &rewind_rx) || had_ask;
-                    if !busy && !view.input_is_empty() {
-                        view.clear_input();
-                    } else if let Some(code) = handle_ctrl_c(
-                        &handle,
-                        &mut active_ask,
-                        &mut cancel_ack,
-                        session_busy(&queue, &compact_rx, &rewind_rx),
-                    ) {
-                        return code;
-                    } else if had_ask {
-                        view.permission_resolved(false);
-                        view.set_permission_ask(None);
-                    }
-                }
-                Some(InputEvent::Eof) | None => {
+                None => {
                     handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
                     return 0;
                 }
-                Some(InputEvent::Error(message)) => {
-                    view.system(&message, SystemKind::Error);
+            },
+            term = async {
+                match term_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if term_rx.is_some() => match term {
+                Some(ev) => {
+                    if let Some(input) = view.handle_terminal(ev) {
+                        if let Some(code) = dispatch_input(
+                            input,
+                            &mut handle,
+                            &mut events,
+                            &permission,
+                            &mut asks_rx,
+                            &mut queue,
+                            &mut active_ask,
+                            &mut cancel_ack,
+                            &mut compact_rx,
+                            &mut rewind_rx,
+                            &mut after_cancel,
+                            &mut pending_line,
+                            &definition,
+                            &sampler,
+                            max_turns,
+                            &wiring,
+                            view,
+                        )
+                        .await
+                        {
+                            return code;
+                        }
+                    }
+                }
+                None => {
                     handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
-                    return 1;
+                    return 0;
                 }
             },
+            _ = ticks.tick() => view.tick(Instant::now()),
         }
     }
 }
@@ -477,37 +566,6 @@ async fn wait_cancel_ack(handle: &SessionHandle) {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Cancel { respond_to: tx });
     let _ = rx.await;
-}
-
-fn spawn_reedline_input() -> mpsc::UnboundedReceiver<InputEvent> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::task::spawn_blocking(move || {
-        let mut editor = Reedline::create();
-        let prompt = DefaultPrompt::default();
-        loop {
-            match editor.read_line(&prompt) {
-                Ok(Signal::Success(line)) => {
-                    if tx.send(InputEvent::Line(line)).is_err() {
-                        break;
-                    }
-                }
-                Ok(Signal::CtrlC) => {
-                    if tx.send(InputEvent::CtrlC).is_err() {
-                        break;
-                    }
-                }
-                Ok(Signal::CtrlD) => {
-                    let _ = tx.send(InputEvent::Eof);
-                    break;
-                }
-                Err(err) => {
-                    let _ = tx.send(InputEvent::Error(err.to_string()));
-                    break;
-                }
-            }
-        }
-    });
-    rx
 }
 
 fn show_help(view: &mut dyn SessionView, session_id: &str) {
@@ -763,6 +821,79 @@ fn send_prompt(handle: &SessionHandle, text: String) -> String {
         let _ = rx.await;
     });
     prompt_id
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_input(
+    input: InputEvent,
+    handle: &mut SessionHandle,
+    events: &mut SessionEventReceiver,
+    permission: &Arc<InteractivePermission>,
+    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
+    queue: &mut PromptQueueView,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    after_cancel: &mut AfterCancel,
+    pending_line: &mut Option<String>,
+    definition: &AgentDefinition,
+    sampler: &SamplerConfig,
+    max_turns: Option<u32>,
+    wiring: &SessionWiring,
+    view: &mut dyn SessionView,
+) -> Option<i32> {
+    match input {
+        InputEvent::Line(line) => {
+            handle_line(
+                line,
+                handle,
+                events,
+                permission,
+                asks_rx,
+                queue,
+                active_ask,
+                cancel_ack,
+                compact_rx,
+                rewind_rx,
+                after_cancel,
+                pending_line,
+                definition,
+                sampler,
+                max_turns,
+                wiring,
+                view,
+            )
+            .await
+        }
+        InputEvent::CtrlC => {
+            let had_ask = active_ask.is_some();
+            let busy = session_busy(queue, compact_rx, rewind_rx) || had_ask;
+            if !busy && !view.input_is_empty() {
+                view.clear_input();
+            } else if let Some(code) = handle_ctrl_c(
+                handle,
+                active_ask,
+                cancel_ack,
+                session_busy(queue, compact_rx, rewind_rx),
+            ) {
+                return Some(code);
+            } else if had_ask {
+                view.permission_resolved(false);
+                view.set_permission_ask(None);
+            }
+            None
+        }
+        InputEvent::Eof => {
+            handle_exit(handle, session_busy(queue, compact_rx, rewind_rx)).await;
+            Some(0)
+        }
+        InputEvent::Error(message) => {
+            view.system(&message, SystemKind::Error);
+            handle_exit(handle, session_busy(queue, compact_rx, rewind_rx)).await;
+            Some(1)
+        }
+    }
 }
 
 fn handle_ctrl_c(

@@ -66,6 +66,7 @@ pub fn render_footer(model: &str, bypass: bool, accept_edits: bool, queued: usiz
     s
 }
 
+#[allow(dead_code)]
 pub fn render_transcript(model: &TranscriptModel, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for entry in model.entries() {
@@ -74,7 +75,7 @@ pub fn render_transcript(model: &TranscriptModel, width: usize) -> Vec<String> {
     lines
 }
 
-fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String> {
+pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String> {
     match entry {
         TranscriptEntry::User { text, time } => render_timed_plain(text, time.as_deref(), width),
         TranscriptEntry::Assistant { text, time } => render_assistant(text, time.as_deref(), width),

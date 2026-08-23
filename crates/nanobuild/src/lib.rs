@@ -118,6 +118,13 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     if !plan.print {
+        if !crate::tui::can_start_interactive_tui(
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+        ) {
+            eprintln!("nanobuild interactive UI requires a TTY; use -p");
+            return 2;
+        }
         let (permission, asks) = InteractivePermission::pair();
         if cli.bypass {
             permission.set_bypass(true);

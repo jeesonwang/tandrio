@@ -8,7 +8,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 ## 功能
 
-- 会话界面（终端原生滚动 + 底部输入）与无头 `-p`
+- 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
 - 八个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`delete_file`、`bash`（需确认）；`await_bash`（自动放行）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
@@ -66,7 +66,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-会话内斜杠命令：`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝。本版本不提供 `/fork`。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。顶栏在收到用量后显示 used / window token。本版本不提供 `/fork`。
 
 ## 配置
 

@@ -25,6 +25,14 @@ impl InputBox {
         self.after_edit();
     }
 
+    pub fn insert_str(&mut self, s: &str) {
+        for c in s.chars() {
+            if !c.is_control() {
+                self.insert(c);
+            }
+        }
+    }
+
     pub fn backspace(&mut self) {
         self.edit_live();
         if self.cursor == 0 {
@@ -39,6 +47,53 @@ impl InputBox {
         self.buffer.replace_range(start..self.cursor, "");
         self.cursor = start;
         self.after_edit();
+    }
+
+    pub fn delete(&mut self) {
+        self.edit_live();
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let next = self.buffer[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.buffer
+            .replace_range(self.cursor..self.cursor + next, "");
+        self.after_edit();
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.buffer[..self.cursor]
+            .chars()
+            .next_back()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.cursor -= prev;
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let next = self.buffer[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.cursor += next;
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.buffer.len();
     }
 
     pub fn tab_complete(&mut self) {
@@ -151,6 +206,27 @@ impl InputBox {
         &self.buffer
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty() && self.pending_cont.is_none()
+    }
+
+    pub fn slash_index(&self) -> usize {
+        let n = slash_matches(&self.buffer).len();
+        if n == 0 {
+            0
+        } else {
+            self.slash_idx.min(n - 1)
+        }
+    }
+
+    pub fn overlay_open(&self) -> bool {
+        !self.slash_dismissed && slash_visible(&self.buffer)
+    }
+
     pub fn selected_slash(&self) -> Option<&'static SlashEntry> {
         if self.slash_dismissed {
             return None;
@@ -166,10 +242,6 @@ impl InputBox {
         while self.history.len() > HISTORY_CAP {
             self.history.pop_front();
         }
-    }
-
-    fn overlay_open(&self) -> bool {
-        !self.slash_dismissed && slash_visible(&self.buffer)
     }
 
     fn entry_for(&self, buffer: &str) -> Option<&'static SlashEntry> {

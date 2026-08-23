@@ -1,3 +1,4 @@
+mod app;
 mod git_header;
 mod input_box;
 mod markdown;
@@ -6,6 +7,7 @@ mod slash;
 mod theme;
 mod transcript;
 mod wrap;
+pub use app::TuiView;
 pub use git_header::*;
 pub use input_box::*;
 pub use markdown::*;
@@ -24,6 +26,10 @@ use nanobuild_types::ConversationItem;
 
 use crate::session_ui::PromptQueueView;
 
+pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
+    stdin_tty && stdout_tty
+}
+
 pub trait SessionView: Send {
     fn echo_user(&mut self, text: &str);
     fn begin_turn(&mut self);
@@ -37,7 +43,6 @@ pub trait SessionView: Send {
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
     fn set_context_window(&mut self, window: u64);
     fn replace_items(&mut self, items: &[ConversationItem]);
-    #[allow(dead_code)]
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
     fn clear_input(&mut self);
