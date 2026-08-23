@@ -18,16 +18,16 @@ use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Position, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    render_entry, render_footer, render_header, shorten_cwd, slash_matches, InputBox, SessionView,
-    SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, BG_RESET, DIM, FAILED, FG,
-    INPUT_BORDER, INPUT_FOCUS, OK, SLASH_SEL, USER_BG,
+    render_entry_painted, render_footer, render_header, shorten_cwd, slash_matches, InputBox, Mark,
+    PaintedLine, SessionView, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, BG_RESET,
+    BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, SLASH_SEL, USER_BG,
 };
 use crate::session_ui::{InputEvent, PromptQueueView};
 
@@ -205,12 +205,13 @@ impl TuiView {
             width,
         );
         let footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
+        let header_line = paint_header(&header, self.branch.as_deref());
         let transcript_lines: Vec<Line<'static>> = self
             .transcript
             .entries()
             .iter()
             .flat_map(|entry| {
-                render_entry(entry, width)
+                render_entry_painted(entry, width)
                     .into_iter()
                     .map(move |line| paint_entry_line(entry, line, width))
             })
@@ -255,7 +256,7 @@ impl TuiView {
             let max_off = total.saturating_sub(trans_h);
             offset = if follow { max_off } else { scroll.min(max_off) };
 
-            f.render_widget(Paragraph::new(header.clone()), header_a);
+            f.render_widget(Paragraph::new(header_line.clone()), header_a);
             f.render_widget(
                 Paragraph::new(transcript_lines.clone()).scroll((offset as u16, 0)),
                 trans_a,
@@ -392,6 +393,14 @@ impl TuiView {
             if self.scroll >= max {
                 self.follow = true;
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn test_backend(&self) -> &TestBackend {
+        match &self.terminal {
+            TuiTerminal::Test(t) => t.backend(),
+            TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
     }
 
@@ -548,34 +557,80 @@ fn reset_bg() -> Color {
     }
 }
 
-fn paint_entry_line(entry: &TranscriptEntry, mut text: String, width: usize) -> Line<'static> {
-    match entry {
-        TranscriptEntry::User { .. } => {
-            pad_cols(&mut text, width);
-            Line::from(Span::styled(
-                text,
-                Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
-            ))
+fn paint_header(header: &str, branch: Option<&str>) -> Line<'static> {
+    if let Some(name) = branch {
+        let prefix = format!("[{name}]  ");
+        if let Some(rest) = header.strip_prefix(&prefix) {
+            return Line::from(vec![
+                Span::styled(prefix, Style::default().fg(rgb(BRANCH))),
+                Span::styled(rest.to_string(), Style::default().fg(rgb(FG))),
+            ]);
         }
+    }
+    Line::from(Span::styled(
+        header.to_string(),
+        Style::default().fg(rgb(FG)),
+    ))
+}
+
+fn mark_style(mark: Mark) -> Style {
+    match mark {
+        Mark::Plain => Style::default().fg(rgb(FG)),
+        Mark::Bold => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+        Mark::Italic => Style::default().fg(rgb(FG)).add_modifier(Modifier::ITALIC),
+        Mark::Code => Style::default()
+            .fg(rgb(FG))
+            .add_modifier(Modifier::UNDERLINED),
+        Mark::Dim => Style::default().fg(rgb(DIM)),
+    }
+}
+
+fn paint_entry_line(entry: &TranscriptEntry, line: PaintedLine, width: usize) -> Line<'static> {
+    match entry {
+        TranscriptEntry::User { .. } => paint_user_line(line, width),
         TranscriptEntry::Assistant { .. } => {
-            Line::from(Span::styled(text, Style::default().fg(rgb(FG))))
+            let mut spans = vec![Span::styled(line.text, mark_style(line.mark))];
+            if let Some(ts) = line.timestamp {
+                spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
+            }
+            Line::from(spans)
         }
         TranscriptEntry::Thought { .. } | TranscriptEntry::Worked { .. } => {
-            Line::from(Span::styled(text, Style::default().fg(rgb(DIM))))
+            Line::from(Span::styled(line.text, Style::default().fg(rgb(DIM))))
         }
         TranscriptEntry::System { kind, .. } => {
             let color = match kind {
                 SystemKind::Info => rgb(DIM),
                 SystemKind::Error => rgb(FAILED),
             };
-            Line::from(Span::styled(text, Style::default().fg(color)))
+            Line::from(Span::styled(line.text, Style::default().fg(color)))
         }
         TranscriptEntry::Tool { status, .. } => match status {
-            ToolStatus::Ok => paint_tool_status(text, " ok", rgb(OK)),
-            ToolStatus::Failed => paint_tool_status(text, " failed", rgb(FAILED)),
-            ToolStatus::Running => Line::from(Span::styled(text, Style::default().fg(rgb(FG)))),
+            ToolStatus::Ok => paint_tool_status(line.text, " ok", rgb(OK)),
+            ToolStatus::Failed => paint_tool_status(line.text, " failed", rgb(FAILED)),
+            ToolStatus::Running => {
+                Line::from(Span::styled(line.text, Style::default().fg(rgb(FG))))
+            }
         },
     }
+}
+
+fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
+    let body = Style::default().fg(rgb(FG)).bg(rgb(USER_BG));
+    let dim = Style::default().fg(rgb(DIM)).bg(rgb(USER_BG));
+    let mut used = UnicodeWidthStr::width(line.text.as_str());
+    let mut spans = vec![Span::styled(line.text, body)];
+    if let Some(ts) = line.timestamp {
+        used += UnicodeWidthStr::width(ts.as_str());
+        spans.push(Span::styled(ts, dim));
+    }
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(rgb(USER_BG)),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> {
@@ -760,5 +815,62 @@ mod tests {
         let v = TuiView::headless_for_test(80, 24);
         assert!(!v.entered);
         drop(v);
+    }
+
+    fn buffer_row(v: &TuiView, y: u16) -> String {
+        let buf = v.test_backend().buffer();
+        let mut s = String::new();
+        for x in 0..buf.area().width {
+            s.push_str(buf[(x, y)].symbol());
+        }
+        s
+    }
+
+    #[test]
+    fn set_header_draws_branch_name() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+        let header = buffer_row(&v, 0);
+        assert!(
+            header.contains("nanobuild-mvp"),
+            "header missing branch: {header:?}"
+        );
+        let buf = v.test_backend().buffer();
+        let branch_fg = Color::Rgb(BRANCH.0, BRANCH.1, BRANCH.2);
+        assert!(
+            (0..buf.area().width).any(|x| buf[(x, 0)].fg == branch_fg),
+            "BRANCH color not painted: {header:?}"
+        );
+    }
+
+    #[test]
+    fn assistant_markdown_marks_are_visible() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "**bold**\n*em*\n`code`".into(),
+        });
+        let buf = v.test_backend().buffer();
+        let mut saw_bold = false;
+        let mut saw_italic = false;
+        let mut saw_code = false;
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if cell.modifier.contains(Modifier::BOLD) && "bold".contains(ch) && ch != " " {
+                    saw_bold = true;
+                }
+                if cell.modifier.contains(Modifier::ITALIC) && "em".contains(ch) && ch != " " {
+                    saw_italic = true;
+                }
+                if cell.modifier.contains(Modifier::UNDERLINED) && "code".contains(ch) && ch != " "
+                {
+                    saw_code = true;
+                }
+            }
+        }
+        assert!(saw_bold, "bold mark missing\n{}", v.test_backend());
+        assert!(saw_italic, "italic mark missing\n{}", v.test_backend());
+        assert!(saw_code, "code mark missing\n{}", v.test_backend());
     }
 }

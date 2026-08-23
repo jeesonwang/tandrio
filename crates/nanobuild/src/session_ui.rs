@@ -214,6 +214,8 @@ pub async fn run_session_ui_with_input_options(
         }
     };
     let items = handle.items().await.unwrap_or_default();
+    // spec §9: GetItems → git branch (500ms) → then alt-screen.
+    let branch = git_branch(&handle.cwd());
     if let Some(input_rx) = input_rx {
         let mut view = NullView::default();
         view.replace_items(&items);
@@ -229,10 +231,12 @@ pub async fn run_session_ui_with_input_options(
             sampler,
             max_turns,
             wiring,
+            branch,
             &mut view,
         )
         .await
     } else {
+        let cwd = handle.cwd();
         let mut view = match TuiView::enter() {
             Ok(view) => view,
             Err(err) => {
@@ -240,6 +244,7 @@ pub async fn run_session_ui_with_input_options(
                 return 2;
             }
         };
+        view.set_header(branch.as_deref(), &cwd);
         view.replace_items(&items);
         let term_rx = spawn_crossterm_events();
         run_session_loop_with_max_turns(
@@ -254,6 +259,7 @@ pub async fn run_session_ui_with_input_options(
             sampler,
             max_turns,
             wiring,
+            branch,
             &mut view,
         )
         .await
@@ -272,6 +278,7 @@ pub async fn run_session_loop(
     sampler: SamplerConfig,
     wiring: SessionWiring,
 ) -> i32 {
+    let branch = git_branch(&handle.cwd());
     let mut view = NullView::default();
     run_session_loop_with_max_turns(
         handle,
@@ -285,6 +292,7 @@ pub async fn run_session_loop(
         sampler,
         None,
         wiring,
+        branch,
         &mut view,
     )
     .await
@@ -321,6 +329,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     sampler: SamplerConfig,
     max_turns: Option<u32>,
     wiring: SessionWiring,
+    branch: Option<String>,
     view: &mut V,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
@@ -334,7 +343,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     view.set_model(&sampler.model);
-    view.set_header(git_branch(&handle.cwd()).as_deref(), &handle.cwd());
+    view.set_header(branch.as_deref(), &handle.cwd());
     view.set_context_window(sampler.context_window);
     view.set_permission_mode(permission.bypass(), permission.accept_edits());
     view.set_queue(&queue);

@@ -1,9 +1,15 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
-    content_width, format_thought, format_worked, parse_markdown, wrap_display, Mark, ToolStatus,
-    TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
+    content_width, format_thought, format_worked, parse_markdown, wrap_display, Mark, SystemKind,
+    ToolStatus, TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
 };
+
+pub(crate) struct PaintedLine {
+    pub text: String,
+    pub timestamp: Option<String>,
+    pub mark: Mark,
+}
 
 pub fn fmt_tokens(n: u64) -> String {
     if n < 1000 {
@@ -76,9 +82,18 @@ pub fn render_transcript(model: &TranscriptModel, width: usize) -> Vec<String> {
 }
 
 pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String> {
+    render_entry_painted(entry, width)
+        .into_iter()
+        .map(flatten_painted)
+        .collect()
+}
+
+pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec<PaintedLine> {
     match entry {
-        TranscriptEntry::User { text, time } => render_timed_plain(text, time.as_deref(), width),
-        TranscriptEntry::Assistant { text, time } => render_assistant(text, time.as_deref(), width),
+        TranscriptEntry::User { text, time } => painted_timed_plain(text, time.as_deref(), width),
+        TranscriptEntry::Assistant { text, time } => {
+            painted_assistant(text, time.as_deref(), width)
+        }
         TranscriptEntry::Thought { duration, live } => {
             let text = if *live {
                 "◆ Thinking…".to_string()
@@ -87,21 +102,47 @@ pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String>
             } else {
                 "◆ Thought".to_string()
             };
-            wrap_display(&text, width)
+            wrap_painted(&text, width, Mark::Dim)
         }
         TranscriptEntry::Tool {
             name,
             summary,
             status,
-        } => render_tool(name, summary, *status, width),
-        TranscriptEntry::Worked { duration } => {
-            wrap_display(&format!("Worked {}", format_worked(*duration)), width)
+        } => wrap_painted(&tool_line(name, summary, *status), width, Mark::Plain),
+        TranscriptEntry::Worked { duration } => wrap_painted(
+            &format!("Worked {}", format_worked(*duration)),
+            width,
+            Mark::Dim,
+        ),
+        TranscriptEntry::System { text, kind } => {
+            let mark = match kind {
+                SystemKind::Info => Mark::Dim,
+                SystemKind::Error => Mark::Plain,
+            };
+            wrap_painted(text, width, mark)
         }
-        TranscriptEntry::System { text, .. } => wrap_display(text, width),
     }
 }
 
-fn render_tool(name: &str, summary: &str, status: ToolStatus, width: usize) -> Vec<String> {
+fn flatten_painted(line: PaintedLine) -> String {
+    match line.timestamp {
+        Some(ts) => format!("{}{}", line.text, ts),
+        None => line.text,
+    }
+}
+
+fn wrap_painted(text: &str, width: usize, mark: Mark) -> Vec<PaintedLine> {
+    wrap_display(text, width)
+        .into_iter()
+        .map(|text| PaintedLine {
+            text,
+            timestamp: None,
+            mark,
+        })
+        .collect()
+}
+
+fn tool_line(name: &str, summary: &str, status: ToolStatus) -> String {
     let body = if summary.is_empty() {
         format!("◆ {name}")
     } else {
@@ -112,17 +153,17 @@ fn render_tool(name: &str, summary: &str, status: ToolStatus, width: usize) -> V
         ToolStatus::Ok => " ok",
         ToolStatus::Failed => " failed",
     };
-    wrap_display(&format!("{body}{suffix}"), width)
+    format!("{body}{suffix}")
 }
 
-fn render_timed_plain(text: &str, time: Option<&str>, width: usize) -> Vec<String> {
+fn painted_timed_plain(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
     let show_time = width >= 40 && time.is_some();
     let wrap_w = if show_time {
         content_width(width)
     } else {
         width
     };
-    let mut lines = wrap_display(text, wrap_w);
+    let mut lines = wrap_painted(text, wrap_w, Mark::Plain);
     if show_time {
         if let Some(stamp) = time {
             apply_timestamp(&mut lines, stamp, wrap_w);
@@ -131,14 +172,14 @@ fn render_timed_plain(text: &str, time: Option<&str>, width: usize) -> Vec<Strin
     lines
 }
 
-fn render_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<String> {
+fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
     let show_time = width >= 40 && time.is_some();
     let wrap_w = if show_time {
         content_width(width)
     } else {
         width
     };
-    let mut painted: Vec<(String, Mark)> = Vec::new();
+    let mut lines: Vec<PaintedLine> = Vec::new();
     for row in parse_markdown(text) {
         let mark = row
             .iter()
@@ -151,9 +192,12 @@ fn render_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<String>
         } else {
             wrap_display(&joined, wrap_w)
         };
-        painted.extend(wrapped.into_iter().map(|text| (text, mark)));
+        lines.extend(wrapped.into_iter().map(|text| PaintedLine {
+            text,
+            timestamp: None,
+            mark,
+        }));
     }
-    let mut lines: Vec<String> = painted.into_iter().map(|(text, _mark)| text).collect();
     if show_time {
         if let Some(stamp) = time {
             apply_timestamp(&mut lines, stamp, wrap_w);
@@ -162,12 +206,16 @@ fn render_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<String>
     lines
 }
 
-fn apply_timestamp(lines: &mut Vec<String>, stamp: &str, content_w: usize) {
+fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: &str, content_w: usize) {
     if lines.is_empty() {
-        lines.push(String::new());
+        lines.push(PaintedLine {
+            text: String::new(),
+            timestamp: None,
+            mark: Mark::Plain,
+        });
     }
-    pad_display(&mut lines[0], content_w);
-    lines[0].push_str(&format!("{stamp:>width$}", width = TIMESTAMP_COLS));
+    pad_display(&mut lines[0].text, content_w);
+    lines[0].timestamp = Some(format!("{stamp:>width$}", width = TIMESTAMP_COLS));
 }
 
 fn pad_display(s: &mut String, cols: usize) {
@@ -316,5 +364,25 @@ mod tests {
             }
         }
         assert!(lines.iter().any(|l| l.contains(stamp)));
+    }
+
+    #[test]
+    fn assistant_keeps_markdown_marks() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "**hi**\n*em*\n`code`".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert_eq!(painted[0].mark, Mark::Bold);
+        assert!(painted[0].text.contains("hi"));
+        assert!(!painted[0].text.contains("**"));
+        assert_eq!(painted[1].mark, Mark::Italic);
+        assert_eq!(painted[2].mark, Mark::Code);
+        let lines = render_transcript(&t, 80);
+        assert!(lines.iter().any(|l| l.contains("hi") && !l.contains("**")));
     }
 }

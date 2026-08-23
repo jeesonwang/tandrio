@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 /// Terminal default background (ratatui `Color::Reset`).
 pub const BG_RESET: Option<(u8, u8, u8)> = None;
 

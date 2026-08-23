@@ -4,7 +4,6 @@ pub enum Mark {
     Bold,
     Italic,
     Code,
-    #[allow(dead_code)]
     Dim,
 }
 
