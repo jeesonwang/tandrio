@@ -1,10 +1,16 @@
+mod git_header;
 mod input_box;
 mod markdown;
+mod render;
 mod slash;
+mod theme;
 mod transcript;
 mod wrap;
+pub use git_header::*;
 pub use input_box::*;
 pub use markdown::*;
+pub use render::*;
 pub use slash::*;
+pub use theme::*;
 pub use transcript::*;
 pub use wrap::*;

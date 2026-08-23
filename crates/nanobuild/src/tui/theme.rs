@@ -1,0 +1,31 @@
+#![allow(dead_code)]
+
+/// Terminal default background (ratatui `Color::Reset`).
+pub const BG_RESET: Option<(u8, u8, u8)> = None;
+
+/// User row background `#1B1F27`.
+pub const USER_BG: (u8, u8, u8) = (0x1B, 0x1F, 0x27);
+
+/// Near-white body text.
+pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);
+
+/// Timestamp / Thought / System `#6A6A6A`.
+pub const DIM: (u8, u8, u8) = (0x6A, 0x6A, 0x6A);
+
+/// Git branch `#C4B5FD`.
+pub const BRANCH: (u8, u8, u8) = (0xC4, 0xB5, 0xFD);
+
+/// Tool `ok` `#7EE787`.
+pub const OK: (u8, u8, u8) = (0x7E, 0xE7, 0x87);
+
+/// Tool `failed` red.
+pub const FAILED: (u8, u8, u8) = (0xF8, 0x51, 0x49);
+
+/// Slash selection bar `#3A2F55`.
+pub const SLASH_SEL: (u8, u8, u8) = (0x3A, 0x2F, 0x55);
+
+/// Input box border `#3A3A3A`.
+pub const INPUT_BORDER: (u8, u8, u8) = (0x3A, 0x3A, 0x3A);
+
+/// Focused input box border `#5B4D82`.
+pub const INPUT_FOCUS: (u8, u8, u8) = (0x5B, 0x4D, 0x82);
