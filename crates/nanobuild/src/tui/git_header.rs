@@ -23,6 +23,7 @@ pub fn git_branch(cwd: &Path) -> Option<String> {
             .arg(&cwd)
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output();

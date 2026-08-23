@@ -27,7 +27,7 @@ impl InputBox {
 
     pub fn insert_str(&mut self, s: &str) {
         for c in s.chars() {
-            if !c.is_control() {
+            if c == '\n' || c == '\t' || !c.is_control() {
                 self.insert(c);
             }
         }
@@ -322,6 +322,13 @@ mod tests {
             box_.insert(c);
         }
         assert_eq!(box_.submit().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn paste_keeps_newline_and_tab_drops_other_controls() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("hello\n\tworld\u{1b}!");
+        assert_eq!(box_.buffer(), "hello\n\tworld!");
     }
 
     #[test]

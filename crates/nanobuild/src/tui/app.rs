@@ -167,7 +167,17 @@ impl TuiView {
                 KeyCode::Char('d' | 'D') => Some(InputEvent::Eof),
                 _ => None,
             },
-            Event::Key(key) if self.permission_ask.is_some() => permission_key(key),
+            Event::Key(key) if self.permission_ask.is_some() => match key.code {
+                KeyCode::PageUp => {
+                    self.scroll_by(-(self.page.max(1) as i32));
+                    None
+                }
+                KeyCode::PageDown => {
+                    self.scroll_by(self.page.max(1) as i32);
+                    None
+                }
+                _ => permission_key(key),
+            },
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => {
                 match mouse.kind {
@@ -177,6 +187,7 @@ impl TuiView {
                 }
                 None
             }
+            Event::Paste(_) if self.permission_ask.is_some() => None,
             Event::Paste(text) => {
                 self.input.insert_str(&text);
                 None
@@ -723,6 +734,34 @@ mod tests {
     }
 
     #[test]
+    fn page_up_scrolls_during_permission_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for i in 0..40 {
+            v.echo_user(&format!("line {i}"));
+        }
+        let _ = v.draw();
+        assert!(v.follow);
+        v.set_permission_ask(Some(("search_replace", "--- a\n+++ b\n")));
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(!v.follow);
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::Line(s)) if s == "y"
+        ));
+    }
+
+    #[test]
+    fn paste_ignored_during_permission_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(v
+            .handle_crossterm(Event::Paste("should not land\n".into()))
+            .is_none());
+        assert!(v.input_is_empty());
+    }
+
+    #[test]
     fn idle_ctrl_c_clears_draft() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('h'));
@@ -840,6 +879,18 @@ mod tests {
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::SHIFT)),
             Some(InputEvent::Line(s)) if s == "hello"
+        ));
+    }
+
+    #[test]
+    fn paste_preserves_newlines() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v
+            .handle_crossterm(Event::Paste("hello\nworld".into()))
+            .is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(s)) if s == "hello\nworld"
         ));
     }
 

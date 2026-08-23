@@ -11,6 +11,7 @@ use nanobuild_shell::{
     SessionHandle, SessionWiring,
 };
 use nanobuild_tools::PermissionDecision;
+use nanobuild_types::ConversationItem;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
@@ -812,13 +813,26 @@ async fn replace_session(
             *rewind_rx = None;
             *pending_line = None;
             while asks_rx.try_recv().is_ok() {}
-            view.set_queue(queue);
-            view.replace_items(&handle.items().await.unwrap_or_default());
-            view.reset_usage();
-            view.set_header(git_branch(&handle.cwd()).as_deref(), &handle.cwd());
+            apply_replaced_session_to_view(
+                view,
+                queue,
+                &handle.items().await.unwrap_or_default(),
+            );
+            // cwd is unchanged; do not spawn git while the TUI is in raw/alt-screen.
         }
         Err(err) => view.system(&err, SystemKind::Error),
     }
+}
+
+fn apply_replaced_session_to_view(
+    view: &mut dyn SessionView,
+    queue: &PromptQueueView,
+    items: &[ConversationItem],
+) {
+    view.set_queue(queue);
+    view.set_permission_ask(None);
+    view.replace_items(items);
+    view.reset_usage();
 }
 
 fn send_prompt(handle: &SessionHandle, text: String) -> String {
@@ -1141,6 +1155,21 @@ mod tests {
     use nanobuild_sampler::derive_provider_scope;
     use nanobuild_tools::{PolicyVerdict, ToolAccess};
     use nanobuild_types::ProviderScope;
+
+    #[test]
+    fn apply_replaced_session_to_view_clears_permission_overlay() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
+        let y = Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            v.handle_crossterm(y).is_none(),
+            "y after session replace must type into the box, not act as Allow"
+        );
+        assert!(!v.input_is_empty());
+    }
 
     #[test]
     fn begin_next_turn_clock_only_when_prompts_are_queued() {

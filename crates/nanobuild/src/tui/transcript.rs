@@ -230,7 +230,7 @@ impl TranscriptModel {
             name: last_name,
             summary: last_summary,
             status: ToolStatus::Running,
-        }) = self.entries.last_mut()
+        }) = self.last_running_mut()
         {
             if last_name == name {
                 *last_summary = summary.to_string();
@@ -479,6 +479,43 @@ mod tests {
         assert_eq!(t.entries().len(), 1);
         assert!(matches!(
             t.entries()[0],
+            TranscriptEntry::Tool {
+                status: ToolStatus::Ok,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn allow_then_user_then_same_tool_started_does_not_duplicate() {
+        let mut t = TranscriptModel::default();
+        t.set_permission_ask("write_file", "a.rs (1 lines)");
+        t.permission_resolved(true);
+        t.echo_user("queued while waiting", now());
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                name: "write_file".into(),
+                summary: "a.rs (1 lines)".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                name: "write_file".into(),
+                ok: true,
+            },
+            now(),
+            tick(),
+        );
+        let tools: Vec<_> = t
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Tool { .. }))
+            .collect();
+        assert_eq!(tools.len(), 1, "preview must merge across a User row: {tools:?}");
+        assert!(matches!(
+            tools[0],
             TranscriptEntry::Tool {
                 status: ToolStatus::Ok,
                 ..
