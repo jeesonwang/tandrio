@@ -45,6 +45,9 @@ pub enum SessionEvent {
         prompt_id: String,
         outcome: TurnOutcome,
     },
+    Usage {
+        used_tokens: u64,
+    },
 }
 
 #[derive(Clone)]

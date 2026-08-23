@@ -303,6 +303,7 @@ async fn run_session_loop_with_max_turns(
                 Some(event @ SessionEvent::PromptQueueState { .. }) => {
                     queue.apply(&event);
                 }
+                Some(SessionEvent::Usage { .. }) => {}
                 Some(SessionEvent::TurnEnded { outcome, .. }) => {
                     if streamed {
                         println!();

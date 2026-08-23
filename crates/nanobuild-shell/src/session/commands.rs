@@ -19,6 +19,9 @@ pub enum SessionCommand {
         target: Option<u64>,
         respond_to: oneshot::Sender<RewindReport>,
     },
+    GetItems {
+        respond_to: oneshot::Sender<Result<Vec<nanobuild_types::ConversationItem>, String>>,
+    },
     Shutdown,
 }
 

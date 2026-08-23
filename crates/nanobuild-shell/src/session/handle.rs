@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nanobuild_tools::{PermissionHandle, SessionPolicy};
-use tokio::sync::mpsc;
+use nanobuild_types::ConversationItem;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{SessionCommand, SessionEventReceiver, SubscribeError};
 
@@ -79,5 +80,11 @@ impl SessionHandle {
 
     pub fn session_path(&self) -> PathBuf {
         self.session_path.clone()
+    }
+
+    pub async fn items(&self) -> Result<Vec<ConversationItem>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::GetItems { respond_to: tx });
+        rx.await.map_err(|_| "session actor closed".to_string())?
     }
 }

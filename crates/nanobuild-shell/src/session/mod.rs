@@ -56,3 +56,16 @@ pub struct RunningTurn {
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<()>>,
 }
+
+impl TurnCtx {
+    pub(crate) async fn emit_usage(&self) {
+        let Ok(items) = self.chat.items().await else {
+            return;
+        };
+        let Ok(ledger) = self.chat.usage_snapshot().await else {
+            return;
+        };
+        let used = ledger.effective_input_tokens(nanobuild_chat::estimate_items_tokens(&items));
+        let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
+    }
+}

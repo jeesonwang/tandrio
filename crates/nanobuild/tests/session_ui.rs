@@ -117,6 +117,9 @@ fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
                         final_text: "ok".into(),
                     });
                 }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
             }
         }
         drop(event_tx);
@@ -859,6 +862,9 @@ fn spawn_latched_compact_handle(
                         final_text: "ok".into(),
                     });
                 }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
                 SessionCommand::Shutdown => break,
             }
         }
@@ -1064,6 +1070,9 @@ fn spawn_latched_rewind_handle(cancel_open: oneshot::Receiver<()>) -> (SessionHa
                 }
                 SessionCommand::Compact { respond_to } => {
                     let _ = respond_to.send(Err("rewind is already running".into()));
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
             }

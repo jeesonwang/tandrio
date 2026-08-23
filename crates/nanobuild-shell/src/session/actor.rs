@@ -145,6 +145,7 @@ impl SessionActor {
         let outcome = TurnOutcome::Error {
             message: "session shut down".into(),
         };
+        self.turn_ctx.emit_usage().await;
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
             prompt_id: run.prompt_id,
             outcome: outcome.clone(),
@@ -200,6 +201,10 @@ impl SessionActor {
                     }
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
                         let _ = respond_to.send(RewindReport::error("compact is already running"));
+                    }
+                    Some(SessionCommand::GetItems { respond_to }) => {
+                        let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
                     }
                 },
             }
@@ -264,7 +269,14 @@ impl SessionActor {
                             continue;
                         }
                         let report = run_rewind(&self.turn_ctx, target).await;
+                        if report.message == "rewound" {
+                            self.turn_ctx.emit_usage().await;
+                        }
                         let _ = respond_to.send(report);
+                    }
+                    Some(SessionCommand::GetItems { respond_to }) => {
+                        let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Cancel { respond_to }) => {
                         self.fail_queue(TurnOutcome::Cancelled);
@@ -286,6 +298,7 @@ impl SessionActor {
                             self.running = Some(run);
                             continue;
                         }
+                        self.turn_ctx.emit_usage().await;
                         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
                             prompt_id,
                             outcome: outcome.clone(),
