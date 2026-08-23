@@ -43,6 +43,7 @@ pub trait SessionView: Send {
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
     fn set_context_window(&mut self, window: u64);
     fn replace_items(&mut self, items: &[ConversationItem]);
+    fn reset_usage(&mut self);
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
     fn clear_input(&mut self);
@@ -90,6 +91,8 @@ impl SessionView for NullView {
         self.transcript.replace_items(items);
     }
 
+    fn reset_usage(&mut self) {}
+
     fn tick(&mut self, _now: Instant) {}
 
     fn input_is_empty(&self) -> bool {
@@ -110,5 +113,6 @@ mod tests {
         v.permission_resolved(false);
         v.echo_user("x");
         v.system("compacted", SystemKind::Info);
+        v.reset_usage();
     }
 }

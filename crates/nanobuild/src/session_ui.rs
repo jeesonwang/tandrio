@@ -219,6 +219,7 @@ pub async fn run_session_ui_with_input_options(
     if let Some(input_rx) = input_rx {
         let mut view = NullView::default();
         view.replace_items(&items);
+        view.reset_usage();
         run_session_loop_with_max_turns(
             handle,
             events,
@@ -246,6 +247,7 @@ pub async fn run_session_ui_with_input_options(
         };
         view.set_header(branch.as_deref(), &cwd);
         view.replace_items(&items);
+        view.reset_usage();
         let term_rx = spawn_crossterm_events();
         run_session_loop_with_max_turns(
             handle,
@@ -812,6 +814,7 @@ async fn replace_session(
             while asks_rx.try_recv().is_ok() {}
             view.set_queue(queue);
             view.replace_items(&handle.items().await.unwrap_or_default());
+            view.reset_usage();
             view.set_header(git_branch(&handle.cwd()).as_deref(), &handle.cwd());
         }
         Err(err) => view.system(&err, SystemKind::Error),

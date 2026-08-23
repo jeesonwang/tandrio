@@ -509,6 +509,10 @@ impl SessionView for TuiView {
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.transcript.replace_items(items);
+        let _ = self.draw();
+    }
+
+    fn reset_usage(&mut self) {
         self.used_tokens = None;
         let _ = self.draw();
     }
@@ -672,7 +676,7 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::can_start_interactive_tui;
+    use crate::tui::{can_start_interactive_tui, fmt_tokens};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
     fn key(c: char) -> Event {
@@ -786,17 +790,46 @@ mod tests {
     }
 
     #[test]
-    fn echo_user_pins_follow_and_replace_items_clears_tokens() {
+    fn echo_user_pins_follow() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.follow = false;
         v.echo_user("hi");
         assert!(v.follow);
+    }
+
+    #[test]
+    fn replace_items_keeps_usage_in_header() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_context_window(256_000);
         v.apply_event(&SessionEvent::Usage {
             used_tokens: 12_000,
         });
-        assert_eq!(v.used_tokens, Some(12_000));
         v.replace_items(&[]);
-        assert_eq!(v.used_tokens, None);
+        let header = buffer_row(&v, 0);
+        assert!(
+            header.contains("12K") || header.contains(&fmt_tokens(12_000)),
+            "rewind usage should survive replace_items: {header:?}"
+        );
+    }
+
+    #[test]
+    fn reset_usage_clears_header_tokens() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_context_window(256_000);
+        v.apply_event(&SessionEvent::Usage {
+            used_tokens: 12_000,
+        });
+        v.replace_items(&[]);
+        v.reset_usage();
+        let header = buffer_row(&v, 0);
+        assert!(
+            !header.contains("12K"),
+            "reset_usage should hide used tokens: {header:?}"
+        );
+        assert!(
+            !header.contains("0 /"),
+            "reset_usage should hide token pair: {header:?}"
+        );
     }
 
     #[test]
