@@ -1024,6 +1024,7 @@ name = "nanobuild-agent"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs",
  "nanobuild-tools",
  "nanobuild-types",
  "tempfile",

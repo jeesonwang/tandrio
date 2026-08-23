@@ -5,7 +5,9 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use tempfile::tempdir;
 
-use nanobuild_agent::{collect_agents_md, render_system_prompt, AgentBuilder, AgentDefinition};
+use nanobuild_agent::{
+    collect_agents_md_with_user_dir, render_system_prompt, AgentBuilder, AgentDefinition,
+};
 use nanobuild_tools::ToolBridge;
 
 fn write(path: &Path, contents: &str) {
@@ -64,7 +66,7 @@ fn agents_md_walks_to_git_root_root_to_leaf() {
     write(&root.join("AGENTS.md"), "root-rules");
     write(&pkg.join("AGENTS.md"), "leaf-rules");
 
-    let text = collect_agents_md(&pkg);
+    let text = collect_agents_md_with_user_dir(&pkg, None);
     let root_at = text.find("root-rules").unwrap();
     let leaf_at = text.find("leaf-rules").unwrap();
     assert!(root_at < leaf_at);
@@ -78,6 +80,7 @@ fn agents_md_ignores_claude_md_and_home_grok() {
     fs::create_dir_all(&pkg).unwrap();
     fs::create_dir_all(root.join(".git")).unwrap();
     write(&root.join("AGENTS.md"), "keep-agents");
+    write(&root.join("AGENT.md"), "agent-md-must-not-appear");
     write(&root.join("Claude.md"), "unique-claude-md-token");
     write(
         &root.join(".grok").join("rules").join("x.md"),
@@ -85,11 +88,12 @@ fn agents_md_ignores_claude_md_and_home_grok() {
     );
     write(&pkg.join("AGENTS.md"), "keep-leaf");
 
-    let text = collect_agents_md(&pkg);
+    let text = collect_agents_md_with_user_dir(&pkg, None);
     assert!(text.contains("keep-agents"));
     assert!(text.contains("keep-leaf"));
     assert!(!text.contains("unique-claude-md-token"));
     assert!(!text.contains("unique-grok-rules-token"));
+    assert!(!text.contains("agent-md-must-not-appear"));
 }
 
 #[test]
@@ -101,9 +105,29 @@ fn no_git_reads_only_cwd_agents() {
     write(&parent.join("AGENTS.md"), "parent-must-not-appear");
     write(&cwd.join("AGENTS.md"), "cwd-only-agents");
 
-    let text = collect_agents_md(&cwd);
+    let text = collect_agents_md_with_user_dir(&cwd, None);
     assert!(text.contains("cwd-only-agents"));
     assert!(!text.contains("parent-must-not-appear"));
+}
+
+#[test]
+fn agents_md_prepends_user_dir_before_repo() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let root = tmp.path().join("root");
+    let pkg = root.join("pkg");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&pkg).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(&home.join("AGENTS.md"), "user-home-rules");
+    write(&root.join("AGENTS.md"), "root-rules");
+    write(&pkg.join("AGENTS.md"), "leaf-rules");
+
+    let text = collect_agents_md_with_user_dir(&pkg, Some(&home));
+    let home_at = text.find("user-home-rules").unwrap();
+    let root_at = text.find("root-rules").unwrap();
+    let leaf_at = text.find("leaf-rules").unwrap();
+    assert!(home_at < root_at && root_at < leaf_at);
 }
 
 #[test]

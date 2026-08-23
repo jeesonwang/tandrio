@@ -1,3 +1,4 @@
+mod agents_md;
 mod anchored;
 mod bridge;
 mod dispatch;
@@ -11,6 +12,10 @@ mod shell_state;
 mod tasks;
 mod tool;
 
+pub use agents_md::{
+    build_gitignore, format_agents_md_discovery_reminder, git_root,
+    parse_agents_md_discovery_reminder, startup_dir_chain, AgentsMdTracker, AGENTS_MD_FILENAME,
+};
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,

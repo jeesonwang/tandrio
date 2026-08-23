@@ -4,6 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use nanobuild_types::ToolSpec;
 
+use ignore::gitignore::Gitignore;
+
+use crate::agents_md::AgentsMdTracker;
 use crate::dispatch::{ErasedTool, ToolAdapter};
 use crate::shell_state::ShellState;
 use crate::tasks::TaskRegistry;
@@ -48,6 +51,7 @@ pub struct ToolBridge {
     pub bash: Arc<BashRegistry>,
     pub tasks: Arc<TaskRegistry>,
     shell_state: Arc<Mutex<ShellState>>,
+    agents_md: Arc<Mutex<AgentsMdTracker>>,
 }
 
 impl ToolBridge {
@@ -57,7 +61,58 @@ impl ToolBridge {
             bash: Arc::new(BashRegistry::new()),
             tasks: Arc::new(TaskRegistry::new()),
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
+            agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
         }
+    }
+
+    pub fn seed_agents_md(
+        &self,
+        initial_paths: Vec<PathBuf>,
+        git_root: Option<PathBuf>,
+        initial_chain: Vec<PathBuf>,
+        gitignore: Option<Gitignore>,
+    ) {
+        self.agents_md.lock().expect("agents md tracker").seed(
+            initial_paths,
+            git_root,
+            initial_chain,
+            gitignore,
+        );
+    }
+
+    pub fn discover_agents_md(&self, path: &std::path::Path) -> Vec<PathBuf> {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .check_path(path)
+    }
+
+    pub fn on_agents_md_compaction(&self) {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .on_compaction();
+    }
+
+    pub fn restore_agents_md_reminded(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .restore_reminded(paths);
+    }
+
+    pub fn agents_md_needs_history_restore(&self) -> bool {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .needs_history_restore()
+    }
+
+    pub fn mark_agents_md_history_restored(&self) {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .mark_history_restored();
     }
 
     pub fn shell_state(&self) -> Arc<Mutex<ShellState>> {

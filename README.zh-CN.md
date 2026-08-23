@@ -268,7 +268,7 @@ src/
 ├── config.rs      # AgentDefinition、PermissionMode、PromptMode
 ├── builder.rs     # AgentBuilder；ToolBridge 可注入
 ├── agent.rs       # 渲染后的 system prompt + Arc<ToolBridge>
-└── prompt.rs      # 内置 prompt；AGENTS.md 从 cwd 走到 git 根
+└── prompt.rs      # 内置 prompt；AGENTS.md 从 ~/.nanobuild 再从 cwd 走到 git 根
 ```
 
 ### `crates/nanobuild-chat`
@@ -339,7 +339,7 @@ CLI  ─┬─ 无 -p → SessionUi
             （另有 <uuidv7>.jsonl.rewind_points sidecar，不列入会话列表）
 ```
 
-从 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。不扫描 `Claude.md` 或其他规则目录。
+`~/.nanobuild/`（或 `$NANOBUILD_HOME`）以及 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。只认文件名 `AGENTS.md`。工具首次访问启动链之外的目录时，若有 git 根且文件未被 gitignore，会注入只含路径的 system reminder，由模型自行决定是否读取。不扫描 `Claude.md` 或其他规则目录。
 
 ## 开发
 

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nanobuild_tools::ToolBridge;
+use nanobuild_tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
-use crate::prompt::render_system_prompt;
+use crate::prompt::{nanobuild_user_dir, render_system_prompt};
 
 pub struct AgentBuilder {
     cwd: PathBuf,
@@ -29,6 +29,9 @@ impl AgentBuilder {
 
     pub fn build(self) -> Agent {
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
+        if self.definition.agents_md {
+            seed_agents_md_tracker(&tools, &self.cwd);
+        }
         let now = chrono::Local::now().date_naive();
         let system_prompt = render_system_prompt(&self.cwd, &self.definition, now);
         Agent {
@@ -37,4 +40,23 @@ impl AgentBuilder {
             tools,
         }
     }
+}
+
+fn seed_agents_md_tracker(tools: &ToolBridge, cwd: &std::path::Path) {
+    let (git_root, chain) = startup_dir_chain(cwd);
+    let mut initial_paths = Vec::new();
+    if let Some(dir) = nanobuild_user_dir() {
+        let path = dir.join(AGENTS_MD_FILENAME);
+        if path.is_file() {
+            initial_paths.push(path);
+        }
+    }
+    for dir in &chain {
+        let path = dir.join(AGENTS_MD_FILENAME);
+        if path.is_file() {
+            initial_paths.push(path);
+        }
+    }
+    let gitignore = git_root.as_deref().and_then(build_gitignore);
+    tools.seed_agents_md(initial_paths, git_root, chain, gitignore);
 }

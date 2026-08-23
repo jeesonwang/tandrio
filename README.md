@@ -268,7 +268,7 @@ src/
 ├── config.rs      # AgentDefinition, PermissionMode, PromptMode
 ├── builder.rs     # AgentBuilder; injectable ToolBridge
 ├── agent.rs       # rendered system prompt + Arc<ToolBridge>
-└── prompt.rs      # builtin prompt, AGENTS.md walk cwd → git root
+└── prompt.rs      # builtin prompt, AGENTS.md from ~/.nanobuild then cwd → git root
 ```
 
 ### `crates/nanobuild-chat`
@@ -339,7 +339,7 @@ CLI  ─┬─ (no -p) → SessionUi
             (+ <uuidv7>.jsonl.rewind_points sidecar, not listed as a session)
 ```
 
-`AGENTS.md` files from the git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). `Claude.md` / extra rule dirs are not scanned.
+`AGENTS.md` files from `~/.nanobuild/` (or `$NANOBUILD_HOME`) then git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). Only the filename `AGENTS.md` is recognized. When a tool first visits a directory outside that startup chain, nanobuild injects a path-only system reminder if a git root exists and the file is not gitignored; the model reads the file if it applies. `Claude.md` / extra rule dirs are not scanned.
 
 ## Development
 

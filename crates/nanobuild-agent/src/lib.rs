@@ -6,4 +6,6 @@ mod prompt;
 pub use agent::Agent;
 pub use builder::AgentBuilder;
 pub use config::{AgentDefinition, PermissionMode, PromptMode};
-pub use prompt::{collect_agents_md, render_system_prompt};
+pub use prompt::{
+    collect_agents_md, collect_agents_md_with_user_dir, nanobuild_user_dir, render_system_prompt,
+};

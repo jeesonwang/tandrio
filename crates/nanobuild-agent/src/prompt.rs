@@ -1,9 +1,13 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
+use nanobuild_tools::{startup_dir_chain, AGENTS_MD_FILENAME};
 
 use crate::config::{AgentDefinition, PromptMode};
+
+const ADDITIONAL_AGENTS_HINT: &str =
+    "When working in subdirectories not listed above, check for additional AGENTS.md files.";
 
 pub const BUILTIN_SYSTEM_PROMPT: &str = "\
 You are nanobuild, a CLI coding assistant in a git checkout.
@@ -13,35 +17,33 @@ Use bash only when a real shell is required (timeout is milliseconds).
 Use background=true or block_until_ms on bash for long jobs; wait with await_bash.
 Prefer small, correct changes. Be concise.";
 
-pub fn collect_agents_md(cwd: &Path) -> String {
-    let mut dirs = vec![cwd.to_path_buf()];
-    let mut cur = cwd.to_path_buf();
-    let mut found_git = cwd.join(".git").exists();
-    while let Some(parent) = cur.parent() {
-        if found_git {
-            break;
-        }
-        cur = parent.to_path_buf();
-        dirs.push(cur.clone());
-        if cur.join(".git").exists() {
-            found_git = true;
-            break;
-        }
+pub fn nanobuild_user_dir() -> Option<PathBuf> {
+    match std::env::var_os("NANOBUILD_HOME") {
+        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+        _ => dirs::home_dir().map(|h| h.join(".nanobuild")),
     }
-    if !found_git {
-        dirs.truncate(1);
-    } else {
-        dirs.reverse();
-    }
+}
 
+pub fn collect_agents_md(cwd: &Path) -> String {
+    collect_agents_md_with_user_dir(cwd, nanobuild_user_dir().as_deref())
+}
+
+pub fn collect_agents_md_with_user_dir(cwd: &Path, user_dir: Option<&Path>) -> String {
     let mut chunks = Vec::new();
+    if let Some(dir) = user_dir {
+        push_agents_chunk(&mut chunks, &dir.join(AGENTS_MD_FILENAME));
+    }
+    let (_git_root, dirs) = startup_dir_chain(cwd);
     for dir in dirs {
-        let path = dir.join("AGENTS.md");
-        if let Ok(content) = fs::read_to_string(&path) {
-            chunks.push(format!("{}\n{}", path.display(), content));
-        }
+        push_agents_chunk(&mut chunks, &dir.join(AGENTS_MD_FILENAME));
     }
     chunks.join("\n\n")
+}
+
+fn push_agents_chunk(chunks: &mut Vec<String>, path: &Path) {
+    if let Ok(content) = fs::read_to_string(path) {
+        chunks.push(format!("{}\n{}", path.display(), content));
+    }
 }
 
 pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: NaiveDate) -> String {
@@ -61,9 +63,9 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: Naive
     if definition.agents_md {
         let agents = collect_agents_md(cwd);
         if agents.is_empty() {
-            parts.push("# AGENTS.md".to_string());
+            parts.push(format!("# AGENTS.md\n{ADDITIONAL_AGENTS_HINT}"));
         } else {
-            parts.push(format!("# AGENTS.md\n{agents}"));
+            parts.push(format!("# AGENTS.md\n{agents}\n\n{ADDITIONAL_AGENTS_HINT}"));
         }
     }
 

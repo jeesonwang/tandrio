@@ -1,11 +1,12 @@
 use nanobuild_chat::rewind::CheckpointTaint;
 use nanobuild_tools::{
-    accesses_for, grant_for, is_auto_allow, is_edit_tool, mutation_intent_for, preview_summary,
+    accesses_for, format_agents_md_discovery_reminder, grant_for, is_auto_allow, is_edit_tool,
+    mutation_intent_for, parse_agents_md_discovery_reminder, preview_summary,
     within_write_boundary, ApprovedAccessSet, CaptureStatus, MutationIntent, PermissionDecision,
     PolicyVerdict, ReadGuardPhase, ReadPathGuard, SnapshotObserver, TaskRegistry, ToolAccess,
     ToolContext, ToolOutputDelta, WritePathGuard,
 };
-use nanobuild_types::{ToolCall, ToolResultItem};
+use nanobuild_types::{ConversationItem, ToolCall, ToolResultItem};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -25,9 +26,11 @@ pub(crate) async fn execute_tool_calls(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
 ) -> ToolBatch {
+    restore_agents_md_history(ctx).await;
+    let mut discovered = Vec::new();
     for (index, call) in calls.iter().enumerate() {
         if cancel.is_cancelled() {
-            return write_cancelled(&calls[index..], ctx).await;
+            return finish_cancelled(&calls[index..], ctx, &discovered).await;
         }
 
         let args = match serde_json::from_str(&call.arguments) {
@@ -169,6 +172,9 @@ pub(crate) async fn execute_tool_calls(
                 if let Err(error) = push_tool_result(ctx, &call.id, result.prompt_text).await {
                     return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
                 }
+                for path in discovery_targets(ctx, &call.name, &accesses) {
+                    discovered.extend(ctx.bridge.discover_agents_md(&path));
+                }
             }
             PermissionDecision::Deny => {
                 if let Err(error) =
@@ -178,13 +184,16 @@ pub(crate) async fn execute_tool_calls(
                 }
             }
             PermissionDecision::Cancelled => {
-                return write_cancelled(&calls[index..], ctx).await;
+                return finish_cancelled(&calls[index..], ctx, &discovered).await;
             }
         }
     }
 
     if cancel.is_cancelled() {
-        return ToolBatch::Stop(TurnOutcome::Cancelled);
+        return finish_cancelled(&[], ctx, &discovered).await;
+    }
+    if let Err(error) = persist_agents_md_reminder(ctx, &discovered).await {
+        return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
     }
     ToolBatch::Continue
 }
@@ -205,6 +214,32 @@ fn guarded_context(
         .with_snapshot(Some(
             std::sync::Arc::clone(&ctx.rewind) as std::sync::Arc<dyn SnapshotObserver>
         ))
+}
+
+async fn persist_agents_md_reminder(
+    ctx: &TurnCtx,
+    discovered: &[std::path::PathBuf],
+) -> nanobuild_chat::ChatResult<()> {
+    if discovered.is_empty() {
+        return Ok(());
+    }
+    ctx.chat
+        .push_system_reminder(format_agents_md_discovery_reminder(discovered))
+        .await
+}
+
+async fn finish_cancelled(
+    remaining: &[ToolCall],
+    ctx: &TurnCtx,
+    discovered: &[std::path::PathBuf],
+) -> ToolBatch {
+    if let ToolBatch::Stop(TurnOutcome::Error { message }) = write_cancelled(remaining, ctx).await {
+        return ToolBatch::Stop(TurnOutcome::Error { message });
+    }
+    if let Err(error) = persist_agents_md_reminder(ctx, discovered).await {
+        return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+    }
+    ToolBatch::Stop(TurnOutcome::Cancelled)
 }
 
 async fn write_cancelled(calls: &[ToolCall], ctx: &TurnCtx) -> ToolBatch {
@@ -236,6 +271,59 @@ fn background_task_id(name: &str, prompt_text: &str, tasks: &TaskRegistry) -> Op
     } else {
         None
     }
+}
+
+async fn restore_agents_md_history(ctx: &TurnCtx) {
+    if !ctx.bridge.agents_md_needs_history_restore() {
+        return;
+    }
+    match ctx.chat.items().await {
+        Ok(items) => {
+            let mut paths = Vec::new();
+            for item in items {
+                let ConversationItem::SystemReminder(reminder) = item else {
+                    continue;
+                };
+                let Some(found) = parse_agents_md_discovery_reminder(&reminder.content) else {
+                    continue;
+                };
+                paths.extend(found);
+            }
+            if paths.is_empty() {
+                ctx.bridge.mark_agents_md_history_restored();
+            } else {
+                ctx.bridge.restore_agents_md_reminded(paths);
+            }
+        }
+        Err(_) => ctx.bridge.mark_agents_md_history_restored(),
+    }
+}
+
+fn discovery_targets(
+    ctx: &TurnCtx,
+    name: &str,
+    accesses: &[ToolAccess],
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for access in accesses {
+        match access {
+            ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => paths.push(path.clone()),
+            ToolAccess::Read(None) => paths.push(ctx.cwd.clone()),
+            ToolAccess::Bash(_) => {}
+        }
+    }
+    if name == "bash" {
+        let shell_cwd = ctx
+            .bridge
+            .shell_state()
+            .lock()
+            .ok()
+            .map(|state| state.cwd.clone())
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| ctx.cwd.clone());
+        paths.push(shell_cwd);
+    }
+    paths
 }
 
 async fn push_tool_result(

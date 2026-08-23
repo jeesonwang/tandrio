@@ -83,6 +83,7 @@ pub async fn compact_chat(
     ctx.chat.replace_items(new_items).await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
+    ctx.bridge.on_agents_md_compaction();
     Ok(CompactOutcome::Compacted)
 }
 
