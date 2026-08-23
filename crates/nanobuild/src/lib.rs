@@ -5,6 +5,7 @@ mod input;
 mod permission_headless;
 mod permission_ui;
 mod session_ui;
+mod tui;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
