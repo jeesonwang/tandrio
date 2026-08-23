@@ -52,6 +52,11 @@ impl PromptQueueView {
     }
 }
 
+/// `apply` ignores `TurnEnded`, so `running_prompt_id` is still the turn that just ended.
+fn should_begin_turn_after_ended(queue: &PromptQueueView) -> bool {
+    queue.queued_count > 0
+}
+
 fn session_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
@@ -295,7 +300,7 @@ async fn run_session_loop_with_max_turns(
                     }
                     if let SessionEvent::TurnEnded { .. } = &event {
                         cancel_ack = None;
-                        if queue.busy() {
+                        if should_begin_turn_after_ended(&queue) {
                             view.begin_turn();
                         }
                         if let Some(code) = apply_after_cancel(
@@ -993,6 +998,22 @@ mod tests {
     use nanobuild_sampler::derive_provider_scope;
     use nanobuild_tools::{PolicyVerdict, ToolAccess};
     use nanobuild_types::ProviderScope;
+
+    #[test]
+    fn begin_next_turn_clock_only_when_prompts_are_queued() {
+        let stale = PromptQueueView {
+            running_prompt_id: Some("ended".into()),
+            queued_count: 0,
+        };
+        assert!(!should_begin_turn_after_ended(&stale));
+        assert!(stale.busy());
+
+        let queued = PromptQueueView {
+            running_prompt_id: Some("ended".into()),
+            queued_count: 1,
+        };
+        assert!(should_begin_turn_after_ended(&queued));
+    }
 
     #[test]
     fn reject_compact_message_matches_actor() {
