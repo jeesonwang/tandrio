@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use nanobuild_types::{
     validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
     ProviderScope, ProviderStateError, ReasoningItem, StopReason, TokenUsage, ToolCall,
+    MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 
 use super::{flush_assistant, opt_u64, token_usage_from_observed, AccumTool, Delta};
@@ -32,6 +33,7 @@ pub struct MessagesAccumulator {
     cache_creation: Option<u64>,
     output_tokens: Option<u64>,
     total_tokens: Option<u64>,
+    provider_state_bytes: usize,
 }
 
 impl MessagesAccumulator {
@@ -60,6 +62,7 @@ impl MessagesAccumulator {
             cache_creation: None,
             output_tokens: None,
             total_tokens: None,
+            provider_state_bytes: 0,
         }
     }
 
@@ -106,8 +109,42 @@ impl MessagesAccumulator {
         );
     }
 
-    pub fn apply(&mut self, event: &str, data: &serde_json::Value) -> Vec<Delta> {
-        match event {
+    fn append_signature(&mut self, index: u32, signature: &str) -> Result<(), ProviderStateError> {
+        let item_bytes = self
+            .signatures
+            .get(&index)
+            .map(String::len)
+            .unwrap_or(0)
+            .saturating_add(signature.len());
+        if item_bytes > MAX_PROVIDER_ITEM_BYTES {
+            return Err(ProviderStateError::ItemTooLarge {
+                kind: "reasoning",
+                id: None,
+                bytes: item_bytes,
+                limit: MAX_PROVIDER_ITEM_BYTES,
+            });
+        }
+        let total = self.provider_state_bytes.saturating_add(signature.len());
+        if total > MAX_PROVIDER_STATE_PER_RESPONSE_BYTES {
+            return Err(ProviderStateError::ResponseTooLarge {
+                bytes: total,
+                limit: MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+            });
+        }
+        self.signatures
+            .entry(index)
+            .or_default()
+            .push_str(signature);
+        self.provider_state_bytes = total;
+        Ok(())
+    }
+
+    pub fn apply(
+        &mut self,
+        event: &str,
+        data: &serde_json::Value,
+    ) -> Result<Vec<Delta>, ProviderStateError> {
+        let deltas = match event {
             "message_start" => {
                 if let Some(usage) = data.pointer("/message/usage") {
                     self.merge_usage_object(usage);
@@ -182,7 +219,7 @@ impl MessagesAccumulator {
                             .or_else(|| delta["text"].as_str())
                             .unwrap_or("");
                         if text.is_empty() {
-                            return vec![];
+                            return Ok(vec![]);
                         }
                         self.saw_output = true;
                         self.thinking.entry(index).or_default().push_str(text);
@@ -191,10 +228,7 @@ impl MessagesAccumulator {
                     Some("signature_delta") => {
                         let signature = delta["signature"].as_str().unwrap_or("");
                         if !signature.is_empty() {
-                            self.signatures
-                                .entry(index)
-                                .or_default()
-                                .push_str(signature);
+                            self.append_signature(index, signature)?;
                         }
                         vec![]
                     }
@@ -226,7 +260,8 @@ impl MessagesAccumulator {
                 vec![]
             }
             _ => vec![],
-        }
+        };
+        Ok(deltas)
     }
 
     pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {

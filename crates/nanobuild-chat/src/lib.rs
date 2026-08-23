@@ -11,7 +11,7 @@ pub mod usage;
 pub use compact::{split_for_compact, CompactSplit};
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use nanobuild_types::UsageCompleteness;
-pub use persist::ensure_private_session_dir;
+pub use persist::{ensure_private_session_dir, validate_jsonl_items};
 pub use session_id::{
     create_session_file, cwd_hash, latest_session_path, list_session_paths, sessions_dir,
 };

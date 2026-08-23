@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use nanobuild_types::{
     validate_provider_state_limits, ApiBackend, BackendToolCallItem, ConversationItem,
     ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem,
-    StopReason, TokenUsage, ToolCall,
+    StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
+    MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -46,11 +47,76 @@ struct DoneMirror {
     item: Option<Box<RawValue>>,
 }
 
+#[derive(Deserialize)]
+struct OutputMeta {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+}
+
+fn opaque_output_meta(
+    raw: &RawValue,
+) -> Result<Option<(&'static str, Option<String>)>, ProviderStateError> {
+    let meta: OutputMeta =
+        serde_json::from_str(raw.get()).map_err(|_| ProviderStateError::InvalidRawItem {
+            kind: "unknown",
+            id: None,
+        })?;
+    Ok(match meta.kind.as_deref() {
+        Some("reasoning") => Some(("reasoning", meta.id)),
+        Some("message" | "function_call") | None => None,
+        Some(_) => Some(("backend_tool_call", meta.id)),
+    })
+}
+
 fn capture_output_item(raw: &RawValue) -> Result<CapturedOutputItem, ProviderStateError> {
+    if let Some((kind, id)) = opaque_output_meta(raw)? {
+        let bytes = raw.get().len();
+        if bytes > MAX_PROVIDER_ITEM_BYTES {
+            return Err(ProviderStateError::ItemTooLarge {
+                kind,
+                id,
+                bytes,
+                limit: MAX_PROVIDER_ITEM_BYTES,
+            });
+        }
+    }
     let json = raw.get().to_string();
     let raw = ProviderRawItem::new(json)?;
     let value = raw.parse_wire_copy()?;
     Ok(CapturedOutputItem { raw, value })
+}
+
+fn captured_provider_state_bytes(item: &CapturedOutputItem) -> usize {
+    match item.value["type"].as_str() {
+        Some("reasoning") => item.raw.byte_len(),
+        Some("message" | "function_call") | None => 0,
+        Some(_) => item.raw.byte_len(),
+    }
+}
+
+fn checked_provider_state_total(total: usize, added: usize) -> Result<usize, ProviderStateError> {
+    let total = total.saturating_add(added);
+    if total > MAX_PROVIDER_STATE_PER_RESPONSE_BYTES {
+        return Err(ProviderStateError::ResponseTooLarge {
+            bytes: total,
+            limit: MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+        });
+    }
+    Ok(total)
+}
+
+fn capture_output_items(
+    output: &[Box<RawValue>],
+) -> Result<(Vec<CapturedOutputItem>, usize), ProviderStateError> {
+    let mut captured = Vec::with_capacity(output.len());
+    let mut total = 0usize;
+    for raw in output {
+        let item = capture_output_item(raw.as_ref())?;
+        total = checked_provider_state_total(total, captured_provider_state_bytes(&item))?;
+        captured.push(item);
+    }
+    Ok((captured, total))
 }
 
 fn parse_completed_output(raw_data: &str) -> Option<Vec<Box<RawValue>>> {
@@ -140,6 +206,7 @@ pub struct ResponsesAccumulator {
     pub scope: ProviderScope,
     output_items: Option<Vec<ConversationItem>>,
     done_items: BTreeMap<u32, CapturedOutputItem>,
+    provider_state_bytes: usize,
 }
 
 impl ResponsesAccumulator {
@@ -160,18 +227,19 @@ impl ResponsesAccumulator {
             scope,
             output_items: None,
             done_items: BTreeMap::new(),
+            provider_state_bytes: 0,
         }
     }
 
     fn ingest_terminal_output(&mut self, raw_data: &str) -> Result<(), ProviderStateError> {
         if let Some(output) = parse_completed_output(raw_data) {
-            let captured = output
-                .iter()
-                .map(|item| capture_output_item(item.as_ref()))
-                .collect::<Result<Vec<_>, _>>()?;
+            let (captured, total) = capture_output_items(&output)?;
             self.output_items = Some(items_from_output(&self.scope, &captured));
+            self.done_items.clear();
+            self.provider_state_bytes = total;
         } else if !self.done_items.is_empty() {
-            let captured: Vec<CapturedOutputItem> = self.done_items.values().cloned().collect();
+            let captured: Vec<CapturedOutputItem> =
+                std::mem::take(&mut self.done_items).into_values().collect();
             self.output_items = Some(items_from_output(&self.scope, &captured));
         }
         Ok(())
@@ -254,8 +322,19 @@ impl ResponsesAccumulator {
             }
             "response.output_item.done" => {
                 if let Some((index, raw)) = parse_done_item(raw_data) {
-                    self.done_items
-                        .insert(index, capture_output_item(raw.as_ref())?);
+                    let captured = capture_output_item(raw.as_ref())?;
+                    let previous = self
+                        .done_items
+                        .get(&index)
+                        .map(captured_provider_state_bytes)
+                        .unwrap_or(0);
+                    let without_previous = self.provider_state_bytes.saturating_sub(previous);
+                    let total = checked_provider_state_total(
+                        without_previous,
+                        captured_provider_state_bytes(&captured),
+                    )?;
+                    self.done_items.insert(index, captured);
+                    self.provider_state_bytes = total;
                     self.saw_output = true;
                 }
                 Ok(vec![])

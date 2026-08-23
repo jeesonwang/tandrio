@@ -210,7 +210,9 @@ impl StreamSession {
             Self::Responses(acc) => acc
                 .apply(&ev.event, &parse_sse_data(&ev.raw_data)?, &ev.raw_data)
                 .map_err(SamplingError::from_provider_state),
-            Self::Messages(acc) => Ok(acc.apply(&ev.event, &parse_sse_data(&ev.raw_data)?)),
+            Self::Messages(acc) => acc
+                .apply(&ev.event, &parse_sse_data(&ev.raw_data)?)
+                .map_err(SamplingError::from_provider_state),
         }
     }
 

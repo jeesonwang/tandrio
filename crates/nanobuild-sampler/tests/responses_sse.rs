@@ -544,8 +544,11 @@ fn provider_item_size_limit_maps_to_error_without_echoing_raw() {
     let completed =
         format!(r#"{{"type":"response.completed","response":{{"output":[{raw_json}]}}}}"#);
     let mut acc = ResponsesAccumulator::new(responses_scope());
-    apply_responses(&mut acc, "response.completed", &completed);
-    let err = acc.into_response().expect_err("item too large");
+    let value: serde_json::Value = serde_json::from_str(&completed).unwrap();
+    let err = match acc.apply("response.completed", &value, &completed) {
+        Ok(_) => panic!("item too large"),
+        Err(error) => error,
+    };
     let rendered = format!("{err} {err:?}");
     assert!(!rendered.contains(sentinel), "{rendered}");
 }
@@ -566,10 +569,41 @@ fn provider_state_aggregate_limit_rejects_without_echoing_raw() {
     let completed =
         format!(r#"{{"type":"response.completed","response":{{"output":[{output}]}}}}"#);
     let mut acc = ResponsesAccumulator::new(responses_scope());
-    apply_responses(&mut acc, "response.completed", &completed);
-    let err = acc.into_response().expect_err("aggregate too large");
+    let value: serde_json::Value = serde_json::from_str(&completed).unwrap();
+    let err = match acc.apply("response.completed", &value, &completed) {
+        Ok(_) => panic!("aggregate too large"),
+        Err(error) => error,
+    };
     let rendered = format!("{err} {err:?}");
     assert!(!rendered.contains(sentinel), "{rendered}");
+}
+
+#[test]
+fn done_item_aggregate_limit_is_enforced_before_terminal_event() {
+    let prefix = r#"{"type":"web_search_call","id":"ws","pad":""#;
+    let suffix = r#""}"#;
+    let pad = "x".repeat(MAX_PROVIDER_ITEM_BYTES - prefix.len() - suffix.len());
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    for index in 0..8 {
+        let item = format!("{prefix}{pad}{suffix}");
+        let done = format!(
+            r#"{{"type":"response.output_item.done","output_index":{index},"item":{item}}}"#
+        );
+        let value: serde_json::Value = serde_json::from_str(&done).unwrap();
+        acc.apply("response.output_item.done", &value, &done)
+            .unwrap();
+    }
+    let item = format!("{prefix}{pad}{suffix}");
+    let done = format!(r#"{{"type":"response.output_item.done","output_index":8,"item":{item}}}"#);
+    let value: serde_json::Value = serde_json::from_str(&done).unwrap();
+    let err = match acc.apply("response.output_item.done", &value, &done) {
+        Ok(_) => panic!("aggregate state must be rejected before completion"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        err,
+        nanobuild_types::ProviderStateError::ResponseTooLarge { .. }
+    ));
 }
 
 #[tokio::test]

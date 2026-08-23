@@ -49,6 +49,7 @@ async fn persist_sample_response(
     ctx: &TurnCtx,
     response: ConversationResponse,
 ) -> Result<(), ChatError> {
+    nanobuild_chat::validate_jsonl_items(&response.items)?;
     for item in response.items {
         ctx.chat.push_item(item).await?;
     }
@@ -762,6 +763,69 @@ mod tests {
         assert!(!items
             .iter()
             .any(|item| matches!(item, ConversationItem::Reasoning(_))));
+    }
+
+    #[tokio::test]
+    async fn oversized_later_jsonl_item_errors_before_any_response_item_is_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let reasoning = ConversationItem::Reasoning(ReasoningItem {
+            scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+            text: Some("must-not-be-orphaned".into()),
+            encrypted: None,
+            id: Some("r1".into()),
+            raw: None,
+        });
+        let oversized = ConversationItem::assistant("x".repeat(17 * 1024 * 1024), vec![]);
+        let (sampler, _) = scripted_handle(vec![
+            scripted_items(vec![reasoning, oversized]),
+            completed_text("recovered"),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(scope(ApiBackend::Messages, "anthropic", "claude-test")),
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "hi".into(),
+            respond_to: tx,
+        });
+        match timeout(Duration::from_secs(5), rx).await.unwrap().unwrap() {
+            TurnOutcome::Error { message } => {
+                assert!(message.contains("jsonl item exceeds max"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        let items = chat.items().await.unwrap();
+        assert!(!items.iter().any(|item| matches!(
+            item,
+            ConversationItem::Reasoning(reasoning)
+                if reasoning.text.as_deref() == Some("must-not-be-orphaned")
+        )));
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(_))));
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p2".into(),
+            text: "again".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "recovered".into()
+            }
+        );
     }
 
     #[tokio::test]

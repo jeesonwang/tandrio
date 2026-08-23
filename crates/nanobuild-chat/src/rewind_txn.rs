@@ -46,6 +46,7 @@ pub enum RewindPhase {
     Applying,
     Committed,
     RollingBack,
+    RolledBack,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -359,8 +360,7 @@ impl RewindTransaction {
         }
         let path = rewind_txn_path(&self.journal.session_path);
         let bytes = serde_json::to_vec_pretty(&self.journal).map_err(io::Error::other)?;
-        persist::write_private_bytes(&path, &bytes)?;
-        persist::sync_parent_dir(&path)?;
+        persist::write_private_bytes_atomic(&path, &bytes)?;
         Ok(())
     }
 
@@ -450,6 +450,12 @@ impl RewindTransaction {
                 rewind_points_path(&self.journal.session_path),
                 self.journal.points_backup.as_deref(),
             )?;
+            #[cfg(test)]
+            if txn_fault::take_fail_after_points_restore() {
+                return Err(TxnError::Other(
+                    "injected failure after points restore".into(),
+                ));
+            }
             self.journal.points_applied = false;
             self.persist_journal()?;
         }
@@ -481,14 +487,16 @@ impl RewindTransaction {
             self.journal.meta_applied = false;
             self.persist_journal()?;
         }
+        self.journal.phase = RewindPhase::RolledBack;
+        self.persist_journal()?;
         self.cleanup_staging().await?;
-        let _ = tokio::fs::remove_file(rewind_txn_path(&self.journal.session_path)).await;
+        remove_journal(&self.journal.session_path).await?;
         Ok(())
     }
 
     pub async fn abort_prepared(&mut self) -> Result<(), TxnError> {
         self.cleanup_staging().await?;
-        let _ = tokio::fs::remove_file(rewind_txn_path(&self.journal.session_path)).await;
+        remove_journal(&self.journal.session_path).await?;
         Ok(())
     }
 
@@ -520,9 +528,19 @@ impl RewindTransaction {
         self.journal.phase = RewindPhase::Committed;
         self.persist_journal()?;
         self.cleanup_staging().await?;
-        let _ = tokio::fs::remove_file(rewind_txn_path(&self.journal.session_path)).await;
+        remove_journal(&self.journal.session_path).await?;
         Ok(())
     }
+}
+
+async fn remove_journal(session_path: &Path) -> Result<(), TxnError> {
+    let path = rewind_txn_path(session_path);
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => persist::sync_parent_dir(&path)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 async fn apply_one(root: &Path, op: &mut FileOp) -> Result<(), TxnError> {
@@ -750,13 +768,14 @@ fn session_bytes_differ(dest: &Path, backup: &Path) -> bool {
 fn restore_session_artifact(dest: PathBuf, backup: Option<&Path>) -> Result<(), TxnError> {
     match backup {
         Some(backup) => {
-            std::fs::rename(backup, &dest)?;
-            persist::tighten_file_mode(&dest)?;
-            persist::sync_parent_dir(&dest)?;
+            let bytes = std::fs::read(backup)?;
+            persist::write_private_bytes_atomic(&dest, &bytes)?;
         }
-        None => {
-            let _ = std::fs::remove_file(&dest);
-        }
+        None => match std::fs::remove_file(&dest) {
+            Ok(()) => persist::sync_parent_dir(&dest)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
     }
     Ok(())
 }
@@ -794,11 +813,13 @@ pub async fn recover_incomplete_rewind(
                 .await
                 .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
         }
-        RewindPhase::Committed => {
+        RewindPhase::Committed | RewindPhase::RolledBack => {
             txn.cleanup_staging()
                 .await
                 .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
-            let _ = tokio::fs::remove_file(path).await;
+            remove_journal(session_path)
+                .await
+                .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;
         }
     }
     Ok(RecoveredRewind { recovered: true })
@@ -815,6 +836,7 @@ pub(crate) mod txn_fault {
     static AFTER_APPLY: Mutex<Option<Box<dyn FnOnce(PathBuf) + Send>>> = Mutex::new(None);
     static FAIL_POINTS: Mutex<bool> = Mutex::new(false);
     static FAIL_AFTER_POINTS: Mutex<bool> = Mutex::new(false);
+    static FAIL_AFTER_POINTS_RESTORE: Mutex<bool> = Mutex::new(false);
     static FAIL_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_AFTER_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_META_RENAME: Mutex<bool> = Mutex::new(false);
@@ -866,6 +888,17 @@ pub(crate) mod txn_fault {
 
     pub fn take_fail_after_points() -> bool {
         let mut flag = FAIL_AFTER_POINTS.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_after_points_restore() {
+        *FAIL_AFTER_POINTS_RESTORE.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_after_points_restore() -> bool {
+        let mut flag = FAIL_AFTER_POINTS_RESTORE.lock().expect("txn fault");
         let set = *flag;
         *flag = false;
         set

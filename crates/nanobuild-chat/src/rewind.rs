@@ -1384,6 +1384,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn journal_atomic_replace_failure_preserves_previous_journal() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, _a, _b, _before, chat, guard, mut txn) =
+            applying_files_two_file_txn().await;
+        let journal_path = rewind_txn_path(&session);
+        let before = std::fs::read(&journal_path).unwrap();
+        let before_journal: RewindJournal = serde_json::from_slice(&before).unwrap();
+
+        crate::persist::fault::fail_atomic_replace_for(journal_path.clone());
+        let err = txn.set_phase(RewindPhase::RollingBack).await.unwrap_err();
+        assert_error_hides_payloads(&err);
+
+        let after = std::fs::read(&journal_path).unwrap();
+        let after_journal: RewindJournal = serde_json::from_slice(&after).unwrap();
+        assert_eq!(
+            after, before,
+            "failed replace must not truncate the journal"
+        );
+        assert_eq!(after_journal.phase, before_journal.phase);
+        let _ = guard.abort().await;
+        drop(chat);
+        drop(txn);
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn rollback_recovery_retries_after_points_restore_before_journal_mark() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, before, chat, guard, mut txn) = applying_two_file_txn().await;
+        let points_backup = txn.journal.points_backup.clone().unwrap();
+        crate::rewind_txn::txn_fault::fail_after_points_restore();
+        let err = txn.rollback().await.unwrap_err();
+        assert_error_hides_payloads(&err);
+        assert!(
+            points_backup.exists(),
+            "a retryable rollback must retain the points backup"
+        );
+
+        std::mem::forget(guard);
+        drop(chat);
+        drop(txn);
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_matches_pre_rewind(&session, &a, &b, &before);
+        assert!(!rewind_txn_path(&session).exists());
+        assert!(has_prompt(&loaded.items().await.unwrap(), 2));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
     async fn transaction_rolls_back_after_conversation_rename_before_journal_mark() {
         let _fault = crate::rewind_txn::txn_fault::lock().await;
         let (dir, session, a, b, before, chat, guard, txn) = applying_two_file_txn().await;

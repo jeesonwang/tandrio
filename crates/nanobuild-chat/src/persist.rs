@@ -347,16 +347,28 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     item: &ConversationItem,
 ) -> ChatResult<()> {
-    let mut line = serde_json::to_vec(item)?;
+    let mut line = serialize_jsonl_item(item)?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn serialize_jsonl_item(item: &ConversationItem) -> ChatResult<Vec<u8>> {
+    let line = serde_json::to_vec(item)?;
     if line.len() > MAX_JSONL_LINE_BYTES {
         return Err(ChatError::OversizedJsonlItem {
             bytes: line.len(),
             max: MAX_JSONL_LINE_BYTES,
         });
     }
-    line.push(b'\n');
-    writer.write_all(&line).await?;
-    writer.flush().await?;
+    Ok(line)
+}
+
+pub fn validate_jsonl_items(items: &[ConversationItem]) -> ChatResult<()> {
+    for item in items {
+        serialize_jsonl_item(item)?;
+    }
     Ok(())
 }
 
@@ -397,6 +409,33 @@ pub(crate) fn write_private_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".atomic-{}.tmp", uuid::Uuid::now_v7()));
+    let tmp = path.with_file_name(name);
+    let result = (|| {
+        let mut file = open_private_create_new_sync(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        tighten_file_mode(&tmp)?;
+        #[cfg(test)]
+        if fault::take_fail_atomic_replace(path) {
+            return Err(io::Error::other("injected atomic replace failure"));
+        }
+        std::fs::rename(&tmp, path)?;
+        tighten_file_mode(path)?;
+        sync_parent_dir(path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
     let bytes = std::fs::read(from)?;
     write_private_bytes(to, &bytes)
@@ -408,6 +447,31 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     };
     let dir = std::fs::File::open(parent)?;
     dir.sync_all()
+}
+
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAIL_ATOMIC_REPLACE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub fn fail_atomic_replace_for(path: PathBuf) {
+        FAIL_ATOMIC_REPLACE
+            .lock()
+            .expect("persist fault")
+            .push(path);
+    }
+
+    pub fn take_fail_atomic_replace(path: &Path) -> bool {
+        let mut pending = FAIL_ATOMIC_REPLACE.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]

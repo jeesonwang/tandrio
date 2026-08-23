@@ -7,6 +7,8 @@ use crate::paths::{canonicalize_nearest_existing, normalize_lexically};
 /// Open `path` by walking from an already-opened `root` with `O_NOFOLLOW`.
 /// A post-guard symlink swap of a parent or leaf cannot escape `root`.
 pub fn open_nofollow(root: &Path, path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    fault::take_before_open(path);
     let (parent, leaf) = walk_under_root(root, path, Mkdir::No)?;
     openat_file(&parent, &leaf, OpenMode::Read)
 }
@@ -491,6 +493,7 @@ pub(crate) mod fault {
 
     static BEFORE_UNLINK: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
     static BEFORE_RENAME: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
+    static BEFORE_OPEN: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
     static FAIL_RENAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn set_before_unlink_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
@@ -498,6 +501,26 @@ pub(crate) mod fault {
             .lock()
             .expect("unlink fault")
             .push((path, Box::new(hook)));
+    }
+
+    pub fn set_before_open_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        BEFORE_OPEN
+            .lock()
+            .expect("open fault")
+            .push((path, Box::new(hook)));
+    }
+
+    pub fn take_before_open(path: &Path) {
+        let hook = {
+            let mut pending = BEFORE_OPEN.lock().expect("open fault");
+            pending
+                .iter()
+                .position(|(candidate, _)| candidate == path)
+                .map(|index| pending.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub fn take_before_unlink(_root: &Path, path: &Path) {

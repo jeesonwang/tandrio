@@ -179,7 +179,7 @@ fn user_indices(items: &[ConversationItem]) -> Vec<u64> {
 
 fn apply_messages(acc: &mut MessagesAccumulator, event: &str, data: &str) {
     let value: serde_json::Value = serde_json::from_str(data).unwrap();
-    acc.apply(event, &value);
+    acc.apply(event, &value).unwrap();
 }
 
 fn thinking_signature(body: &serde_json::Value) -> Option<String> {

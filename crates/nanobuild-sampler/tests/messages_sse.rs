@@ -6,7 +6,7 @@ use nanobuild_sampler::{
 };
 use nanobuild_types::{
     ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
-    UsageCompleteness,
+    UsageCompleteness, MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path};
@@ -377,7 +377,55 @@ fn messages_scope() -> ProviderScope {
 
 fn apply_messages(acc: &mut MessagesAccumulator, event: &str, data: &str) {
     let value: serde_json::Value = serde_json::from_str(data).unwrap();
-    acc.apply(event, &value);
+    acc.apply(event, &value).unwrap();
+}
+
+#[test]
+fn signature_item_limit_is_enforced_before_terminal_event() {
+    let sentinel = "SIGNATURE-SENTINEL-DO-NOT-ECHO";
+    let signature = format!("{sentinel}{}", "x".repeat(MAX_PROVIDER_ITEM_BYTES));
+    let value = serde_json::json!({
+        "index": 0,
+        "delta": {"type": "signature_delta", "signature": signature}
+    });
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    let err = match acc.apply("content_block_delta", &value) {
+        Ok(_) => panic!("signature must be rejected immediately"),
+        Err(error) => error,
+    };
+    let rendered = format!("{err} {err:?}");
+    assert!(!rendered.contains(sentinel), "{rendered}");
+    assert!(acc.signatures.is_empty());
+}
+
+#[test]
+fn signature_aggregate_limit_is_enforced_before_terminal_event() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    let signature = "x".repeat(MAX_PROVIDER_ITEM_BYTES);
+    for index in 0..8 {
+        let value = serde_json::json!({
+            "index": index,
+            "delta": {"type": "signature_delta", "signature": signature}
+        });
+        acc.apply("content_block_delta", &value).unwrap();
+    }
+    assert_eq!(
+        acc.signatures.values().map(String::len).sum::<usize>(),
+        MAX_PROVIDER_STATE_PER_RESPONSE_BYTES
+    );
+    let value = serde_json::json!({
+        "index": 8,
+        "delta": {"type": "signature_delta", "signature": signature}
+    });
+    let err = match acc.apply("content_block_delta", &value) {
+        Ok(_) => panic!("aggregate state must be rejected immediately"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        err,
+        nanobuild_types::ProviderStateError::ResponseTooLarge { .. }
+    ));
+    assert!(!acc.signatures.contains_key(&8));
 }
 
 #[test]
