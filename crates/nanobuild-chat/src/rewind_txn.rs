@@ -411,15 +411,21 @@ impl RewindTransaction {
     }
 
     pub fn mark_conversation_applied(&mut self) -> Result<(), TxnError> {
+        persist_conversation_applied(&self.journal.session_path)?;
         self.journal.conversation_applied = true;
-        self.persist_journal()?;
         Ok(())
     }
 
     pub fn mark_meta_applied(&mut self) -> Result<(), TxnError> {
+        persist_meta_applied(&self.journal.session_path)?;
         self.journal.meta_applied = true;
-        self.persist_journal()?;
         Ok(())
+    }
+
+    /// Copy actor-persisted session flags into this handle; do not rewrite disk.
+    pub fn note_session_artifacts_applied(&mut self) {
+        self.journal.conversation_applied = true;
+        self.journal.meta_applied = true;
     }
 
     pub async fn rollback(&mut self) -> Result<(), TxnError> {

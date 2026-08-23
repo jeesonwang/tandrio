@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -133,6 +134,32 @@ impl ToolContext {
     pub fn with_snapshot(mut self, snapshot: Option<Arc<dyn SnapshotObserver>>) -> Self {
         self.snapshot = snapshot;
         self
+    }
+
+    /// Open via `O_NOFOLLOW` from cwd or an extra writable root so a post-check
+    /// symlink cannot escape. `File::open` only when no approved root applies.
+    pub fn open_guarded(&self, path: &Path) -> std::io::Result<File> {
+        match self.approved_open_root(path) {
+            Some(root) => crate::anchored::open_nofollow(&root, path),
+            None => File::open(path),
+        }
+    }
+
+    pub fn read_to_string_guarded(&self, path: &Path) -> std::io::Result<String> {
+        match self.approved_open_root(path) {
+            Some(root) => crate::anchored::read_to_string_nofollow(&root, path),
+            None => std::fs::read_to_string(path),
+        }
+    }
+
+    fn approved_open_root(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(root) = self.write_guard.as_ref().and_then(|g| g.write_root(path)) {
+            return Some(root);
+        }
+        if self.read_guard.is_some() && crate::anchored::relative_to_root(&self.cwd, path).is_ok() {
+            return Some(self.cwd.clone());
+        }
+        None
     }
 }
 

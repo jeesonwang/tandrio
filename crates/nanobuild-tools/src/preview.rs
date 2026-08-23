@@ -1,7 +1,6 @@
 use serde_json::Value;
 use similar::TextDiff;
 
-use crate::anchored::read_to_string_nofollow;
 use crate::implementations::search_replace::SearchReplaceArgs;
 use crate::paths::resolve_path;
 use crate::tool::ToolContext;
@@ -59,7 +58,7 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
             "{file_path}: old_string must not be empty; use write_file to replace the whole file"
         );
     }
-    let src = match read_preview_source(ctx, &path) {
+    let src = match ctx.read_to_string_guarded(&path) {
         Ok(src) => src,
         Err(_) => return file_path.to_string(),
     };
@@ -83,12 +82,4 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         .header(&file_path, &file_path)
         .to_string();
     format!("{file_path}\n{diff}")
-}
-
-fn read_preview_source(ctx: &ToolContext, path: &std::path::Path) -> std::io::Result<String> {
-    if ctx.read_guard.is_some() && crate::anchored::relative_to_root(&ctx.cwd, path).is_ok() {
-        read_to_string_nofollow(&ctx.cwd, path)
-    } else {
-        std::fs::read_to_string(path)
-    }
 }

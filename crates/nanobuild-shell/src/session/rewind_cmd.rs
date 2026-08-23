@@ -152,12 +152,7 @@ async fn commit_rewind(
     if let Err(error) = guard.commit().await {
         return rollback_live_report(chat, txn, error).await;
     }
-    if let Err(error) = txn.mark_conversation_applied() {
-        return rollback_live_report(chat, txn, error).await;
-    }
-    if let Err(error) = txn.mark_meta_applied() {
-        return rollback_live_report(chat, txn, error).await;
-    }
+    txn.note_session_artifacts_applied();
     if let Err(error) = txn.finish_committed().await {
         return RewindReport::error(format!("rewind recovery required: {error}"));
     }

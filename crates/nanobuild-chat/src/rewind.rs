@@ -1641,6 +1641,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_conversation_applied_must_not_clear_actor_meta_applied() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, _a, _b, _before, chat, guard, mut txn) = applying_two_file_txn().await;
+        guard.commit().await.unwrap();
+        let journal_path = rewind_txn_path(&session);
+        let before: RewindJournal =
+            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+        assert!(
+            before.conversation_applied && before.meta_applied,
+            "actor commit must persist both session artifact flags"
+        );
+        txn.mark_conversation_applied().unwrap();
+        let after: RewindJournal =
+            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+        assert!(
+            after.meta_applied,
+            "mark_conversation_applied must not rewrite meta_applied=false over the actor journal"
+        );
+        assert!(after.conversation_applied);
+        drop(chat);
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn finish_after_actor_commit_does_not_rollback_when_journal_persist_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, _a, _b, _before, chat, guard, mut txn) = applying_two_file_txn().await;
+        guard.commit().await.unwrap();
+        txn.note_session_artifacts_applied();
+        crate::rewind_txn::txn_fault::fail_journal_persist();
+        let err = match txn.finish_committed().await {
+            Ok(()) => panic!("finish_committed must surface journal persist failure"),
+            Err(err) => err,
+        };
+        assert_error_hides_payloads(&err);
+        drop(chat);
+        drop(txn);
+
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = loaded.items().await.unwrap();
+        assert!(
+            has_prompt(&items, 1),
+            "applied rewind must keep the remaining conversation"
+        );
+        assert!(
+            !has_prompt(&items, 2),
+            "must not roll back an already-applied rewind after post-commit journal persist failure"
+        );
+        let _keep = dir;
+    }
+
+    #[tokio::test]
     async fn mark_conversation_applied_failure_does_not_leave_truncated_conversation() {
         let _fault = crate::rewind_txn::txn_fault::lock().await;
         let (dir, session, a, b, before, chat, guard, mut txn) = applying_two_file_txn().await;

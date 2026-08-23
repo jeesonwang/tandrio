@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use similar::TextDiff;
 
-use crate::anchored::{read_to_string_nofollow, write_nofollow};
+use crate::anchored::write_nofollow;
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
@@ -69,7 +69,7 @@ impl Tool for SearchReplaceTool {
                 return permission_denied(&reason);
             }
         }
-        let src = match read_source(ctx, &path) {
+        let src = match ctx.read_to_string_guarded(&path) {
             Ok(s) => s,
             Err(err) => {
                 return ToolRunResult {
@@ -138,14 +138,6 @@ impl Tool for SearchReplaceTool {
     }
 }
 
-fn read_source(ctx: &ToolContext, path: &std::path::Path) -> std::io::Result<String> {
-    if ctx.read_guard.is_some() && crate::anchored::relative_to_root(&ctx.cwd, path).is_ok() {
-        read_to_string_nofollow(&ctx.cwd, path)
-    } else {
-        std::fs::read_to_string(path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +195,76 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".env")).unwrap(),
             "SECRET=1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_replace_extra_root_does_not_follow_leaf_swapped_after_permission_check() {
+        let cwd = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let target = extra.path().join("public.txt");
+        std::fs::write(&target, "safe").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("secret.txt");
+        std::fs::write(&sentinel, "TOCTOU-SENTINEL").unwrap();
+        let session = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/.env".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![extra.path().to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let ctx = ToolContext {
+            cwd: cwd.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            snapshot: None,
+        };
+        let swap_target = target.clone();
+        let swap_sentinel = sentinel.clone();
+        crate::anchored::fault::set_before_open_for(target.clone(), move || {
+            std::fs::remove_file(&swap_target).unwrap();
+            std::os::unix::fs::symlink(&swap_sentinel, &swap_target).unwrap();
+        });
+        let result = SearchReplaceTool
+            .run(
+                &ctx,
+                SearchReplaceArgs {
+                    file_path: target.to_string_lossy().into_owned(),
+                    old_string: "safe".into(),
+                    new_string: "pwned".into(),
+                    replace_all: false,
+                },
+            )
+            .await;
+        assert!(
+            !result.ok,
+            "extra-root search_replace must not edit after a leaf swap: {}",
+            result.prompt_text
+        );
+        assert!(
+            result.prompt_text.contains("failed to read"),
+            "must fail on the nofollow open, not after reading through the symlink: {}",
+            result.prompt_text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "TOCTOU-SENTINEL"
         );
     }
 }

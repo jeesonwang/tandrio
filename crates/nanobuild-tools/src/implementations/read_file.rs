@@ -1,10 +1,8 @@
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::anchored::open_nofollow;
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
@@ -62,7 +60,7 @@ impl Tool for ReadFileTool {
         if let Some(observer) = ctx.snapshot.as_ref() {
             let _ = observer.capture_read(&ctx.cwd, &args.target_file);
         }
-        let file = match open_read(ctx, &path) {
+        let file = match ctx.open_guarded(&path) {
             Ok(file) => file,
             Err(err) => {
                 return ToolRunResult {
@@ -108,14 +106,6 @@ impl Tool for ReadFileTool {
             summary: format!("{} lines", end.saturating_sub(start)),
             prompt_text,
         }
-    }
-}
-
-fn open_read(ctx: &ToolContext, path: &std::path::Path) -> std::io::Result<File> {
-    if ctx.read_guard.is_some() && crate::anchored::relative_to_root(&ctx.cwd, path).is_ok() {
-        open_nofollow(&ctx.cwd, path)
-    } else {
-        File::open(path)
     }
 }
 
@@ -425,6 +415,60 @@ mod tests {
         assert!(
             !result.prompt_text.contains("secret"),
             "child-specific Ask must stay skipped: {}",
+            result.prompt_text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_extra_root_does_not_follow_leaf_symlink() {
+        let cwd = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let target = extra.path().join("public.txt");
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("secret.txt");
+        std::fs::write(&sentinel, "TOCTOU-SENTINEL").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &target).unwrap();
+        let session = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/.env".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![extra.path().to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let ctx = ToolContext {
+            cwd: cwd.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: Some(WritePathGuard::from_policy(
+                &session,
+                cwd.path().to_path_buf(),
+            )),
+            snapshot: None,
+        };
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: target.to_string_lossy().into_owned(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(
+            !result.prompt_text.contains("TOCTOU-SENTINEL"),
+            "extra-root read_file must not follow a leaf symlink: {}",
             result.prompt_text
         );
     }
