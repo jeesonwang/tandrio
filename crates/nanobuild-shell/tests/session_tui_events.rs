@@ -5,11 +5,10 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    AgentHost, SamplerConfig, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
-    TurnOutcome,
+    AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::AtomicPermission;
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
+use nanobuild_types::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
