@@ -644,6 +644,38 @@ async fn reasoning_delta_does_not_change_final_text() {
 }
 
 #[tokio::test]
+async fn slash_help_then_exit_returns_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx.send(InputEvent::Line("/help".into())).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission,
+            asks_rx,
+            Some(path),
+            None,
+            Some(input_rx),
+            test_wiring(),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
 async fn injected_permission_receives_slash_always_approve() {
     let dir = tempfile::tempdir().unwrap();
     let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();

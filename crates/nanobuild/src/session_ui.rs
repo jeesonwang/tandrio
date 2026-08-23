@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,7 +6,7 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::{
     AgentHost, HostError, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionWiring, TurnOutcome,
+    SessionHandle, SessionWiring,
 };
 use nanobuild_tools::PermissionDecision;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -15,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind};
 
 pub enum InputEvent {
     Line(String),
@@ -194,7 +194,8 @@ pub async fn run_session_ui_with_input_options(
         Some(rx) => rx,
         None => spawn_reedline_input(),
     };
-    print_banner(&handle, &sampler);
+    let mut view = NullView::default();
+    view.replace_items(&handle.items().await.unwrap_or_default());
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -206,6 +207,7 @@ pub async fn run_session_ui_with_input_options(
         sampler,
         max_turns,
         wiring,
+        &mut view,
     )
     .await
 }
@@ -222,6 +224,7 @@ pub async fn run_session_loop(
     sampler: SamplerConfig,
     wiring: SessionWiring,
 ) -> i32 {
+    let mut view = NullView::default();
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -233,6 +236,7 @@ pub async fn run_session_loop(
         sampler,
         None,
         wiring,
+        &mut view,
     )
     .await
 }
@@ -249,6 +253,7 @@ async fn run_session_loop_with_max_turns(
     sampler: SamplerConfig,
     max_turns: Option<u32>,
     wiring: SessionWiring,
+    view: &mut dyn SessionView,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
     let mut active_ask: Option<PermissionAsk> = None;
@@ -257,12 +262,20 @@ async fn run_session_loop_with_max_turns(
     let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
-    let mut streamed = false;
+
+    view.set_model(&sampler.model);
+    view.set_header(git_branch(&handle.cwd()).as_deref(), &handle.cwd());
+    view.set_context_window(sampler.context_window);
+    view.set_permission_mode(permission.bypass(), permission.accept_edits());
+    view.set_queue(&queue);
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
+            view.echo_user(&text);
+            view.begin_turn();
             let prompt_id = send_prompt(&handle, text);
             queue.mark_submitted(prompt_id);
+            view.set_queue(&queue);
         }
     }
 
@@ -270,71 +283,47 @@ async fn run_session_loop_with_max_turns(
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
-                println!("{}: {}", ask.name, ask.summary);
-                println!("allow? y=once  a=this session  n=deny");
+                view.set_permission_ask(Some((&ask.name, &ask.summary)));
                 active_ask = Some(ask);
             },
             event = events.recv() => match event {
-                Some(SessionEvent::TextDelta { text }) => {
-                    print!("{text}");
-                    let _ = io::stdout().flush();
-                    streamed = true;
-                }
-                Some(SessionEvent::ReasoningDelta { text }) => {
-                    print_reasoning_delta(&text);
-                    streamed = true;
-                }
-                Some(SessionEvent::ToolStarted { name, summary }) => {
-                    println!("{name}: {summary}");
-                }
-                Some(SessionEvent::ToolFinished { name, ok }) => {
-                    println!("{name} {}", if ok { "ok" } else { "failed" });
-                }
-                Some(SessionEvent::ToolOutputDelta { text, .. }) => {
-                    print!("{text}");
-                    let _ = io::stdout().flush();
-                }
-                Some(SessionEvent::Error { message }) => {
-                    eprintln!("{message}");
-                }
-                Some(SessionEvent::PromptQueued { preview, .. }) => {
-                    println!("queued: {preview}");
-                }
-                Some(event @ SessionEvent::PromptQueueState { .. }) => {
-                    queue.apply(&event);
-                }
-                Some(SessionEvent::Usage { .. }) => {}
-                Some(SessionEvent::TurnEnded { outcome, .. }) => {
-                    if streamed {
-                        println!();
+                Some(event) => {
+                    view.apply_event(&event);
+                    if matches!(event, SessionEvent::PromptQueueState { .. }) {
+                        queue.apply(&event);
+                        view.set_queue(&queue);
                     }
-                    streamed = false;
-                    cancel_ack = None;
-                    print_turn_outcome(&outcome);
-                    if let Some(code) = apply_after_cancel(
-                        &mut after_cancel,
-                        &mut handle,
-                        &mut events,
-                        &permission,
-                        &mut asks_rx,
-                        &mut queue,
-                        &mut active_ask,
-                        &mut cancel_ack,
-                        &mut compact_rx,
-                        &mut rewind_rx,
-                        &mut pending_line,
-                        &definition,
-                        &sampler,
-                        max_turns,
-                        &wiring,
-                    )
-                    .await
-                    {
-                        return code;
+                    if let SessionEvent::TurnEnded { .. } = &event {
+                        cancel_ack = None;
+                        if queue.busy() {
+                            view.begin_turn();
+                        }
+                        if let Some(code) = apply_after_cancel(
+                            &mut after_cancel,
+                            &mut handle,
+                            &mut events,
+                            &permission,
+                            &mut asks_rx,
+                            &mut queue,
+                            &mut active_ask,
+                            &mut cancel_ack,
+                            &mut compact_rx,
+                            &mut rewind_rx,
+                            &mut pending_line,
+                            &definition,
+                            &sampler,
+                            max_turns,
+                            &wiring,
+                            view,
+                        )
+                        .await
+                        {
+                            return code;
+                        }
                     }
                 }
                 None => {
-                    eprintln!("session actor exited unexpectedly");
+                    view.system("session actor exited unexpectedly", SystemKind::Error);
                     return 1;
                 }
             },
@@ -361,6 +350,7 @@ async fn run_session_loop_with_max_turns(
                     &sampler,
                     max_turns,
                     &wiring,
+                    view,
                 )
                 .await
                 {
@@ -375,10 +365,10 @@ async fn run_session_loop_with_max_turns(
             }, if compact_rx.is_some() => {
                 compact_rx = None;
                 match compact {
-                    Some(Ok(Ok(true))) => println!("compacted"),
-                    Some(Ok(Ok(false))) => println!("nothing to compact"),
-                    Some(Ok(Err(err))) => eprintln!("{err}"),
-                    Some(Err(_)) | None => eprintln!("compact failed"),
+                    Some(Ok(Ok(true))) => view.system("compacted", SystemKind::Info),
+                    Some(Ok(Ok(false))) => view.system("nothing to compact", SystemKind::Info),
+                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
+                    Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
                 }
             },
             rewind = async {
@@ -389,8 +379,13 @@ async fn run_session_loop_with_max_turns(
             }, if rewind_rx.is_some() => {
                 rewind_rx = None;
                 match rewind {
-                    Some(Ok(report)) => print_rewind_report(&report),
-                    Some(Err(_)) | None => eprintln!("rewind failed"),
+                    Some(Ok(report)) => {
+                        if report.message == "rewound" {
+                            view.replace_items(&handle.items().await.unwrap_or_default());
+                        }
+                        show_rewind_report(view, &report);
+                    }
+                    Some(Err(_)) | None => view.system("rewind failed", SystemKind::Error),
                 }
             },
             input = input_rx.recv() => match input {
@@ -412,18 +407,26 @@ async fn run_session_loop_with_max_turns(
                         &sampler,
                         max_turns,
                         &wiring,
+                        view,
                     ).await {
                         return code;
                     }
                 }
                 Some(InputEvent::CtrlC) => {
-                    if let Some(code) = handle_ctrl_c(
+                    let had_ask = active_ask.is_some();
+                    let busy = session_busy(&queue, &compact_rx, &rewind_rx) || had_ask;
+                    if !busy && !view.input_is_empty() {
+                        view.clear_input();
+                    } else if let Some(code) = handle_ctrl_c(
                         &handle,
                         &mut active_ask,
                         &mut cancel_ack,
                         session_busy(&queue, &compact_rx, &rewind_rx),
                     ) {
                         return code;
+                    } else if had_ask {
+                        view.permission_resolved(false);
+                        view.set_permission_ask(None);
                     }
                 }
                 Some(InputEvent::Eof) | None => {
@@ -431,7 +434,7 @@ async fn run_session_loop_with_max_turns(
                     return 0;
                 }
                 Some(InputEvent::Error(message)) => {
-                    eprintln!("{message}");
+                    view.system(&message, SystemKind::Error);
                     handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
                     return 1;
                 }
@@ -502,81 +505,62 @@ fn spawn_reedline_input() -> mpsc::UnboundedReceiver<InputEvent> {
     rx
 }
 
-fn print_reasoning_delta(text: &str) {
-    print!("\x1b[2m{text}\x1b[0m");
-    let _ = io::stdout().flush();
-}
-
-fn print_turn_outcome(outcome: &TurnOutcome) {
-    match outcome {
-        TurnOutcome::Cancelled => eprintln!("cancelled"),
-        TurnOutcome::StationarityEnded => {
-            eprintln!("stopped after repeated identical tool calls")
-        }
-        TurnOutcome::MaxTurnsReached { limit } => {
-            eprintln!("max turns reached ({limit})")
-        }
-        TurnOutcome::Error { .. } | TurnOutcome::Completed { .. } | TurnOutcome::Empty => {}
+fn show_help(view: &mut dyn SessionView, session_id: &str) {
+    view.system(&format!("session {session_id}"), SystemKind::Info);
+    for entry in slash_commands() {
+        view.system(
+            &format!("  {:<16} {}", entry.command, entry.help),
+            SystemKind::Info,
+        );
     }
 }
 
-fn print_banner(handle: &SessionHandle, sampler: &SamplerConfig) {
-    println!(
-        "nanobuild  model={}  api={}  cwd={}  session={}",
-        sampler.model,
-        sampler.api_backend.as_str(),
-        handle.cwd().display(),
-        handle.session_id(),
-    );
-}
-
-fn print_help() {
-    println!("commands:");
-    println!("  /help            show this list");
-    println!("  /always-approve  auto-approve remaining tool calls");
-    println!("  /accept-edits    auto-approve file edits this session");
-    println!("  /resume [id]     list sessions, or switch to one");
-    println!("  /clear           start a new session (keeps the old JSONL)");
-    println!("  /compact         summarize older turns");
-    println!("  /rewind [N]      restore files and conversation to prompt N (latest if omitted)");
-    println!("                   no /fork; use /clear to start a new session");
-    println!("  /exit            exit");
-}
-
-fn print_rewind_report(report: &RewindReport) {
+fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
     if !report.message.is_empty() {
-        println!("{}", report.message);
+        view.system(&report.message, SystemKind::Info);
     }
     if let Some(target) = report.target {
-        println!("rewind target: {target}");
+        view.system(&format!("rewind target: {target}"), SystemKind::Info);
     }
     if !report.restored.is_empty() {
-        println!("restored:");
+        view.system("restored:", SystemKind::Info);
         for path in &report.restored {
-            println!("  {}", path.display());
+            view.system(&format!("  {}", path.display()), SystemKind::Info);
         }
     }
     if !report.deleted.is_empty() {
-        println!("deleted:");
+        view.system("deleted:", SystemKind::Info);
         for path in &report.deleted {
-            println!("  {}", path.display());
+            view.system(&format!("  {}", path.display()), SystemKind::Info);
         }
     }
     if !report.conflicts.is_empty() {
-        println!("conflicts (files were not changed):");
+        view.system("conflicts (files were not changed):", SystemKind::Info);
         for conflict in &report.conflicts {
-            println!("  {} ({:?})", conflict.path.display(), conflict.kind);
+            view.system(
+                &format!("  {} ({:?})", conflict.path.display(), conflict.kind),
+                SystemKind::Info,
+            );
         }
     }
     if !report.taints.is_empty() {
-        println!("tainted checkpoints (files were not changed):");
+        view.system(
+            "tainted checkpoints (files were not changed):",
+            SystemKind::Info,
+        );
         for taint in &report.taints {
-            println!("  {taint:?}");
+            view.system(&format!("  {taint:?}"), SystemKind::Info);
         }
-        println!("this plan does not provide /fork; use /clear to start a new session");
+        view.system(
+            "this plan does not provide /fork; use /clear to start a new session",
+            SystemKind::Info,
+        );
     }
     if report.recovered_transaction {
-        println!("recovered an incomplete rewind transaction");
+        view.system(
+            "recovered an incomplete rewind transaction",
+            SystemKind::Info,
+        );
     }
 }
 
@@ -587,35 +571,35 @@ pub fn resolve_slash_resume(current: &Path, id: &str) -> Result<PathBuf, String>
     crate::cli::resolve_session_id(dir, id)
 }
 
-fn print_session_list(current: &Path) {
+fn show_session_list(view: &mut dyn SessionView, current: &Path) {
     let Some(dir) = current.parent() else {
-        eprintln!("no session directory");
+        view.system("no session directory", SystemKind::Error);
         return;
     };
     let paths = match nanobuild_chat::list_session_paths(dir) {
         Ok(paths) => paths,
         Err(err) => {
-            eprintln!("{err}");
+            view.system(&err.to_string(), SystemKind::Error);
             return;
         }
     };
     if paths.is_empty() {
-        println!("no session to resume");
+        view.system("no session to resume", SystemKind::Info);
         return;
     }
-    println!("sessions:");
+    view.system("sessions:", SystemKind::Info);
     for path in &paths {
         let id = path
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or("?");
         if path == current {
-            println!("  {id}  (current)");
+            view.system(&format!("  {id}  (current)"), SystemKind::Info);
         } else {
-            println!("  {id}");
+            view.system(&format!("  {id}"), SystemKind::Info);
         }
     }
-    println!("usage: /resume <id>");
+    view.system("usage: /resume <id>", SystemKind::Info);
 }
 
 #[derive(Clone, Default)]
@@ -652,6 +636,7 @@ async fn apply_after_cancel(
     sampler: &SamplerConfig,
     max_turns: Option<u32>,
     wiring: &SessionWiring,
+    view: &mut dyn SessionView,
 ) -> Option<i32> {
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
@@ -676,6 +661,7 @@ async fn apply_after_cancel(
                 None,
                 max_turns,
                 wiring,
+                view,
             )
             .await;
             None
@@ -697,6 +683,7 @@ async fn apply_after_cancel(
                 Some(path),
                 max_turns,
                 wiring,
+                view,
             )
             .await;
             None
@@ -721,6 +708,7 @@ async fn replace_session(
     resume_path: Option<PathBuf>,
     max_turns: Option<u32>,
     wiring: &SessionWiring,
+    view: &mut dyn SessionView,
 ) {
     let next_cwd = handle.cwd();
     let next_definition = definition.clone();
@@ -750,9 +738,11 @@ async fn replace_session(
             *rewind_rx = None;
             *pending_line = None;
             while asks_rx.try_recv().is_ok() {}
-            print_banner(handle, sampler);
+            view.set_queue(queue);
+            view.replace_items(&handle.items().await.unwrap_or_default());
+            view.set_header(git_branch(&handle.cwd()).as_deref(), &handle.cwd());
         }
-        Err(err) => eprintln!("{err}"),
+        Err(err) => view.system(&err, SystemKind::Error),
     }
 }
 
@@ -811,6 +801,7 @@ async fn handle_line(
     sampler: &SamplerConfig,
     max_turns: Option<u32>,
     wiring: &SessionWiring,
+    view: &mut dyn SessionView,
 ) -> Option<i32> {
     if active_ask.is_some() {
         let grant = active_ask.as_ref().and_then(|ask| ask.grant.clone());
@@ -822,14 +813,13 @@ async fn handle_line(
                 }
                 PermissionDecision::Allow
             }
-            "n" | "N" | "" => PermissionDecision::Deny,
-            _ => {
-                println!("please answer y, a, or n");
-                return None;
-            }
+            "n" | "N" => PermissionDecision::Deny,
+            _ => return None,
         };
         if let Some(ask) = active_ask.take() {
+            let allowed = decision != PermissionDecision::Deny;
             let _ = ask.reply.send(decision);
+            view.permission_resolved(allowed);
         }
         return None;
     }
@@ -851,28 +841,37 @@ async fn handle_line(
         ParsedInput::Empty => {}
         ParsedInput::Prompt(text) => {
             if rewind_rx.is_some() {
-                eprintln!("{}", reject_rewind_message(true));
+                view.system(reject_rewind_message(true), SystemKind::Error);
                 return None;
+            }
+            view.echo_user(&text);
+            if !queue.busy() {
+                view.begin_turn();
             }
             let prompt_id = send_prompt(handle, text);
             queue.mark_submitted(prompt_id);
+            view.set_queue(queue);
         }
-        ParsedInput::Slash(SlashCommand::Help) => print_help(),
+        ParsedInput::Slash(SlashCommand::Help) => {
+            show_help(view, &handle.session_id());
+        }
         ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
             permission.set_bypass(true);
-            println!("auto-approve enabled");
+            view.set_permission_mode(permission.bypass(), permission.accept_edits());
+            view.system("auto-approve enabled", SystemKind::Info);
         }
         ParsedInput::Slash(SlashCommand::AcceptEdits) => {
             permission.set_accept_edits(true);
-            println!("accept-edits enabled");
+            view.set_permission_mode(permission.bypass(), permission.accept_edits());
+            view.system("accept-edits enabled", SystemKind::Info);
         }
         ParsedInput::Slash(SlashCommand::Resume { id: None }) => {
-            print_session_list(&handle.session_path());
+            show_session_list(view, &handle.session_path());
         }
         ParsedInput::Slash(SlashCommand::Resume { id: Some(id) }) => {
             match resolve_slash_resume(&handle.session_path(), &id) {
                 Ok(path) if path == handle.session_path() => {
-                    println!("already on {id}");
+                    view.system(&format!("already on {id}"), SystemKind::Info);
                 }
                 Ok(path) => {
                     if session_busy(queue, compact_rx, rewind_rx) {
@@ -894,18 +893,22 @@ async fn handle_line(
                         sampler,
                         max_turns,
                         wiring,
+                        view,
                     )
                     .await
                     {
                         return Some(code);
                     }
                 }
-                Err(err) => eprintln!("{err}"),
+                Err(err) => view.system(&err, SystemKind::Error),
             }
         }
         ParsedInput::Slash(SlashCommand::Compact) => {
             if session_busy(queue, compact_rx, rewind_rx) {
-                eprintln!("{}", reject_compact_message(compact_rx.is_some()));
+                view.system(
+                    reject_compact_message(compact_rx.is_some()),
+                    SystemKind::Error,
+                );
                 return None;
             }
             let (tx, rx) = oneshot::channel();
@@ -914,7 +917,10 @@ async fn handle_line(
         }
         ParsedInput::Slash(SlashCommand::Rewind { target }) => {
             if session_busy(queue, compact_rx, rewind_rx) {
-                eprintln!("{}", reject_rewind_message(rewind_rx.is_some()));
+                view.system(
+                    reject_rewind_message(rewind_rx.is_some()),
+                    SystemKind::Error,
+                );
                 return None;
             }
             let target = match target {
@@ -922,7 +928,7 @@ async fn handle_line(
                 Some(raw) => match raw.parse::<u64>() {
                     Ok(value) => Some(value),
                     Err(_) => {
-                        println!("unknown command: /rewind");
+                        view.system("unknown command: /rewind", SystemKind::Info);
                         return None;
                     }
                 },
@@ -954,6 +960,7 @@ async fn handle_line(
                 sampler,
                 max_turns,
                 wiring,
+                view,
             )
             .await
             {
@@ -970,7 +977,7 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
-            println!("unknown command: {cmd}");
+            view.system(&format!("unknown command: {cmd}"), SystemKind::Info);
         }
     }
     None
@@ -1112,6 +1119,7 @@ mod tests {
         let mut compact_rx = None;
         let mut rewind_rx = None;
         let mut pending_line = None;
+        let mut view = NullView::default();
         replace_session(
             &mut handle,
             &mut events,
@@ -1128,6 +1136,7 @@ mod tests {
             Some(next_resume),
             None,
             &wiring,
+            &mut view,
         )
         .await;
         assert_empty_config_policy(&handle);

@@ -14,3 +14,96 @@ pub use slash::*;
 pub use theme::*;
 pub use transcript::*;
 pub use wrap::*;
+
+use std::path::Path;
+use std::time::Instant;
+
+use chrono::Local;
+use nanobuild_shell::SessionEvent;
+use nanobuild_types::ConversationItem;
+
+use crate::session_ui::PromptQueueView;
+
+pub trait SessionView: Send {
+    fn echo_user(&mut self, text: &str);
+    fn begin_turn(&mut self);
+    fn apply_event(&mut self, event: &SessionEvent);
+    fn system(&mut self, text: &str, kind: SystemKind);
+    fn set_permission_ask(&mut self, ask: Option<(&str, &str)>);
+    fn permission_resolved(&mut self, allowed: bool);
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
+    fn set_queue(&mut self, queue: &PromptQueueView);
+    fn set_model(&mut self, model: &str);
+    fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
+    fn set_context_window(&mut self, window: u64);
+    fn replace_items(&mut self, items: &[ConversationItem]);
+    #[allow(dead_code)]
+    fn tick(&mut self, now: Instant);
+    fn input_is_empty(&self) -> bool;
+    fn clear_input(&mut self);
+}
+
+#[derive(Default)]
+pub struct NullView {
+    transcript: TranscriptModel,
+}
+
+impl SessionView for NullView {
+    fn echo_user(&mut self, text: &str) {
+        self.transcript.echo_user(text, Local::now());
+    }
+
+    fn begin_turn(&mut self) {}
+
+    fn apply_event(&mut self, _event: &SessionEvent) {}
+
+    fn system(&mut self, text: &str, kind: SystemKind) {
+        self.transcript.system(text, kind);
+    }
+
+    fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        if let Some((name, summary)) = ask {
+            self.transcript.set_permission_ask(name, summary);
+        }
+    }
+
+    fn permission_resolved(&mut self, allowed: bool) {
+        self.transcript.permission_resolved(allowed);
+    }
+
+    fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool) {}
+
+    fn set_queue(&mut self, _queue: &PromptQueueView) {}
+
+    fn set_model(&mut self, _model: &str) {}
+
+    fn set_header(&mut self, _branch: Option<&str>, _cwd: &Path) {}
+
+    fn set_context_window(&mut self, _window: u64) {}
+
+    fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.transcript.replace_items(items);
+    }
+
+    fn tick(&mut self, _now: Instant) {}
+
+    fn input_is_empty(&self) -> bool {
+        true
+    }
+
+    fn clear_input(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_view_permission_roundtrip_does_not_panic() {
+        let mut v = NullView::default();
+        v.set_permission_ask(Some(("bash", "echo hi")));
+        v.permission_resolved(false);
+        v.echo_user("x");
+        v.system("compacted", SystemKind::Info);
+    }
+}
