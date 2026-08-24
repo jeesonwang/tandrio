@@ -18,7 +18,7 @@ fn write(path: &Path, contents: &str) {
 }
 
 #[test]
-fn builtin_tools_are_the_six_mvp_names() {
+fn builtin_tools_are_the_mvp_names() {
     assert_eq!(
         AgentDefinition::builtin().tools,
         vec![
@@ -29,15 +29,16 @@ fn builtin_tools_are_the_six_mvp_names() {
             "search_replace",
             "delete_file",
             "bash",
-            "await_bash",
+            "get_task_output",
+            "kill_task",
         ]
     );
 }
 
 #[test]
-fn six_tool_descriptions_stay_small() {
+fn tool_descriptions_stay_small() {
     let bridge = ToolBridge::mvp();
-    assert_eq!(bridge.tool_definitions().len(), 8);
+    assert_eq!(bridge.tool_definitions().len(), 9);
     let joined: String = bridge
         .tool_definitions()
         .iter()

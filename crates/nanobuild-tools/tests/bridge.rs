@@ -140,7 +140,8 @@ fn auto_allow_names() {
     assert!(is_auto_allow("read_file"));
     assert!(is_auto_allow("list_dir"));
     assert!(is_auto_allow("grep"));
-    assert!(is_auto_allow("await_bash"));
+    assert!(is_auto_allow("get_task_output"));
+    assert!(is_auto_allow("kill_task"));
     assert!(!is_auto_allow("bash"));
     assert!(!is_auto_allow("write_file"));
     assert!(!is_auto_allow("search_replace"));

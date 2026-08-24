@@ -7,16 +7,21 @@ use crate::tasks::{TaskRegistry, TaskSnapshot};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 #[derive(Debug, Deserialize)]
-pub struct AwaitBashArgs {
+pub struct TaskOutputArgs {
+    #[serde(
+        alias = "task_ids",
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_task_id"
+    )]
     pub task_id: String,
     #[serde(
         default,
+        alias = "timeout_ms",
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
     )]
     pub timeout: Option<u64>,
 }
 
-pub struct AwaitBashTool {
+pub struct TaskOutputTool {
     pub tasks: Arc<TaskRegistry>,
 }
 
@@ -33,26 +38,33 @@ fn snapshot_text(snap: &TaskSnapshot) -> String {
 }
 
 #[async_trait]
-impl Tool for AwaitBashTool {
-    type Args = AwaitBashArgs;
+impl Tool for TaskOutputTool {
+    type Args = TaskOutputArgs;
     type Output = ToolRunResult;
 
     fn id(&self) -> &'static str {
-        "await_bash"
+        "get_task_output"
     }
 
     fn description(&self) -> &'static str {
-        "Snapshot or wait for a background bash task. timeout 0 returns immediately."
+        "Get output and status from a background task.\n\n\
+         Usage notes:\n\
+         - Pass task_id from background=true commands; a one-element task_ids list is also accepted.\n\
+         - Omit timeout (or timeout_ms) or pass 0 for a non-blocking status snapshot; set a positive value to wait up to that many milliseconds, capped at 300000\n\
+         - Returns current output, status, and exit code if completed"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "task_id": { "type": "string" },
+                "task_id": {
+                    "type": "string",
+                    "description": "Task ID from a background=true command. A one-element task_ids list is also accepted."
+                },
                 "timeout": {
                     "type": "integer",
-                    "description": "Milliseconds to wait; 0 returns a snapshot (max 300000)"
+                    "description": "Max wait in milliseconds, up to 300000. Omit or 0 for a non-blocking snapshot. timeout_ms is accepted as an alias."
                 }
             },
             "required": ["task_id"]
@@ -70,11 +82,11 @@ impl Tool for AwaitBashTool {
             Some(snap) => ToolRunResult {
                 ok: true,
                 prompt_text: snapshot_text(&snap),
-                summary: format!("await_bash {}", args.task_id),
+                summary: format!("get_task_output {}", args.task_id),
             },
             None => ToolRunResult {
                 ok: false,
-                prompt_text: "unknown task".into(),
+                prompt_text: self.tasks.not_found_message(&args.task_id, false),
                 summary: "unknown task".into(),
             },
         }

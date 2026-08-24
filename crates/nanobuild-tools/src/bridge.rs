@@ -142,7 +142,10 @@ impl ToolBridge {
             state,
             tasks: tasks.clone(),
         });
-        b.register(crate::implementations::await_bash::AwaitBashTool { tasks });
+        b.register(crate::implementations::task_output::TaskOutputTool {
+            tasks: tasks.clone(),
+        });
+        b.register(crate::implementations::kill_task::KillTaskTool { tasks });
         b
     }
 

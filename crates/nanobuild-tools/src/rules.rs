@@ -683,7 +683,7 @@ pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<Too
             .and_then(|v| v.as_str())
             .map(|c| vec![ToolAccess::Bash(c.to_string())])
             .unwrap_or_default(),
-        "await_bash" => vec![],
+        "get_task_output" | "kill_task" => vec![],
         "read_file" => args
             .get("target_file")
             .and_then(|v| v.as_str())

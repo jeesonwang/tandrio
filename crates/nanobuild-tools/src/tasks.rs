@@ -18,6 +18,21 @@ pub enum TaskStatus {
     Killed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillOutcome {
+    Killed,
+    AlreadyExited,
+    NotFound,
+}
+
+struct KillTargets {
+    running: bool,
+    pgids: Vec<i32>,
+    waiters: Vec<JoinHandle<()>>,
+    pumps: Vec<JoinHandle<()>>,
+    notifies: Vec<Arc<Notify>>,
+}
+
 impl TaskStatus {
     pub fn is_running(self) -> bool {
         matches!(self, TaskStatus::Running)
@@ -85,6 +100,30 @@ impl TaskRegistry {
         }
     }
 
+    pub fn known_ids(&self) -> Vec<String> {
+        let inner = self.inner.lock().expect("task registry");
+        let mut ids: Vec<String> = inner.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn not_found_message(&self, id: &str, bash_label: bool) -> String {
+        let known = self.known_ids();
+        if known.is_empty() {
+            format!("Task {id} not found. No background tasks exist in this session.")
+        } else if bash_label {
+            format!(
+                "Task {id} not found. Known bash task IDs: [{}]",
+                known.join(", ")
+            )
+        } else {
+            format!(
+                "Task {id} not found. Known task IDs: [{}]",
+                known.join(", ")
+            )
+        }
+    }
+
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
         let inner = self.inner.lock().expect("task registry");
         let task = inner.get(id)?;
@@ -123,44 +162,89 @@ impl TaskRegistry {
         }
     }
 
+    pub async fn kill(&self, id: &str) -> KillOutcome {
+        let Some(targets) = self.take_for_kill(Some(id)) else {
+            return KillOutcome::NotFound;
+        };
+        let running = targets.running;
+        terminate_groups(targets).await;
+        if running {
+            KillOutcome::Killed
+        } else {
+            KillOutcome::AlreadyExited
+        }
+    }
+
     pub async fn kill_all(&self) {
-        let (pgids, handles, pumps) = {
-            let inner = self.inner.lock().expect("task registry");
-            let mut pgids = Vec::new();
-            let mut handles = Vec::new();
-            let mut pumps = Vec::new();
-            for task in inner.values() {
-                {
-                    let mut status = task.status.lock().expect("task status");
-                    if status.is_running() {
-                        *status = TaskStatus::Killed;
-                        pgids.push(task.pgid);
-                    }
-                }
-                task.notify.notify_waiters();
-                if let Some(handle) = task.waiter.lock().expect("task waiter").take() {
-                    handles.push(handle);
-                }
-                if let Some(handle) = task.pump.lock().expect("task pump").take() {
-                    pumps.push(handle);
+        let Some(targets) = self.take_for_kill(None) else {
+            return;
+        };
+        terminate_groups(targets).await;
+    }
+
+    fn take_for_kill(&self, id: Option<&str>) -> Option<KillTargets> {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(id) = id {
+            if !inner.contains_key(id) {
+                return None;
+            }
+        }
+        let mut pgids = Vec::new();
+        let mut handles = Vec::new();
+        let mut pumps = Vec::new();
+        let mut notifies = Vec::new();
+        let mut running = false;
+        let tasks = match id {
+            Some(id) => inner.get(id).into_iter().collect::<Vec<_>>(),
+            None => inner.values().collect(),
+        };
+        for task in tasks {
+            {
+                let mut status = task.status.lock().expect("task status");
+                if status.is_running() {
+                    *status = TaskStatus::Killed;
+                    pgids.push(task.pgid);
+                    running = true;
                 }
             }
-            (pgids, handles, pumps)
-        };
-        for pgid in &pgids {
-            kill_pgid(*pgid, libc::SIGTERM);
+            notifies.push(task.notify.clone());
+            if let Some(handle) = task.waiter.lock().expect("task waiter").take() {
+                handles.push(handle);
+            }
+            if let Some(handle) = task.pump.lock().expect("task pump").take() {
+                pumps.push(handle);
+            }
         }
-        if !pgids.is_empty() {
-            tokio::time::sleep(SIGTERM_GRACE).await;
-        }
-        for pgid in &pgids {
-            kill_pgid(*pgid, libc::SIGKILL);
-        }
-        if handles.is_empty() && pumps.is_empty() {
-            return;
-        }
+        Some(KillTargets {
+            running,
+            pgids,
+            waiters: handles,
+            pumps,
+            notifies,
+        })
+    }
+}
+
+async fn terminate_groups(targets: KillTargets) {
+    let KillTargets {
+        pgids,
+        waiters,
+        pumps,
+        notifies,
+        ..
+    } = targets;
+    for pgid in &pgids {
+        kill_pgid(*pgid, libc::SIGTERM);
+    }
+    if !pgids.is_empty() {
+        tokio::time::sleep(SIGTERM_GRACE).await;
+    }
+    for pgid in &pgids {
+        kill_pgid(*pgid, libc::SIGKILL);
+    }
+    if !waiters.is_empty() || !pumps.is_empty() {
         let _ = tokio::time::timeout(REAP_TIMEOUT, async {
-            for handle in handles {
+            for handle in waiters {
                 let _ = handle.await;
             }
             for handle in pumps {
@@ -168,6 +252,10 @@ impl TaskRegistry {
             }
         })
         .await;
+    }
+    // Notify after reap so blocked waiters do not return during SIGTERM grace.
+    for notify in notifies {
+        notify.notify_waiters();
     }
 }
 
@@ -241,5 +329,11 @@ mod tests {
         prune_completed(&mut tasks);
         assert_eq!(tasks.len(), MAX_COMPLETED_TASKS);
         assert!(!tasks.contains_key("task-1"));
+    }
+
+    #[tokio::test]
+    async fn kill_unknown_task_is_not_found() {
+        let tasks = TaskRegistry::new();
+        assert_eq!(tasks.kill("b-nope").await, KillOutcome::NotFound);
     }
 }

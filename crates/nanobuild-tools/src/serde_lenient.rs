@@ -37,6 +37,31 @@ where
     }
 }
 
+pub fn deserialize_lenient_task_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    first_nonempty_id(&value).ok_or_else(|| {
+        D::Error::custom("Provide a non-empty task_id (or a one-element task_ids list).")
+    })
+}
+
+fn first_nonempty_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(items) => match items.as_slice() {
+            [item] => first_nonempty_id(item),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,

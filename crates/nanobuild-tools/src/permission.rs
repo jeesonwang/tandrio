@@ -7,7 +7,13 @@ use async_trait::async_trait;
 
 use crate::paths::{normalize_path, resolve_path};
 
-pub const AUTO_ALLOW_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "await_bash"];
+pub const AUTO_ALLOW_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "get_task_output",
+    "kill_task",
+];
 
 pub fn is_auto_allow(name: &str) -> bool {
     AUTO_ALLOW_TOOLS.contains(&name)

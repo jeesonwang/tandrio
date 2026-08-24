@@ -37,7 +37,7 @@ pub use rules::{
     RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
 };
 pub use shell_state::{private_state_file, ShellState};
-pub use tasks::{BackgroundTask, TaskRegistry, TaskSnapshot, TaskStatus};
+pub use tasks::{BackgroundTask, KillOutcome, TaskRegistry, TaskSnapshot, TaskStatus};
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, MutationIntent, SnapshotObserver, Tool,
     ToolContext, ToolOutputDelta, ToolRunResult,

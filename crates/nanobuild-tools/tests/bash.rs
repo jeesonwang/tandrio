@@ -357,7 +357,7 @@ async fn timeout_shorter_than_block_until_kills() {
 }
 
 #[tokio::test]
-async fn await_bash_snapshot_and_unknown() {
+async fn get_task_output_snapshot_and_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
     let started = bridge
@@ -378,7 +378,7 @@ async fn await_bash_snapshot_and_unknown() {
     let snap = bridge
         .call(
             ctx(dir.path()),
-            "await_bash",
+            "get_task_output",
             serde_json::json!({"task_id": id, "timeout": 0}),
             "w",
         )
@@ -388,18 +388,32 @@ async fn await_bash_snapshot_and_unknown() {
     let missing = bridge
         .call(
             ctx(dir.path()),
-            "await_bash",
+            "get_task_output",
             serde_json::json!({"task_id":"b-nope"}),
             "w2",
         )
         .await;
     assert!(!missing.ok);
-    assert!(missing.prompt_text.contains("unknown task"));
+    assert!(
+        missing.prompt_text.contains("not found"),
+        "{}",
+        missing.prompt_text
+    );
+    assert!(
+        missing.prompt_text.contains("b-nope"),
+        "{}",
+        missing.prompt_text
+    );
+    assert!(
+        missing.prompt_text.contains(&id),
+        "should list known task id {id}: {}",
+        missing.prompt_text
+    );
     bridge.kill_all_background().await;
 }
 
 #[tokio::test]
-async fn await_bash_sees_output_while_background_task_still_running() {
+async fn get_task_output_sees_output_while_background_task_still_running() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
     let started = bridge
@@ -419,7 +433,7 @@ async fn await_bash_sees_output_while_background_task_still_running() {
         let snap = bridge
             .call(
                 ctx(dir.path()),
-                "await_bash",
+                "get_task_output",
                 serde_json::json!({"task_id": id, "timeout": 0}),
                 "w-live",
             )
@@ -455,7 +469,7 @@ async fn explicit_timeout_still_kills_immediate_background_task() {
     let done = bridge
         .call(
             ctx(dir.path()),
-            "await_bash",
+            "get_task_output",
             serde_json::json!({"task_id":id,"timeout":2_000}),
             "w-timeout",
         )
@@ -479,7 +493,7 @@ async fn block_until_background_keeps_original_deadline() {
     let done = bridge
         .call(
             ctx(dir.path()),
-            "await_bash",
+            "get_task_output",
             serde_json::json!({"task_id":id,"timeout":2_000}),
             "w-block-deadline",
         )
@@ -657,7 +671,7 @@ async fn background_bash_keeps_emitting_after_returning_task_id() {
 }
 
 #[tokio::test]
-async fn await_bash_does_not_replay_already_streamed_chunks() {
+async fn get_task_output_does_not_replay_already_streamed_chunks() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let bridge = live_bridge(dir.path());
@@ -693,7 +707,7 @@ async fn await_bash_does_not_replay_already_streamed_chunks() {
         .call(
             ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
                 .with_output(Some(await_tx)),
-            "await_bash",
+            "get_task_output",
             serde_json::json!({"task_id": id, "timeout": 0}),
             "w-no-replay",
         )
@@ -705,7 +719,426 @@ async fn await_bash_does_not_replay_already_streamed_chunks() {
     }
     assert!(
         !replayed.contains("hello-streamed"),
-        "await_bash must not replay streamed chunks: {replayed}"
+        "get_task_output must not replay streamed chunks: {replayed}"
     );
     bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn kill_task_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let out = bridge
+        .call(
+            ctx(dir.path()),
+            "kill_task",
+            serde_json::json!({"task_id": "b-nope"}),
+            "k-nope",
+        )
+        .await;
+    assert!(!out.ok);
+    assert!(out.prompt_text.contains("not found"), "{}", out.prompt_text);
+    assert!(out.prompt_text.contains("b-nope"), "{}", out.prompt_text);
+    assert!(
+        out.prompt_text.contains("No background tasks exist"),
+        "{}",
+        out.prompt_text
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_task_terminates_running_background_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "printf '%s\\n' \"$$\" > bg.pid; sleep 30",
+                "background": true
+            }),
+            "c-kill",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let pid_path = dir.path().join("bg.pid");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !pid_path.exists() {
+        assert!(Instant::now() < deadline, "pid file");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid: i32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+    let killed = bridge
+        .call(
+            ctx(dir.path()),
+            "kill_task",
+            serde_json::json!({"task_id": id}),
+            "k",
+        )
+        .await;
+    assert!(killed.ok, "{}", killed.prompt_text);
+    assert!(
+        killed.prompt_text.contains("killed"),
+        "{}",
+        killed.prompt_text
+    );
+
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_eq!(rc, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+
+    let snap = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": id, "timeout": 0}),
+            "w",
+        )
+        .await;
+    assert!(snap.ok, "{}", snap.prompt_text);
+    assert!(
+        snap.prompt_text.contains("killed") || snap.prompt_text.contains("signal"),
+        "{}",
+        snap.prompt_text
+    );
+}
+
+#[tokio::test]
+async fn kill_task_already_exited() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command": "true", "background": true}),
+            "c-done",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let done = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": id, "timeout": 2_000}),
+            "w-done",
+        )
+        .await;
+    assert!(done.prompt_text.contains("exit: 0"), "{}", done.prompt_text);
+
+    let out = bridge
+        .call(
+            ctx(dir.path()),
+            "kill_task",
+            serde_json::json!({"task_id": id}),
+            "k-done",
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(
+        out.prompt_text.contains("already_exited"),
+        "{}",
+        out.prompt_text
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_task_leaves_other_background_tasks_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let first = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "printf '%s\\n' \"$$\" > first.pid; sleep 30",
+                "background": true
+            }),
+            "c-first",
+        )
+        .await;
+    let second = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "printf '%s\\n' \"$$\" > second.pid; sleep 30",
+                "background": true
+            }),
+            "c-second",
+        )
+        .await;
+    let first_id = task_id(&first.prompt_text);
+    let second_id = task_id(&second.prompt_text);
+    let first_pid_path = dir.path().join("first.pid");
+    let second_pid_path = dir.path().join("second.pid");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !first_pid_path.exists() || !second_pid_path.exists() {
+        assert!(Instant::now() < deadline, "pid files");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second_pid: i32 = std::fs::read_to_string(&second_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let killed = bridge
+        .call(
+            ctx(dir.path()),
+            "kill_task",
+            serde_json::json!({"task_id": first_id}),
+            "k-first",
+        )
+        .await;
+    assert!(killed.ok, "{}", killed.prompt_text);
+
+    assert_eq!(unsafe { libc::kill(second_pid, 0) }, 0);
+    let snap = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": second_id, "timeout": 0}),
+            "w-second",
+        )
+        .await;
+    assert!(snap.prompt_text.contains("running"), "{}", snap.prompt_text);
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn kill_task_unblocks_waiting_get_task_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = std::sync::Arc::new(live_bridge(dir.path()));
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command": "sleep 30", "background": true}),
+            "c-wait",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let waiting = {
+        let bridge = std::sync::Arc::clone(&bridge);
+        let cwd = dir.path().to_path_buf();
+        let id = id.clone();
+        tokio::spawn(async move {
+            bridge
+                .call(
+                    ToolContext::new(cwd, CancellationToken::new()),
+                    "get_task_output",
+                    serde_json::json!({"task_id": id, "timeout": 30_000}),
+                    "w-block",
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let start = Instant::now();
+    let killed = bridge
+        .call(
+            ctx(dir.path()),
+            "kill_task",
+            serde_json::json!({"task_id": id}),
+            "k-wait",
+        )
+        .await;
+    assert!(killed.ok, "{}", killed.prompt_text);
+    let snap = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("get_task_output should unblock after kill")
+        .expect("join");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(snap.ok, "{}", snap.prompt_text);
+    assert!(
+        snap.prompt_text.contains("killed") || snap.prompt_text.contains("signal"),
+        "{}",
+        snap.prompt_text
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = std::sync::Arc::new(live_bridge(dir.path()));
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "trap '' TERM; printf '%s\\n' \"$$\" > bg.pid; while true; do sleep 1; done",
+                "background": true
+            }),
+            "c-trap",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let pid_path = dir.path().join("bg.pid");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !pid_path.exists() {
+        assert!(Instant::now() < deadline, "pid file");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid: i32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+    let waiting = {
+        let bridge = std::sync::Arc::clone(&bridge);
+        let cwd = dir.path().to_path_buf();
+        let id = id.clone();
+        tokio::spawn(async move {
+            bridge
+                .call(
+                    ToolContext::new(cwd, CancellationToken::new()),
+                    "get_task_output",
+                    serde_json::json!({"task_id": id, "timeout": 30_000}),
+                    "w-trap",
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let start = Instant::now();
+    let kill = {
+        let bridge = std::sync::Arc::clone(&bridge);
+        let cwd = dir.path().to_path_buf();
+        let id = id.clone();
+        tokio::spawn(async move {
+            bridge
+                .call(
+                    ToolContext::new(cwd, CancellationToken::new()),
+                    "kill_task",
+                    serde_json::json!({"task_id": id}),
+                    "k-trap",
+                )
+                .await
+        })
+    };
+    let snap = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("get_task_output should unblock after kill")
+        .expect("join");
+    assert!(
+        start.elapsed() >= Duration::from_millis(150),
+        "wait must stay blocked through SIGTERM grace, elapsed {:?}",
+        start.elapsed()
+    );
+    let killed = kill.await.expect("kill join");
+    assert!(killed.ok, "{}", killed.prompt_text);
+    assert!(snap.ok, "{}", snap.prompt_text);
+    assert!(
+        snap.prompt_text.contains("killed") || snap.prompt_text.contains("signal"),
+        "{}",
+        snap.prompt_text
+    );
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_eq!(rc, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+#[tokio::test]
+async fn get_task_output_accepts_grok_build_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command": "sleep 30", "background": true}),
+            "c-alias",
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    let snap = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_ids": [id], "timeout_ms": 0}),
+            "w-alias",
+        )
+        .await;
+    assert!(snap.ok, "{}", snap.prompt_text);
+    assert!(snap.prompt_text.contains("running"), "{}", snap.prompt_text);
+    let start = Instant::now();
+    let waited = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_ids": [id], "timeout_ms": 250}),
+            "w-alias-wait",
+        )
+        .await;
+    assert!(waited.ok, "{}", waited.prompt_text);
+    assert!(
+        waited.prompt_text.contains("running"),
+        "{}",
+        waited.prompt_text
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(200),
+        "timeout_ms alias must wait, elapsed {:?}",
+        start.elapsed()
+    );
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn get_task_output_rejects_multiple_task_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+    let out = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_ids": ["b-one", "b-two"], "timeout_ms": 0}),
+            "w-multi",
+        )
+        .await;
+    assert!(!out.ok);
+    assert!(
+        out.prompt_text.contains("invalid arguments"),
+        "{}",
+        out.prompt_text
+    );
+}
+
+#[test]
+fn background_task_tools_do_not_mention_subagents() {
+    let bridge = live_bridge(std::path::Path::new("."));
+    let mut saw_output = false;
+    let mut saw_kill = false;
+    for spec in bridge.tool_definitions() {
+        if spec.name == "get_task_output" || spec.name == "kill_task" {
+            assert!(
+                !spec.description.to_lowercase().contains("subagent"),
+                "{} must not mention subagents: {}",
+                spec.name,
+                spec.description
+            );
+        }
+        saw_output |= spec.name == "get_task_output";
+        saw_kill |= spec.name == "kill_task";
+    }
+    assert!(saw_output && saw_kill);
 }

@@ -10,7 +10,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
-- 八个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`delete_file`、`bash`（需确认）；`await_bash`（自动放行）
+- 九个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`delete_file`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
@@ -206,7 +206,7 @@ flowchart BT
 | --- | --- |
 | `nanobuild-types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
-| `nanobuild-tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
+| `nanobuild-tools` | `Tool` trait、`ToolBridge`、九个工具、`PermissionHandle` |
 | `nanobuild-agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
 | `nanobuild-shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
@@ -257,7 +257,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / await_bash.rs
+    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / task_output.rs / kill_task.rs
     └── mod.rs
 ```
 

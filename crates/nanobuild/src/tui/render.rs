@@ -173,7 +173,8 @@ fn tool_label(name: &str) -> &str {
         "search_replace" => "Edit",
         "delete_file" => "Delete",
         "bash" => "Bash",
-        "await_bash" => "Wait",
+        "get_task_output" => "Wait",
+        "kill_task" => "Kill",
         _ => name,
     }
 }

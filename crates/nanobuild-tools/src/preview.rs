@@ -13,6 +13,7 @@ pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> Str
         "search_replace" => search_replace_summary(ctx, args).await,
         "delete_file" => delete_file_summary(args),
         "bash" => bash_summary(args),
+        "get_task_output" | "kill_task" => task_id_summary(args),
         _ => String::new(),
     }
 }
@@ -22,6 +23,21 @@ fn argument_summary(args: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
+}
+
+fn task_id_summary(args: &Value) -> String {
+    if let Some(id) = args.get("task_id").and_then(Value::as_str) {
+        return id.to_string();
+    }
+    match args.get("task_ids") {
+        Some(Value::String(id)) => id.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    }
 }
 
 fn write_file_summary(args: &Value) -> String {

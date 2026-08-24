@@ -10,7 +10,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 
 - Session UI (fullscreen TUI: slash overlay, Tab complete, single-key permission, token header; requires a TTY) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
-- Eight tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `delete_file`, `bash` (confirm); `await_bash` (auto-allow)
+- Nine tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `delete_file`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
@@ -206,7 +206,7 @@ flowchart BT
 | --- | --- |
 | `nanobuild-types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
-| `nanobuild-tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
+| `nanobuild-tools` | `Tool` trait, `ToolBridge`, nine tools, `PermissionHandle` |
 | `nanobuild-agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
 | `nanobuild-shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
@@ -257,7 +257,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / await_bash.rs
+    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / task_output.rs / kill_task.rs
     └── mod.rs
 ```
 

@@ -105,7 +105,7 @@ fn mutation_lock_key(
     args: &serde_json::Value,
 ) -> MutationLockKey {
     match name {
-        "bash" => MutationLockKey::Exclusive,
+        "bash" | "kill_task" => MutationLockKey::Exclusive,
         "write_file" | "delete_file" => lock_path_key(cwd, args, &["path"]),
         "search_replace" => lock_path_key(cwd, args, &["file_path", "path"]),
         _ => MutationLockKey::None,
