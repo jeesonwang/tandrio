@@ -293,7 +293,9 @@ impl TranscriptModel {
 
 pub fn format_worked(duration: Duration) -> String {
     let secs = duration.as_secs();
-    if secs < 60 {
+    if secs < 1 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else if secs < 60 {
         format!("{secs}s")
     } else {
         format!("{}m{:02}s", secs / 60, secs % 60)
@@ -670,6 +672,42 @@ mod tests {
         assert_eq!(format_worked(Duration::from_secs(88)), "1m28s");
         assert_eq!(format_thought(Duration::from_millis(800)), "0.8s");
         assert_eq!(format_thought(Duration::from_secs(2)), "2s");
+    }
+
+    #[test]
+    fn subsecond_turn_does_not_render_worked_zero() {
+        assert_eq!(format_worked(Duration::from_millis(800)), "0.8s");
+        assert_eq!(format_worked(Duration::from_millis(80)), "0.1s");
+
+        let mut t = TranscriptModel::default();
+        let start = Instant::now() - Duration::from_millis(800);
+        t.begin_turn(start);
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: "x".into(),
+                },
+            },
+            now(),
+            Instant::now(),
+        );
+        match t
+            .entries()
+            .iter()
+            .find(|e| matches!(e, TranscriptEntry::Worked { .. }))
+        {
+            Some(TranscriptEntry::Worked { duration }) => {
+                assert!(*duration >= Duration::from_millis(700));
+                let text = format_worked(*duration);
+                assert_ne!(
+                    text, "0s",
+                    "sub-second work must not collapse to 0s ({duration:?})"
+                );
+                assert!(text.ends_with('s'), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

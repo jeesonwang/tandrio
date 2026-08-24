@@ -957,4 +957,33 @@ mod tests {
         assert!(saw_italic, "italic mark missing\n{}", v.test_backend());
         assert!(saw_code, "code mark missing\n{}", v.test_backend());
     }
+
+    #[test]
+    fn fenced_code_block_is_not_underlined() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "```bash\nexport KEY=1\n```\n".into(),
+        });
+        let buf = v.test_backend().buffer();
+        let mut saw_export = false;
+        let mut underlined = false;
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch != " " && cell.modifier.contains(Modifier::UNDERLINED) {
+                    underlined = true;
+                }
+                if "export".contains(ch) && ch != " " {
+                    saw_export = true;
+                }
+            }
+        }
+        assert!(saw_export, "fence body missing\n{}", v.test_backend());
+        assert!(
+            !underlined,
+            "fenced code must not be underlined\n{}",
+            v.test_backend()
+        );
+    }
 }

@@ -20,17 +20,13 @@ pub fn parse_markdown(src: &str) -> Vec<Vec<MdSpan>> {
     for line in src.lines() {
         if line.starts_with("```") {
             in_fence = !in_fence;
-            rows.push(vec![MdSpan {
-                text: line.to_string(),
-                mark: Mark::Code,
-            }]);
             continue;
         }
 
         if in_fence {
             rows.push(vec![MdSpan {
                 text: line.to_string(),
-                mark: Mark::Code,
+                mark: Mark::Plain,
             }]);
             continue;
         }
@@ -201,5 +197,24 @@ mod tests {
     fn unclosed_fence_does_not_panic() {
         let rows = parse_markdown("```\nstill");
         assert!(!rows.is_empty());
+    }
+
+    #[test]
+    fn fence_is_preformatted_plain_without_markers() {
+        let src = "```bash\nexport KEY=1\ncode **not**\n```\n";
+        let rows = parse_markdown(src);
+        assert!(
+            rows.iter().all(|row| {
+                row.iter()
+                    .all(|s| !s.text.contains('`') && s.text != "bash")
+            }),
+            "fence markers should not be emitted"
+        );
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|row| row.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(lines, vec!["export KEY=1".to_string(), "code **not**".to_string()]);
+        assert!(rows.iter().all(|row| row.iter().all(|s| s.mark == Mark::Plain)));
     }
 }
