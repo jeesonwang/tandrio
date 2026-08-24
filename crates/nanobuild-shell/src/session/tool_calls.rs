@@ -1,10 +1,9 @@
-use nanobuild_chat::rewind::CheckpointTaint;
 use nanobuild_tools::{
     accesses_for, format_agents_md_discovery_reminder, grant_for, is_auto_allow, is_edit_tool,
-    mutation_intent_for, normalize_path, parse_agents_md_discovery_reminder, preview_summary,
-    resolve_path, within_write_boundary, ApprovedAccessSet, CaptureStatus, MutationIntent,
-    PermissionDecision, PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard,
-    SnapshotObserver, TaskRegistry, ToolAccess, ToolContext, ToolOutputDelta, WritePathGuard,
+    normalize_path, parse_agents_md_discovery_reminder, preview_summary, resolve_path,
+    within_write_boundary, ApprovedAccessSet, PermissionDecision, PolicyEvaluation, PolicyVerdict,
+    ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess, ToolContext, ToolOutputDelta,
+    WritePathGuard,
 };
 use nanobuild_types::{ConversationItem, ToolCall, ToolResultItem};
 use tokio::sync::mpsc;
@@ -220,33 +219,14 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
     };
 
     match decision {
-        PermissionDecision::Allow => {
-            if call.name == "bash" {
-                ctx.rewind.mark_taint(CheckpointTaint::BashExecuted);
-            }
-            if let Some(intent) = mutation_intent_for(&ctx.cwd, &call.name, &args) {
-                let captured = ctx.rewind.capture_before(&ctx.cwd, intent.raw_path());
-                if matches!(intent, MutationIntent::Delete { .. })
-                    && !matches!(
-                        captured,
-                        CaptureStatus::Captured { existed: true }
-                            | CaptureStatus::AlreadyCaptured { existed: true }
-                    )
-                {
-                    return Preflight::Ready(
-                        "delete refused: a restorable before snapshot could not be captured".into(),
-                    );
-                }
-            }
-            Preflight::Run(Box::new(PreparedCall {
-                lock_key: mutation_lock_key(&ctx.cwd, &call.name, &args),
-                call: call.clone(),
-                args,
-                accesses,
-                summary,
-                evaluated,
-            }))
-        }
+        PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
+            lock_key: mutation_lock_key(&ctx.cwd, &call.name, &args),
+            call: call.clone(),
+            args,
+            accesses,
+            summary,
+            evaluated,
+        })),
         PermissionDecision::Deny => Preflight::Ready("permission denied".into()),
         PermissionDecision::Cancelled => Preflight::Cancelled,
     }
@@ -326,7 +306,6 @@ async fn execute_prepared(
     drop(out_tx);
     match background_task_id(&prepared.call.name, &result.prompt_text, &ctx.bridge.tasks) {
         Some(id) => {
-            ctx.rewind.mark_taint(CheckpointTaint::BackgroundTask);
             ctx.bridge.tasks.attach_pump(&id, pump);
         }
         None => {
@@ -451,9 +430,6 @@ fn guarded_context(
             Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
             Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
         )
-        .with_snapshot(Some(
-            std::sync::Arc::clone(&ctx.rewind) as std::sync::Arc<dyn SnapshotObserver>
-        ))
 }
 
 async fn persist_agents_md_reminder(

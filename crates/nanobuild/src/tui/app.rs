@@ -100,6 +100,7 @@ pub struct TuiView {
     accept_edits: bool,
     queued: usize,
     permission_ask: Option<String>,
+    confirmation: Option<String>,
     follow: bool,
     scroll: usize,
     width: u16,
@@ -169,6 +170,7 @@ impl TuiView {
             accept_edits: false,
             queued: 0,
             permission_ask: None,
+            confirmation: None,
             follow: true,
             scroll: 0,
             width,
@@ -203,6 +205,17 @@ impl TuiView {
                 }
                 _ => permission_key(key),
             },
+            Event::Key(key) if self.confirmation.is_some() => match key.code {
+                KeyCode::PageUp => {
+                    self.scroll_by(-(self.page.max(1) as i32));
+                    None
+                }
+                KeyCode::PageDown => {
+                    self.scroll_by(self.page.max(1) as i32);
+                    None
+                }
+                _ => confirmation_key(key),
+            },
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => {
                 match mouse.kind {
@@ -212,7 +225,7 @@ impl TuiView {
                 }
                 None
             }
-            Event::Paste(_) if self.permission_ask.is_some() => None,
+            Event::Paste(_) if self.permission_ask.is_some() || self.confirmation.is_some() => None,
             Event::Paste(text) => {
                 self.input.insert_str(&text);
                 None
@@ -260,7 +273,7 @@ impl TuiView {
             max_input_rows,
         );
         let input_h = input_layout.lines.len() as u16 + 2;
-        let permission = self.permission_ask.is_some();
+        let permission = self.permission_ask.is_some() || self.confirmation.is_some();
         let follow = self.follow;
         let scroll = self.scroll;
         let page = self
@@ -400,7 +413,10 @@ impl TuiView {
     }
 
     fn tool_animation_active(&self) -> bool {
-        if self.permission_ask.is_some() || !self.transcript.has_running_tool() {
+        if self.permission_ask.is_some()
+            || self.confirmation.is_some()
+            || !self.transcript.has_running_tool()
+        {
             return false;
         }
         if self.dirty || self.transcript_cache.len() != self.transcript.entries().len() {
@@ -544,6 +560,15 @@ impl TuiView {
                 )),
             ];
         }
+        if let Some(label) = &self.confirmation {
+            return vec![
+                Line::from(Span::styled(label.clone(), Style::default().fg(rgb(FG)))),
+                Line::from(Span::styled(
+                    "y confirm   n cancel",
+                    Style::default().fg(rgb(DIM)),
+                )),
+            ];
+        }
         if !self.input.overlay_open() {
             return Vec::new();
         }
@@ -601,6 +626,11 @@ impl SessionView for TuiView {
             }
             None => self.permission_ask = None,
         }
+        self.dirty = true;
+    }
+
+    fn set_confirmation(&mut self, confirmation: Option<&str>) {
+        self.confirmation = confirmation.map(str::to_string);
         self.dirty = true;
     }
 
@@ -743,6 +773,14 @@ fn permission_key(key: KeyEvent) -> Option<InputEvent> {
     match key.code {
         KeyCode::Char('y' | 'Y') => Some(InputEvent::Line("y".into())),
         KeyCode::Char('a' | 'A') => Some(InputEvent::Line("a".into())),
+        KeyCode::Char('n' | 'N') => Some(InputEvent::Line("n".into())),
+        _ => None,
+    }
+}
+
+fn confirmation_key(key: KeyEvent) -> Option<InputEvent> {
+    match key.code {
+        KeyCode::Char('y' | 'Y') => Some(InputEvent::Line("y".into())),
         KeyCode::Char('n' | 'N') => Some(InputEvent::Line("n".into())),
         _ => None,
     }
@@ -968,6 +1006,17 @@ mod tests {
         assert!(v.handle_crossterm(key('h')).is_none());
         assert!(v.input_is_empty());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    }
+
+    #[test]
+    fn confirmation_accepts_only_yes_or_no() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_confirmation(Some("confirm rewind?"));
+        assert!(matches!(v.handle_crossterm(key('y')), Some(InputEvent::Line(s)) if s == "y"));
+        v.set_confirmation(Some("confirm rewind?"));
+        assert!(v.handle_crossterm(key('a')).is_none());
+        v.set_confirmation(Some("confirm rewind?"));
+        assert!(matches!(v.handle_crossterm(key('n')), Some(InputEvent::Line(s)) if s == "n"));
     }
 
     #[test]

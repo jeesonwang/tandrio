@@ -1,10 +1,9 @@
 use nanobuild_chat::rewind::{
-    detect_conflicts, load_points, plan_rewind, prepare_rewind_transaction, range_taints,
-    recover_incomplete_rewind, PrepareError, RewindPhase, RewindTransaction,
+    load_points, prepare_rewind_transaction, recover_incomplete_rewind, RewindPhase,
+    RewindTransaction,
 };
 use nanobuild_chat::usage::TokenLedger;
 use nanobuild_chat::{ChatRewindGuard, ChatStateHandle};
-use nanobuild_tools::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 use nanobuild_types::ConversationItem;
 
 use super::commands::RewindReport;
@@ -37,43 +36,6 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
             "rewind target is not present in the remaining conversation; it may have been compacted",
         );
     };
-    let taints = range_taints(&points, target);
-    if !taints.is_empty() {
-        return RewindReport {
-            target: Some(target),
-            taints,
-            recovered_transaction,
-            message: "file rewind refused: checkpoint contains untracked or unsupported mutations"
-                .into(),
-            ..Default::default()
-        };
-    }
-
-    let plans = plan_rewind(&points, target);
-    let write_guard = WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone());
-    let read_guard = ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone());
-    for plan in &plans {
-        if let Err(reason) = write_guard.check(&plan.path) {
-            return RewindReport::error(reason);
-        }
-        if read_guard.blocks_read(&plan.path, &ReadGuardPhase::Preview) {
-            return RewindReport::error(format!(
-                "read policy denies rewind of {}",
-                plan.path.display()
-            ));
-        }
-    }
-    let mut conflicts = Vec::new();
-    for plan in &plans {
-        let root = write_guard
-            .write_root(&plan.path)
-            .unwrap_or_else(|| ctx.cwd.clone());
-        conflicts.extend(detect_conflicts(&root, std::slice::from_ref(plan)).await);
-    }
-    if !conflicts.is_empty() {
-        return RewindReport::conflicts(target, conflicts);
-    }
-
     let new_items = items[..cut].to_vec();
     let remaining_points: Vec<_> = points
         .into_iter()
@@ -94,32 +56,16 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         &ctx.cwd,
         txn_id,
         target,
-        &plans,
+        &[],
         &remaining_points,
         chat_guard.conversation_tmp().to_path_buf(),
         chat_guard.meta_tmp().to_path_buf(),
         &[],
-        Some(&write_guard),
+        None,
     )
     .await
     {
         Ok(txn) => txn,
-        Err(PrepareError::Conflicts(conflicts)) => {
-            let _ = chat_guard.abort().await;
-            return RewindReport::conflicts(target, conflicts);
-        }
-        Err(PrepareError::Taints(taints)) => {
-            let _ = chat_guard.abort().await;
-            return RewindReport {
-                target: Some(target),
-                taints,
-                recovered_transaction,
-                message:
-                    "file rewind refused: checkpoint contains untracked or unsupported mutations"
-                        .into(),
-                ..Default::default()
-            };
-        }
         Err(error) => {
             let _ = chat_guard.abort().await;
             return RewindReport::error(error.to_string());
@@ -142,10 +88,9 @@ async fn commit_rewind(
         let _ = txn.abort_prepared().await;
         return RewindReport::error(error.to_string());
     }
-    let files = match txn.apply_files().await {
-        Ok(files) => files,
-        Err(error) => return rollback_report(chat, txn, guard, error).await,
-    };
+    if let Err(error) = txn.apply_files().await {
+        return rollback_report(chat, txn, guard, error).await;
+    }
     if let Err(error) = txn.apply_points().await {
         return rollback_report(chat, txn, guard, error).await;
     }
@@ -158,8 +103,6 @@ async fn commit_rewind(
     }
     RewindReport {
         target: Some(target),
-        restored: files.restored,
-        deleted: files.deleted,
         message: "rewound".into(),
         ..Default::default()
     }

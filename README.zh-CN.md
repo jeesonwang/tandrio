@@ -17,7 +17,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
 - `/compact`；按 token 预算在窗口耗尽前自动压缩，prompt 超限时再压缩一次并重新采样
-- `/rewind [N]` 按稳定 prompt index 恢复文件与会话；本版本不提供 `/fork` 或 rename 工具
+- `/rewind [N]` 先请求确认，再按稳定 prompt index 丢弃会话历史；工作区文件保持不变
 - `--resume` 按当前工作目录续上最近一份 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
 
@@ -66,7 +66,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。顶栏在收到用量后显示 used / window token。本版本不提供 `/fork`。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）；rewind 确认使用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
 
 ## 配置
 
@@ -134,7 +134,7 @@ Token usage：只有 **Complete** 的 provider 用量才建立权威上下文基
 
 Provider opaque state（Messages thinking signature、Responses 原始 output item）按原始词法字节持久化，且只对同一 provider scope（backend + provider id + model）回放。同 backend 换 provider 或 model 不会回放外来 reasoning。
 
-`/rewind [N]` 定位 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。快照只覆盖 UTF-8、不超过 1 MiB 的文件；unsupported 或 tainted checkpoint 会拒绝文件 rewind；被 `/compact` 丢掉的 target 明确拒绝。未完成的 rewind 事务从 journal 恢复。本版本不提供 `/fork` 或 rename 工具。
+`/rewind [N]` 定位 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。它会先请求 `y/n` 确认，再只截断会话历史，工作区文件保持不变；被 `/compact` 丢掉的 target 明确拒绝。未完成的 rewind 事务从 journal 恢复。
 
 ## 仓库目录
 
@@ -248,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换/删除会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` / `delete_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`delete_file` 是 edit 工具（敏感 edit deny 生效），可用 `/rewind` 恢复内容与 mode。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
+权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换/删除会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` / `delete_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`delete_file` 是 edit 工具（敏感 edit deny 生效）；`/rewind` 不会恢复已删除文件。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
 
 ```text
 src/

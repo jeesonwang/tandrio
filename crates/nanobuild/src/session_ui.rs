@@ -100,6 +100,11 @@ fn reject_rewind_message(rewind_running: bool) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingRewind {
+    target: Option<u64>,
+}
+
 pub struct SessionUiOptions {
     pub resume_path: Option<PathBuf>,
     pub first_prompt: Option<String>,
@@ -340,6 +345,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
     let mut compact_rx: Option<oneshot::Receiver<Result<bool, String>>> = None;
     let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
+    let mut pending_rewind: Option<PendingRewind> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
@@ -489,6 +495,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut cancel_ack,
                         &mut compact_rx,
                         &mut rewind_rx,
+                        &mut pending_rewind,
                         &mut after_cancel,
                         &mut pending_line,
                         &definition,
@@ -526,6 +533,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut cancel_ack,
                             &mut compact_rx,
                             &mut rewind_rx,
+                            &mut pending_rewind,
                             &mut after_cancel,
                             &mut pending_line,
                             &definition,
@@ -618,19 +626,6 @@ fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
                 SystemKind::Info,
             );
         }
-    }
-    if !report.taints.is_empty() {
-        view.system(
-            "tainted checkpoints (files were not changed):",
-            SystemKind::Info,
-        );
-        for taint in &report.taints {
-            view.system(&format!("  {taint:?}"), SystemKind::Info);
-        }
-        view.system(
-            "this plan does not provide /fork; use /clear to start a new session",
-            SystemKind::Info,
-        );
     }
     if report.recovered_transaction {
         view.system(
@@ -846,6 +841,19 @@ fn send_prompt(handle: &SessionHandle, text: String) -> String {
     prompt_id
 }
 
+fn start_rewind(
+    handle: &SessionHandle,
+    target: Option<u64>,
+    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+) {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target,
+        respond_to: tx,
+    });
+    *rewind_rx = Some(rx);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_input(
     input: InputEvent,
@@ -858,6 +866,7 @@ async fn dispatch_input(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
@@ -879,6 +888,7 @@ async fn dispatch_input(
                 cancel_ack,
                 compact_rx,
                 rewind_rx,
+                pending_rewind,
                 after_cancel,
                 pending_line,
                 definition,
@@ -890,6 +900,11 @@ async fn dispatch_input(
             .await
         }
         InputEvent::CtrlC => {
+            if pending_rewind.take().is_some() {
+                view.set_confirmation(None);
+                view.system("rewind cancelled", SystemKind::Info);
+                return None;
+            }
             let had_ask = active_ask.is_some();
             let busy = session_busy(queue, compact_rx, rewind_rx) || had_ask;
             if !busy && !view.input_is_empty() {
@@ -954,6 +969,7 @@ async fn handle_line(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
     definition: &AgentDefinition,
@@ -962,6 +978,23 @@ async fn handle_line(
     wiring: &SessionWiring,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
+    if let Some(PendingRewind { target }) = *pending_rewind {
+        match line.trim() {
+            "y" | "Y" => {
+                *pending_rewind = None;
+                view.set_confirmation(None);
+                start_rewind(handle, target, rewind_rx);
+            }
+            "n" | "N" => {
+                *pending_rewind = None;
+                view.set_confirmation(None);
+                view.system("rewind cancelled", SystemKind::Info);
+            }
+            _ => {}
+        }
+        return None;
+    }
+
     if active_ask.is_some() {
         let grant = active_ask.as_ref().and_then(|ask| ask.grant.clone());
         let decision = match line.trim() {
@@ -1092,12 +1125,17 @@ async fn handle_line(
                     }
                 },
             };
-            let (tx, rx) = oneshot::channel();
-            handle.send(SessionCommand::Rewind {
-                target,
-                respond_to: tx,
-            });
-            *rewind_rx = Some(rx);
+            *pending_rewind = Some(PendingRewind { target });
+            let summary = match target {
+                Some(target) => format!(
+                    "rewind will discard conversation history from prompt {target}; workspace files will not change"
+                ),
+                None => {
+                    "rewind will discard conversation history from the latest prompt; workspace files will not change".into()
+                }
+            };
+            view.system(&summary, SystemKind::Info);
+            view.set_confirmation(Some("confirm rewind?"));
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
             if session_busy(queue, compact_rx, rewind_rx) {

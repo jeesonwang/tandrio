@@ -560,7 +560,7 @@ async fn grep_does_not_taint_checkpoint() {
     );
     assert_eq!(
         std::fs::read_to_string(spawned.cwd.join("note.txt")).unwrap(),
-        "v1"
+        "v2"
     );
 }
 
@@ -630,7 +630,7 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() {
 }
 
 #[tokio::test]
-async fn delete_file_roundtrips_through_checkpoint_and_rewind() {
+async fn rewind_does_not_restore_files_from_checkpoints() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -641,14 +641,6 @@ async fn delete_file_roundtrips_through_checkpoint_and_rewind() {
     .await;
     let path = spawned.cwd.join("keep.txt");
     std::fs::write(&path, "restorable-bytes").unwrap();
-    #[cfg(unix)]
-    let original_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o640);
-        std::fs::set_permissions(&path, perms).unwrap();
-        std::fs::metadata(&path).unwrap().permissions().mode()
-    };
     assert_eq!(
         prompt_and_wait(&spawned.handle, "p1", "delete").await,
         TurnOutcome::Completed {
@@ -659,30 +651,13 @@ async fn delete_file_roundtrips_through_checkpoint_and_rewind() {
     let loaded = load_points(&rewind_points_path(&spawned.chat.path()))
         .await
         .unwrap();
-    let before = loaded[0]
-        .before
-        .values()
-        .find(|snap| snap.path.file_name() == path.file_name())
-        .expect("delete before");
-    assert_eq!(before.content.as_deref(), Some("restorable-bytes"));
-    let after = loaded[0]
-        .after
-        .values()
-        .find(|snap| snap.path.file_name() == path.file_name())
-        .expect("delete after");
-    assert!(after.content.is_none());
+    assert!(loaded[0].before.is_empty(), "{:?}", loaded[0].before);
+    assert!(loaded[0].after.is_empty(), "{:?}", loaded[0].after);
+    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
     let report = rewind_and_wait(&spawned.handle, Some(1)).await;
     assert!(
         report.conflicts.is_empty() && report.taints.is_empty(),
         "{report:?}"
     );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "restorable-bytes");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode(),
-            original_mode
-        );
-    }
+    assert!(!path.exists());
 }

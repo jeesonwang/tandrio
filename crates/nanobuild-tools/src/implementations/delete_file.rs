@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -8,7 +7,6 @@ use crate::anchored::{open_snapshot_nofollow, unlink_nofollow, SnapshotOpen};
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, CaptureStatus, Tool, ToolContext, ToolRunResult};
 
-const MAX_RESTORABLE_BYTES: usize = 1024 * 1024;
 const DELETE_REFUSED: &str = "delete refused: a restorable before snapshot could not be captured";
 
 #[derive(Debug, Deserialize)]
@@ -28,7 +26,7 @@ impl Tool for DeleteFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Delete a text file. Refuses directories, symlinks, and files larger than 1 MiB."
+        "Delete a regular file. Refuses directories and symlinks."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -58,12 +56,12 @@ impl Tool for DeleteFileTool {
                 return refused(DELETE_REFUSED);
             }
         }
-        let snapshot_root = ctx
+        let file_root = ctx
             .write_guard
             .as_ref()
             .and_then(|guard| guard.write_root(&path))
             .unwrap_or_else(|| ctx.cwd.clone());
-        if let Err(reason) = ensure_restorable_regular_file(&snapshot_root, &path) {
+        if let Err(reason) = ensure_regular_file(&file_root, &path) {
             return refused(&reason);
         }
 
@@ -103,8 +101,8 @@ fn refused(reason: &str) -> ToolRunResult {
     }
 }
 
-fn ensure_restorable_regular_file(root: &Path, path: &Path) -> Result<(), String> {
-    let mut file = match open_snapshot_nofollow(root, path) {
+fn ensure_regular_file(root: &Path, path: &Path) -> Result<(), String> {
+    let file = match open_snapshot_nofollow(root, path) {
         Ok(SnapshotOpen::File(file)) => file,
         Ok(SnapshotOpen::Absent) => {
             return Err(DELETE_REFUSED.into());
@@ -121,17 +119,6 @@ fn ensure_restorable_regular_file(root: &Path, path: &Path) -> Result<(), String
         .map_err(|error| format!("delete refused: {error}"))?;
     if !meta.is_file() {
         return Err("delete refused: not a regular file".into());
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_RESTORABLE_BYTES + 1));
-    file.by_ref()
-        .take((MAX_RESTORABLE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("delete refused: {error}"))?;
-    if bytes.len() > MAX_RESTORABLE_BYTES {
-        return Err("delete refused: file exceeds 1 MiB".into());
-    }
-    if std::str::from_utf8(&bytes).is_err() {
-        return Err("delete refused: file is not UTF-8".into());
     }
     Ok(())
 }
@@ -188,7 +175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_file_requires_restorable_snapshot_and_safe_unlink() {
+    async fn delete_file_allows_regular_files_and_uses_safe_unlink() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("note.txt");
         std::fs::write(&target, "hello").unwrap();
@@ -213,7 +200,7 @@ mod tests {
         assert!(!target.exists());
 
         let large = dir.path().join("big.txt");
-        std::fs::write(&large, vec![b'a'; MAX_RESTORABLE_BYTES + 1]).unwrap();
+        std::fs::write(&large, vec![b'a'; 1024 * 1024 + 1]).unwrap();
         let out = DeleteFileTool
             .run(
                 &ctx,
@@ -222,8 +209,8 @@ mod tests {
                 },
             )
             .await;
-        assert!(!out.ok);
-        assert!(large.exists());
+        assert!(out.ok, "{}", out.prompt_text);
+        assert!(!large.exists());
 
         let binary = dir.path().join("bin.txt");
         std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
@@ -235,8 +222,8 @@ mod tests {
                 },
             )
             .await;
-        assert!(!out.ok);
-        assert!(binary.exists());
+        assert!(out.ok, "{}", out.prompt_text);
+        assert!(!binary.exists());
 
         let nested = dir.path().join("subdir");
         std::fs::create_dir(&nested).unwrap();

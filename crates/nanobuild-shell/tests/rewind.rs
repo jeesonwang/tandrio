@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::rewind::{
-    load_points, rewind_points_path, CheckpointTaint, ConflictKind, FileSnapshot, RewindPoint,
-    MAX_SNAPSHOT_BYTES,
+    load_points, rewind_points_path, FileSnapshot, RewindPoint, MAX_SNAPSHOT_BYTES,
 };
 use nanobuild_chat::{list_session_paths, ChatStateHandle};
 use nanobuild_sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
@@ -120,7 +119,7 @@ fn user_indices(items: &[ConversationItem]) -> Vec<u64> {
 }
 
 #[tokio::test]
-async fn write_file_persists_before_none_and_after_content() {
+async fn write_file_persists_history_checkpoint_without_file_snapshots() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -150,19 +149,13 @@ async fn write_file_persists_before_none_and_after_content() {
     let loaded = load_points(&points_path).await.unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].prompt_index, 1);
-    let target = spawned.cwd.join("hello.txt").canonicalize().unwrap();
-    let before = loaded[0]
-        .before
-        .values()
-        .find(|snap| snap.path == target)
-        .expect("before snapshot");
-    assert!(before.content.is_none());
-    let after = loaded[0]
-        .after
-        .values()
-        .find(|snap| snap.path == target)
-        .expect("after snapshot");
-    assert_eq!(after.content.as_deref(), Some("hello rewind"));
+    assert!(loaded[0].before.is_empty(), "{:?}", loaded[0].before);
+    assert!(loaded[0].after.is_empty(), "{:?}", loaded[0].after);
+    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("hello.txt")).unwrap(),
+        "hello rewind"
+    );
 }
 
 #[tokio::test]
@@ -189,7 +182,9 @@ async fn cancelled_turn_still_persists_checkpoint() {
         .unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].prompt_index, 1);
-    assert!(!loaded[0].before.is_empty());
+    assert!(loaded[0].before.is_empty());
+    assert!(loaded[0].after.is_empty());
+    assert!(loaded[0].taints.is_empty());
 }
 
 #[tokio::test]
@@ -289,7 +284,7 @@ async fn denied_write_does_not_snapshot() {
 }
 
 #[tokio::test]
-async fn read_file_captures_first_wins_before_write() {
+async fn read_then_write_does_not_persist_file_snapshots() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -312,9 +307,13 @@ async fn read_file_captures_first_wins_before_write() {
     let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
         .await
         .unwrap();
-    let target = spawned.cwd.join("note.txt").canonicalize().unwrap();
-    assert_eq!(loaded[0].before[&target].content.as_deref(), Some("v1"));
-    assert_eq!(loaded[0].after[&target].content.as_deref(), Some("v2"));
+    assert!(loaded[0].before.is_empty(), "{:?}", loaded[0].before);
+    assert!(loaded[0].after.is_empty(), "{:?}", loaded[0].after);
+    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
+    assert_eq!(
+        std::fs::read_to_string(spawned.cwd.join("note.txt")).unwrap(),
+        "v2"
+    );
 }
 
 #[tokio::test]
@@ -379,21 +378,31 @@ async fn read_file_of_oversized_file_does_not_block_unrelated_rewind() {
     );
     assert_eq!(
         std::fs::read_to_string(spawned.cwd.join("note.txt")).unwrap(),
-        "v1"
+        "v2"
     );
 }
 
 #[tokio::test]
-async fn delete_file_before_is_some_after_is_none() {
+async fn delete_file_accepts_large_and_non_utf8_files_without_snapshots() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "delete_file", r#"{"path":"gone.txt"}"#)],
+            vec![
+                tool_call("c1", "delete_file", r#"{"path":"gone.txt"}"#),
+                tool_call("c2", "delete_file", r#"{"path":"large.bin"}"#),
+                tool_call("c3", "delete_file", r#"{"path":"binary.bin"}"#),
+            ],
         ),
         completed_text("deleted"),
     ])
     .await;
     std::fs::write(spawned.cwd.join("gone.txt"), "keep-me").unwrap();
+    std::fs::write(
+        spawned.cwd.join("large.bin"),
+        vec![b'a'; MAX_SNAPSHOT_BYTES + 1],
+    )
+    .unwrap();
+    std::fs::write(spawned.cwd.join("binary.bin"), [0xff, 0xfe, 0x00]).unwrap();
     let outcome = prompt_and_wait(&spawned.handle, "p1", "delete").await;
     assert_eq!(
         outcome,
@@ -402,30 +411,18 @@ async fn delete_file_before_is_some_after_is_none() {
         }
     );
     assert!(!spawned.cwd.join("gone.txt").exists());
+    assert!(!spawned.cwd.join("large.bin").exists());
+    assert!(!spawned.cwd.join("binary.bin").exists());
     let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
         .await
         .unwrap();
-    let target = spawned
-        .cwd
-        .join("gone.txt")
-        .canonicalize()
-        .unwrap_or_else(|_| spawned.cwd.join("gone.txt"));
-    let before = loaded[0]
-        .before
-        .values()
-        .find(|snap| snap.path.file_name() == target.file_name())
-        .expect("delete before");
-    assert_eq!(before.content.as_deref(), Some("keep-me"));
-    let after = loaded[0]
-        .after
-        .values()
-        .find(|snap| snap.path.file_name() == target.file_name())
-        .expect("delete after");
-    assert!(after.content.is_none());
+    assert!(loaded[0].before.is_empty(), "{:?}", loaded[0].before);
+    assert!(loaded[0].after.is_empty(), "{:?}", loaded[0].after);
+    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
 }
 
 #[tokio::test]
-async fn bash_taints_checkpoint() {
+async fn bash_checkpoint_has_no_file_taint() {
     let spawned = spawn_allowed(vec![
         completed_with_calls("", vec![tool_call("c1", "bash", r#"{"command":"true"}"#)]),
         completed_text("ran"),
@@ -441,14 +438,17 @@ async fn bash_taints_checkpoint() {
     let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
         .await
         .unwrap();
-    assert!(loaded[0]
-        .taints
-        .iter()
-        .any(|taint| matches!(taint, CheckpointTaint::BashExecuted)));
+    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
+    let report = rewind_and_wait(&spawned.handle, Some(1)).await;
+    assert!(
+        report.conflicts.is_empty() && report.taints.is_empty(),
+        "{report:?}"
+    );
+    assert!(user_indices(&spawned.chat.items().await.unwrap()).is_empty());
 }
 
 #[tokio::test]
-async fn background_bash_taints_checkpoint() {
+async fn background_bash_checkpoint_has_no_file_taint() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -471,14 +471,7 @@ async fn background_bash_taints_checkpoint() {
     let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
         .await
         .unwrap();
-    assert!(loaded[0]
-        .taints
-        .iter()
-        .any(|taint| matches!(taint, CheckpointTaint::BashExecuted)));
-    assert!(loaded[0]
-        .taints
-        .iter()
-        .any(|taint| matches!(taint, CheckpointTaint::BackgroundTask)));
+    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
 }
 
 #[tokio::test]
@@ -501,7 +494,7 @@ async fn rewind_sidecar_is_not_listed_as_session() {
 }
 
 #[tokio::test]
-async fn rewind_restores_files_and_truncates_conversation() {
+async fn rewind_truncates_conversation_without_touching_files() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -548,16 +541,12 @@ async fn rewind_restores_files_and_truncates_conversation() {
     );
     assert_eq!(report.target, Some(2));
     assert!(
-        report
-            .restored
-            .iter()
-            .any(|path| path.file_name() == spawned.cwd.join("a.txt").file_name()),
-        "{:?}",
-        report.restored
+        report.restored.is_empty() && report.deleted.is_empty(),
+        "{report:?}"
     );
     assert_eq!(
         std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
-        "one"
+        "two"
     );
     let items = spawned.chat.items().await.unwrap();
     assert_eq!(user_indices(&items), vec![1]);
@@ -584,7 +573,7 @@ async fn rewind_restores_files_and_truncates_conversation() {
 }
 
 #[tokio::test]
-async fn rewind_restores_file_deleted_by_delete_file() {
+async fn rewind_keeps_workspace_files_unchanged() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -609,11 +598,6 @@ async fn rewind_restores_file_deleted_by_delete_file() {
         }
     );
     let path = spawned.cwd.join("a.txt");
-    #[cfg(unix)]
-    let original_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&path).unwrap().permissions().mode()
-    };
     assert_eq!(
         prompt_and_wait(&spawned.handle, "p2", "delete").await,
         TurnOutcome::Completed {
@@ -624,20 +608,10 @@ async fn rewind_restores_file_deleted_by_delete_file() {
 
     let report = rewind_and_wait(&spawned.handle, Some(2)).await;
     assert!(report.conflicts.is_empty(), "{report:?}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep-me");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode(),
-            original_mode
-        );
-    }
+    assert!(!path.exists());
     let items = spawned.chat.items().await.unwrap();
     assert_eq!(user_indices(&items), vec![1]);
 
-    std::fs::remove_file(&path).unwrap();
-    std::fs::write(&path, "external-recreate").unwrap();
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -659,22 +633,16 @@ async fn rewind_restores_file_deleted_by_delete_file() {
     prompt_and_wait(&spawned.handle, "p2", "delete").await;
     std::fs::write(spawned.cwd.join("a.txt"), "external-recreate").unwrap();
     let report = rewind_and_wait(&spawned.handle, Some(2)).await;
-    assert!(
-        report
-            .conflicts
-            .iter()
-            .any(|conflict| conflict.kind == ConflictKind::CreatedExternally
-                || conflict.kind == ConflictKind::ModifiedExternally),
-        "{report:?}"
-    );
+    assert!(report.conflicts.is_empty(), "{report:?}");
     assert_eq!(
         std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
         "external-recreate"
     );
+    assert_eq!(user_indices(&spawned.chat.items().await.unwrap()), vec![1]);
 }
 
 #[tokio::test]
-async fn rewind_refuses_when_file_modified_externally() {
+async fn rewind_truncates_conversation_when_file_modified_externally() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -700,18 +668,11 @@ async fn rewind_refuses_when_file_modified_externally() {
     prompt_and_wait(&spawned.handle, "p2", "write two").await;
     std::fs::write(spawned.cwd.join("a.txt"), "external-edit").unwrap();
     let report = rewind_and_wait(&spawned.handle, Some(2)).await;
-    assert!(
-        !report.conflicts.is_empty()
-            && report
-                .conflicts
-                .iter()
-                .any(|conflict| conflict.kind == ConflictKind::ModifiedExternally),
-        "{report:?}"
-    );
+    assert!(report.conflicts.is_empty(), "{report:?}");
     assert_eq!(
         std::fs::read_to_string(spawned.cwd.join("a.txt")).unwrap(),
         "external-edit"
     );
     let items = spawned.chat.items().await.unwrap();
-    assert_eq!(user_indices(&items), vec![1, 2]);
+    assert_eq!(user_indices(&items), vec![1]);
 }

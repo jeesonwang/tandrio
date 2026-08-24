@@ -36,6 +36,7 @@ pub trait SessionView: Send {
     fn apply_event(&mut self, event: &SessionEvent);
     fn system(&mut self, text: &str, kind: SystemKind);
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>);
+    fn set_confirmation(&mut self, confirmation: Option<&str>);
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
     fn set_queue(&mut self, queue: &PromptQueueView);
@@ -78,6 +79,8 @@ impl SessionView for NullView {
             self.transcript.set_permission_ask(name, summary);
         }
     }
+
+    fn set_confirmation(&mut self, _confirmation: Option<&str>) {}
 
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);

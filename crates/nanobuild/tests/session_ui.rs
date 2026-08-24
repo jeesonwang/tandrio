@@ -419,6 +419,13 @@ async fn permission_a_grants_path_and_allows() {
         .await
         .expect("permission request should start");
     input_tx.send(InputEvent::Line("a".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !cwd.join("created.txt").exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("approved write should finish before exit");
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(5), ui)
@@ -1146,17 +1153,25 @@ async fn start_rewind_ui(
         test_sampler_config(),
         test_wiring(),
     ));
+    (ui, input_tx, latch)
+}
+
+async fn confirm_rewind(input_tx: &mpsc::UnboundedSender<InputEvent>, latch: &RewindLatch) {
     input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
-    timeout(Duration::from_secs(2), latch.rewind_started.notified())
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 0);
+    let rewind_started = latch.rewind_started.notified();
+    input_tx.send(InputEvent::Line("y".into())).unwrap();
+    timeout(Duration::from_secs(2), rewind_started)
         .await
         .expect("rewind should start");
-    (ui, input_tx, latch)
 }
 
 #[tokio::test]
 async fn rewind_does_not_block_prompt_input() {
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let (mut ui, input_tx, latch) = start_rewind_ui(open_rx).await;
+    confirm_rewind(&input_tx, &latch).await;
 
     input_tx
         .send(InputEvent::Line("hello while rewind".into()))
@@ -1178,6 +1193,7 @@ async fn rewind_does_not_block_prompt_input() {
 async fn rewind_in_flight_is_busy() {
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let (ui, input_tx, latch) = start_rewind_ui(open_rx).await;
+    confirm_rewind(&input_tx, &latch).await;
 
     input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
     input_tx
@@ -1192,6 +1208,25 @@ async fn rewind_in_flight_is_busy() {
     let code = timeout(Duration::from_secs(2), ui)
         .await
         .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rewind_confirmation_can_be_cancelled() {
+    let (_open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch) = start_rewind_ui(open_rx).await;
+
+    input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("n".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 0);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after cancelling rewind")
         .expect("ui task");
     assert_eq!(code, 0);
 }

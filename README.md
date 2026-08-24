@@ -17,7 +17,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
 - `/compact`; token-budgeted auto-compaction before the window fills, plus one compact-and-resample recovery on prompt overflow
-- `/rewind [N]` restores files and conversation to a stable prompt index; this version does not provide `/fork` or a rename tool
+- `/rewind [N]` asks for confirmation, then discards conversation history from a stable prompt index while leaving workspace files unchanged
 - `--resume` resumes the latest JSONL session for the current working directory
 - macOS / Linux (Windows is not a first-class target)
 
@@ -66,7 +66,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Permission overlay: `y` once / `a` this session / `n` deny (no Enter). The header shows used / window tokens once usage arrives. This version does not provide `/fork`.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). Rewind confirmation uses `y` or `n`. The header shows used / window tokens once usage arrives.
 
 ## Configuration
 
@@ -134,7 +134,7 @@ Token usage: only a **Complete** provider usage report establishes an authoritat
 
 Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
 
-`/rewind [N]` targets `User.prompt_index` (starting at 1), not “the Nth remaining user”. Snapshots are UTF-8 files up to 1 MiB; unsupported or tainted checkpoints refuse file rewind; a target removed by `/compact` is refused. Incomplete rewind transactions are recovered from a journal. This version does not provide `/fork` or a rename tool.
+`/rewind [N]` targets `User.prompt_index` (starting at 1), not “the Nth remaining user”. It asks for `y/n` confirmation, then truncates only the conversation history and leaves workspace files unchanged. A target removed by `/compact` is refused. Incomplete rewind transactions are recovered from a journal.
 
 ## Repository layout
 
@@ -248,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-After permission preflight (parse, preview, deny, and prompts stay one-call-at-a-time in batch order), auto-allow reads (`read_file`, `list_dir`, `grep`) in the same batch overlap. Same-path writes/replaces/deletes are serialized; `bash` does not run concurrently with other mutating tools. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `search_replace` / `delete_file` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `delete_file` is an edit tool (sensitive edit deny applies) and `/rewind` can restore its content and mode. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
+After permission preflight (parse, preview, deny, and prompts stay one-call-at-a-time in batch order), auto-allow reads (`read_file`, `list_dir`, `grep`) in the same batch overlap. Same-path writes/replaces/deletes are serialized; `bash` does not run concurrently with other mutating tools. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `search_replace` / `delete_file` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `delete_file` is an edit tool (sensitive edit deny applies); `/rewind` does not restore deleted files. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
 
 ```text
 src/
