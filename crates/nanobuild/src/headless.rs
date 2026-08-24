@@ -46,10 +46,10 @@ pub async fn run_headless(
                 }));
             }
             event = events.recv(), if !saw_turn_end => match event {
-                Some(SessionEvent::ToolStarted { name, summary }) => {
+                Some(SessionEvent::ToolStarted { name, summary, .. }) => {
                     let _ = writeln!(stderr, "{name}: {summary}");
                 }
-                Some(SessionEvent::ToolFinished { name, ok }) => {
+                Some(SessionEvent::ToolFinished { name, ok, .. }) => {
                     let _ = writeln!(stderr, "{name} {}", if ok { "ok" } else { "failed" });
                 }
                 Some(SessionEvent::ToolOutputDelta { text, .. }) => {

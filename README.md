@@ -66,7 +66,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Line-ending `\` continues a multi-line prompt. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Permission overlay: `y` once / `a` this session / `n` deny (no Enter). The header shows used / window tokens once usage arrives. This version does not provide `/fork`.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Permission overlay: `y` once / `a` this session / `n` deny (no Enter). The header shows used / window tokens once usage arrives. This version does not provide `/fork`.
 
 ## Configuration
 

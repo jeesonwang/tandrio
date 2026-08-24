@@ -7,12 +7,21 @@ use crate::tool::ToolContext;
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
     match name {
+        "read_file" => argument_summary(args, "target_file"),
+        "list_dir" => argument_summary(args, "target_directory"),
         "write_file" => write_file_summary(args),
         "search_replace" => search_replace_summary(ctx, args).await,
         "delete_file" => delete_file_summary(args),
         "bash" => bash_summary(args),
         _ => String::new(),
     }
+}
+
+fn argument_summary(args: &Value, key: &str) -> String {
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn write_file_summary(args: &Value) -> String {

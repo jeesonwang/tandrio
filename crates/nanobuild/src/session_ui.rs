@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures::StreamExt;
 use nanobuild_agent::AgentDefinition;
@@ -342,7 +342,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
-    let mut ticks = tokio::time::interval(Duration::from_millis(100));
+    // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
+    let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     view.set_model(&sampler.model);
@@ -544,7 +545,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     return 0;
                 }
             },
-            _ = ticks.tick() => view.tick(Instant::now()),
+            _ = ticks.tick(), if view.needs_frame() => view.tick(Instant::now()),
         }
     }
 }
@@ -813,11 +814,7 @@ async fn replace_session(
             *rewind_rx = None;
             *pending_line = None;
             while asks_rx.try_recv().is_ok() {}
-            apply_replaced_session_to_view(
-                view,
-                queue,
-                &handle.items().await.unwrap_or_default(),
-            );
+            apply_replaced_session_to_view(view, queue, &handle.items().await.unwrap_or_default());
             // cwd is unchanged; do not spawn git while the TUI is in raw/alt-screen.
         }
         Err(err) => view.system(&err, SystemKind::Error),

@@ -59,9 +59,9 @@ impl Tool for ListDirTool {
 
         let (prompt_text, truncated) = list_bfs(ctx, &root);
         let summary = if truncated {
-            "directory listing truncated".into()
+            format!("{} (truncated)", args.target_directory)
         } else {
-            "directory listing".into()
+            args.target_directory
         };
         ToolRunResult {
             ok: true,

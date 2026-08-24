@@ -309,7 +309,21 @@ async fn one_tool_then_final_text() {
             final_text: "done".into()
         }
     );
-    let _ = recv_until_ended(&mut ev).await;
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolFinished {
+            call_id,
+            name,
+            ok: true,
+            summary,
+            preview,
+            preview_truncated: false,
+        } if call_id == "c1"
+            && name == "read_file"
+            && summary == "README (1-1 of 1)"
+            && preview.is_empty()
+    )));
 }
 
 #[tokio::test]
@@ -1240,7 +1254,7 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_later = false;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(SessionEvent::ToolOutputDelta { name, text })) =
+        if let Ok(Some(SessionEvent::ToolOutputDelta { name, text, .. })) =
             timeout(Duration::from_millis(50), ev.recv()).await
         {
             if text.contains("later-chunk") {

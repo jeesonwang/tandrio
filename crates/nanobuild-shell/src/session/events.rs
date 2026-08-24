@@ -19,14 +19,20 @@ pub enum SessionEvent {
         text: String,
     },
     ToolStarted {
+        call_id: String,
         name: String,
         summary: String,
     },
     ToolFinished {
+        call_id: String,
         name: String,
         ok: bool,
+        summary: String,
+        preview: String,
+        preview_truncated: bool,
     },
     ToolOutputDelta {
+        call_id: String,
         name: String,
         text: String,
     },
@@ -157,11 +163,13 @@ mod tests {
     async fn pending_tool_output_is_bounded_and_capacity_recovers() {
         let (tx, mut rx) = session_event_channel_with_limit(70);
         tx.send(SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
             name: "bash".into(),
             text: "1234".into(),
         })
         .unwrap();
         tx.send(SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
             name: "bash".into(),
             text: "drop".into(),
         })
@@ -176,6 +184,7 @@ mod tests {
         ));
 
         tx.send(SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
             name: "bash".into(),
             text: "again".into(),
         })

@@ -5,6 +5,8 @@ use super::{
     ToolStatus, TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
 };
 
+const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
+
 pub(crate) struct PaintedLine {
     pub text: String,
     pub timestamp: Option<String>,
@@ -43,16 +45,18 @@ pub fn render_header(
     let tokens = used.map(|n| format!("{} / {}", fmt_tokens(n), fmt_tokens(window)));
 
     if let Some(tok) = tokens.as_deref() {
-        let left = format!("{prefix}{cwd_disp}");
-        let left_w = display_cols(&left);
         let tok_w = display_cols(tok);
-        if left_w.saturating_add(1).saturating_add(tok_w) <= width {
-            let pad = width - left_w - tok_w;
-            let mut line = left;
-            line.push_str(&" ".repeat(pad));
-            line.push_str(tok);
-            return line;
+        if tok_w >= width {
+            return truncate_middle(tok, width);
         }
+        let left_budget = width - tok_w - 1;
+        let left = truncate_middle(&format!("{prefix}{cwd_disp}"), left_budget);
+        let left_w = display_cols(&left);
+        let pad = width - left_w - tok_w;
+        let mut line = left;
+        line.push_str(&" ".repeat(pad));
+        line.push_str(tok);
+        return line;
     }
 
     let cwd_budget = width.saturating_sub(display_cols(&prefix));
@@ -107,8 +111,11 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
         TranscriptEntry::Tool {
             name,
             summary,
+            output,
+            output_truncated,
             status,
-        } => wrap_painted(&tool_line(name, summary, *status), width, Mark::Plain),
+            ..
+        } => painted_tool(name, summary, output, *output_truncated, *status, width),
         TranscriptEntry::Worked { duration } => wrap_painted(
             &format!("Worked {}", format_worked(*duration)),
             width,
@@ -143,17 +150,67 @@ fn wrap_painted(text: &str, width: usize, mark: Mark) -> Vec<PaintedLine> {
 }
 
 fn tool_line(name: &str, summary: &str, status: ToolStatus) -> String {
+    let name = tool_label(name);
     let body = if summary.is_empty() {
         format!("◆ {name}")
     } else {
         format!("◆ {name}  {summary}")
     };
     let suffix = match status {
-        ToolStatus::Running => "",
+        ToolStatus::Running => " running",
         ToolStatus::Ok => " ok",
         ToolStatus::Failed => " failed",
     };
     format!("{body}{suffix}")
+}
+
+fn tool_label(name: &str) -> &str {
+    match name {
+        "read_file" => "Read",
+        "list_dir" => "List",
+        "grep" => "Search",
+        "write_file" => "Write",
+        "search_replace" => "Edit",
+        "delete_file" => "Delete",
+        "bash" => "Bash",
+        "await_bash" => "Wait",
+        _ => name,
+    }
+}
+
+fn painted_tool(
+    name: &str,
+    summary: &str,
+    output: &str,
+    output_truncated: bool,
+    status: ToolStatus,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let mut lines = wrap_painted(&tool_line(name, summary, status), width, Mark::Plain);
+    if output.is_empty() {
+        return lines;
+    }
+
+    let prefix = "  │ ";
+    let output_width = width.saturating_sub(display_cols(prefix)).max(1);
+    let mut output_lines = wrap_display(output, output_width);
+    let hidden = output_lines.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
+    if hidden > 0 {
+        output_lines.drain(..hidden);
+    }
+    if output_truncated || hidden > 0 {
+        lines.push(PaintedLine {
+            text: "  … earlier output hidden".to_string(),
+            timestamp: None,
+            mark: Mark::Dim,
+        });
+    }
+    lines.extend(output_lines.into_iter().map(|text| PaintedLine {
+        text: format!("{prefix}{text}"),
+        timestamp: None,
+        mark: Mark::Dim,
+    }));
+    lines
 }
 
 fn painted_timed_plain(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
@@ -300,6 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn header_keeps_context_when_left_side_needs_truncation() {
+        let h = render_header(
+            Some("nanobuild-mvp"),
+            "~/work/ossp/nanobuild/crates/nanobuild/src/tui",
+            Some(12_000),
+            256_000,
+            32,
+        );
+        assert!(h.ends_with("12K / 256K"), "context disappeared: {h:?}");
+        assert!(h.contains('…'), "left side should be truncated: {h:?}");
+        assert_eq!(display_cols(&h), 32);
+    }
+
+    #[test]
     fn footer_queued_and_modes() {
         assert_eq!(render_footer("grok-4", false, false, 0), "grok-4 · default");
         assert_eq!(
@@ -320,17 +391,120 @@ mod tests {
         t.permission_resolved(true);
         t.apply_event(
             &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
+                summary: ".".into(),
+                preview: "a.rs\nb.rs".into(),
+                preview_truncated: false,
             },
             chrono::Local::now(),
             std::time::Instant::now(),
         );
         let lines = render_transcript(&t, 80);
         assert!(lines.iter().any(|l| l.contains("你是谁？")));
+        assert!(lines.iter().any(|l| l.contains("List") && l.contains("ok")));
+    }
+
+    #[test]
+    fn running_tool_shows_only_the_recent_output_tail() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: (0..12)
+                    .map(|i| format!("line-{i}\n"))
+                    .collect::<Vec<_>>()
+                    .concat(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+
+        let lines = render_transcript(&t, 80);
+        assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
         assert!(lines
             .iter()
-            .any(|l| l.contains("list_dir") && l.contains("ok")));
+            .any(|line| line.contains("earlier output hidden")));
+        assert!(lines.iter().any(|line| line.contains("line-11")));
+        assert!(!lines.iter().any(|line| line.contains("line-0")));
+    }
+
+    #[test]
+    fn read_uses_compact_range_summary_without_file_body() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                summary: "tool.rs".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: "tool.rs (131-170 of 195)".into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+
+        let lines = render_transcript(&t, 80);
+        assert_eq!(lines, ["◆ Read  tool.rs (131-170 of 195) ok"]);
+    }
+
+    #[test]
+    fn list_shows_at_most_eight_recent_entries() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "list_dir".into(),
+                summary: ".".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "list_dir".into(),
+                ok: true,
+                summary: ".".into(),
+                preview: (0..12)
+                    .map(|i| format!("dir-{i}/\n"))
+                    .collect::<Vec<_>>()
+                    .concat(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+
+        let lines = render_transcript(&t, 80);
+        assert!(lines[0].contains("◆ List  . ok"));
+        assert!(lines.iter().any(|line| line.contains("dir-11/")));
+        assert!(!lines.iter().any(|line| line.contains("dir-0/")));
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("  │ ")).count(),
+            8
+        );
     }
 
     #[test]

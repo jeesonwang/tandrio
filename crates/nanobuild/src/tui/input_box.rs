@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use unicode_width::UnicodeWidthChar;
+
 use super::{slash_matches, slash_visible, SlashEntry};
 use crate::input::split_continuation;
 
@@ -89,11 +91,48 @@ impl InputBox {
     }
 
     pub fn move_home(&mut self) {
-        self.cursor = 0;
+        self.cursor = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
     }
 
     pub fn move_end(&mut self) {
-        self.cursor = self.buffer.len();
+        self.cursor = self.buffer[self.cursor..]
+            .find('\n')
+            .map_or(self.buffer.len(), |index| self.cursor + index);
+    }
+
+    pub fn move_vertical(&mut self, delta: i32) {
+        if delta == 0 || !self.is_multiline() {
+            return;
+        }
+        let line_start = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let line_end = self.buffer[self.cursor..]
+            .find('\n')
+            .map_or(self.buffer.len(), |index| self.cursor + index);
+        let target_col = display_width(&self.buffer[line_start..self.cursor]);
+
+        let (target_start, target_end) = if delta < 0 {
+            if line_start == 0 {
+                return;
+            }
+            let end = line_start - 1;
+            let start = self.buffer[..end].rfind('\n').map_or(0, |index| index + 1);
+            (start, end)
+        } else {
+            if line_end == self.buffer.len() {
+                return;
+            }
+            let start = line_end + 1;
+            let end = self.buffer[start..]
+                .find('\n')
+                .map_or(self.buffer.len(), |index| start + index);
+            (start, end)
+        };
+        self.cursor =
+            target_start + byte_at_display_col(&self.buffer[target_start..target_end], target_col);
     }
 
     pub fn tab_complete(&mut self) {
@@ -214,6 +253,10 @@ impl InputBox {
         self.buffer.is_empty() && self.pending_cont.is_none()
     }
 
+    pub fn is_multiline(&self) -> bool {
+        self.buffer.contains('\n')
+    }
+
     pub fn slash_index(&self) -> usize {
         let n = slash_matches(&self.buffer).len();
         if n == 0 {
@@ -266,6 +309,34 @@ impl InputBox {
             self.slash_idx = n - 1;
         }
     }
+}
+
+fn display_width(text: &str) -> usize {
+    let mut col = 0usize;
+    for ch in text.chars() {
+        col += if ch == '\t' {
+            4 - (col % 4)
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
+    }
+    col
+}
+
+fn byte_at_display_col(text: &str, target: usize) -> usize {
+    let mut col = 0usize;
+    for (index, ch) in text.char_indices() {
+        let width = if ch == '\t' {
+            4 - (col % 4)
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
+        if col + width > target {
+            return index;
+        }
+        col += width;
+    }
+    text.len()
 }
 
 #[cfg(test)]
@@ -352,5 +423,19 @@ mod tests {
         assert_eq!(box_.buffer(), "/help");
         box_.history(1);
         assert_eq!(box_.buffer(), "hi");
+    }
+
+    #[test]
+    fn multiline_home_end_and_vertical_motion_follow_display_columns() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("ab你\nx\nyz界");
+        box_.move_home();
+        assert_eq!(&box_.buffer()[box_.cursor()..], "yz界");
+        box_.move_vertical(-1);
+        assert_eq!(&box_.buffer()[box_.cursor()..], "x\nyz界");
+        box_.move_vertical(-1);
+        assert_eq!(&box_.buffer()[box_.cursor()..], "ab你\nx\nyz界");
+        box_.move_end();
+        assert_eq!(&box_.buffer()[box_.cursor()..], "\nx\nyz界");
     }
 }

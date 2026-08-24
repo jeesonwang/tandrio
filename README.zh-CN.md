@@ -66,7 +66,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。行尾 `\` 表示下一行继续。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。顶栏在收到用量后显示 used / window token。本版本不提供 `/fork`。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。顶栏在收到用量后显示 used / window token。本版本不提供 `/fork`。
 
 ## 配置
 

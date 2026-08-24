@@ -16,6 +16,9 @@ pub const BRANCH: (u8, u8, u8) = (0xC4, 0xB5, 0xFD);
 /// Tool `ok` `#7EE787`.
 pub const OK: (u8, u8, u8) = (0x7E, 0xE7, 0x87);
 
+/// Running tool wave accent `#79C0FF`.
+pub const RUNNING: (u8, u8, u8) = (0x79, 0xC0, 0xFF);
+
 /// Tool `failed` red.
 pub const FAILED: (u8, u8, u8) = (0xF8, 0x51, 0x49);
 

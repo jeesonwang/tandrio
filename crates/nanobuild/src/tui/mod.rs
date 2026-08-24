@@ -18,7 +18,7 @@ pub use transcript::*;
 pub use wrap::*;
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use nanobuild_shell::SessionEvent;
@@ -44,6 +44,12 @@ pub trait SessionView: Send {
     fn set_context_window(&mut self, window: u64);
     fn replace_items(&mut self, items: &[ConversationItem]);
     fn reset_usage(&mut self);
+    fn frame_interval(&self) -> Duration {
+        Duration::from_millis(100)
+    }
+    fn needs_frame(&self) -> bool {
+        false
+    }
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
     fn clear_input(&mut self);

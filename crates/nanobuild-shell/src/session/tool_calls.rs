@@ -15,6 +15,21 @@ use super::{SessionEvent, TurnCtx, TurnOutcome};
 
 // Slow UI consumers may lose preview deltas; the capped final ToolResult remains available.
 const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+const TOOL_RESULT_PREVIEW_BYTES: usize = 16 * 1024;
+
+fn tool_result_preview<'a>(name: &str, content: &'a str) -> (&'a str, bool) {
+    if name == "read_file" {
+        return ("", false);
+    }
+    if content.len() <= TOOL_RESULT_PREVIEW_BYTES {
+        return (content, false);
+    }
+    let mut start = content.len() - TOOL_RESULT_PREVIEW_BYTES;
+    while !content.is_char_boundary(start) {
+        start += 1;
+    }
+    (&content[start..], true)
+}
 
 pub(crate) enum ToolBatch {
     Continue,
@@ -274,16 +289,20 @@ async fn execute_prepared(
         &prepared.evaluated.ask_matches,
     );
     let name = prepared.call.name.clone();
+    let call_id = prepared.call.id.clone();
     let _ = ctx.events.send(SessionEvent::ToolStarted {
+        call_id: call_id.clone(),
         name: name.clone(),
         summary: prepared.summary,
     });
     let (out_tx, mut out_rx) = mpsc::channel::<ToolOutputDelta>(TOOL_OUTPUT_CHANNEL_CAPACITY);
     let events = ctx.events.clone();
+    let pump_call_id = call_id.clone();
     let pump_name = name.clone();
     let pump = tokio::spawn(async move {
         while let Some(delta) = out_rx.recv().await {
             let _ = events.send(SessionEvent::ToolOutputDelta {
+                call_id: pump_call_id.clone(),
                 name: pump_name.clone(),
                 text: delta.text,
             });
@@ -314,9 +333,15 @@ async fn execute_prepared(
             let _ = pump.await;
         }
     }
+    let (preview, preview_truncated) =
+        tool_result_preview(&prepared.call.name, &result.prompt_text);
     let _ = ctx.events.send(SessionEvent::ToolFinished {
+        call_id,
         name,
         ok: result.ok,
+        summary: result.summary.clone(),
+        preview: preview.to_string(),
+        preview_truncated,
     });
     let mut discovered = Vec::new();
     for path in discovery_targets(&ctx, &prepared.call.name, &prepared.accesses) {
@@ -547,8 +572,18 @@ mod tests {
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
 
-    use super::execute_tool_calls;
+    use super::{execute_tool_calls, tool_result_preview, TOOL_RESULT_PREVIEW_BYTES};
     use crate::session::{session_event_channel, TurnCtx};
+
+    #[test]
+    fn final_tool_preview_keeps_a_bounded_utf8_tail() {
+        let content = format!("{}终", "x".repeat(TOOL_RESULT_PREVIEW_BYTES));
+        let (preview, truncated) = tool_result_preview("list_dir", &content);
+        assert!(truncated);
+        assert!(preview.len() <= TOOL_RESULT_PREVIEW_BYTES);
+        assert!(preview.ends_with('终'));
+        assert_eq!(tool_result_preview("read_file", "secret body"), ("", false));
+    }
 
     struct ScriptedPermission {
         bypass: AtomicBool,

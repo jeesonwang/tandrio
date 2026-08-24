@@ -1,7 +1,7 @@
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use crossterm::event::{
@@ -22,19 +22,33 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     render_entry_painted, render_footer, render_header, shorten_cwd, slash_matches, InputBox, Mark,
     PaintedLine, SessionView, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, BG_RESET,
-    BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, SLASH_SEL, USER_BG,
+    BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SLASH_SEL, USER_BG,
 };
 use crate::session_ui::{InputEvent, PromptQueueView};
+
+const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
+const TOOL_ANIMATION_STEPS: u64 = 12;
 
 enum TuiTerminal {
     Crossterm(Terminal<CrosstermBackend<Stdout>>),
     #[cfg(test)]
     Test(Terminal<TestBackend>),
+}
+
+struct CachedEntry {
+    entry: TranscriptEntry,
+    lines: Vec<Line<'static>>,
+}
+
+struct InputLayout {
+    lines: Vec<Line<'static>>,
+    cursor_row: u16,
+    cursor_col: u16,
 }
 
 impl TuiTerminal {
@@ -92,6 +106,11 @@ pub struct TuiView {
     height: u16,
     page: u16,
     last_total: usize,
+    dirty: bool,
+    animation_tick: u64,
+    last_animation_frame: Instant,
+    cache_width: usize,
+    transcript_cache: Vec<CachedEntry>,
 }
 
 impl TuiView {
@@ -156,10 +175,16 @@ impl TuiView {
             height,
             page: height.saturating_sub(5),
             last_total: 0,
+            dirty: true,
+            animation_tick: 0,
+            last_animation_frame: Instant::now(),
+            cache_width: 0,
+            transcript_cache: Vec::new(),
         }
     }
 
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
+        self.dirty = true;
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Release => None,
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
@@ -208,6 +233,7 @@ impl TuiView {
             self.height = size.height;
         }
         let width = self.width.max(1) as usize;
+        self.refresh_transcript_cache(width);
         let header = render_header(
             self.branch.as_deref(),
             &self.cwd_disp,
@@ -217,41 +243,55 @@ impl TuiView {
         );
         let footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
         let header_line = paint_header(&header, self.branch.as_deref());
-        let transcript_lines: Vec<Line<'static>> = self
-            .transcript
-            .entries()
-            .iter()
-            .flat_map(|entry| {
-                render_entry_painted(entry, width)
-                    .into_iter()
-                    .map(move |line| paint_entry_line(entry, line, width))
-            })
-            .collect();
-        let overlay = self.overlay_lines(width);
+        let mut overlay = self.overlay_lines(width);
+        let max_overlay = self.height.saturating_sub(6) as usize;
+        overlay.truncate(max_overlay);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
-        let before = buffer.get(..cursor).unwrap_or("").to_string();
+        let overlay_h = overlay.len() as u16;
+        let max_input_rows = self
+            .height
+            .saturating_sub(overlay_h.saturating_add(5))
+            .clamp(1, 6) as usize;
+        let input_layout = layout_input(
+            &buffer,
+            cursor,
+            self.width.saturating_sub(2) as usize,
+            max_input_rows,
+        );
+        let input_h = input_layout.lines.len() as u16 + 2;
         let permission = self.permission_ask.is_some();
         let follow = self.follow;
         let scroll = self.scroll;
+        let page = self
+            .height
+            .saturating_sub(1 + overlay_h + input_h + 1)
+            .max(1);
+        let total = self
+            .transcript_cache
+            .iter()
+            .map(|entry| entry.lines.len())
+            .sum::<usize>();
+        let max_off = total.saturating_sub(page as usize);
+        let offset = if follow { max_off } else { scroll.min(max_off) };
+        let transcript_lines = self.visible_transcript_lines(offset, page as usize);
+        let input_lines = input_layout.lines;
+        let cursor_row = input_layout.cursor_row;
+        let cursor_col = input_layout.cursor_col;
 
-        let mut offset = 0usize;
-        let mut page = 0u16;
-        let mut total = 0usize;
-        self.terminal.draw(|f| {
+        self.terminal.draw(move |f| {
             let area = f.area();
             f.render_widget(
                 Block::default().style(Style::default().bg(reset_bg()).fg(rgb(FG))),
                 area,
             );
-            let overlay_h = overlay.len() as u16;
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
                     Constraint::Min(1),
                     Constraint::Length(overlay_h),
-                    Constraint::Length(3),
+                    Constraint::Length(input_h),
                     Constraint::Length(1),
                 ])
                 .split(area);
@@ -261,19 +301,10 @@ impl TuiView {
             let input_a = chunks[3];
             let footer_a = chunks[4];
 
-            total = transcript_lines.len();
-            let trans_h = trans_a.height as usize;
-            page = trans_h as u16;
-            let max_off = total.saturating_sub(trans_h);
-            offset = if follow { max_off } else { scroll.min(max_off) };
-
-            f.render_widget(Paragraph::new(header_line.clone()), header_a);
-            f.render_widget(
-                Paragraph::new(transcript_lines.clone()).scroll((offset as u16, 0)),
-                trans_a,
-            );
+            f.render_widget(Paragraph::new(header_line), header_a);
+            f.render_widget(Paragraph::new(transcript_lines), trans_a);
             if overlay_h > 0 {
-                f.render_widget(Paragraph::new(overlay.clone()), overlay_a);
+                f.render_widget(Paragraph::new(overlay), overlay_a);
             }
 
             let border = if permission {
@@ -282,7 +313,7 @@ impl TuiView {
                 rgb(INPUT_FOCUS)
             };
             f.render_widget(
-                Paragraph::new(format!("› {buffer}"))
+                Paragraph::new(input_lines)
                     .style(Style::default().fg(rgb(FG)))
                     .block(
                         Block::default()
@@ -292,7 +323,7 @@ impl TuiView {
                 input_a,
             );
             f.render_widget(
-                Paragraph::new(footer.clone())
+                Paragraph::new(footer)
                     .alignment(Alignment::Right)
                     .style(Style::default().fg(rgb(DIM))),
                 footer_a,
@@ -301,14 +332,15 @@ impl TuiView {
             if !permission {
                 let inner = input_a.inner(Margin::new(1, 1));
                 if inner.width > 0 && inner.height > 0 {
-                    let prefix_w = UnicodeWidthStr::width("› ") as u16;
-                    let before_w = UnicodeWidthStr::width(before.as_str()) as u16;
                     let x = inner
                         .x
-                        .saturating_add(prefix_w)
-                        .saturating_add(before_w)
+                        .saturating_add(cursor_col)
                         .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
-                    f.set_cursor_position(Position::new(x, inner.y));
+                    let y = inner
+                        .y
+                        .saturating_add(cursor_row)
+                        .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
+                    f.set_cursor_position(Position::new(x, y));
                 }
             }
         })?;
@@ -318,11 +350,94 @@ impl TuiView {
         if self.page > 0 && self.scroll >= self.last_total.saturating_sub(self.page as usize) {
             self.follow = true;
         }
+        self.dirty = false;
         Ok(())
+    }
+
+    fn refresh_transcript_cache(&mut self, width: usize) {
+        if self.cache_width != width {
+            self.cache_width = width;
+            self.transcript_cache.clear();
+        }
+
+        let entries = self.transcript.entries();
+        let common = self
+            .transcript_cache
+            .iter()
+            .zip(entries)
+            .take_while(|(cached, entry)| {
+                cached.entry == **entry
+                    && !matches!(
+                        entry,
+                        TranscriptEntry::Tool {
+                            status: ToolStatus::Running,
+                            ..
+                        }
+                    )
+            })
+            .count();
+        self.transcript_cache.truncate(common);
+        for entry in entries.iter().skip(common) {
+            let lines = render_entry_painted(entry, width)
+                .into_iter()
+                .map(|line| paint_entry_line(entry, line, width, self.animation_tick))
+                .collect();
+            self.transcript_cache.push(CachedEntry {
+                entry: entry.clone(),
+                lines,
+            });
+        }
+    }
+
+    fn visible_transcript_lines(&self, offset: usize, height: usize) -> Vec<Line<'static>> {
+        self.transcript_cache
+            .iter()
+            .flat_map(|entry| entry.lines.iter())
+            .skip(offset)
+            .take(height)
+            .cloned()
+            .collect()
+    }
+
+    fn tool_animation_active(&self) -> bool {
+        if self.permission_ask.is_some() || !self.transcript.has_running_tool() {
+            return false;
+        }
+        if self.dirty || self.transcript_cache.len() != self.transcript.entries().len() {
+            return true;
+        }
+
+        let visible_start = self.scroll;
+        let visible_end = visible_start.saturating_add(self.page.max(1) as usize);
+        let mut entry_start = 0usize;
+        for cached in &self.transcript_cache {
+            let entry_end = entry_start.saturating_add(cached.lines.len());
+            if matches!(
+                cached.entry,
+                TranscriptEntry::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            ) && entry_end > visible_start
+                && entry_start < visible_end
+            {
+                return true;
+            }
+            entry_start = entry_end;
+        }
+        false
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n');
+                None
+            }
             KeyCode::Enter => self.input.submit().map(InputEvent::Line),
             KeyCode::Backspace => {
                 self.input.backspace();
@@ -343,6 +458,8 @@ impl TuiView {
             KeyCode::Up => {
                 if self.input.overlay_open() {
                     self.input.move_slash(-1);
+                } else if self.input.is_multiline() {
+                    self.input.move_vertical(-1);
                 } else {
                     self.input.history(-1);
                 }
@@ -351,6 +468,8 @@ impl TuiView {
             KeyCode::Down => {
                 if self.input.overlay_open() {
                     self.input.move_slash(1);
+                } else if self.input.is_multiline() {
+                    self.input.move_vertical(1);
                 } else {
                     self.input.history(1);
                 }
@@ -452,12 +571,12 @@ impl SessionView for TuiView {
     fn echo_user(&mut self, text: &str) {
         self.follow = true;
         self.transcript.echo_user(text, Local::now());
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn begin_turn(&mut self) {
         self.transcript.begin_turn(Instant::now());
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn apply_event(&mut self, event: &SessionEvent) {
@@ -466,12 +585,12 @@ impl SessionView for TuiView {
         }
         self.transcript
             .apply_event(event, Local::now(), Instant::now());
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn system(&mut self, text: &str, kind: SystemKind) {
         self.transcript.system(text, kind);
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
@@ -482,54 +601,70 @@ impl SessionView for TuiView {
             }
             None => self.permission_ask = None,
         }
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
         self.permission_ask = None;
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
         self.bypass = bypass;
         self.accept_edits = accept_edits;
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
         self.queued = queue.queued_count;
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn set_model(&mut self, model: &str) {
         self.model = model.to_string();
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
         self.branch = branch.map(str::to_string);
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn set_context_window(&mut self, window: u64) {
         self.context_window = window;
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.transcript.replace_items(items);
-        let _ = self.draw();
+        self.dirty = true;
     }
 
     fn reset_usage(&mut self) {
         self.used_tokens = None;
-        let _ = self.draw();
+        self.dirty = true;
     }
 
-    fn tick(&mut self, _now: Instant) {
-        let _ = self.draw();
+    fn frame_interval(&self) -> Duration {
+        Duration::from_millis(16)
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.dirty || self.tool_animation_active()
+    }
+
+    fn tick(&mut self, now: Instant) {
+        let animate = self.tool_animation_active()
+            && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
+        if animate {
+            self.animation_tick = (self.animation_tick + 1) % TOOL_ANIMATION_STEPS;
+            self.last_animation_frame = now;
+        }
+        if self.dirty || animate {
+            let _ = self.draw();
+        }
     }
 
     fn input_is_empty(&self) -> bool {
@@ -538,7 +673,7 @@ impl SessionView for TuiView {
 
     fn clear_input(&mut self) {
         self.input.clear();
-        let _ = self.draw();
+        self.dirty = true;
     }
 }
 
@@ -549,6 +684,58 @@ impl Drop for TuiView {
         }
         self.entered = false;
         restore_terminal();
+    }
+}
+
+fn layout_input(buffer: &str, cursor: usize, inner_width: usize, max_rows: usize) -> InputLayout {
+    let inner_width = inner_width.max(1);
+    let max_rows = max_rows.max(1);
+    let prefix = if inner_width >= 2 { "› " } else { "" };
+    let continuation = if inner_width >= 2 { "  " } else { "" };
+    let prefix_width = UnicodeWidthStr::width(prefix);
+    let content_width = inner_width.saturating_sub(prefix_width).max(1);
+    let cursor = cursor.min(buffer.len());
+
+    let mut rows = vec![prefix.to_string()];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut cursor_pos = None;
+
+    for (index, ch) in buffer.char_indices() {
+        let char_width = if ch == '\t' {
+            4 - (col % 4)
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
+        if ch != '\n' && char_width > 0 && col + char_width > content_width {
+            rows.push(continuation.to_string());
+            row += 1;
+            col = 0;
+        }
+        if index == cursor {
+            cursor_pos = Some((row, prefix_width + col));
+        }
+        if ch == '\n' {
+            rows.push(continuation.to_string());
+            row += 1;
+            col = 0;
+        } else if ch == '\t' {
+            rows[row].push_str(&" ".repeat(char_width));
+            col += char_width;
+        } else {
+            rows[row].push(ch);
+            col += char_width;
+        }
+    }
+    let (cursor_row, cursor_col) = cursor_pos.unwrap_or((row, prefix_width.saturating_add(col)));
+    let start = cursor_row.saturating_sub(max_rows - 1);
+    let end = (start + max_rows).min(rows.len());
+    let lines = rows[start..end].iter().cloned().map(Line::from).collect();
+
+    InputLayout {
+        lines,
+        cursor_row: cursor_row.saturating_sub(start) as u16,
+        cursor_col: cursor_col.min(inner_width.saturating_sub(1)) as u16,
     }
 }
 
@@ -593,14 +780,17 @@ fn mark_style(mark: Mark) -> Style {
         Mark::Plain => Style::default().fg(rgb(FG)),
         Mark::Bold => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
         Mark::Italic => Style::default().fg(rgb(FG)).add_modifier(Modifier::ITALIC),
-        Mark::Code => Style::default()
-            .fg(rgb(FG))
-            .add_modifier(Modifier::UNDERLINED),
+        Mark::Code => Style::default().fg(rgb(BRANCH)),
         Mark::Dim => Style::default().fg(rgb(DIM)),
     }
 }
 
-fn paint_entry_line(entry: &TranscriptEntry, line: PaintedLine, width: usize) -> Line<'static> {
+fn paint_entry_line(
+    entry: &TranscriptEntry,
+    line: PaintedLine,
+    width: usize,
+    animation_tick: u64,
+) -> Line<'static> {
     match entry {
         TranscriptEntry::User { .. } => paint_user_line(line, width),
         TranscriptEntry::Assistant { .. } => {
@@ -620,14 +810,61 @@ fn paint_entry_line(entry: &TranscriptEntry, line: PaintedLine, width: usize) ->
             };
             Line::from(Span::styled(line.text, Style::default().fg(color)))
         }
-        TranscriptEntry::Tool { status, .. } => match status {
-            ToolStatus::Ok => paint_tool_status(line.text, " ok", rgb(OK)),
-            ToolStatus::Failed => paint_tool_status(line.text, " failed", rgb(FAILED)),
-            ToolStatus::Running => {
-                Line::from(Span::styled(line.text, Style::default().fg(rgb(FG))))
+        TranscriptEntry::Tool { status, .. } => {
+            if line.mark == Mark::Dim {
+                Line::from(Span::styled(line.text, Style::default().fg(rgb(DIM))))
+            } else {
+                match status {
+                    ToolStatus::Ok => paint_tool_status(line.text, " ok", rgb(OK)),
+                    ToolStatus::Failed => paint_tool_status(line.text, " failed", rgb(FAILED)),
+                    ToolStatus::Running => paint_running_tool(line.text, animation_tick),
+                }
             }
-        },
+        }
     }
+}
+
+fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
+    let color = running_wave_color(animation_tick);
+    let (body, suffix) = text
+        .strip_suffix(" running")
+        .map_or((text.as_str(), ""), |body| (body, " running"));
+    let (bullet, body) = body
+        .strip_prefix('◆')
+        .map_or(("", body), |rest| ("◆", rest));
+    let mut spans = Vec::with_capacity(3);
+    if !bullet.is_empty() {
+        spans.push(Span::styled(
+            bullet.to_string(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(body.to_string(), Style::default().fg(rgb(FG))));
+    if !suffix.is_empty() {
+        spans.push(Span::styled(suffix.to_string(), Style::default().fg(color)));
+    }
+    Line::from(spans)
+}
+
+fn running_wave_color(animation_tick: u64) -> Color {
+    let phase = animation_tick % TOOL_ANIMATION_STEPS;
+    let half = TOOL_ANIMATION_STEPS / 2;
+    let strength = if phase <= half {
+        phase
+    } else {
+        TOOL_ANIMATION_STEPS - phase
+    };
+    Color::Rgb(
+        blend_channel(DIM.0, RUNNING.0, strength, half),
+        blend_channel(DIM.1, RUNNING.1, strength, half),
+        blend_channel(DIM.2, RUNNING.2, strength, half),
+    )
+}
+
+fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
+    let from = u64::from(from);
+    let to = u64::from(to);
+    ((from * (denominator - numerator) + to * numerator) / denominator) as u8
 }
 
 fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
@@ -844,6 +1081,7 @@ mod tests {
             used_tokens: 12_000,
         });
         v.replace_items(&[]);
+        v.tick(Instant::now());
         let header = buffer_row(&v, 0);
         assert!(
             header.contains("12K") || header.contains(&fmt_tokens(12_000)),
@@ -860,6 +1098,7 @@ mod tests {
         });
         v.replace_items(&[]);
         v.reset_usage();
+        v.tick(Instant::now());
         let header = buffer_row(&v, 0);
         assert!(
             !header.contains("12K"),
@@ -872,13 +1111,17 @@ mod tests {
     }
 
     #[test]
-    fn paste_and_shift_enter() {
+    fn shift_enter_inserts_newline_and_plain_enter_submits() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.handle_crossterm(Event::Paste("hello".into())).is_none());
         assert!(!v.input_is_empty());
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::SHIFT))
+            .is_none());
+        assert!(v.handle_crossterm(Event::Paste("world".into())).is_none());
         assert!(matches!(
-            v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::SHIFT)),
-            Some(InputEvent::Line(s)) if s == "hello"
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(s)) if s == "hello\nworld"
         ));
     }
 
@@ -914,6 +1157,7 @@ mod tests {
     fn set_header_draws_branch_name() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+        v.tick(Instant::now());
         let header = buffer_row(&v, 0);
         assert!(
             header.contains("nanobuild-mvp"),
@@ -933,6 +1177,7 @@ mod tests {
         v.apply_event(&SessionEvent::TextDelta {
             text: "**bold**\n*em*\n`code`".into(),
         });
+        v.tick(Instant::now());
         let buf = v.test_backend().buffer();
         let mut saw_bold = false;
         let mut saw_italic = false;
@@ -947,10 +1192,15 @@ mod tests {
                 if cell.modifier.contains(Modifier::ITALIC) && "em".contains(ch) && ch != " " {
                     saw_italic = true;
                 }
-                if cell.modifier.contains(Modifier::UNDERLINED) && "code".contains(ch) && ch != " "
-                {
+                if cell.fg == rgb(BRANCH) && "code".contains(ch) && ch != " " {
                     saw_code = true;
                 }
+                assert!(
+                    !(cell.modifier.contains(Modifier::UNDERLINED)
+                        && "code".contains(ch)
+                        && ch != " "),
+                    "inline code must not be underlined"
+                );
             }
         }
         assert!(saw_bold, "bold mark missing\n{}", v.test_backend());
@@ -964,6 +1214,7 @@ mod tests {
         v.apply_event(&SessionEvent::TextDelta {
             text: "```bash\nexport KEY=1\n```\n".into(),
         });
+        v.tick(Instant::now());
         let buf = v.test_backend().buffer();
         let mut saw_export = false;
         let mut underlined = false;
@@ -985,5 +1236,115 @@ mod tests {
             "fenced code must not be underlined\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
+        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2);
+        let lines: Vec<String> = layout
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<Vec<_>>()
+                    .concat()
+            })
+            .collect();
+        assert_eq!(lines, vec!["  你ef", "  gh"]);
+        assert_eq!((layout.cursor_row, layout.cursor_col), (1, 4));
+    }
+
+    #[test]
+    fn tick_redraws_dirty_state_once() {
+        let mut v = TuiView::headless_for_test(40, 10);
+        assert!(v.dirty);
+        assert!(v.needs_frame());
+        v.tick(Instant::now());
+        assert!(!v.dirty);
+        assert!(!v.needs_frame());
+        v.tick(Instant::now());
+        assert!(!v.dirty);
+        v.handle_crossterm(key('x'));
+        assert!(v.dirty);
+        v.tick(Instant::now());
+        assert!(!v.dirty);
+    }
+
+    #[test]
+    fn running_tool_keeps_animation_active_until_finished() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let started = Instant::now();
+        v.tick(started);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+        });
+        v.tick(started);
+        assert!(v.needs_frame());
+        assert!((0..12).any(|row| buffer_row(&v, row).contains("running")));
+        let first_tick = v.animation_tick;
+
+        v.tick(started + TOOL_ANIMATION_INTERVAL);
+        assert_ne!(v.animation_tick, first_tick);
+        assert!(v.needs_frame());
+
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "exit 0".into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+        v.tick(started + TOOL_ANIMATION_INTERVAL * 2);
+        assert!(!v.needs_frame());
+    }
+
+    #[test]
+    fn running_tool_animation_keeps_header_context_visible() {
+        let mut v = TuiView::headless_for_test(32, 12);
+        v.set_header(
+            Some("nanobuild-mvp"),
+            Path::new("/Users/wjs/work/ossp/nanobuild"),
+        );
+        v.set_context_window(256_000);
+        v.apply_event(&SessionEvent::Usage {
+            used_tokens: 12_000,
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+        });
+
+        let started = Instant::now();
+        for frame in 0..3 {
+            v.tick(started + TOOL_ANIMATION_INTERVAL * frame);
+            let header = buffer_row(&v, 0);
+            assert!(
+                header.contains("12K / 256K"),
+                "context disappeared on animation frame {frame}: {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn running_wave_reaches_accent_and_cycles() {
+        assert_eq!(running_wave_color(0), rgb(DIM));
+        assert_eq!(running_wave_color(TOOL_ANIMATION_STEPS / 2), rgb(RUNNING));
+        assert_eq!(running_wave_color(TOOL_ANIMATION_STEPS), rgb(DIM));
+    }
+
+    #[test]
+    fn permission_wait_freezes_tool_animation() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.tick(now);
+        v.set_permission_ask(Some(("bash", "cargo test")));
+        v.tick(now);
+        assert!(!v.needs_frame());
     }
 }

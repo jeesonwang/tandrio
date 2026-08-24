@@ -100,10 +100,15 @@ impl Tool for ReadFileTool {
             .map(|(i, line)| format!("{}|{line}", start + i + 1))
             .collect::<Vec<_>>()
             .join("\n");
+        let range = if start < end {
+            format!("{}-{end}", start + 1)
+        } else {
+            "0".to_string()
+        };
 
         ToolRunResult {
             ok: true,
-            summary: format!("{} lines", end.saturating_sub(start)),
+            summary: format!("{} ({range} of {total})", args.target_file),
             prompt_text,
         }
     }

@@ -214,7 +214,12 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|s| s.text.as_str()).collect())
             .collect();
-        assert_eq!(lines, vec!["export KEY=1".to_string(), "code **not**".to_string()]);
-        assert!(rows.iter().all(|row| row.iter().all(|s| s.mark == Mark::Plain)));
+        assert_eq!(
+            lines,
+            vec!["export KEY=1".to_string(), "code **not**".to_string()]
+        );
+        assert!(rows
+            .iter()
+            .all(|row| row.iter().all(|s| s.mark == Mark::Plain)));
     }
 }

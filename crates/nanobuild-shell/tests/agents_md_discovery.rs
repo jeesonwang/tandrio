@@ -437,7 +437,8 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
                 event,
                 SessionEvent::ToolFinished {
                     name,
-                    ok: true
+                    ok: true,
+                    ..
                 } if name == "read_file"
             ) {
                 return;

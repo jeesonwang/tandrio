@@ -7,6 +7,7 @@ use nanobuild_types::ConversationItem;
 use unicode_width::UnicodeWidthChar;
 
 const TOOL_SUMMARY_COLS: usize = 80;
+const TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -36,8 +37,11 @@ pub enum TranscriptEntry {
         live: bool,
     },
     Tool {
+        call_id: Option<String>,
         name: String,
         summary: String,
+        output: String,
+        output_truncated: bool,
         status: ToolStatus,
     },
     Worked {
@@ -61,6 +65,18 @@ impl TranscriptModel {
         &self.entries
     }
 
+    pub fn has_running_tool(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            )
+        })
+    }
+
     /// Insert a User row only. Does not call `begin_turn` / does not touch `turn_started`.
     pub fn echo_user(&mut self, text: &str, now: DateTime<Local>) {
         self.entries.push(TranscriptEntry::User {
@@ -78,15 +94,32 @@ impl TranscriptModel {
             SessionEvent::ReasoningDelta { .. } => {
                 self.ensure_live_thought(tick);
             }
-            SessionEvent::ToolStarted { name, summary } => {
+            SessionEvent::ToolStarted {
+                call_id,
+                name,
+                summary,
+            } => {
                 self.finish_thought(tick);
-                self.tool_started(name, summary);
+                self.tool_started(call_id, name, summary);
             }
-            SessionEvent::ToolFinished { ok, .. } => {
-                self.finish_running(*ok);
+            SessionEvent::ToolFinished {
+                call_id,
+                name,
+                ok,
+                summary,
+                preview,
+                preview_truncated,
+            } => {
+                self.finish_running(call_id, name, *ok, summary, preview, *preview_truncated);
             }
-            SessionEvent::ToolOutputDelta { .. }
-            | SessionEvent::PromptQueued { .. }
+            SessionEvent::ToolOutputDelta {
+                call_id,
+                name,
+                text,
+            } => {
+                self.append_tool_output(call_id, name, text);
+            }
+            SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. } => {}
             SessionEvent::Error { message } => {
@@ -109,8 +142,11 @@ impl TranscriptModel {
 
     pub fn set_permission_ask(&mut self, name: &str, summary: &str) {
         self.entries.push(TranscriptEntry::Tool {
+            call_id: None,
             name: name.to_string(),
             summary: summary.to_string(),
+            output: String::new(),
+            output_truncated: false,
             status: ToolStatus::Running,
         });
     }
@@ -167,9 +203,19 @@ impl TranscriptModel {
                             Some(content) if tool_result_failed(content) => ToolStatus::Failed,
                             Some(_) => ToolStatus::Ok,
                         };
+                        let mut output = String::new();
+                        let mut output_truncated = false;
+                        if call.name != "read_file" {
+                            if let Some(content) = results.get(call.id.as_str()) {
+                                append_capped_output(&mut output, &mut output_truncated, content);
+                            }
+                        }
                         self.entries.push(TranscriptEntry::Tool {
+                            call_id: Some(call.id.clone()),
                             name: call.name.clone(),
-                            summary: tool_summary_from_arguments(&call.arguments),
+                            summary: tool_summary_from_arguments(&call.name, &call.arguments),
+                            output,
+                            output_truncated,
                             status,
                         });
                     }
@@ -225,21 +271,26 @@ impl TranscriptModel {
         }
     }
 
-    fn tool_started(&mut self, name: &str, summary: &str) {
+    fn tool_started(&mut self, call_id: &str, name: &str, summary: &str) {
         if let Some(TranscriptEntry::Tool {
+            call_id: last_call_id,
             name: last_name,
             summary: last_summary,
-            status: ToolStatus::Running,
+            ..
         }) = self.last_running_mut()
         {
-            if last_name == name {
+            if last_name == name && last_call_id.is_none() {
+                *last_call_id = Some(call_id.to_string());
                 *last_summary = summary.to_string();
                 return;
             }
         }
         self.entries.push(TranscriptEntry::Tool {
+            call_id: Some(call_id.to_string()),
             name: name.to_string(),
             summary: summary.to_string(),
+            output: String::new(),
+            output_truncated: false,
             status: ToolStatus::Running,
         });
     }
@@ -256,8 +307,70 @@ impl TranscriptModel {
         })
     }
 
-    fn finish_running(&mut self, ok: bool) {
-        if let Some(TranscriptEntry::Tool { status, .. }) = self.last_running_mut() {
+    fn append_tool_output(&mut self, call_id: &str, name: &str, text: &str) {
+        let Some(TranscriptEntry::Tool {
+            output,
+            output_truncated,
+            ..
+        }) = self.tool_mut(call_id, name)
+        else {
+            return;
+        };
+        append_capped_output(output, output_truncated, text);
+    }
+
+    fn tool_mut(&mut self, call_id: &str, name: &str) -> Option<&mut TranscriptEntry> {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| {
+                matches!(
+                    entry,
+                    TranscriptEntry::Tool {
+                        call_id: Some(tool_call_id),
+                        ..
+                    } if tool_call_id == call_id
+                )
+            })
+            .or_else(|| {
+                self.entries.iter().rposition(|entry| {
+                    matches!(
+                        entry,
+                        TranscriptEntry::Tool {
+                            call_id: None,
+                            name: tool_name,
+                            ..
+                        } if tool_name == name
+                    )
+                })
+            })?;
+        self.entries.get_mut(index)
+    }
+
+    fn finish_running(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        ok: bool,
+        final_summary: &str,
+        preview: &str,
+        preview_truncated: bool,
+    ) {
+        if let Some(TranscriptEntry::Tool {
+            output,
+            output_truncated,
+            summary,
+            status,
+            ..
+        }) = self.tool_mut(call_id, name)
+        {
+            if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
+                *summary = final_summary.to_string();
+            }
+            if output.is_empty() && !preview.is_empty() {
+                append_capped_output(output, output_truncated, preview);
+                *output_truncated |= preview_truncated;
+            }
             *status = if ok {
                 ToolStatus::Ok
             } else {
@@ -291,6 +404,28 @@ impl TranscriptModel {
     }
 }
 
+fn append_capped_output(output: &mut String, truncated: &mut bool, text: &str) {
+    output.extend(text.chars().filter_map(|c| {
+        if c == '\r' {
+            Some('\n')
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            Some(c)
+        } else {
+            None
+        }
+    }));
+    if output.len() <= TOOL_OUTPUT_BYTES {
+        return;
+    }
+
+    let mut start = output.len() - TOOL_OUTPUT_BYTES;
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    output.drain(..start);
+    *truncated = true;
+}
+
 pub fn format_worked(duration: Duration) -> String {
     let secs = duration.as_secs();
     if secs < 1 {
@@ -318,9 +453,21 @@ fn tool_result_failed(content: &str) -> bool {
     content == "interrupted" || content.contains("permission denied")
 }
 
-fn tool_summary_from_arguments(arguments: &str) -> String {
-    if serde_json::from_str::<serde_json::Value>(arguments).is_err() {
+fn tool_summary_from_arguments(name: &str, arguments: &str) -> String {
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return String::new();
+    };
+    let key = match name {
+        "read_file" => Some("target_file"),
+        "list_dir" => Some("target_directory"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        return args
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
     }
     let one_line = arguments.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_display(&one_line, TOOL_SUMMARY_COLS)
@@ -358,6 +505,7 @@ mod tests {
         t.apply_event(&SessionEvent::TextDelta { text: "B".into() }, now(), tick());
         t.apply_event(
             &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
                 name: "list_dir".into(),
                 summary: ".".into(),
             },
@@ -377,12 +525,118 @@ mod tests {
     }
 
     #[test]
-    fn drops_tool_output_and_prompt_queued() {
+    fn tool_output_updates_matching_running_tool_and_is_bounded() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: format!("start\n{}", "x".repeat(TOOL_OUTPUT_BYTES + 32)),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "exit 0".into(),
+                preview: "final output".into(),
+                preview_truncated: false,
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "\rlater终".into(),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                output,
+                output_truncated,
+                ..
+            } => {
+                assert!(*output_truncated);
+                assert!(output.len() <= TOOL_OUTPUT_BYTES);
+                assert!(output.ends_with("later终"));
+                assert!(output.contains('\n'));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn final_previews_are_attached_by_call_id_for_same_named_tools() {
+        let mut t = TranscriptModel::default();
+        for (call_id, summary) in [("c1", "first.rs"), ("c2", "second.rs")] {
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: call_id.into(),
+                    name: "list_dir".into(),
+                    summary: summary.into(),
+                },
+                now(),
+                tick(),
+            );
+        }
+        for (call_id, summary, preview) in [
+            ("c2", "second.rs", "second body"),
+            ("c1", "first.rs", "first body"),
+        ] {
+            t.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: call_id.into(),
+                    name: "list_dir".into(),
+                    ok: true,
+                    summary: summary.into(),
+                    preview: preview.into(),
+                    preview_truncated: false,
+                },
+                now(),
+                tick(),
+            );
+        }
+
+        let tools: Vec<_> = t
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool {
+                    summary, output, ..
+                } => Some((summary.as_str(), output.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [("first.rs", "first body"), ("second.rs", "second body")]
+        );
+    }
+
+    #[test]
+    fn unmatched_tool_output_and_prompt_queue_metadata_do_not_add_entries() {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolOutputDelta {
+                call_id: "missing".into(),
                 name: "bash".into(),
-                text: "nope".into(),
+                text: "ignored".into(),
             },
             now(),
             tick(),
@@ -449,6 +703,7 @@ mod tests {
                 name,
                 summary,
                 status: ToolStatus::Failed,
+                ..
             }] => {
                 assert_eq!(name, "search_replace");
                 assert!(summary.contains("+++ b"));
@@ -464,6 +719,7 @@ mod tests {
         t.permission_resolved(true);
         t.apply_event(
             &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
                 name: "write_file".into(),
                 summary: "a.rs (1 lines)".into(),
             },
@@ -472,8 +728,12 @@ mod tests {
         );
         t.apply_event(
             &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
                 name: "write_file".into(),
                 ok: true,
+                summary: "1 lines".into(),
+                preview: "wrote a.rs".into(),
+                preview_truncated: false,
             },
             now(),
             tick(),
@@ -496,6 +756,7 @@ mod tests {
         t.echo_user("queued while waiting", now());
         t.apply_event(
             &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
                 name: "write_file".into(),
                 summary: "a.rs (1 lines)".into(),
             },
@@ -504,8 +765,12 @@ mod tests {
         );
         t.apply_event(
             &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
                 name: "write_file".into(),
                 ok: true,
+                summary: "1 lines".into(),
+                preview: "wrote a.rs".into(),
+                preview_truncated: false,
             },
             now(),
             tick(),
@@ -515,7 +780,11 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, TranscriptEntry::Tool { .. }))
             .collect();
-        assert_eq!(tools.len(), 1, "preview must merge across a User row: {tools:?}");
+        assert_eq!(
+            tools.len(),
+            1,
+            "preview must merge across a User row: {tools:?}"
+        );
         assert!(matches!(
             tools[0],
             TranscriptEntry::Tool {
@@ -550,11 +819,13 @@ mod tests {
         assert!(matches!(t.entries()[0], TranscriptEntry::User { .. }));
         assert!(matches!(t.entries()[1], TranscriptEntry::Assistant { .. }));
         assert!(matches!(
-            t.entries()[2],
+            &t.entries()[2],
             TranscriptEntry::Tool {
+                call_id: Some(call_id),
+                output,
                 status: ToolStatus::Ok,
                 ..
-            }
+            } if call_id == "c1" && output == "ok files"
         ));
     }
 
@@ -656,8 +927,12 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolFinished {
+                call_id: "missing".into(),
                 name: "bash".into(),
                 ok: true,
+                summary: "exit 0".into(),
+                preview: "ignored".into(),
+                preview_truncated: false,
             },
             now(),
             tick(),
