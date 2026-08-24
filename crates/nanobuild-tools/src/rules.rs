@@ -665,7 +665,7 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
 
 pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<ToolAccess> {
     match tool {
-        "write_file" | "delete_file" => args
+        "write_file" => args
             .get("path")
             .and_then(|v| v.as_str())
             .map(|p| vec![ToolAccess::Edit(resolve_path(cwd, p))])

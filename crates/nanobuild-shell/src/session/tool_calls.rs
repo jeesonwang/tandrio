@@ -106,7 +106,7 @@ fn mutation_lock_key(
 ) -> MutationLockKey {
     match name {
         "bash" | "kill_task" => MutationLockKey::Exclusive,
-        "write_file" | "delete_file" => lock_path_key(cwd, args, &["path"]),
+        "write_file" => lock_path_key(cwd, args, &["path"]),
         "search_replace" => lock_path_key(cwd, args, &["file_path", "path"]),
         _ => MutationLockKey::None,
     }

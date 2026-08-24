@@ -33,13 +33,12 @@ pub trait SnapshotObserver: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationIntent {
     Write { raw_path: String },
-    Delete { raw_path: String },
 }
 
 impl MutationIntent {
     pub fn raw_path(&self) -> &str {
         match self {
-            Self::Write { raw_path } | Self::Delete { raw_path } => raw_path,
+            Self::Write { raw_path } => raw_path,
         }
     }
 }
@@ -60,12 +59,6 @@ pub fn mutation_intent_for(
             .get("file_path")
             .and_then(serde_json::Value::as_str)
             .map(|raw_path| MutationIntent::Write {
-                raw_path: raw_path.to_string(),
-            }),
-        "delete_file" => args
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(|raw_path| MutationIntent::Delete {
                 raw_path: raw_path.to_string(),
             }),
         _ => None,

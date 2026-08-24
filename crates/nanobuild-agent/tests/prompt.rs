@@ -27,7 +27,6 @@ fn builtin_tools_are_the_mvp_names() {
             "grep",
             "write_file",
             "search_replace",
-            "delete_file",
             "bash",
             "get_task_output",
             "kill_task",
@@ -38,7 +37,7 @@ fn builtin_tools_are_the_mvp_names() {
 #[test]
 fn tool_descriptions_stay_small() {
     let bridge = ToolBridge::mvp();
-    assert_eq!(bridge.tool_definitions().len(), 9);
+    assert_eq!(bridge.tool_definitions().len(), 8);
     let joined: String = bridge
         .tool_definitions()
         .iter()

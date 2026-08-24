@@ -1,5 +1,4 @@
 pub mod bash;
-pub mod delete_file;
 pub mod grep;
 pub mod kill_task;
 pub mod list_dir;

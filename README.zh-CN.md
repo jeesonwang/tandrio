@@ -10,7 +10,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
-- 九个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`delete_file`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）
+- 八个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
@@ -206,7 +206,7 @@ flowchart BT
 | --- | --- |
 | `nanobuild-types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
-| `nanobuild-tools` | `Tool` trait、`ToolBridge`、九个工具、`PermissionHandle` |
+| `nanobuild-tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
 | `nanobuild-agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
 | `nanobuild-shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
@@ -248,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换/删除会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` / `delete_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`delete_file` 是 edit 工具（敏感 edit deny 生效）；`/rewind` 不会恢复已删除文件。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
+权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`/rewind` 不会恢复工作区文件。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
 
 ```text
 src/
@@ -257,7 +257,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / task_output.rs / kill_task.rs
+    ├── write_file.rs / search_replace.rs / bash.rs / task_output.rs / kill_task.rs
     └── mod.rs
 ```
 

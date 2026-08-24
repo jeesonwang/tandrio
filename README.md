@@ -10,7 +10,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 
 - Session UI (fullscreen TUI: slash overlay, Tab complete, single-key permission, token header; requires a TTY) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
-- Nine tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `delete_file`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow)
+- Eight tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
@@ -206,7 +206,7 @@ flowchart BT
 | --- | --- |
 | `nanobuild-types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
-| `nanobuild-tools` | `Tool` trait, `ToolBridge`, nine tools, `PermissionHandle` |
+| `nanobuild-tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
 | `nanobuild-agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
 | `nanobuild-shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
@@ -248,7 +248,7 @@ src/
 
 ### `crates/nanobuild-tools`
 
-After permission preflight (parse, preview, deny, and prompts stay one-call-at-a-time in batch order), auto-allow reads (`read_file`, `list_dir`, `grep`) in the same batch overlap. Same-path writes/replaces/deletes are serialized; `bash` does not run concurrently with other mutating tools. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `search_replace` / `delete_file` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `delete_file` is an edit tool (sensitive edit deny applies); `/rewind` does not restore deleted files. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
+After permission preflight (parse, preview, deny, and prompts stay one-call-at-a-time in batch order), auto-allow reads (`read_file`, `list_dir`, `grep`) in the same batch overlap. Same-path writes/replaces are serialized; `bash` does not run concurrently with other mutating tools. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `search_replace` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `/rewind` does not restore workspace files. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
 
 ```text
 src/
@@ -257,7 +257,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / delete_file.rs / bash.rs / task_output.rs / kill_task.rs
+    ├── write_file.rs / search_replace.rs / bash.rs / task_output.rs / kill_task.rs
     └── mod.rs
 ```
 

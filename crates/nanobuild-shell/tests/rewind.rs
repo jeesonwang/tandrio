@@ -383,45 +383,6 @@ async fn read_file_of_oversized_file_does_not_block_unrelated_rewind() {
 }
 
 #[tokio::test]
-async fn delete_file_accepts_large_and_non_utf8_files_without_snapshots() {
-    let spawned = spawn_allowed(vec![
-        completed_with_calls(
-            "",
-            vec![
-                tool_call("c1", "delete_file", r#"{"path":"gone.txt"}"#),
-                tool_call("c2", "delete_file", r#"{"path":"large.bin"}"#),
-                tool_call("c3", "delete_file", r#"{"path":"binary.bin"}"#),
-            ],
-        ),
-        completed_text("deleted"),
-    ])
-    .await;
-    std::fs::write(spawned.cwd.join("gone.txt"), "keep-me").unwrap();
-    std::fs::write(
-        spawned.cwd.join("large.bin"),
-        vec![b'a'; MAX_SNAPSHOT_BYTES + 1],
-    )
-    .unwrap();
-    std::fs::write(spawned.cwd.join("binary.bin"), [0xff, 0xfe, 0x00]).unwrap();
-    let outcome = prompt_and_wait(&spawned.handle, "p1", "delete").await;
-    assert_eq!(
-        outcome,
-        TurnOutcome::Completed {
-            final_text: "deleted".into()
-        }
-    );
-    assert!(!spawned.cwd.join("gone.txt").exists());
-    assert!(!spawned.cwd.join("large.bin").exists());
-    assert!(!spawned.cwd.join("binary.bin").exists());
-    let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
-        .await
-        .unwrap();
-    assert!(loaded[0].before.is_empty(), "{:?}", loaded[0].before);
-    assert!(loaded[0].after.is_empty(), "{:?}", loaded[0].after);
-    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
-}
-
-#[tokio::test]
 async fn bash_checkpoint_has_no_file_taint() {
     let spawned = spawn_allowed(vec![
         completed_with_calls("", vec![tool_call("c1", "bash", r#"{"command":"true"}"#)]),
@@ -586,7 +547,7 @@ async fn rewind_keeps_workspace_files_unchanged() {
         completed_text("created"),
         completed_with_calls(
             "",
-            vec![tool_call("c2", "delete_file", r#"{"path":"a.txt"}"#)],
+            vec![tool_call("c2", "bash", r#"{"command":"rm a.txt"}"#)],
         ),
         completed_text("deleted"),
     ])
@@ -624,7 +585,7 @@ async fn rewind_keeps_workspace_files_unchanged() {
         completed_text("created"),
         completed_with_calls(
             "",
-            vec![tool_call("c2", "delete_file", r#"{"path":"a.txt"}"#)],
+            vec![tool_call("c2", "bash", r#"{"command":"rm a.txt"}"#)],
         ),
         completed_text("deleted"),
     ])

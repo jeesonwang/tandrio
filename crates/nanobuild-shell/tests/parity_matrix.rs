@@ -634,7 +634,7 @@ async fn rewind_does_not_restore_files_from_checkpoints() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "delete_file", r#"{"path":"keep.txt"}"#)],
+            vec![tool_call("c1", "bash", r#"{"command":"rm keep.txt"}"#)],
         ),
         completed_text("deleted"),
     ])

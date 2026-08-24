@@ -171,7 +171,6 @@ fn tool_label(name: &str) -> &str {
         "grep" => "Search",
         "write_file" => "Write",
         "search_replace" => "Edit",
-        "delete_file" => "Delete",
         "bash" => "Bash",
         "get_task_output" => "Wait",
         "kill_task" => "Kill",

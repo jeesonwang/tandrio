@@ -224,7 +224,7 @@ async fn summary_contains_unified_diff() {
 }
 
 #[test]
-fn mutation_intent_covers_create_modify_and_delete() {
+fn mutation_intent_covers_create_and_modify() {
     let cwd = std::path::Path::new("/tmp");
     assert!(matches!(
         mutation_intent_for(cwd, "write_file", &serde_json::json!({"path": "a.txt"})),
@@ -238,10 +238,9 @@ fn mutation_intent_covers_create_modify_and_delete() {
         ),
         Some(MutationIntent::Write { raw_path }) if raw_path == "b.txt"
     ));
-    assert!(matches!(
-        mutation_intent_for(cwd, "delete_file", &serde_json::json!({"path": "c.txt"})),
-        Some(MutationIntent::Delete { raw_path }) if raw_path == "c.txt"
-    ));
+    assert!(
+        mutation_intent_for(cwd, "delete_file", &serde_json::json!({"path": "c.txt"})).is_none()
+    );
     assert!(mutation_intent_for(
         cwd,
         "read_file",
