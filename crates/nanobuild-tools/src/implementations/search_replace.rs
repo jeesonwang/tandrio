@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::TextDiff;
 
@@ -6,15 +7,21 @@ use crate::anchored::write_nofollow;
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchReplaceArgs {
+    #[schemars(
+        description = "The path to the file to modify. You can use either a relative path in the workspace or an absolute path."
+    )]
     pub file_path: String,
+    #[schemars(description = "The text to replace")]
     pub old_string: String,
+    #[schemars(description = "The text to replace it with (must be different from old_string)")]
     pub new_string: String,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_bool"
     )]
+    #[schemars(description = "Replace all occurrences of old_string (default false)")]
     pub replace_all: bool,
 }
 
@@ -30,20 +37,10 @@ impl Tool for SearchReplaceTool {
     }
 
     fn description(&self) -> &'static str {
-        "Replace text in a file. Empty old_string is illegal; use write_file for whole-file writes."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "file_path": { "type": "string" },
-                "old_string": { "type": "string" },
-                "new_string": { "type": "string" },
-                "replace_all": { "type": "boolean" }
-            },
-            "required": ["file_path", "old_string", "new_string"]
-        })
+        "Replace an exact string in a file.\n\n\
+         - `read_file` prefixes each line with \"LINE_NUMBER|\". That prefix is not part of the file: match only what comes after the |, with its exact indentation.\n\
+         - `old_string` must match exactly one place in the file. If it appears more than once, add surrounding lines to make it unique, or set `replace_all` to change every occurrence (handy for renaming an identifier).\n\
+         - Empty old_string is illegal; use write_file to replace the whole file."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

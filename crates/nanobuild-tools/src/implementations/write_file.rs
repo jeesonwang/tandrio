@@ -1,13 +1,18 @@
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::anchored::write_nofollow;
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct WriteFileArgs {
+    #[schemars(
+        description = "The path of the file to write. Relative to the workspace or absolute."
+    )]
     pub path: String,
+    #[schemars(description = "The full file content to write.")]
     pub content: String,
 }
 
@@ -23,18 +28,9 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Create or overwrite a text file. Parent directories are created as needed."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string" },
-                "content": { "type": "string" }
-            },
-            "required": ["path", "content"]
-        })
+        "Create or overwrite a file.\n\n\
+         - Writing to an existing path replaces the file — read it first with the read_file tool.\n\
+         - Parent directories are created for you."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

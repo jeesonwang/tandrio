@@ -24,6 +24,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 ## Requirements
 
 - Rust **1.85.0** (`rust-toolchain.toml`)
+- `rg` (ripgrep) on `PATH` for the `grep` tool (`RG_BIN_PATH` overrides the binary)
 - An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers; set `auth_scheme = "none"`)
 
 ## Install
@@ -254,6 +255,7 @@ After permission preflight (parse, preview, deny, and prompts stay one-call-at-a
 src/
 ├── tool.rs / dispatch.rs / bridge.rs / permission.rs / preview.rs / paths.rs
 ├── serde_lenient.rs                  # string numbers / bools from models
+├── schema.rs                         # generate_schema from Args types
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs

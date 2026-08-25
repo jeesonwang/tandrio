@@ -62,6 +62,45 @@ fn first_nonempty_id(value: &Value) -> Option<String> {
     }
 }
 
+pub fn deserialize_lenient_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    lenient_string_list_from_json(&value).ok_or_else(|| {
+        D::Error::custom(format!(
+            "expected a list of string ids (or a single string), got {value}"
+        ))
+    })
+}
+
+fn lenient_string_list_from_json(value: &Value) -> Option<Vec<String>> {
+    fn item_to_string(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    match value {
+        Value::Array(items) => items.iter().map(item_to_string).collect(),
+        Value::Null => Some(Vec::new()),
+        other => item_to_string(other).map(|s| vec![s]),
+    }
+}
+
+pub fn resolve_task_ids(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+    for id in ids {
+        let id = id.trim();
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
 pub fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,

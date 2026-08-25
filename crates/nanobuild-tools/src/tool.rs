@@ -183,11 +183,10 @@ pub struct ToolRunResult {
 
 #[async_trait]
 pub trait Tool: Send + Sync + 'static {
-    type Args: DeserializeOwned + Send;
+    type Args: DeserializeOwned + Send + schemars::JsonSchema;
     type Output: Into<ToolRunResult> + Send;
     fn id(&self) -> &'static str;
     fn description(&self) -> &'static str;
-    fn parameters_schema(&self) -> serde_json::Value;
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output;
 }
 

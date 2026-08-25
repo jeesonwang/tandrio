@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -11,7 +12,7 @@ use nanobuild_tools::{
 
 struct PingTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct PingArgs {
     n: u32,
 }
@@ -29,14 +30,6 @@ impl Tool for PingTool {
         "ping"
     }
 
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": { "n": { "type": "integer" } },
-            "required": ["n"]
-        })
-    }
-
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         ToolRunResult {
             ok: true,
@@ -48,7 +41,7 @@ impl Tool for PingTool {
 
 struct ContextProbeTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct EmptyArgs {}
 
 #[async_trait]
@@ -62,10 +55,6 @@ impl Tool for ContextProbeTool {
 
     fn description(&self) -> &'static str {
         "probe tool context"
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": {} })
     }
 
     async fn run(&self, ctx: &ToolContext, _args: Self::Args) -> Self::Output {

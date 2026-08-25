@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::tasks::{KillOutcome, TaskRegistry};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct KillTaskArgs {
+    #[serde(deserialize_with = "crate::serde_lenient::deserialize_lenient_task_id")]
+    #[schemars(description = "The task ID to terminate")]
     pub task_id: String,
 }
 
@@ -30,19 +33,6 @@ impl Tool for KillTaskTool {
          - Pass its task_id.\n\
          - Sends SIGTERM/SIGKILL to a bash task.\n\
          - Returns success if the task was killed or had already exited."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "task_id": {
-                    "type": "string",
-                    "description": "The task ID to terminate"
-                }
-            },
-            "required": ["task_id"]
-        })
     }
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {

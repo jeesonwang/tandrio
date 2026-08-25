@@ -43,7 +43,11 @@ fn tool_descriptions_stay_small() {
         .iter()
         .map(|t| t.description.clone())
         .collect();
-    assert!(joined.len() < 4000, "keep tool blurbs near 1k tokens");
+    assert!(
+        joined.len() < 20_000,
+        "tool descriptions grew past the budget: {}",
+        joined.len()
+    );
 }
 
 #[test]

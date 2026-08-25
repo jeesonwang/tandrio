@@ -8,6 +8,7 @@ mod paths;
 mod permission;
 mod preview;
 pub mod rules;
+mod schema;
 mod serde_lenient;
 mod shell_state;
 mod tasks;
@@ -36,6 +37,7 @@ pub use rules::{
     PolicyCompileError, PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction,
     RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
 };
+pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, ShellState};
 pub use tasks::{BackgroundTask, KillOutcome, TaskRegistry, TaskSnapshot, TaskStatus};
 pub use tool::{

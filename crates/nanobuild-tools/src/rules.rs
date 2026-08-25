@@ -94,6 +94,12 @@ impl ApprovedAccessSet {
         }
     }
 
+    fn allows_rule_call_wide(&self, rule_index: usize) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.rule_index == rule_index && matches!(entry.scope, ApprovalScope::CallWide)
+        })
+    }
+
     fn allows(&self, rule_index: usize, canonical: &Path) -> bool {
         self.entries.iter().any(|entry| {
             entry.rule_index == rule_index
@@ -182,6 +188,10 @@ impl ReadPathGuard {
         }
     }
 
+    pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
+        self.policy.blocked_read_globs(phase)
+    }
+
     pub fn blocks_read(&self, path: &Path, phase: &ReadGuardPhase) -> bool {
         let evaluated = self
             .policy
@@ -257,6 +267,28 @@ impl PermissionPolicy {
         Ok(Self {
             rules: Arc::new(compiled),
         })
+    }
+
+    pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
+        self.rules
+            .iter()
+            .enumerate()
+            .filter_map(|(index, rule)| {
+                if !matches!(rule.tool, RuleTool::Read | RuleTool::Any) {
+                    return None;
+                }
+                let pattern = rule.raw_pattern.clone()?;
+                let exclude = match rule.action {
+                    RuleAction::Deny => true,
+                    RuleAction::Ask => match phase {
+                        ReadGuardPhase::Preview => true,
+                        ReadGuardPhase::Execute(set) => !set.allows_rule_call_wide(index),
+                    },
+                    RuleAction::Allow => false,
+                };
+                exclude.then_some(pattern)
+            })
+            .collect()
     }
 
     pub fn has_bash_deny_rules(&self) -> bool {

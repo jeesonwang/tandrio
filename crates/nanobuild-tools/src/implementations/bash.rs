@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc::Sender;
@@ -22,20 +23,40 @@ const STREAM_FLUSH: usize = 512;
 const SIGTERM_GRACE: Duration = Duration::from_millis(200);
 const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Deserialize)]
+fn schema_default_timeout_ms() -> Option<u64> {
+    Some(120_000)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BashArgs {
+    #[schemars(description = "The bash command to run.")]
     pub command: String,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
     )]
+    #[schemars(
+        with = "crate::schema::IntegerSchema",
+        default = "schema_default_timeout_ms",
+        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 minutes), enforced for foreground commands only."
+    )]
     pub timeout: Option<u64>,
+    #[schemars(
+        description = "One sentence explanation as to why this command needs to be run and how it contributes to the goal."
+    )]
     pub description: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Set to true for long-running commands that should run in the background (e.g., dev servers, long builds). Returns a task id immediately while the command keeps running in the background. Check on it later with the get_task_output tool. You do not need to use '&' at the end of the command when using this parameter."
+    )]
     pub background: Option<bool>,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
+    )]
+    #[schemars(
+        with = "crate::schema::IntegerSchema",
+        description = "Wait this long then background if still running. 0 is the same as background=true."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -581,30 +602,13 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &'static str {
-        "Run a shell command. timeout is milliseconds (default 120000, max 300000). Use background or block_until_ms for long jobs."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "command": { "type": "string" },
-                "timeout": {
-                    "type": "integer",
-                    "description": "Timeout in milliseconds (default 120000, max 300000)"
-                },
-                "description": { "type": "string" },
-                "background": {
-                    "type": "boolean",
-                    "description": "Return immediately with a task_id"
-                },
-                "block_until_ms": {
-                    "type": "integer",
-                    "description": "Wait this long then background if still running"
-                }
-            },
-            "required": ["command"]
-        })
+        "Run a bash command and return its output.\n\n\
+         Usage notes:\n\
+         - You can specify an optional timeout in milliseconds (up to 300000ms). If not specified, foreground commands will timeout after 120000ms. Background tasks are not bounded by the default: with timeout omitted or 0 they run until they exit or are killed; a positive timeout still applies.\n\
+         - Timeout enforcement: when the timeout fires, the wrapper kills the child process group (SIGTERM, escalated to SIGKILL after a ~200ms grace period). Descendants that did not detach via `setsid` / `nohup` will also be killed. `timeout: 0` in `background: true` mode disables the wrapper timeout entirely; the child's lifetime is owned by the model via kill_task.\n\
+         - If the output exceeds 32768 bytes, the middle is truncated (you keep the beginning and end).\n\
+         - You can use the background parameter to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. Check on it later with the get_task_output tool. You do not need to use '&' at the end of the command when using this parameter.\n\
+         - block_until_ms waits this long then backgrounds the command if it is still running. 0 is the same as background=true."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

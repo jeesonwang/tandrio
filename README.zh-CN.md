@@ -24,6 +24,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 ## 环境
 
 - Rust **1.85.0**（见 `rust-toolchain.toml`）
+- `grep` 需要 PATH 上的 `rg`（ripgrep）；可用 `RG_BIN_PATH` 覆盖
 - OpenAI 兼容端点或 Anthropic Messages 的 API key（无鉴权的本地服务不需要，配置 `auth_scheme = "none"` 即可）
 
 ## 安装
@@ -254,6 +255,7 @@ src/
 src/
 ├── tool.rs / dispatch.rs / bridge.rs / permission.rs / preview.rs / paths.rs
 ├── serde_lenient.rs                  # 模型常把数字 / 布尔写成字符串
+├── schema.rs                         # 从 Args 类型 generate_schema
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs

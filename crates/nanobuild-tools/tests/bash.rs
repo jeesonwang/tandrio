@@ -1104,23 +1104,76 @@ async fn get_task_output_accepts_grok_build_aliases() {
 }
 
 #[tokio::test]
-async fn get_task_output_rejects_multiple_task_ids() {
+async fn get_task_output_wait_all_multiple_task_ids() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
+    let first = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "printf one",
+                "background": true
+            }),
+            "w-multi-a",
+        )
+        .await;
+    let second = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "printf two",
+                "background": true
+            }),
+            "w-multi-b",
+        )
+        .await;
+    assert!(first.ok, "{}", first.prompt_text);
+    assert!(second.ok, "{}", second.prompt_text);
+    let id_a = first
+        .prompt_text
+        .lines()
+        .find_map(|l| l.strip_prefix("task_id: "))
+        .expect("first task id")
+        .trim()
+        .to_string();
+    let id_b = second
+        .prompt_text
+        .lines()
+        .find_map(|l| l.strip_prefix("task_id: "))
+        .expect("second task id")
+        .trim()
+        .to_string();
     let out = bridge
         .call(
             ctx(dir.path()),
             "get_task_output",
-            serde_json::json!({"task_ids": ["b-one", "b-two"], "timeout_ms": 0}),
+            serde_json::json!({"task_ids": [id_a, id_b], "timeout_ms": 5000}),
             "w-multi",
         )
         .await;
-    assert!(!out.ok);
+    assert!(out.ok, "{}", out.prompt_text);
     assert!(
-        out.prompt_text.contains("invalid arguments"),
+        out.prompt_text.contains("wait_all") || out.summary.contains("wait_all"),
         "{}",
         out.prompt_text
     );
+    let polled = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_ids": [id_a, id_b], "timeout": 0}),
+            "w-multi-poll",
+        )
+        .await;
+    assert!(polled.ok, "{}", polled.prompt_text);
+    assert!(
+        polled.prompt_text.contains("poll") || polled.summary.contains("poll"),
+        "{}",
+        polled.prompt_text
+    );
+    bridge.kill_all_background().await;
 }
 
 #[test]

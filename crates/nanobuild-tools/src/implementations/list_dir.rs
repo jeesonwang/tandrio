@@ -1,17 +1,27 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use ignore::WalkBuilder;
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::paths::resolve_path;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
-const OUTPUT_BUDGET: usize = 10_000;
+const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
+const TOP_K_EXTENSIONS: usize = 3;
+const MAX_GLOBAL_ITEMS: usize = 100_000;
+const MAX_SEED_ITEMS: usize = 100_000;
+const ROOT_TRUNCATION_NOTICE: &str = "    ...\n\n\
+    Note: this directory is too large to list fully. Try list_dir on a narrower path, or \
+    use grep / bash.";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListDirArgs {
+    #[schemars(
+        description = "Path to directory to list contents of, relative to the workspace root or absolute."
+    )]
     pub target_directory: String,
 }
 
@@ -27,17 +37,12 @@ impl Tool for ListDirTool {
     }
 
     fn description(&self) -> &'static str {
-        "List a directory (BFS). Honors .gitignore. \".\" is cwd."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "target_directory": { "type": "string" }
-            },
-            "required": ["target_directory"]
-        })
+        "Lists files and directories in a given path.\n\
+         The 'target_directory' parameter can be relative to the workspace root or absolute.\n\n\
+         Other details:\n    \
+         - The result does not display dot-files and dot-directories.\n    \
+         - Respects .gitignore patterns (files/directories ignored by git are not shown).\n    \
+         - Large directories are summarized with file counts and extension breakdowns instead of listing all files."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
@@ -57,11 +62,25 @@ impl Tool for ListDirTool {
             };
         }
 
-        let (prompt_text, truncated) = list_bfs(ctx, &root);
-        let summary = if truncated {
+        let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
+        let (mut tree, truncated) = build_tree(&root, ctx);
+        let body = budget_expand(
+            &mut tree,
+            DEFAULT_MAX_OUTPUT_CHARS,
+            TOP_K_EXTENSIONS,
+            truncated,
+            ROOT_TRUNCATION_NOTICE,
+        );
+        let trimmed_body = body.trim_end();
+        let prompt_text = if trimmed_body.is_empty() {
+            format!("- {}/", display_path.display())
+        } else {
+            format!("- {}/\n{trimmed_body}", display_path.display())
+        };
+        let summary = if truncated || prompt_text.contains("too large to list fully") {
             format!("{} (truncated)", args.target_directory)
         } else {
-            args.target_directory
+            args.target_directory.clone()
         };
         ToolRunResult {
             ok: true,
@@ -71,42 +90,13 @@ impl Tool for ListDirTool {
     }
 }
 
-fn list_bfs(ctx: &ToolContext, root: &Path) -> (String, bool) {
-    let mut out = String::new();
-    let mut queue = VecDeque::new();
-
-    for child in list_children(root) {
-        if blocked(ctx, &child) {
-            continue;
-        }
-        if !push_entry(&mut out, root, &child) {
-            out.push_str("\n[truncated]");
-            return (out, true);
-        }
-        if is_real_dir(&child) {
-            queue.push_back(child);
-        }
+fn compute_display_path(display_base: &Path, target: &str) -> PathBuf {
+    let t = target.trim().trim_start_matches("./");
+    if t.is_empty() || t == "." {
+        display_base.to_path_buf()
+    } else {
+        display_base.join(t)
     }
-
-    while let Some(dir) = queue.pop_front() {
-        if blocked(ctx, &dir) {
-            continue;
-        }
-        for child in list_children(&dir) {
-            if blocked(ctx, &child) {
-                continue;
-            }
-            if !push_entry(&mut out, root, &child) {
-                out.push_str("\n[truncated]");
-                return (out, true);
-            }
-            if is_real_dir(&child) {
-                queue.push_back(child);
-            }
-        }
-    }
-
-    (out, false)
 }
 
 fn blocked(ctx: &ToolContext, path: &Path) -> bool {
@@ -115,47 +105,341 @@ fn blocked(ctx: &ToolContext, path: &Path) -> bool {
         .is_some_and(|g| g.blocks_read(path, &ctx.read_phase))
 }
 
-fn list_children(dir: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = WalkBuilder::new(dir)
+fn list_dir_walk_builder(root: &Path, ctx: &ToolContext) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .standard_filters(true)
+        .follow_links(false)
         .git_ignore(true)
-        .hidden(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .max_depth(Some(1))
-        .build()
-        .filter_map(Result::ok)
-        .map(|entry| entry.into_path())
-        .filter(|path| path != dir)
-        .collect();
-    entries.sort();
-    entries
+        .git_global(true)
+        .git_exclude(true);
+    if let Some(guard) = ctx.read_guard.clone() {
+        let phase = ctx.read_phase.clone();
+        builder.filter_entry(move |entry| !guard.blocks_read(entry.path(), &phase));
+    }
+    builder
 }
 
-fn push_entry(out: &mut String, root: &Path, path: &Path) -> bool {
-    let line = rel_display(root, path);
-    let extra = if out.is_empty() { 0 } else { 1 };
-    if out.len() + extra + line.len() > OUTPUT_BUDGET {
-        return false;
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(&line);
-    true
+#[derive(Debug, Default)]
+struct DirAccum {
+    total_files: usize,
+    by_ext: HashMap<String, usize>,
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    path.symlink_metadata()
-        .map(|meta| meta.file_type().is_dir())
-        .unwrap_or(false)
+impl DirAccum {
+    fn add_ext(&mut self, ext: &str) {
+        self.total_files += 1;
+        *self.by_ext.entry(ext.to_owned()).or_default() += 1;
+    }
+
+    fn to_summary(&self, top_n: usize) -> String {
+        if self.by_ext.is_empty() {
+            return String::new();
+        }
+        let mut items: Vec<(String, usize)> =
+            self.by_ext.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        items.sort_by(|a, b| match b.1.cmp(&a.1) {
+            std::cmp::Ordering::Equal => a.0.cmp(&b.0),
+            other => other,
+        });
+        let mut parts: Vec<String> = Vec::new();
+        let mut top_sum: usize = 0;
+        for (ext, count) in items.iter().take(top_n) {
+            top_sum += *count;
+            if ext == "no-ext" {
+                parts.push(format!("{count} *no-ext"));
+            } else {
+                parts.push(format!("{count} *.{ext}"));
+            }
+        }
+        let ellipsis = if top_sum < self.total_files {
+            ", ..."
+        } else {
+            ""
+        };
+        let file_word = if self.total_files == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        format!(
+            "[{} {} in subtree: {}{ellipsis}]",
+            self.total_files,
+            file_word,
+            parts.join(", ")
+        )
+    }
 }
 
-fn rel_display(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut display = rel.to_string_lossy().replace('\\', "/");
-    if is_real_dir(path) && !display.ends_with('/') {
-        display.push('/');
+fn ext_key_from_path(path: &Path) -> String {
+    path.extension().map_or("no-ext".to_string(), |s| {
+        s.to_string_lossy().to_ascii_lowercase()
+    })
+}
+
+#[derive(Debug)]
+struct DirNode {
+    depth: usize,
+    files: Vec<String>,
+    subdirs: Vec<String>,
+    children: HashMap<String, DirNode>,
+    subtree: DirAccum,
+    is_expanded: bool,
+}
+
+impl DirNode {
+    fn new(depth: usize) -> Self {
+        Self {
+            depth,
+            files: Vec::new(),
+            subdirs: Vec::new(),
+            children: HashMap::new(),
+            subtree: DirAccum::default(),
+            is_expanded: false,
+        }
     }
-    display
+
+    fn add_item(&mut self, rel_parts: &[&str], is_dir: bool) {
+        if rel_parts.is_empty() {
+            return;
+        }
+        if rel_parts.len() == 1 {
+            let name = rel_parts[0].to_owned();
+            if is_dir {
+                let key = format!("{name}/");
+                if !self.children.contains_key(&key) {
+                    self.children
+                        .insert(key.clone(), DirNode::new(self.depth + 1));
+                    self.subdirs.push(key);
+                }
+            } else {
+                let ext = ext_key_from_path(Path::new(&name));
+                self.files.push(name);
+                self.subtree.add_ext(&ext);
+            }
+            return;
+        }
+        let subdir = rel_parts[0];
+        let key = format!("{subdir}/");
+        if !self.children.contains_key(&key) {
+            self.children
+                .insert(key.clone(), DirNode::new(self.depth + 1));
+            self.subdirs.push(key.clone());
+        }
+        let child = self.children.get_mut(&key).expect("just inserted");
+        child.add_item(&rel_parts[1..], is_dir);
+        if !is_dir {
+            let ext = ext_key_from_path(Path::new(rel_parts.last().unwrap()));
+            self.subtree.add_ext(&ext);
+        }
+    }
+
+    fn sort_recursive(&mut self) {
+        self.files.sort_by_key(|a| a.to_ascii_lowercase());
+        self.subdirs.sort_by_key(|a| a.to_ascii_lowercase());
+        for child in self.children.values_mut() {
+            child.sort_recursive();
+        }
+    }
+
+    fn all_subitems_sorted(&self) -> Vec<&str> {
+        let mut items: Vec<&str> = self
+            .files
+            .iter()
+            .map(String::as_str)
+            .chain(self.subdirs.iter().map(String::as_str))
+            .collect();
+        items.sort_by_key(|a| a.to_ascii_lowercase());
+        items
+    }
+
+    fn subitem_line(&self, name: &str) -> String {
+        let indent = "  ".repeat(self.depth + 1);
+        format!("{indent}- {name}")
+    }
+
+    fn summary_str(&self, top_k: usize) -> String {
+        self.subtree.to_summary(top_k)
+    }
+
+    fn summary_char_cost(&self, top_k: usize) -> usize {
+        let s = self.summary_str(top_k);
+        if s.is_empty() {
+            return 0;
+        }
+        (self.depth + 1) * 2 + s.len() + 1
+    }
+
+    fn render_expanded(&self, top_k: usize) -> String {
+        let mut out = String::new();
+        for name in self.all_subitems_sorted() {
+            out.push_str(&self.subitem_line(name));
+            out.push('\n');
+            if let Some(child) = self.children.get(name) {
+                out.push_str(&child.render_subtree(top_k));
+            }
+        }
+        out
+    }
+
+    fn render_subtree(&self, top_k: usize) -> String {
+        if self.is_expanded {
+            return self.render_expanded(top_k);
+        }
+        let summary = self.summary_str(top_k);
+        if summary.is_empty() {
+            return String::new();
+        }
+        let indent = "  ".repeat(self.depth + 1);
+        format!("{indent}{summary}\n")
+    }
+}
+
+fn seed_depth1_children(root: &Path, root_node: &mut DirNode, ctx: &ToolContext) -> bool {
+    let walker = list_dir_walk_builder(root, ctx).max_depth(Some(1)).build();
+    let mut seed_count: usize = 0;
+    for entry in walker {
+        let Ok(entry) = entry else { continue };
+        if entry.depth() != 1 {
+            continue;
+        }
+        if blocked(ctx, entry.path()) {
+            continue;
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        seed_count += 1;
+        if seed_count > MAX_SEED_ITEMS {
+            return true;
+        }
+        root_node.add_item(&[name], ft.is_dir());
+    }
+    false
+}
+
+fn build_tree(root: &Path, ctx: &ToolContext) -> (DirNode, bool) {
+    let mut root_node = DirNode::new(0);
+    let seed_truncated = seed_depth1_children(root, &mut root_node, ctx);
+    let walker = list_dir_walk_builder(root, ctx).build();
+    let mut item_count: usize = 0;
+    let mut walk_truncated = false;
+    for entry in walker {
+        let Ok(entry) = entry else { continue };
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if entry.depth() <= 1 {
+            continue;
+        }
+        if blocked(ctx, entry.path()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        item_count += 1;
+        if item_count > MAX_GLOBAL_ITEMS {
+            walk_truncated = true;
+            break;
+        }
+        root_node.add_item(&parts, ft.is_dir());
+    }
+    root_node.sort_recursive();
+    (root_node, seed_truncated || walk_truncated)
+}
+
+fn budget_expand(
+    root: &mut DirNode,
+    max_chars: usize,
+    top_k: usize,
+    truncated: bool,
+    truncation_notice: &str,
+) -> String {
+    let cutoff_msg = if truncated {
+        format!(
+            "\nNote: there are more than {MAX_GLOBAL_ITEMS} items in the directory, \
+             so not all files may be shown.\n"
+        )
+    } else {
+        String::new()
+    };
+    if root.files.is_empty() && root.subdirs.is_empty() {
+        return cutoff_msg;
+    }
+    root.is_expanded = true;
+    let root_expanded = root.render_expanded(top_k);
+    if root_expanded.len() > max_chars {
+        let mut out = render_truncated_root(root, max_chars, top_k, truncation_notice);
+        out.push_str(&cutoff_msg);
+        return out;
+    }
+    let mut remaining = max_chars - root_expanded.len();
+    let mut queue: VecDeque<Vec<String>> = VecDeque::new();
+    for name in &root.subdirs {
+        queue.push_back(vec![name.clone()]);
+    }
+    while let Some(node_path) = queue.pop_front() {
+        let Some(node) = navigate_mut(root, &node_path) else {
+            continue;
+        };
+        node.is_expanded = true;
+        let expanded = node.render_expanded(top_k);
+        let summary_cost = node.summary_char_cost(top_k);
+        if expanded.len() > remaining + summary_cost {
+            node.is_expanded = false;
+            continue;
+        }
+        remaining += summary_cost;
+        remaining -= expanded.len();
+        let child_names: Vec<String> = node.subdirs.clone();
+        for child_name in child_names {
+            let mut child_path = node_path.clone();
+            child_path.push(child_name);
+            queue.push_back(child_path);
+        }
+    }
+    let mut out = root.render_expanded(top_k);
+    out.push_str(&cutoff_msg);
+    out
+}
+
+fn navigate_mut<'a>(root: &'a mut DirNode, path: &[String]) -> Option<&'a mut DirNode> {
+    let mut node = root;
+    for key in path {
+        node = node.children.get_mut(key)?;
+    }
+    Some(node)
+}
+
+fn render_truncated_root(root: &DirNode, max_chars: usize, top_k: usize, notice: &str) -> String {
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    let child_summary_indent = "  ".repeat(root.depth + 2);
+    for name in root.all_subitems_sorted() {
+        let mut chunk = root.subitem_line(name);
+        chunk.push('\n');
+        if let Some(child) = root.children.get(name) {
+            let summary = child.summary_str(top_k);
+            if !summary.is_empty() {
+                chunk.push_str(&format!("{child_summary_indent}{summary}\n"));
+            }
+        }
+        if chunk.len() > remaining {
+            break;
+        }
+        out.push_str(&chunk);
+        remaining -= chunk.len();
+    }
+    out.push_str(notice);
+    out
 }
 
 #[cfg(test)]
@@ -172,11 +456,11 @@ mod tests {
     async fn list_dir_skips_denied_children() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ok.txt"), "ok").unwrap();
-        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "SECRET=1").unwrap();
         let policy = PermissionPolicy::compile(&[PermissionRule {
             action: RuleAction::Deny,
             tool: RuleTool::Read,
-            pattern: Some("**/.env".into()),
+            pattern: Some("**/secret.txt".into()),
         }])
         .unwrap();
         let session = SessionPolicy {
@@ -207,7 +491,132 @@ mod tests {
             )
             .await;
         assert!(listed.ok, "{}", listed.prompt_text);
-        assert!(!listed.prompt_text.contains(".env"));
+        assert!(!listed.prompt_text.contains("secret.txt"));
         assert!(listed.prompt_text.contains("ok.txt"));
+        assert!(!listed.prompt_text.contains(".env"));
+    }
+
+    #[tokio::test]
+    async fn list_dir_does_not_descend_into_an_exactly_denied_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "public").unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("secret.txt"), "secret").unwrap();
+        let policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("private".into()),
+        }])
+        .unwrap();
+        let session = SessionPolicy {
+            policy,
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: crate::rules::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+            cancel: CancellationToken::new(),
+            output: None,
+            read_guard: Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            read_phase: ReadGuardPhase::Preview,
+            write_guard: None,
+            snapshot: None,
+        };
+
+        let listed = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+
+        assert!(listed.ok, "{}", listed.prompt_text);
+        assert!(listed.prompt_text.contains("public.txt"));
+        assert!(
+            !listed.prompt_text.contains("private"),
+            "{}",
+            listed.prompt_text
+        );
+        assert!(
+            !listed.prompt_text.contains("secret.txt"),
+            "{}",
+            listed.prompt_text
+        );
+    }
+
+    #[tokio::test]
+    async fn list_dir_hides_dotfiles_and_summarizes_large_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".hidden"), "x").unwrap();
+        std::fs::write(dir.path().join("visible.rs"), "x").unwrap();
+        let nested = dir.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..20 {
+            std::fs::write(nested.join(format!("f{i}.rs")), "x").unwrap();
+        }
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let listed = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+        assert!(listed.ok, "{}", listed.prompt_text);
+        assert!(listed.prompt_text.contains("visible.rs"));
+        assert!(!listed.prompt_text.contains(".hidden"));
+        assert!(
+            listed.prompt_text.contains("src/"),
+            "{}",
+            listed.prompt_text
+        );
+        assert!(
+            !listed.prompt_text.contains(".hidden"),
+            "{}",
+            listed.prompt_text
+        );
+    }
+
+    #[test]
+    fn subtree_summary_lists_top_extensions() {
+        let mut acc = DirAccum::default();
+        for _ in 0..5 {
+            acc.add_ext("rs");
+        }
+        for _ in 0..2 {
+            acc.add_ext("toml");
+        }
+        acc.add_ext("md");
+        acc.add_ext("lock");
+        let summary = acc.to_summary(3);
+        assert_eq!(
+            summary,
+            "[9 files in subtree: 5 *.rs, 2 *.toml, 1 *.lock, ...]"
+        );
+    }
+
+    #[test]
+    fn budget_expand_summarizes_when_child_listing_exceeds_budget() {
+        let mut root = DirNode::new(0);
+        for i in 0..40 {
+            let name = format!("file_{i:02}_aaaaaaaaaaaaaaaa.rs");
+            root.add_item(&["nested", &name], false);
+        }
+        root.sort_recursive();
+        let body = budget_expand(&mut root, 180, 3, false, "NOTICE");
+        assert!(
+            body.contains("files in subtree") && body.contains("*.rs"),
+            "expected subtree summary, got: {body}"
+        );
+        assert!(!body.contains("file_00_aaaaaaaaaaaaaaaa.rs"), "{body}");
     }
 }

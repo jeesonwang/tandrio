@@ -1,22 +1,40 @@
 use std::io::{BufRead, BufReader};
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::paths::resolve_path;
+use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
-#[derive(Debug, Deserialize)]
+fn schema_default_offset() -> Option<i64> {
+    Some(1)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadFileArgs {
+    #[schemars(
+        description = "The path of the file to read. You can use either a relative path in the workspace or an absolute path. If an absolute path is provided, it will be preserved as is."
+    )]
     pub target_file: String,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_i64"
     )]
+    #[schemars(
+        with = "IntegerSchema",
+        default = "schema_default_offset",
+        description = "The line number to start reading from. Only provide if the file is too large to read at once."
+    )]
     pub offset: Option<i64>,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
+    )]
+    #[schemars(
+        with = "IntegerSchema",
+        description = "The number of lines to read. Only provide if the file is too large to read at once."
     )]
     pub limit: Option<usize>,
 }
@@ -33,19 +51,11 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read a text file. offset is 1-indexed; negative counts from the end. Default 1000 lines."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "target_file": { "type": "string" },
-                "offset": { "type": "integer" },
-                "limit": { "type": "integer" }
-            },
-            "required": ["target_file"]
-        })
+        "Read a file.\n\n\
+         Usage:\n\
+         - The target_file parameter can be a relative path in the workspace or an absolute path\n\
+         - By default, it reads up to 1000 lines starting from the beginning of the file\n\
+         - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end"
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
@@ -411,8 +421,7 @@ mod tests {
                 &ctx,
                 GrepArgs {
                     pattern: "hello".into(),
-                    path: None,
-                    glob: None,
+                    ..Default::default()
                 },
             )
             .await;

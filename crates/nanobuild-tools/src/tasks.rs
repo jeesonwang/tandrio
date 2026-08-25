@@ -162,6 +162,40 @@ impl TaskRegistry {
         }
     }
 
+    pub async fn wait_all(
+        &self,
+        ids: &[String],
+        timeout_ms: u64,
+    ) -> Vec<(String, Option<TaskSnapshot>)> {
+        let snapshots = || {
+            ids.iter()
+                .map(|id| (id.clone(), self.snapshot(id)))
+                .collect::<Vec<_>>()
+        };
+        if timeout_ms == 0 {
+            return snapshots();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let pending: Vec<String> = ids
+                .iter()
+                .filter(|id| {
+                    self.snapshot(id)
+                        .is_some_and(|snap| snap.status.is_running())
+                })
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                return snapshots();
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return snapshots();
+            }
+            let _ = self.wait(&pending[0], remaining.as_millis() as u64).await;
+        }
+    }
+
     pub async fn kill(&self, id: &str) -> KillOutcome {
         let Some(targets) = self.take_for_kill(Some(id)) else {
             return KillOutcome::NotFound;

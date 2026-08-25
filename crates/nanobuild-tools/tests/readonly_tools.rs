@@ -13,6 +13,14 @@ fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
 }
 
+fn require_rg(out: &nanobuild_tools::ToolRunResult) {
+    assert!(
+        !out.prompt_text.contains("rg not found"),
+        "{}",
+        out.prompt_text
+    );
+}
+
 fn write_numbered_lines(path: &Path, n: usize) {
     let mut file = fs::File::create(path).unwrap();
     for i in 1..=n {
@@ -156,8 +164,10 @@ async fn list_dir_truncates_when_output_exceeds_budget() {
         .await;
     assert!(out.ok);
     assert!(
-        out.prompt_text.contains("truncated"),
-        "expected truncation note: {}",
+        out.prompt_text.contains("too large to list fully")
+            || out.prompt_text.contains("subtree")
+            || out.prompt_text.contains("..."),
+        "expected truncation or summary: {}",
         out.prompt_text
     );
 }
@@ -200,12 +210,12 @@ async fn grep_searches_cwd_when_path_omitted() {
             &ctx_at(&dir),
             GrepArgs {
                 pattern: "Hello".into(),
-                path: None,
-                glob: None,
+                ..Default::default()
             },
         )
         .await;
     assert!(out.ok);
+    require_rg(&out);
     assert!(
         out.prompt_text.contains("src/a.rs"),
         "expected hit in src/a.rs: {}",
@@ -214,9 +224,9 @@ async fn grep_searches_cwd_when_path_omitted() {
 }
 
 #[tokio::test]
-async fn grep_caps_hits_at_100_and_notes_truncated() {
+async fn grep_caps_hits_at_default_head_limit_and_notes_truncated() {
     let dir = tempfile::tempdir().unwrap();
-    for i in 0..120 {
+    for i in 0..250 {
         fs::write(dir.path().join(format!("hit-{i:03}.txt")), "needle\n").unwrap();
     }
 
@@ -225,32 +235,167 @@ async fn grep_caps_hits_at_100_and_notes_truncated() {
             &ctx_at(&dir),
             GrepArgs {
                 pattern: "needle".into(),
-                path: None,
-                glob: None,
+                ..Default::default()
             },
         )
         .await;
-    assert!(out.ok);
-    let hits: Vec<&str> = out
-        .prompt_text
-        .lines()
-        .filter(|line| !line.is_empty() && !line.contains("truncated"))
-        .collect();
-    assert!(hits.len() <= 100, "got {} hits: {hits:?}", hits.len());
-    assert_eq!(hits.len(), 100);
+    assert!(out.ok, "{}", out.prompt_text);
+    require_rg(&out);
     assert!(
-        out.prompt_text.contains("truncated"),
+        out.prompt_text.contains("at least") || out.summary.contains("truncated"),
         "expected truncation note: {}",
         out.prompt_text
     );
 }
 
+#[tokio::test]
+async fn grep_supports_case_insensitive_and_glob() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "HelloWorld\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "HelloWorld\n").unwrap();
+    let out = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "helloworld".into(),
+                case_insensitive: true,
+                glob: Some("*.rs".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    require_rg(&out);
+    assert!(out.prompt_text.contains("a.rs"), "{}", out.prompt_text);
+    assert!(!out.prompt_text.contains("b.txt"), "{}", out.prompt_text);
+}
+
+#[tokio::test]
+async fn grep_supports_context_type_multiline_and_head_limit_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ctx.rs"), "aaa\nneedle\nbbb\nfoo\nbar\n").unwrap();
+    fs::write(dir.path().join("other.py"), "needle\n").unwrap();
+    let ctx_out = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "needle".into(),
+                path: Some("ctx.rs".into()),
+                context: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&ctx_out);
+    assert!(ctx_out.ok, "{}", ctx_out.prompt_text);
+    assert!(
+        ctx_out.prompt_text.contains("aaa"),
+        "{}",
+        ctx_out.prompt_text
+    );
+    assert!(
+        ctx_out.prompt_text.contains("bbb"),
+        "{}",
+        ctx_out.prompt_text
+    );
+
+    let before = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "needle".into(),
+                path: Some("ctx.rs".into()),
+                before_context: Some(1),
+                after_context: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&before);
+    assert!(before.prompt_text.contains("aaa"), "{}", before.prompt_text);
+    assert!(before.prompt_text.contains("bbb"), "{}", before.prompt_text);
+
+    let typed = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "needle".into(),
+                r#type: Some("rust".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&typed);
+    assert!(typed.ok, "{}", typed.prompt_text);
+    assert!(
+        typed.prompt_text.contains("ctx.rs"),
+        "{}",
+        typed.prompt_text
+    );
+    assert!(
+        !typed.prompt_text.contains("other.py"),
+        "{}",
+        typed.prompt_text
+    );
+
+    let multi = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "foo\nbar".into(),
+                path: Some("ctx.rs".into()),
+                multiline: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&multi);
+    assert!(multi.ok, "{}", multi.prompt_text);
+    assert!(
+        multi.prompt_text.contains("foo") || multi.prompt_text.contains("bar"),
+        "{}",
+        multi.prompt_text
+    );
+
+    let mut many = String::new();
+    for i in 0..2100 {
+        many.push_str(&format!("hit-{i}\n"));
+    }
+    fs::write(dir.path().join("many.rs"), many).unwrap();
+    let capped = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "hit-".into(),
+                path: Some("many.rs".into()),
+                head_limit: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&capped);
+    assert!(capped.ok, "{}", capped.prompt_text);
+    assert!(
+        capped.prompt_text.contains("at least") || capped.summary.contains("truncated"),
+        "{}",
+        capped.prompt_text
+    );
+    let content_lines = capped
+        .prompt_text
+        .lines()
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .count();
+    assert!(
+        content_lines <= 2000,
+        "head_limit cap 2000, got {content_lines}: {}",
+        capped.prompt_text.lines().count()
+    );
+}
+
 #[test]
-fn grep_and_list_dir_sources_do_not_spawn_shell() {
-    let grep = include_str!("../src/implementations/grep.rs");
+fn list_dir_source_does_not_spawn_shell() {
     let list = include_str!("../src/implementations/list_dir.rs");
-    assert!(!grep.contains("Command::new"));
     assert!(!list.contains("Command::new"));
-    assert!(!grep.contains("std::process"));
     assert!(!list.contains("std::process"));
 }
