@@ -73,8 +73,10 @@ pub struct ToolSpec {
 
 pub type ToolDefinition = ToolSpec;
 
-/// Opaque state 的回放边界。provider_id 是非敏感稳定标识；不得放入 key、header、
-/// 带 query/userinfo 的 URL。model 纳入 scope，避免同 provider 跨模型回放私有状态。
+/// Defines the replay boundary for opaque provider state. `provider_id` must be a
+/// stable, non-sensitive identifier and must not be placed in keys, headers, or
+/// URLs containing a query or userinfo. `model` is part of the scope to prevent
+/// replaying private state across models from the same provider.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ProviderScope {
     pub backend: ApiBackend,
@@ -101,9 +103,10 @@ impl ProviderScope {
     }
 }
 
-/// Provider 返回的推理状态。`text` 可展示；`encrypted` 是不可解释的 opaque
-/// state（Messages thinking signature / Responses encrypted_content）。`raw` 是
-/// provider 原始 output item 的 JSON 片段，不得在捕获或持久化阶段清洗或规范化。
+/// Reasoning state returned by a provider. `text` is displayable; `encrypted` is
+/// opaque state (Messages thinking signature / Responses encrypted_content).
+/// `raw` contains the provider's original output item as a JSON fragment and
+/// must not be cleaned or normalized during capture or persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "String", into = "String")]
 pub struct ProviderRawItem {
@@ -181,8 +184,10 @@ impl ReasoningItem {
     }
 }
 
-/// Provider 服务端已执行的工具 item（web search / code interpreter 等）。
-/// `raw` 保存 provider 原始 item，回放时原样推给对应 backend，绝不交给本地工具执行。
+/// A tool item already executed by the provider (for example, web search or
+/// code interpreter). `raw` preserves the provider's original item and sends it
+/// unchanged to the corresponding backend during replay; it is never executed
+/// by local tools.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendToolCallItem {
     pub scope: ProviderScope,
@@ -219,7 +224,8 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    /// 只有 adapter 明确标记 Complete 时才建立权威上下文基线。
+    /// Establishes an authoritative context baseline only when the adapter
+    /// explicitly marks the usage as complete.
     pub fn authoritative_context_total(&self) -> Option<u64> {
         if self.completeness != UsageCompleteness::Complete {
             return None;
@@ -584,8 +590,10 @@ mod tests {
 
     #[test]
     fn provider_state_size_limit_rejects_without_truncating() {
-        // 上限按原始 UTF-8 JSON 片段字节数计；不能先 parse/serialize 后再计算。
-        // 从构造后的 JSON 反推 pad，保证一条 <= 上限、一条 > 上限。
+        // The limit is measured in bytes of the original UTF-8 JSON fragment;
+        // do not parse and serialize it before measuring.
+        // Derive the padding from the constructed JSON so one item stays within
+        // the limit and the other exceeds it.
         let prefix = r#"{"type":"web_search_call","pad":""#;
         let suffix = r#""}"#;
         let wrapper_len = prefix.len() + suffix.len();
@@ -700,11 +708,11 @@ mod tests {
 
     #[test]
     fn user_item_deserializes_legacy_and_new_jsonl_lines() {
-        // 旧格式：content 为字符串，无 images
+        // Legacy format: content is a string and images is absent.
         let legacy: ConversationItem =
             serde_json::from_str(r#"{"type":"user","content":"hi"}"#).unwrap();
         assert_eq!(legacy, ConversationItem::user("hi"));
-        // 新格式带 images
+        // New format with images.
         let with_image: ConversationItem = serde_json::from_str(
             r#"{"type":"user","content":"look","images":["https://x/i.png"]}"#,
         )
@@ -716,7 +724,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // images 为空时序列化不输出该字段（保持旧行稳定）
+        // Empty images are omitted during serialization to keep legacy lines stable.
         let line = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
         assert!(!line.contains("images"));
         assert!(!line.contains("prompt_index"));

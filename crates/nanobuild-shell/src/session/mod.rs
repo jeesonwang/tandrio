@@ -34,17 +34,29 @@ pub type SharedSamplerEvents =
 
 #[derive(Clone)]
 pub struct TurnCtx {
+    /// Handle used to submit sampling requests.
     pub sampler: SamplerHandle,
+    /// Shared receiver for sampler events produced during the turn.
     pub sampler_events: SharedSamplerEvents,
+    /// Identifier of the request currently being processed, when present.
     pub current_request_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// Handle for reading and updating the chat state.
     pub chat: ChatStateHandle,
+    /// Bridge used to dispatch tool calls.
     pub bridge: Arc<ToolBridge>,
+    /// Permission handler used to authorize sensitive operations.
     pub permission: Arc<dyn PermissionHandle>,
+    /// Working directory for the session.
     pub cwd: PathBuf,
+    /// Provider configuration scope for the session.
     pub provider_scope: ProviderScope,
+    /// Policy governing which session operations are allowed.
     pub policy: SessionPolicy,
+    /// Channel used to publish session events.
     pub events: SessionEventSender,
+    /// Maximum number of turns allowed, when configured.
     pub max_turns: Option<u32>,
+    /// Shared state used to coordinate rewind operations.
     pub rewind: Arc<RewindState>,
 }
 
