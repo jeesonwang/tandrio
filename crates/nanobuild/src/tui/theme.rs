@@ -19,6 +19,12 @@ pub const OK: (u8, u8, u8) = (0x7E, 0xE7, 0x87);
 /// Running tool wave accent `#79C0FF`.
 pub const RUNNING: (u8, u8, u8) = (0x79, 0xC0, 0xFF);
 
+/// Tool-call writing activity `#E3B341`.
+pub const WRITING: (u8, u8, u8) = (0xE3, 0xB3, 0x41);
+
+/// Retry activity `#F0A45D`.
+pub const RETRYING: (u8, u8, u8) = (0xF0, 0xA4, 0x5D);
+
 /// Tool `failed` red.
 pub const FAILED: (u8, u8, u8) = (0xF8, 0x51, 0x49);
 

@@ -119,7 +119,10 @@ impl TranscriptModel {
             } => {
                 self.append_tool_output(call_id, name, text);
             }
-            SessionEvent::PromptQueued { .. }
+            SessionEvent::StreamStarted
+            | SessionEvent::ToolCallWriting { .. }
+            | SessionEvent::Retrying { .. }
+            | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. } => {}
             SessionEvent::Error { message } => {

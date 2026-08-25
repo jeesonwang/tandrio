@@ -24,11 +24,14 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::turn_status::TurnStatus;
 use super::{
     render_entry_painted, render_footer, render_header, shorten_cwd, slash_matches, InputBox, Mark,
     PaintedLine, SessionView, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, BG_RESET,
     BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SLASH_SEL, USER_BG,
 };
+#[cfg(test)]
+use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, WRITING};
 use crate::session_ui::{InputEvent, PromptQueueView};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -110,6 +113,7 @@ pub struct TuiView {
     dirty: bool,
     animation_tick: u64,
     last_animation_frame: Instant,
+    turn_status: TurnStatus,
     cache_width: usize,
     transcript_cache: Vec<CachedEntry>,
 }
@@ -180,6 +184,7 @@ impl TuiView {
             dirty: true,
             animation_tick: 0,
             last_animation_frame: Instant::now(),
+            turn_status: TurnStatus::default(),
             cache_width: 0,
             transcript_cache: Vec::new(),
         }
@@ -241,6 +246,10 @@ impl TuiView {
     }
 
     pub fn draw(&mut self) -> io::Result<()> {
+        self.draw_at(Instant::now())
+    }
+
+    fn draw_at(&mut self, now: Instant) -> io::Result<()> {
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
             self.height = size.height;
@@ -256,15 +265,17 @@ impl TuiView {
         );
         let footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
         let header_line = paint_header(&header, self.branch.as_deref());
+        let status_line = self.turn_status.line(now);
+        let status_h = u16::from(status_line.is_some());
         let mut overlay = self.overlay_lines(width);
-        let max_overlay = self.height.saturating_sub(6) as usize;
+        let max_overlay = self.height.saturating_sub(6 + status_h) as usize;
         overlay.truncate(max_overlay);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
         let overlay_h = overlay.len() as u16;
         let max_input_rows = self
             .height
-            .saturating_sub(overlay_h.saturating_add(5))
+            .saturating_sub(overlay_h.saturating_add(5 + status_h))
             .clamp(1, 6) as usize;
         let input_layout = layout_input(
             &buffer,
@@ -278,7 +289,7 @@ impl TuiView {
         let scroll = self.scroll;
         let page = self
             .height
-            .saturating_sub(1 + overlay_h + input_h + 1)
+            .saturating_sub(1 + overlay_h + status_h + input_h + 1)
             .max(1);
         let total = self
             .transcript_cache
@@ -304,6 +315,7 @@ impl TuiView {
                     Constraint::Length(1),
                     Constraint::Min(1),
                     Constraint::Length(overlay_h),
+                    Constraint::Length(status_h),
                     Constraint::Length(input_h),
                     Constraint::Length(1),
                 ])
@@ -311,13 +323,17 @@ impl TuiView {
             let header_a = chunks[0];
             let trans_a = chunks[1];
             let overlay_a = chunks[2];
-            let input_a = chunks[3];
-            let footer_a = chunks[4];
+            let status_a = chunks[3];
+            let input_a = chunks[4];
+            let footer_a = chunks[5];
 
             f.render_widget(Paragraph::new(header_line), header_a);
             f.render_widget(Paragraph::new(transcript_lines), trans_a);
             if overlay_h > 0 {
                 f.render_widget(Paragraph::new(overlay), overlay_a);
+            }
+            if let Some(status_line) = status_line {
+                f.render_widget(Paragraph::new(status_line), status_a);
             }
 
             let border = if permission {
@@ -600,11 +616,22 @@ impl SessionView for TuiView {
     }
 
     fn begin_turn(&mut self) {
-        self.transcript.begin_turn(Instant::now());
+        let now = Instant::now();
+        self.transcript.begin_turn(now);
+        self.turn_status.begin_turn(now);
         self.dirty = true;
     }
 
     fn apply_event(&mut self, event: &SessionEvent) {
+        let now = Instant::now();
+        if matches!(
+            event,
+            SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
+        ) && self.permission_ask.take().is_some()
+        {
+            self.transcript.permission_resolved(false);
+        }
+        self.turn_status.apply_event(event, now);
         if let SessionEvent::Usage { used_tokens } = event {
             self.used_tokens = Some(*used_tokens);
         }
@@ -623,8 +650,14 @@ impl SessionView for TuiView {
             Some((name, summary)) => {
                 self.transcript.set_permission_ask(name, summary);
                 self.permission_ask = Some(name.to_string());
+                self.turn_status
+                    .set_permission_waiting(true, Instant::now());
             }
-            None => self.permission_ask = None,
+            None => {
+                self.permission_ask = None;
+                self.turn_status
+                    .set_permission_waiting(false, Instant::now());
+            }
         }
         self.dirty = true;
     }
@@ -637,12 +670,19 @@ impl SessionView for TuiView {
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
         self.permission_ask = None;
+        self.turn_status
+            .set_permission_waiting(false, Instant::now());
         self.dirty = true;
     }
 
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
         self.bypass = bypass;
         self.accept_edits = accept_edits;
+        self.dirty = true;
+    }
+
+    fn set_cancelling(&mut self) {
+        self.turn_status.set_cancelling(Instant::now());
         self.dirty = true;
     }
 
@@ -682,18 +722,19 @@ impl SessionView for TuiView {
     }
 
     fn needs_frame(&self) -> bool {
-        self.dirty || self.tool_animation_active()
+        self.dirty || self.tool_animation_active() || self.turn_status.animation_active()
     }
 
     fn tick(&mut self, now: Instant) {
-        let animate = self.tool_animation_active()
+        let tool_animate = self.tool_animation_active()
             && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
-        if animate {
+        if tool_animate {
             self.animation_tick = (self.animation_tick + 1) % TOOL_ANIMATION_STEPS;
             self.last_animation_frame = now;
         }
-        if self.dirty || animate {
-            let _ = self.draw();
+        let status_animate = self.turn_status.advance(now);
+        if self.dirty || tool_animate || status_animate {
+            let _ = self.draw_at(now);
         }
     }
 
@@ -885,6 +926,10 @@ fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
 }
 
 fn running_wave_color(animation_tick: u64) -> Color {
+    wave_color(animation_tick, RUNNING)
+}
+
+fn wave_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
     let phase = animation_tick % TOOL_ANIMATION_STEPS;
     let half = TOOL_ANIMATION_STEPS / 2;
     let strength = if phase <= half {
@@ -893,9 +938,9 @@ fn running_wave_color(animation_tick: u64) -> Color {
         TOOL_ANIMATION_STEPS - phase
     };
     Color::Rgb(
-        blend_channel(DIM.0, RUNNING.0, strength, half),
-        blend_channel(DIM.1, RUNNING.1, strength, half),
-        blend_channel(DIM.2, RUNNING.2, strength, half),
+        blend_channel(DIM.0, accent.0, strength, half),
+        blend_channel(DIM.1, accent.1, strength, half),
+        blend_channel(DIM.2, accent.2, strength, half),
     )
 }
 
@@ -1202,6 +1247,14 @@ mod tests {
         s
     }
 
+    fn row_above_input(v: &TuiView) -> (u16, String) {
+        let input_y = (1..v.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(v, y).starts_with('┌'))
+            .expect("input top border");
+        let y = input_y - 1;
+        (y, buffer_row(v, y))
+    }
+
     #[test]
     fn set_header_draws_branch_name() {
         let mut v = TuiView::headless_for_test(80, 24);
@@ -1322,7 +1375,295 @@ mod tests {
     }
 
     #[test]
-    fn running_tool_keeps_animation_active_until_finished() {
+    fn active_turn_shows_status_above_input_and_idle_hides_it() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let started = Instant::now();
+        v.tick(started);
+
+        v.begin_turn();
+        v.tick(started);
+        let (_, status) = row_above_input(&v);
+        assert!(
+            status.contains("Waiting for response…"),
+            "missing active status above input: {status:?}\n{}",
+            v.test_backend()
+        );
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p1".into(),
+            outcome: nanobuild_shell::TurnOutcome::Completed {
+                final_text: String::new(),
+            },
+        });
+        v.tick(started);
+        assert!(
+            !(0..v.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&v, y).contains("Waiting for response…")),
+            "idle view must hide the status row\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn reasoning_and_response_use_distinct_status_colors() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let started = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "considering".into(),
+        });
+        v.tick(started);
+        let (thinking_y, thinking) = row_above_input(&v);
+        assert!(thinking.contains("Thinking…"), "{thinking:?}");
+        assert_eq!(
+            v.test_backend().buffer()[(0, thinking_y)].fg,
+            Color::Rgb(0xC4, 0xB5, 0xFD),
+            "thinking spinner should be purple"
+        );
+
+        v.apply_event(&SessionEvent::TextDelta { text: "Hi".into() });
+        v.tick(started);
+        let (responding_y, responding) = row_above_input(&v);
+        assert!(responding.contains("Responding…"), "{responding:?}");
+        assert_eq!(
+            v.test_backend().buffer()[(0, responding_y)].fg,
+            Color::Rgb(0x79, 0xC0, 0xFF),
+            "responding spinner should be blue"
+        );
+    }
+
+    #[test]
+    fn writing_and_running_tools_have_specific_status_labels_and_colors() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let started = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: Some("search_replace".into()),
+        });
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: None,
+        });
+        v.tick(started);
+        let (writing_y, writing) = row_above_input(&v);
+        assert!(writing.contains("Writing edit…"), "{writing:?}");
+        assert_eq!(v.test_backend().buffer()[(0, writing_y)].fg, rgb(WRITING));
+
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+        });
+        v.tick(started);
+        let (running_y, running) = row_above_input(&v);
+        assert!(running.contains("Running cargo test…"), "{running:?}");
+        assert_eq!(v.test_backend().buffer()[(0, running_y)].fg, rgb(OK));
+    }
+
+    #[test]
+    fn interleaved_tool_call_deltas_restore_each_index_name() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: Some("search_replace".into()),
+        });
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 1,
+            name: Some("bash".into()),
+        });
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: None,
+        });
+
+        let status = v.turn_status.line(now).expect("writing status");
+        let text = status
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("Writing edit…"), "{text:?}");
+    }
+
+    #[test]
+    fn text_between_tool_deltas_preserves_the_tool_name() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: Some("search_replace".into()),
+        });
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "before tool".into(),
+        });
+        v.apply_event(&SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: None,
+        });
+
+        let status = v.turn_status.line(now).expect("writing status");
+        let text = status
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("Writing edit…"), "{text:?}");
+    }
+
+    #[test]
+    fn finished_tool_returns_to_waiting_until_turn_ends() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let started = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "exit 0".into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+        v.tick(started);
+        let (_, status) = row_above_input(&v);
+        assert!(status.contains("Waiting for response…"), "{status:?}");
+    }
+
+    #[test]
+    fn concurrent_tools_keep_running_status_until_all_finish() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "slow".into(),
+            name: "bash".into(),
+            summary: "slow command".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "fast".into(),
+            name: "read_file".into(),
+            summary: "fast file".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "fast".into(),
+            name: "read_file".into(),
+            ok: true,
+            summary: "done".into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+
+        let status = v.turn_status.line(now).expect("remaining tool status");
+        let text = status
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("Running slow command…"), "{text:?}");
+
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "slow".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "done".into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+        let status = v.turn_status.line(now).expect("waiting status");
+        let text = status
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("Waiting for response…"), "{text:?}");
+    }
+
+    #[test]
+    fn status_spinner_animates_and_phase_timer_uses_tenths() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let started = Instant::now();
+        v.turn_status.set_activity(ActivityKind::Thinking, started);
+        let first = v.turn_status.line(started).expect("thinking status");
+        let first_text = first
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(first_text.contains("Thinking… 0.0s"), "{first_text:?}");
+
+        v.tick(started);
+        let first_symbol = v.test_backend().buffer()[(0, row_above_input(&v).0)]
+            .symbol()
+            .to_string();
+        v.tick(started + STATUS_ANIMATION_INTERVAL);
+        let second_symbol = v.test_backend().buffer()[(0, row_above_input(&v).0)]
+            .symbol()
+            .to_string();
+        assert_ne!(first_symbol, second_symbol, "Braille frame must advance");
+        let later = v
+            .turn_status
+            .line(started + Duration::from_millis(2_740))
+            .expect("thinking status");
+        let later_text = later
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(later_text.contains("2.7s"), "{later_text:?}");
+    }
+
+    #[test]
+    fn cancelling_status_is_red() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.begin_turn();
+        v.set_cancelling();
+        v.tick(now);
+        let (status_y, status) = row_above_input(&v);
+        assert!(status.contains("Cancelling…"), "{status:?}");
+        assert_eq!(v.test_backend().buffer()[(0, status_y)].fg, rgb(FAILED));
+    }
+
+    #[test]
+    fn cancelling_ignores_late_activity_until_turn_ends() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.begin_turn();
+        v.set_cancelling();
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "late token".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "late".into(),
+            name: "bash".into(),
+            summary: "late tool".into(),
+        });
+
+        let status = v.turn_status.line(now).expect("cancelling status");
+        let text = status
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("Cancelling…"), "{text:?}");
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p1".into(),
+            outcome: nanobuild_shell::TurnOutcome::Cancelled,
+        });
+        assert!(v.turn_status.line(now).is_none());
+    }
+
+    #[test]
+    fn running_tool_returns_to_waiting_animation_until_turn_ends() {
         let mut v = TuiView::headless_for_test(80, 12);
         let started = Instant::now();
         v.tick(started);
@@ -1349,6 +1690,14 @@ mod tests {
             preview_truncated: false,
         });
         v.tick(started + TOOL_ANIMATION_INTERVAL * 2);
+        assert!(v.needs_frame());
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p1".into(),
+            outcome: nanobuild_shell::TurnOutcome::Completed {
+                final_text: String::new(),
+            },
+        });
+        v.tick(started + TOOL_ANIMATION_INTERVAL * 3);
         assert!(!v.needs_frame());
     }
 
@@ -1388,12 +1737,51 @@ mod tests {
     }
 
     #[test]
-    fn permission_wait_freezes_tool_animation() {
+    fn permission_wait_freezes_braille_but_keeps_diamond_pulse() {
         let mut v = TuiView::headless_for_test(80, 12);
         let now = Instant::now();
         v.tick(now);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+        });
+        v.tick(now + TOOL_ANIMATION_INTERVAL);
         v.set_permission_ask(Some(("bash", "cargo test")));
-        v.tick(now);
-        assert!(!v.needs_frame());
+        v.tick(now + TOOL_ANIMATION_INTERVAL);
+        let tool_tick = v.animation_tick;
+        let (status_y, status) = row_above_input(&v);
+        let diamond_color = v.test_backend().buffer()[(0, status_y)].fg;
+        assert!(status.contains("◆ Waiting for approval…"), "{status:?}");
+        assert!(v.needs_frame());
+
+        v.tick(now + TOOL_ANIMATION_INTERVAL + STATUS_ANIMATION_INTERVAL);
+        assert_eq!(
+            v.animation_tick, tool_tick,
+            "Braille tool animation must freeze"
+        );
+        assert_ne!(
+            v.test_backend().buffer()[(0, status_y)].fg,
+            diamond_color,
+            "approval diamond should keep pulsing"
+        );
+    }
+
+    #[test]
+    fn terminal_event_clears_permission_status_and_animation() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let now = Instant::now();
+        v.begin_turn();
+        v.set_permission_ask(Some(("bash", "cargo test")));
+        assert!(v.turn_status.animation_active());
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p1".into(),
+            outcome: nanobuild_shell::TurnOutcome::Cancelled,
+        });
+
+        assert!(v.permission_ask.is_none());
+        assert!(v.turn_status.line(now).is_none());
+        assert!(!v.turn_status.animation_active());
     }
 }

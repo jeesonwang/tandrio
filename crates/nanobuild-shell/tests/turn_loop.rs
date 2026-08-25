@@ -292,6 +292,56 @@ async fn plain_text_returns_full_final_text() {
 }
 
 #[tokio::test]
+async fn sampling_phases_are_forwarded_for_the_tui_status() {
+    let (h, _, _) = spawn_session(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::StreamStarted {
+            request_id: String::new(),
+        },
+        SamplingEvent::ReasoningDelta {
+            request_id: String::new(),
+            text: "thinking".into(),
+        },
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "answer".into(),
+        },
+        SamplingEvent::ToolCallDelta {
+            request_id: String::new(),
+            tool_index: 0,
+            id: Some("call-1".into()),
+            name: Some("search_replace".into()),
+            arguments_delta: Some("{}".into()),
+        },
+        SamplingEvent::Retrying {
+            request_id: String::new(),
+            attempt: 2,
+            reason: "temporary".into(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("answer", vec![]),
+        },
+    ])])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _ = prompt_and_wait(&h, "p1", "go").await;
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::StreamStarted)));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: Some(name),
+        } if name == "search_replace"
+    )));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::Retrying { attempt: 2 })));
+}
+
+#[tokio::test]
 async fn one_tool_then_final_text() {
     let (h, _, _) = spawn_session(vec![
         completed_with_calls(

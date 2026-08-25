@@ -12,11 +12,19 @@ const TOOL_OUTPUT_EVENT_OVERHEAD: usize = 64;
 
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
+    StreamStarted,
     TextDelta {
         text: String,
     },
     ReasoningDelta {
         text: String,
+    },
+    ToolCallWriting {
+        tool_index: u32,
+        name: Option<String>,
+    },
+    Retrying {
+        attempt: u32,
     },
     ToolStarted {
         call_id: String,

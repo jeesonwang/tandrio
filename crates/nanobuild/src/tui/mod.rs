@@ -6,6 +6,7 @@ mod render;
 mod slash;
 mod theme;
 mod transcript;
+mod turn_status;
 mod wrap;
 pub use app::TuiView;
 pub use git_header::*;
@@ -39,6 +40,7 @@ pub trait SessionView: Send {
     fn set_confirmation(&mut self, confirmation: Option<&str>);
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
+    fn set_cancelling(&mut self);
     fn set_queue(&mut self, queue: &PromptQueueView);
     fn set_model(&mut self, model: &str);
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
@@ -87,6 +89,8 @@ impl SessionView for NullView {
     }
 
     fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool) {}
+
+    fn set_cancelling(&mut self) {}
 
     fn set_queue(&mut self, _queue: &PromptQueueView) {}
 

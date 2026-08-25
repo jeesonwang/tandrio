@@ -916,9 +916,14 @@ async fn dispatch_input(
                 session_busy(queue, compact_rx, rewind_rx),
             ) {
                 return Some(code);
-            } else if had_ask {
-                view.permission_resolved(false);
-                view.set_permission_ask(None);
+            } else {
+                if had_ask {
+                    view.permission_resolved(false);
+                    view.set_permission_ask(None);
+                }
+                if had_ask || queue.busy() {
+                    view.set_cancelling();
+                }
             }
             None
         }
@@ -1068,6 +1073,9 @@ async fn handle_line(
                 Ok(path) => {
                     if session_busy(queue, compact_rx, rewind_rx) {
                         request_cancel(handle, cancel_ack);
+                        if queue.busy() {
+                            view.set_cancelling();
+                        }
                         *after_cancel = AfterCancel::Resume(path);
                     } else if let Some(code) = apply_after_cancel(
                         &mut AfterCancel::Resume(path),
@@ -1140,6 +1148,9 @@ async fn handle_line(
         ParsedInput::Slash(SlashCommand::Clear) => {
             if session_busy(queue, compact_rx, rewind_rx) {
                 request_cancel(handle, cancel_ack);
+                if queue.busy() {
+                    view.set_cancelling();
+                }
                 *after_cancel = AfterCancel::Clear;
             } else if let Some(code) = apply_after_cancel(
                 &mut AfterCancel::Clear,
@@ -1167,6 +1178,9 @@ async fn handle_line(
         ParsedInput::Slash(SlashCommand::Exit) => {
             if session_busy(queue, compact_rx, rewind_rx) {
                 request_cancel(handle, cancel_ack);
+                if queue.busy() {
+                    view.set_cancelling();
+                }
                 *after_cancel = AfterCancel::Exit;
             } else {
                 handle_exit(handle, false).await;

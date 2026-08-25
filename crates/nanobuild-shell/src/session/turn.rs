@@ -297,9 +297,20 @@ fn handle_sample_event(
         }
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
         SamplingEvent::Error { error, .. } => Some(SampleOut::Error(error)),
-        SamplingEvent::StreamStarted { .. }
-        | SamplingEvent::ToolCallDelta { .. }
-        | SamplingEvent::Retrying { .. } => None,
+        SamplingEvent::StreamStarted { .. } => {
+            let _ = events.send(SessionEvent::StreamStarted);
+            None
+        }
+        SamplingEvent::ToolCallDelta {
+            tool_index, name, ..
+        } => {
+            let _ = events.send(SessionEvent::ToolCallWriting { tool_index, name });
+            None
+        }
+        SamplingEvent::Retrying { attempt, .. } => {
+            let _ = events.send(SessionEvent::Retrying { attempt });
+            None
+        }
     }
 }
 
