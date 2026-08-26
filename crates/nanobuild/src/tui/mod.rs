@@ -25,7 +25,7 @@ use chrono::Local;
 use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
-use crate::session_ui::PromptQueueView;
+use crate::session_ui::{PromptQueueView, UiOperation};
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -56,6 +56,12 @@ pub trait SessionView: Send {
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
     fn clear_input(&mut self);
+    #[allow(dead_code)]
+    fn set_ui_operation(&mut self, operation: Option<UiOperation>);
+    #[allow(dead_code)]
+    fn set_session_replace_pending(&mut self, pending: bool);
+    #[allow(dead_code)]
+    fn toast(&mut self, text: &str, duration: Duration);
 }
 
 #[derive(Default)]
@@ -113,6 +119,12 @@ impl SessionView for NullView {
     }
 
     fn clear_input(&mut self) {}
+
+    fn set_ui_operation(&mut self, _operation: Option<UiOperation>) {}
+
+    fn set_session_replace_pending(&mut self, _pending: bool) {}
+
+    fn toast(&mut self, _text: &str, _duration: Duration) {}
 }
 
 #[cfg(test)]
@@ -127,5 +139,9 @@ mod tests {
         v.echo_user("x");
         v.system("compacted", SystemKind::Info);
         v.reset_usage();
+        v.set_ui_operation(Some(UiOperation::ClearingSession));
+        v.set_ui_operation(None);
+        v.set_session_replace_pending(true);
+        v.toast("rewind cannot be stopped", Duration::from_secs(2));
     }
 }

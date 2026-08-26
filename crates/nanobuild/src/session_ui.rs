@@ -71,6 +71,13 @@ impl PromptQueueView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum UiOperation {
+    LoadingSession,
+    ClearingSession,
+}
+
 /// `apply` ignores `TurnEnded`, so `running_prompt_id` is still the turn that just ended.
 fn should_begin_turn_after_ended(queue: &PromptQueueView) -> bool {
     queue.queued_count > 0

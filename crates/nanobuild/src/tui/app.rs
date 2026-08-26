@@ -31,8 +31,8 @@ use super::{
     BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SLASH_SEL, USER_BG,
 };
 #[cfg(test)]
-use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, WRITING};
-use crate::session_ui::{InputEvent, PromptQueueView};
+use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
+use crate::session_ui::{InputEvent, PromptQueueView, UiOperation};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
@@ -52,6 +52,11 @@ struct InputLayout {
     lines: Vec<Line<'static>>,
     cursor_row: u16,
     cursor_col: u16,
+}
+
+struct Toast {
+    text: String,
+    until: Instant,
 }
 
 impl TuiTerminal {
@@ -116,6 +121,9 @@ pub struct TuiView {
     turn_status: TurnStatus,
     cache_width: usize,
     transcript_cache: Vec<CachedEntry>,
+    toast: Option<Toast>,
+    #[allow(dead_code)]
+    replace_pending: bool,
 }
 
 impl TuiView {
@@ -187,6 +195,8 @@ impl TuiView {
             turn_status: TurnStatus::default(),
             cache_width: 0,
             transcript_cache: Vec::new(),
+            toast: None,
+            replace_pending: false,
         }
     }
 
@@ -265,17 +275,25 @@ impl TuiView {
         );
         let footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
         let header_line = paint_header(&header, self.branch.as_deref());
-        let status_line = self.turn_status.line(now);
+        let toast_line = self.toast.as_ref().map(|toast| {
+            Line::from(Span::styled(
+                truncate_cols(&toast.text, width),
+                Style::default().fg(rgb(DIM)),
+            ))
+        });
+        let toast_h = u16::from(toast_line.is_some());
+        let status_line = self.turn_status.line(now, width, self.used_tokens);
         let status_h = u16::from(status_line.is_some());
+        let chrome = toast_h.saturating_add(status_h);
         let mut overlay = self.overlay_lines(width);
-        let max_overlay = self.height.saturating_sub(6 + status_h) as usize;
+        let max_overlay = self.height.saturating_sub(6 + chrome) as usize;
         overlay.truncate(max_overlay);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
         let overlay_h = overlay.len() as u16;
         let max_input_rows = self
             .height
-            .saturating_sub(overlay_h.saturating_add(5 + status_h))
+            .saturating_sub(overlay_h.saturating_add(5 + chrome))
             .clamp(1, 6) as usize;
         let input_layout = layout_input(
             &buffer,
@@ -289,7 +307,7 @@ impl TuiView {
         let scroll = self.scroll;
         let page = self
             .height
-            .saturating_sub(1 + overlay_h + status_h + input_h + 1)
+            .saturating_sub(1 + overlay_h + chrome + input_h + 1)
             .max(1);
         let total = self
             .transcript_cache
@@ -315,6 +333,7 @@ impl TuiView {
                     Constraint::Length(1),
                     Constraint::Min(1),
                     Constraint::Length(overlay_h),
+                    Constraint::Length(toast_h),
                     Constraint::Length(status_h),
                     Constraint::Length(input_h),
                     Constraint::Length(1),
@@ -323,14 +342,18 @@ impl TuiView {
             let header_a = chunks[0];
             let trans_a = chunks[1];
             let overlay_a = chunks[2];
-            let status_a = chunks[3];
-            let input_a = chunks[4];
-            let footer_a = chunks[5];
+            let toast_a = chunks[3];
+            let status_a = chunks[4];
+            let input_a = chunks[5];
+            let footer_a = chunks[6];
 
             f.render_widget(Paragraph::new(header_line), header_a);
             f.render_widget(Paragraph::new(transcript_lines), trans_a);
             if overlay_h > 0 {
                 f.render_widget(Paragraph::new(overlay), overlay_a);
+            }
+            if let Some(toast_line) = toast_line {
+                f.render_widget(Paragraph::new(toast_line), toast_a);
             }
             if let Some(status_line) = status_line {
                 f.render_widget(Paragraph::new(status_line), status_a);
@@ -722,10 +745,17 @@ impl SessionView for TuiView {
     }
 
     fn needs_frame(&self) -> bool {
-        self.dirty || self.tool_animation_active() || self.turn_status.animation_active()
+        self.dirty
+            || self.tool_animation_active()
+            || self.turn_status.animation_active()
+            || self.toast.is_some()
     }
 
     fn tick(&mut self, now: Instant) {
+        if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+            self.toast = None;
+            self.dirty = true;
+        }
         let tool_animate = self.tool_animation_active()
             && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
         if tool_animate {
@@ -744,6 +774,24 @@ impl SessionView for TuiView {
 
     fn clear_input(&mut self) {
         self.input.clear();
+        self.dirty = true;
+    }
+
+    fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        self.turn_status.set_ui_operation(operation, Instant::now());
+        self.dirty = true;
+    }
+
+    fn set_session_replace_pending(&mut self, pending: bool) {
+        self.replace_pending = pending;
+        self.dirty = true;
+    }
+
+    fn toast(&mut self, text: &str, duration: Duration) {
+        self.toast = Some(Toast {
+            text: text.to_string(),
+            until: Instant::now() + duration,
+        });
         self.dirty = true;
     }
 }
@@ -977,6 +1025,20 @@ fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> 
     } else {
         Line::from(Span::styled(text, Style::default().fg(color)))
     }
+}
+
+fn truncate_cols(text: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for c in text.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if cols.saturating_add(w) > max_cols {
+            break;
+        }
+        out.push(c);
+        cols = cols.saturating_add(w);
+    }
+    out
 }
 
 fn pad_cols(s: &mut String, width: usize) {
@@ -1479,7 +1541,7 @@ mod tests {
             name: None,
         });
 
-        let status = v.turn_status.line(now).expect("writing status");
+        let status = v.turn_status.line(now, 80, None).expect("writing status");
         let text = status
             .spans
             .iter()
@@ -1505,7 +1567,7 @@ mod tests {
             name: None,
         });
 
-        let status = v.turn_status.line(now).expect("writing status");
+        let status = v.turn_status.line(now, 80, None).expect("writing status");
         let text = status
             .spans
             .iter()
@@ -1561,7 +1623,10 @@ mod tests {
             preview_truncated: false,
         });
 
-        let status = v.turn_status.line(now).expect("remaining tool status");
+        let status = v
+            .turn_status
+            .line(now, 80, None)
+            .expect("remaining tool status");
         let text = status
             .spans
             .iter()
@@ -1577,7 +1642,7 @@ mod tests {
             preview: String::new(),
             preview_truncated: false,
         });
-        let status = v.turn_status.line(now).expect("waiting status");
+        let status = v.turn_status.line(now, 80, None).expect("waiting status");
         let text = status
             .spans
             .iter()
@@ -1591,13 +1656,17 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 12);
         let started = Instant::now();
         v.turn_status.set_activity(ActivityKind::Thinking, started);
-        let first = v.turn_status.line(started).expect("thinking status");
+        let first = v
+            .turn_status
+            .line(started, 80, None)
+            .expect("thinking status");
         let first_text = first
             .spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>();
-        assert!(first_text.contains("Thinking… 0.0s"), "{first_text:?}");
+        assert!(first_text.contains("Thinking…"), "{first_text:?}");
+        assert!(first_text.contains("0.0s"), "{first_text:?}");
 
         v.tick(started);
         let first_symbol = v.test_backend().buffer()[(0, row_above_input(&v).0)]
@@ -1610,7 +1679,7 @@ mod tests {
         assert_ne!(first_symbol, second_symbol, "Braille frame must advance");
         let later = v
             .turn_status
-            .line(started + Duration::from_millis(2_740))
+            .line(started + Duration::from_millis(2_740), 80, None)
             .expect("thinking status");
         let later_text = later
             .spans
@@ -1647,7 +1716,10 @@ mod tests {
             summary: "late tool".into(),
         });
 
-        let status = v.turn_status.line(now).expect("cancelling status");
+        let status = v
+            .turn_status
+            .line(now, 80, None)
+            .expect("cancelling status");
         let text = status
             .spans
             .iter()
@@ -1659,7 +1731,7 @@ mod tests {
             prompt_id: "p1".into(),
             outcome: nanobuild_shell::TurnOutcome::Cancelled,
         });
-        assert!(v.turn_status.line(now).is_none());
+        assert!(v.turn_status.line(now, 80, None).is_none());
     }
 
     #[test]
@@ -1781,7 +1853,182 @@ mod tests {
         });
 
         assert!(v.permission_ask.is_none());
-        assert!(v.turn_status.line(now).is_none());
+        assert!(v.turn_status.line(now, 80, None).is_none());
         assert!(!v.turn_status.animation_active());
+    }
+
+    fn status_line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn compacting_status_keeps_context_and_stop_hint() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+        v.set_context_window(256_000);
+        v.apply_event(&SessionEvent::Usage {
+            used_tokens: 12_000,
+        });
+        v.begin_turn();
+        v.apply_event(&SessionEvent::OperationStarted {
+            operation: nanobuild_shell::SessionOperation::Compacting,
+        });
+        let now = Instant::now();
+        v.tick(now);
+        let header = buffer_row(&v, 0);
+        assert!(
+            header.contains("12K / 256K"),
+            "header context must stay visible during compact: {header:?}"
+        );
+        let (status_y, status) = row_above_input(&v);
+        assert!(status.contains("Compacting…"), "{status:?}");
+        assert!(status.contains("Ctrl+C stop"), "{status:?}");
+        assert!(status.contains("⇣12K"), "{status:?}");
+        assert_eq!(
+            v.test_backend().buffer()[(0, status_y)].fg,
+            rgb(BRANCH),
+            "compacting spinner should reuse BRANCH"
+        );
+    }
+
+    #[test]
+    fn clearing_status_reuses_writing_color_and_omits_stop() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        v.set_ui_operation(Some(UiOperation::ClearingSession));
+        v.tick(Instant::now());
+        let (status_y, status) = row_above_input(&v);
+        assert!(status.contains("Clearing session…"), "{status:?}");
+        assert!(
+            !status.contains("Ctrl+C stop"),
+            "clear must not show a stop hint: {status:?}"
+        );
+        assert_eq!(
+            v.test_backend().buffer()[(0, status_y)].fg,
+            rgb(WRITING),
+            "clearing spinner should reuse WRITING"
+        );
+    }
+
+    #[test]
+    fn rewind_status_omits_stop() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        v.apply_event(&SessionEvent::OperationStarted {
+            operation: nanobuild_shell::SessionOperation::Rewinding,
+        });
+        v.tick(Instant::now());
+        let (status_y, status) = row_above_input(&v);
+        assert!(status.contains("Rewinding…"), "{status:?}");
+        assert!(
+            !status.contains("Ctrl+C stop"),
+            "rewind must not show a stop hint: {status:?}"
+        );
+        assert_eq!(
+            v.test_backend().buffer()[(0, status_y)].fg,
+            rgb(RETRYING),
+            "rewinding spinner should reuse RETRYING"
+        );
+    }
+
+    #[test]
+    fn narrow_status_drops_right_metadata_in_order() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: nanobuild_shell::SessionOperation::Compacting,
+            },
+            t0,
+        );
+        let now = t0 + Duration::from_secs(3);
+        let used = Some(12_000);
+        let wide = status_line_text(&status.line(now, 120, used).expect("wide status"));
+        assert!(wide.contains("Ctrl+C stop"), "{wide:?}");
+        assert!(wide.contains("⇣12K"), "{wide:?}");
+        assert!(wide.contains("3.0s"), "{wide:?}");
+
+        let mut saw_drop_stop = false;
+        let mut saw_drop_token = false;
+        let mut saw_drop_elapsed = false;
+        let mut prev = wide;
+        for width in (1..=120).rev() {
+            let text = status_line_text(&status.line(now, width, used).expect("status"));
+            if prev.contains("Ctrl+C stop") && !text.contains("Ctrl+C stop") {
+                saw_drop_stop = true;
+                assert!(
+                    text.contains("⇣12K"),
+                    "token must remain after dropping stop at width {width}: {text:?}"
+                );
+                assert!(
+                    text.contains("3.0s"),
+                    "elapsed must remain after dropping stop at width {width}: {text:?}"
+                );
+            }
+            if prev.contains("⇣12K") && !text.contains("⇣12K") {
+                saw_drop_token = true;
+                assert!(
+                    !text.contains("Ctrl+C stop"),
+                    "stop must already be gone before dropping token at width {width}: {text:?}"
+                );
+                assert!(
+                    text.contains("3.0s"),
+                    "elapsed must remain after dropping token at width {width}: {text:?}"
+                );
+            }
+            if prev.contains("3.0s") && !text.contains("3.0s") {
+                saw_drop_elapsed = true;
+                assert!(
+                    !text.contains("Ctrl+C stop") && !text.contains("⇣12K"),
+                    "stop and token must already be gone before dropping elapsed at width {width}: {text:?}"
+                );
+            }
+            prev = text;
+        }
+        assert!(saw_drop_stop, "stop hint should drop first");
+        assert!(saw_drop_token, "token should drop after stop");
+        assert!(saw_drop_elapsed, "elapsed should drop last");
+
+        let tiny = status.line(now, 1, used).expect("spinner remains");
+        assert!(
+            !tiny.spans.is_empty() && !tiny.spans[0].content.is_empty(),
+            "left spinner must remain at width 1"
+        );
+    }
+
+    #[test]
+    fn toast_renders_when_idle_and_expires_on_tick() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let t0 = Instant::now();
+        v.tick(t0);
+        assert!(
+            !(0..v.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&v, y).contains("rewind cannot be stopped")),
+            "idle view must not show toast before it is set\n{}",
+            v.test_backend()
+        );
+
+        v.toast("rewind cannot be stopped", Duration::from_secs(2));
+        v.tick(t0);
+        assert!(
+            (0..v.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&v, y).contains("rewind cannot be stopped")),
+            "idle toast must occupy the status area\n{}",
+            v.test_backend()
+        );
+        assert!(
+            v.needs_frame(),
+            "active toast must keep the view ticking so it can expire"
+        );
+
+        v.tick(Instant::now() + Duration::from_secs(3));
+        assert!(
+            !(0..v.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&v, y).contains("rewind cannot be stopped")),
+            "expired toast must leave the buffer\n{}",
+            v.test_backend()
+        );
     }
 }
