@@ -373,3 +373,72 @@ async fn operation_rewind_busy_emits_no_operation_events() {
     );
     release.notify_one();
 }
+
+#[tokio::test]
+async fn compact_then_thinking_turn_emits_no_extra_operation_events() {
+    let scripts = vec![
+        completed_text("a"),
+        completed_text("b"),
+        completed_text("c"),
+        completed_text("summary"),
+        ScriptedResponse::Events(vec![
+            SamplingEvent::ReasoningDelta {
+                request_id: String::new(),
+                text: "think".into(),
+            },
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "after".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("after", vec![]),
+            },
+        ]),
+    ];
+    let handle = spawn_session(scripts).await;
+    let mut ev = handle.subscribe().unwrap();
+    let _ = prompt(&handle, "1", "one").await;
+    let _ = prompt(&handle, "2", "two").await;
+    let _ = prompt(&handle, "3", "three").await;
+    while ev.try_recv().is_ok() {}
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact { respond_to: tx });
+    let compacted = rx.await.unwrap().expect("compact command");
+    assert!(
+        compacted,
+        "3 user turns with KEEP=2 must compact the middle"
+    );
+    let compact_events = drain_pending(&mut ev);
+    assert_started_usage_finished(&compact_events, SessionOperation::Compacting);
+
+    let _ = prompt(&handle, "4", "next").await;
+    let mut events = Vec::new();
+    while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
+        let ended = matches!(event, SessionEvent::TurnEnded { .. });
+        events.push(event);
+        if ended {
+            break;
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::ReasoningDelta { text } if text == "think")),
+        "thinking turn must emit ReasoningDelta, events={events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::TextDelta { text } if text == "after")),
+        "thinking turn must emit TextDelta, events={events:?}"
+    );
+    assert!(
+        operation_marks(&events, SessionOperation::Compacting).is_empty(),
+        "subsequent thinking turn must not emit extra compact operations, events={events:?}"
+    );
+    assert!(
+        operation_marks(&events, SessionOperation::Rewinding).is_empty(),
+        "subsequent thinking turn must not emit rewind operations, events={events:?}"
+    );
+}

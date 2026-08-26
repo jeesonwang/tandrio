@@ -16,7 +16,7 @@ use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
     session_event_channel, AgentHost, HostError, RewindReport, SamplerConfig, SessionCommand,
-    SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
+    SessionEvent, SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope, ToolCall};
@@ -86,6 +86,8 @@ struct RecordingView {
     toasts: Arc<Mutex<Vec<String>>>,
     ticks: Arc<AtomicUsize>,
     terminal_events: Arc<AtomicUsize>,
+    ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
+    turn_ended: Arc<AtomicUsize>,
 }
 
 impl RecordingView {
@@ -95,6 +97,8 @@ impl RecordingView {
             toasts: Arc::new(Mutex::new(Vec::new())),
             ticks: Arc::new(AtomicUsize::new(0)),
             terminal_events: Arc::new(AtomicUsize::new(0)),
+            ui_ops: Arc::new(Mutex::new(Vec::new())),
+            turn_ended: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -107,6 +111,9 @@ impl SessionView for RecordingView {
         self.inner.begin_turn();
     }
     fn apply_event(&mut self, event: &SessionEvent) {
+        if matches!(event, SessionEvent::TurnEnded { .. }) {
+            self.turn_ended.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.apply_event(event);
     }
     fn system(&mut self, text: &str, kind: SystemKind) {
@@ -162,6 +169,7 @@ impl SessionView for RecordingView {
         self.inner.clear_input();
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        self.ui_ops.lock().expect("ui_ops").push(operation);
         self.inner.set_ui_operation(operation);
     }
     fn set_session_replace_pending(&mut self, pending: bool) {
@@ -1850,4 +1858,129 @@ async fn uninstalled_candidate_is_shutdown_on_input_exit() {
         shutdown.load(Ordering::SeqCst) >= 1,
         "dropping Creating must Shutdown the uninstalled candidate"
     );
+}
+
+fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let inject = event_tx.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+            }
+        }
+        drop(event_tx);
+    });
+    (
+        SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "inject".into(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/inject.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        ),
+        inject,
+    )
+}
+
+#[tokio::test]
+async fn turn_ended_during_creating_keeps_ui_operation() {
+    let (handle, inject) = spawn_injectable_live_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let ui_ops = view.ui_ops.clone();
+    let turn_ended = view.turn_ended.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = hanging_factory(calls.clone());
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Creating should start");
+
+    {
+        let ops = ui_ops.lock().expect("ui_ops");
+        assert_eq!(
+            ops.last().copied(),
+            Some(Some(UiOperation::ClearingSession)),
+            "entering Creating must set the UI operation: {ops:?}"
+        );
+    }
+
+    inject
+        .send(SessionEvent::TurnEnded {
+            prompt_id: "late".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: String::new(),
+            },
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while turn_ended.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("TurnEnded must be applied during Creating");
+
+    {
+        let ops = ui_ops.lock().expect("ui_ops");
+        assert_eq!(
+            ops.last().copied(),
+            Some(Some(UiOperation::ClearingSession)),
+            "TurnEnded must not clear UI Creating operation: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.is_none()),
+            "TurnEnded must not call set_ui_operation(None) during Creating: {ops:?}"
+        );
+    }
+
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
 }

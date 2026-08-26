@@ -743,4 +743,96 @@ mod tests {
             "must not show turn elapsed during compact: {later:?}"
         );
     }
+
+    #[test]
+    fn compact_masks_thinking_restores_responding_and_turn_end_keeps_creating() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "plan".into(),
+            },
+            t0,
+        );
+        assert!(
+            line_text(&status, t0, 80, None).contains("Thinking…"),
+            "live thought should be Thinking"
+        );
+
+        let compact_at = t0 + Duration::from_secs(10);
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: SessionOperation::Compacting,
+            },
+            compact_at,
+        );
+        let compacting = line_text(&status, compact_at, 80, None);
+        assert!(
+            compacting.contains("Compacting…"),
+            "compact should mask Thinking: {compacting:?}"
+        );
+        assert!(
+            !compacting.contains("Thinking…"),
+            "Thinking must be masked, not shown beside compact: {compacting:?}"
+        );
+        assert!(
+            compacting.contains("0.0s"),
+            "compact elapsed is compact's clock: {compacting:?}"
+        );
+        assert!(
+            !compacting.contains("10.0s"),
+            "must not use the turn clock while compact is visible: {compacting:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::TextDelta {
+                text: "answer".into(),
+            },
+            compact_at + Duration::from_secs(1),
+        );
+        let still = line_text(&status, compact_at + Duration::from_secs(2), 80, None);
+        assert!(
+            still.contains("Compacting…"),
+            "Responding during compact stays masked: {still:?}"
+        );
+        assert!(
+            still.contains("2.0s"),
+            "compact clock keeps advancing: {still:?}"
+        );
+        assert!(!still.contains("Responding…"), "{still:?}");
+
+        status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: SessionOperation::Compacting,
+            },
+            compact_at + Duration::from_secs(2),
+        );
+        let restored = line_text(&status, compact_at + Duration::from_secs(2), 80, None);
+        assert!(
+            restored.contains("Responding…"),
+            "finish compact restores Responding: {restored:?}"
+        );
+        assert!(!restored.contains("Compacting…"), "{restored:?}");
+
+        status.set_ui_operation(Some(UiOperation::LoadingSession), compact_at);
+        status.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: String::new(),
+                },
+            },
+            compact_at,
+        );
+        let creating = line_text(&status, compact_at, 80, None);
+        assert!(
+            creating.contains("Loading session…"),
+            "TurnEnded must not clear UI Creating operation: {creating:?}"
+        );
+        assert!(
+            !creating.contains("Responding…"),
+            "TurnEnded still clears turn activity: {creating:?}"
+        );
+    }
 }

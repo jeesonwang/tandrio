@@ -1235,6 +1235,8 @@ impl SessionView for TuiView {
         self.transcript.replace_items(items);
         self.return_to_bottom();
         self.selection = None;
+        self.header_hits.clear();
+        self.body_hits.clear();
         self.dirty = true;
     }
 
@@ -3702,5 +3704,444 @@ mod tests {
         assert_eq!(v.selection, selected);
         assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
         assert!(!transcript_blob(&v).contains("timeout"));
+    }
+
+    fn assert_no_horizontal_overflow(v: &TuiView) {
+        let buf = v.test_backend().buffer();
+        let width = buf.area().width;
+        for y in 0..buf.area().height {
+            let mut used = 0usize;
+            let mut x = 0u16;
+            while x < width {
+                let symbol = buf[(x, y)].symbol();
+                if symbol.is_empty() {
+                    x = x.saturating_add(1);
+                    continue;
+                }
+                let w = UnicodeWidthStr::width(symbol).max(1) as u16;
+                used = used.saturating_add(w as usize);
+                x = x.saturating_add(w);
+            }
+            assert!(
+                used <= width as usize,
+                "row {y} overflows ({used} > {width})\n{}",
+                v.test_backend()
+            );
+        }
+    }
+
+    fn assert_code_cells_not_underlined(v: &TuiView) {
+        let buf = v.test_backend().buffer();
+        for y in 0..buf.area().height {
+            let row = buffer_row(v, y);
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch == " " || ch.is_empty() {
+                    continue;
+                }
+                if cell.fg == rgb(BRANCH) && row.contains("code") {
+                    assert!(
+                        !cell.modifier.contains(Modifier::UNDERLINED),
+                        "code must not be underlined\n{row}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn rich_markdown() -> &'static str {
+        "see [docs](http://example.com) and `code` **bold** 你好 👨‍👩‍👧‍👦"
+    }
+
+    #[test]
+    fn running_turn_off_bottom_cue_hidden_by_card_then_status_and_cue_share_two_rows() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        v.begin_turn();
+        let now = Instant::now();
+        let _ = v.draw_at(now);
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "off-bottom-delta".into(),
+        });
+        let _ = v.draw_at(now);
+        assert!(v.new_output);
+        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(
+            buffer_has(&v, "Responding") || buffer_has(&v, "Waiting for response"),
+            "running turn must keep a status row\n{}",
+            v.test_backend()
+        );
+
+        v.set_permission_ask(Some(("bash", "echo")));
+        let _ = v.draw_at(now);
+        assert!(v.new_output, "card must keep cue state");
+        assert!(
+            !buffer_has(&v, NEW_OUTPUT_CUE),
+            "cue is hidden while a permission card is open\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "Permission required"));
+
+        v.permission_resolved(true);
+        let _ = v.draw_at(now);
+        assert!(v.new_output);
+        let cue_y = find_row(&v, NEW_OUTPUT_CUE).expect("cue returns after permission closes");
+        let status_y = find_row(&v, "Responding")
+            .or_else(|| find_row(&v, "Waiting for response"))
+            .expect("status returns after permission closes");
+        assert_ne!(
+            cue_y,
+            status_y,
+            "status and cue must occupy two rows after the card closes\n{}",
+            v.test_backend()
+        );
+
+        v.handle_crossterm(key('/'));
+        let _ = v.draw_at(now);
+        assert!(v.new_output, "slash card must keep cue state");
+        assert!(
+            !buffer_has(&v, NEW_OUTPUT_CUE),
+            "cue is hidden while a slash card is open\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "Commands"));
+        v.input.dismiss_slash();
+        v.clear_input();
+        let _ = v.draw_at(now);
+        let cue_y = find_row(&v, NEW_OUTPUT_CUE).expect("cue returns after slash closes");
+        let status_y = find_row(&v, "Responding")
+            .or_else(|| find_row(&v, "Waiting for response"))
+            .expect("status remains after slash closes");
+        assert_ne!(
+            cue_y,
+            status_y,
+            "status and cue must occupy two rows after the slash card closes\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn rewind_confirmation_and_status_are_both_visible_and_y_only_confirms_rewind() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "tool-body\n".into(),
+        });
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(v.selection.is_some());
+        v.set_confirmation(Some("confirm rewind?"));
+        let now = Instant::now();
+        let _ = v.draw_at(now);
+        assert!(buffer_has(&v, "confirm rewind?"));
+        assert!(buffer_has(&v, "y confirm"));
+        let conf_y = find_row(&v, "confirm rewind?").expect("confirmation row");
+        let status_y = find_row(&v, "Running")
+            .or_else(|| find_row(&v, "Waiting for response"))
+            .expect("status row beside confirmation");
+        assert_ne!(
+            conf_y,
+            status_y,
+            "rewind confirmation and status must both be visible\n{}",
+            v.test_backend()
+        );
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::Line(s)) if s == "y"
+        ));
+        assert!(v.input_is_empty());
+        assert!(clipboard.texts().is_empty());
+        v.tick(now);
+        assert!(
+            !buffer_has(&v, "Copied tool output"),
+            "y during rewind confirmation must not copy\n{}",
+            v.test_backend()
+        );
+        assert!(v.confirmation.is_some());
+    }
+
+    #[tokio::test]
+    async fn replace_items_clears_selection_hits_and_anchor_late_copy_only_toasts() {
+        let (clipboard, _) = SlowClipboard::new(Duration::from_millis(80));
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(clipboard);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "old".into(),
+            name: "bash".into(),
+            summary: "build".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "old".into(),
+            name: "bash".into(),
+            text: "old-tool-output\n".into(),
+        });
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        let old_id = v.selection.expect("old Tool selected");
+        assert!(
+            v.header_hits.iter().any(|(id, _)| *id == old_id)
+                || v.body_hits.iter().any(|(id, _)| *id == old_id),
+            "selected Tool must have a hit rect before replace"
+        );
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        assert!(!v.follow);
+        assert!(v.anchor.is_some(), "leaving follow must keep an anchor");
+        assert_eq!(v.selection, Some(old_id));
+        assert!(v.handle_crossterm(key('y')).is_none());
+        assert!(v.copy_in_flight > 0);
+
+        v.replace_items(&[ConversationItem::user("after-replace")]);
+        assert!(v.selection.is_none(), "replace_items must clear selection");
+        assert!(
+            v.anchor.is_none(),
+            "replace_items must clear the scroll anchor"
+        );
+        assert!(
+            v.header_hits.is_empty() && v.body_hits.is_empty(),
+            "replace_items must clear stale hit rects"
+        );
+        assert!(
+            v.copy_in_flight > 0,
+            "copy must stay in flight across replace"
+        );
+
+        tick_until_toast(&mut v, "Copied tool output").await;
+        assert!(
+            v.selection.is_none(),
+            "late copy must not restore selection"
+        );
+        assert!(v.anchor.is_none());
+        assert!(
+            v.header_hits.iter().all(|(id, _)| *id != old_id)
+                && v.body_hits.iter().all(|(id, _)| *id != old_id),
+            "late copy must not restore old hit rects"
+        );
+        assert!(!transcript_blob(&v).contains("Copied tool output"));
+        assert!(buffer_has(&v, "after-replace"));
+    }
+
+    #[test]
+    fn expand_live_thought_compact_and_tool_finish_keep_user_fold() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let t0 = Instant::now();
+        v.begin_turn();
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "live-plan".into(),
+        });
+        let _ = v.draw_at(t0);
+        let thought = v.transcript.interactive_ids()[0];
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                live: true,
+                collapsed: true,
+                ..
+            }
+        )));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.selection, Some(thought));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: false,
+                ..
+            }
+        )));
+
+        let compact_at = t0 + Duration::from_secs(10);
+        v.turn_status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: nanobuild_shell::SessionOperation::Compacting,
+            },
+            compact_at,
+        );
+        let compacting = v
+            .turn_status
+            .line(compact_at, 80, None)
+            .expect("compacting status");
+        let compacting_text = compacting
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(
+            compacting_text.contains("Compacting…"),
+            "{compacting_text:?}"
+        );
+        assert!(
+            compacting_text.contains("0.0s"),
+            "compact elapsed is compact's clock: {compacting_text:?}"
+        );
+        assert!(!compacting_text.contains("10.0s"), "{compacting_text:?}");
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "answer".into(),
+        });
+        let still_compact = v
+            .turn_status
+            .line(compact_at + Duration::from_secs(2), 80, None)
+            .expect("compact still visible");
+        let still_text = still_compact
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(still_text.contains("Compacting…"), "{still_text:?}");
+        assert!(still_text.contains("2.0s"), "{still_text:?}");
+        v.turn_status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: nanobuild_shell::SessionOperation::Compacting,
+            },
+            compact_at + Duration::from_secs(2),
+        );
+        let restored = v
+            .turn_status
+            .line(compact_at + Duration::from_secs(2), 80, None)
+            .expect("restored activity");
+        let restored_text = restored
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(
+            restored_text.contains("Responding…") || restored_text.contains("Thinking…"),
+            "finish compact restores Thinking/Responding: {restored_text:?}"
+        );
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: false,
+                ..
+            }
+        )));
+
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        let _ = v.draw_at(compact_at);
+        let tool = v
+            .transcript
+            .interactive_ids()
+            .into_iter()
+            .find(|id| *id != thought)
+            .expect("tool id");
+        v.transcript.set_collapsed(tool, true);
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "exit 0".into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+        assert!(v.transcript.entry(tool).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            }
+        )));
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: false,
+                ..
+            }
+        )));
+
+        v.set_ui_operation(Some(UiOperation::LoadingSession));
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p1".into(),
+            outcome: nanobuild_shell::TurnOutcome::Completed {
+                final_text: String::new(),
+            },
+        });
+        let loading = v
+            .turn_status
+            .line(compact_at, 80, None)
+            .expect("creating ui operation");
+        let loading_text = loading
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(
+            loading_text.contains("Loading session…"),
+            "TurnEnded must not clear UI Creating operation: {loading_text:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_rich_markdown_does_not_overflow_and_keeps_action_rows() {
+        let markdown = rich_markdown();
+
+        let mut mid = TuiView::headless_for_test(40, 10);
+        mid.apply_event(&SessionEvent::TextDelta {
+            text: markdown.into(),
+        });
+        mid.set_permission_ask(Some(("bash", "cargo test")));
+        mid.begin_turn();
+        let _ = mid.draw();
+        assert_no_horizontal_overflow(&mid);
+        assert_code_cells_not_underlined(&mid);
+        assert!(
+            buffer_has(&mid, "Permission") || buffer_has(&mid, "Bash"),
+            "40x10 must keep required permission rows\n{}",
+            mid.test_backend()
+        );
+        assert!(
+            buffer_has(&mid, "y once") || buffer_has(&mid, "y / a / n") || buffer_has(&mid, "[y]"),
+            "40x10 must keep permission actions\n{}",
+            mid.test_backend()
+        );
+        assert!(
+            (0..mid.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&mid, y).contains('┌')),
+            "40x10 keeps input\n{}",
+            mid.test_backend()
+        );
+
+        let mut tiny = TuiView::headless_for_test(20, 6);
+        tiny.apply_event(&SessionEvent::TextDelta {
+            text: markdown.into(),
+        });
+        let _ = tiny.draw();
+        assert_no_horizontal_overflow(&tiny);
+        assert_code_cells_not_underlined(&tiny);
+        let input_top = (0..tiny.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&tiny, y).contains('┌'))
+            .expect("20x6 no-card keeps input");
+        let input_bot = (0..tiny.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&tiny, y).contains('└'))
+            .expect("20x6 no-card input bottom");
+        assert_eq!(input_bot.saturating_sub(input_top) + 1, 3);
+
+        tiny.set_permission_ask(Some(("bash", "cargo test --workspace")));
+        let _ = tiny.draw();
+        assert_no_horizontal_overflow(&tiny);
+        assert!(
+            buffer_has(&tiny, "Permission"),
+            "20x6 permission title\n{}",
+            tiny.test_backend()
+        );
+        assert!(
+            buffer_has(&tiny, "y once") || buffer_has(&tiny, "y / a / n"),
+            "20x6 permission keeps action rows\n{}",
+            tiny.test_backend()
+        );
     }
 }
