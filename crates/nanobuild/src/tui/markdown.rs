@@ -49,9 +49,9 @@ pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
         let line = lines[i];
         if line.text.starts_with("```") {
             if let Some(close) = (i + 1..lines.len()).find(|&k| lines[k].text.starts_with("```")) {
-                for k in i + 1..close {
+                for line in lines.iter().copied().take(close).skip(i + 1) {
                     rows.push(MdLine {
-                        spans: vec![code_block_span(lines[k])],
+                        spans: vec![code_block_span(line)],
                         heading: false,
                     });
                 }
@@ -61,9 +61,9 @@ pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
 
             // Unclosed fence: opener and all following lines are raw Plain.
             // Do not parse headings, lists, or inline markup in the body.
-            for k in i..lines.len() {
+            for line in lines.iter().copied().skip(i) {
                 rows.push(MdLine {
-                    spans: vec![plain_line_span(lines[k])],
+                    spans: vec![plain_line_span(line)],
                     heading: false,
                 });
             }

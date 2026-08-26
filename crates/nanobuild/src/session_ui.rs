@@ -285,6 +285,7 @@ fn finish_session_loop(
     code
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_session_replace(
     request: SessionReplaceRequest,
     handle: &SessionHandle,
@@ -305,6 +306,7 @@ fn request_session_replace(
     *replace_phase = Some(phase);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_prepared_session(
     handle: &mut SessionHandle,
     events: &mut SessionEventReceiver,

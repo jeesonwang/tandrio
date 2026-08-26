@@ -304,7 +304,7 @@ pub(crate) fn layout_card(
 
 fn preferred_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.max(1).min(2);
+        let foot = req.permission_footer_lines.clamp(1, 2);
         2u16.saturating_add(1)
             .saturating_add(req.permission_body_lines.min(MAX_BODY_ROWS) as u16)
             .saturating_add(foot)
@@ -317,7 +317,7 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
 
 fn useful_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.max(1).min(2);
+        let foot = req.permission_footer_lines.clamp(1, 2);
         let body = u16::from(req.permission_body_lines > 0);
         2u16.saturating_add(1)
             .saturating_add(body)
