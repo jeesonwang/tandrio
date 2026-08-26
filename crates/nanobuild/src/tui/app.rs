@@ -4077,9 +4077,10 @@ mod tests {
             operation: nanobuild_shell::SessionOperation::Compacting,
         });
         let _ = v.draw_at(compact_at + Duration::from_secs(2));
+        let (_, restored) = row_above_input(&v);
         assert!(
-            buffer_has(&v, "Responding…") || buffer_has(&v, "Thinking…"),
-            "finish compact restores Thinking/Responding\n{}",
+            restored.contains("Responding…"),
+            "finish compact restores Responding on the status row: {restored:?}\n{}",
             v.test_backend()
         );
         assert!(
