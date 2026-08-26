@@ -58,6 +58,16 @@ pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
                 i = close + 1;
                 continue;
             }
+
+            // Unclosed fence: opener and all following lines are raw Plain.
+            // Do not parse headings, lists, or inline markup in the body.
+            for k in i..lines.len() {
+                rows.push(MdLine {
+                    spans: vec![plain_line_span(lines[k])],
+                    heading: false,
+                });
+            }
+            break;
         }
 
         if let Some((prefix_len, rest)) = strip_heading(line.text) {
@@ -128,10 +138,18 @@ fn src_lines(src: &str) -> Vec<SrcLine<'_>> {
 }
 
 fn code_block_span(line: SrcLine<'_>) -> MdSpan {
+    line_span(line, SpanRole::CodeBlock)
+}
+
+fn plain_line_span(line: SrcLine<'_>) -> MdSpan {
+    line_span(line, SpanRole::Plain)
+}
+
+fn line_span(line: SrcLine<'_>, role: SpanRole) -> MdSpan {
     MdSpan {
         text: line.text.to_string(),
         style: SpanStyle {
-            role: SpanRole::CodeBlock,
+            role,
             ..SpanStyle::default()
         },
         source_range: Some(byte_range(line.start, line.start + line.text.len())),
@@ -483,6 +501,24 @@ mod tests {
         assert!(fence
             .iter()
             .all(|row| row.iter().all(|s| s.style.role == SpanRole::Plain)));
+    }
+
+    #[test]
+    fn unclosed_fence_with_bold_body_stays_plain_including_marker() {
+        let src = "```\n**bold**";
+        let rows = parse_markdown(src);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(texts(&rows[0]), ["```"]);
+        assert_eq!(texts(&rows[1]), ["**bold**"]);
+        assert!(
+            rows.iter().all(|row| {
+                row.iter()
+                    .all(|s| s.style.role == SpanRole::Plain && !s.style.bold && !s.style.italic)
+            }),
+            "unclosed fence must emit raw Plain, not parse body: {rows:?}"
+        );
+        assert_eq!(src_slice(src, &rows[0][0]), "```");
+        assert_eq!(src_slice(src, &rows[1][0]), "**bold**");
     }
 
     #[test]
