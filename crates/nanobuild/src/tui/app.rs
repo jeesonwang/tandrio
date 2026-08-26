@@ -1,6 +1,7 @@
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -24,8 +25,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
 use super::turn_status::TurnStatus;
+use super::CopyPayload;
 #[cfg(test)]
 use super::TranscriptEntry;
 use super::{
@@ -130,6 +133,10 @@ pub struct TuiView {
     transcript_area: Rect,
     toast: Option<Toast>,
     replace_pending: bool,
+    clipboard: Arc<dyn Clipboard>,
+    copy_tx: tokio::sync::mpsc::UnboundedSender<CopyResult>,
+    copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
+    copy_in_flight: usize,
 }
 
 impl TuiView {
@@ -174,6 +181,7 @@ impl TuiView {
     }
 
     fn new(terminal: TuiTerminal, entered: bool, width: u16, height: u16) -> Self {
+        let (copy_tx, copy_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             terminal,
             entered,
@@ -210,7 +218,16 @@ impl TuiView {
             transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
             toast: None,
             replace_pending: false,
+            clipboard: Arc::new(SystemClipboard::new()),
+            copy_tx,
+            copy_rx,
+            copy_in_flight: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn set_clipboard(&mut self, clipboard: Arc<dyn Clipboard>) {
+        self.clipboard = clipboard;
     }
 
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
@@ -660,7 +677,53 @@ impl TuiView {
                 self.jump_user(1);
                 None
             }
+            KeyCode::Char('y') => {
+                self.copy_selection();
+                None
+            }
             _ => None,
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(id) = self.selection else {
+            return;
+        };
+        match self.transcript.copy_payload(id) {
+            Some(CopyPayload::ThoughtUnavailable) => {
+                self.toast("Thought details unavailable", Duration::from_secs(2));
+            }
+            Some(CopyPayload::Thought(text)) => self.spawn_copy(CopyKind::Thought, text),
+            Some(CopyPayload::Tool(text)) => self.spawn_copy(CopyKind::Tool, text),
+            None => {}
+        }
+    }
+
+    fn spawn_copy(&mut self, kind: CopyKind, text: String) {
+        self.copy_in_flight = self.copy_in_flight.saturating_add(1);
+        clipboard::spawn_copy(
+            Arc::clone(&self.clipboard),
+            kind,
+            text,
+            self.copy_tx.clone(),
+        );
+    }
+
+    fn drain_copy_results(&mut self) {
+        while let Ok(result) = self.copy_rx.try_recv() {
+            self.copy_in_flight = self.copy_in_flight.saturating_sub(1);
+            match result.result {
+                Ok(()) => {
+                    let text = match result.kind {
+                        CopyKind::Thought => "Copied thought",
+                        CopyKind::Tool => "Copied tool output",
+                    };
+                    self.toast(text, Duration::from_millis(1500));
+                }
+                Err(_) => {
+                    self.toast("Clipboard unavailable", Duration::from_secs(2));
+                }
+            }
         }
     }
 
@@ -973,9 +1036,11 @@ impl SessionView for TuiView {
             || self.tool_animation_active()
             || self.turn_status.animation_active()
             || self.toast.is_some()
+            || self.copy_in_flight > 0
     }
 
     fn tick(&mut self, now: Instant) {
+        self.drain_copy_results();
         if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
             self.toast = None;
             self.dirty = true;
@@ -1308,11 +1373,13 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
+    use super::super::clipboard::{Clipboard, FailingClipboard, MemoryClipboard, SlowClipboard};
     use super::*;
     use crate::tui::{can_start_interactive_tui, fmt_tokens};
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use std::sync::Arc;
 
     fn key(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
@@ -2904,5 +2971,212 @@ mod tests {
         let tick = v.animation_tick;
         v.tick(now + TOOL_ANIMATION_INTERVAL * 3);
         assert_eq!(v.animation_tick, tick);
+    }
+
+    fn reasoning_item(text: Option<&str>) -> ConversationItem {
+        ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
+            scope: nanobuild_types::ProviderScope::new(
+                nanobuild_types::ApiBackend::Responses,
+                "test",
+                "test-model",
+            ),
+            text: text.map(str::to_string),
+            encrypted: Some("opaque".into()),
+            id: None,
+            raw: None,
+        })
+    }
+
+    async fn tick_until_toast(v: &mut TuiView, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            v.tick(Instant::now());
+            if buffer_has(v, needle) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for toast {needle:?}\n{}",
+                    v.test_backend()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn transcript_blob(v: &TuiView) -> String {
+        format!("{:?}", v.transcript.entries())
+    }
+
+    #[test]
+    fn copy_y_ignored_outside_scrollback_selection() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "hidden thought".into(),
+        });
+        let _ = v.draw();
+        assert_eq!(v.focus, Focus::Input);
+        assert!(v.handle_crossterm(key('y')).is_none());
+        assert_eq!(v.input.buffer(), "y");
+        assert!(clipboard.texts().is_empty());
+        v.tick(Instant::now());
+        assert!(!buffer_has(&v, "Copied thought"));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        fill_users(&mut v, 8);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(v.selection.is_none());
+        assert!(v.handle_crossterm(key('y')).is_none());
+        assert!(clipboard.texts().is_empty());
+        v.tick(Instant::now());
+        assert!(!buffer_has(&v, "Copied thought"));
+        assert!(!buffer_has(&v, "Clipboard unavailable"));
+    }
+
+    #[test]
+    fn copy_thought_unavailable_skips_clipboard() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.replace_items(&[reasoning_item(None)]);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(v.selection.is_some());
+        let selected = v.selection;
+        assert!(v.handle_crossterm(key('y')).is_none());
+        v.tick(Instant::now());
+        assert!(
+            buffer_has(&v, "Thought details unavailable"),
+            "unavailable thought must toast without copying\n{}",
+            v.test_backend()
+        );
+        assert!(clipboard.texts().is_empty());
+        assert_eq!(v.selection, selected);
+        assert!(!transcript_blob(&v).contains("Thought details unavailable"));
+        assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
+    }
+
+    #[tokio::test]
+    async fn copy_thought_success_toasts_without_blocking() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "raw reasoning".into(),
+        });
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        let selected = v.selection;
+        let started = Instant::now();
+        assert!(v.handle_crossterm(key('y')).is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "copy must not block the terminal handler"
+        );
+        tick_until_toast(&mut v, "Copied thought").await;
+        assert_eq!(clipboard.texts(), vec!["raw reasoning".to_string()]);
+        assert_eq!(v.selection, selected);
+        assert!(!transcript_blob(&v).contains("Copied thought"));
+        v.tick(Instant::now() + Duration::from_secs(2));
+        assert!(
+            !buffer_has(&v, "Copied thought"),
+            "success toast lasts 1.5s\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_tool_success_toasts_full_preview() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "build".into(),
+        });
+        let mut output = String::new();
+        for i in 0..12 {
+            output.push_str(&format!("copy-row-{i:02}\n"));
+        }
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: output,
+        });
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.handle_crossterm(key('y')).is_none());
+        tick_until_toast(&mut v, "Copied tool output").await;
+        let copied = clipboard.texts();
+        assert_eq!(copied.len(), 1);
+        assert!(copied[0].starts_with("Bash  build\n"));
+        assert!(copied[0].contains("copy-row-00"));
+        assert!(copied[0].contains("copy-row-11"));
+        assert!(
+            !buffer_has(&v, "copy-row-00"),
+            "on-screen tool preview stays at the last 8 lines\n{}",
+            v.test_backend()
+        );
+        assert!(!transcript_blob(&v).contains("Copied tool output"));
+    }
+
+    #[tokio::test]
+    async fn copy_failure_toasts_clipboard_unavailable() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::new(FailingClipboard));
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        let selected = v.selection;
+        assert!(v.handle_crossterm(key('y')).is_none());
+        tick_until_toast(&mut v, "Clipboard unavailable").await;
+        assert_eq!(v.selection, selected, "failure must not restore selection");
+        assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
+        assert!(!transcript_blob(&v).contains("clipboard"));
+        v.tick(Instant::now() + Duration::from_secs(3));
+        assert!(
+            !buffer_has(&v, "Clipboard unavailable"),
+            "failure toast lasts 2s\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_timeout_drops_future_and_toasts_failure() {
+        let (clipboard, dropped) = SlowClipboard::new(Duration::from_secs(5));
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(clipboard);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "slow thought".into(),
+        });
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        let selected = v.selection;
+        let started = Instant::now();
+        assert!(v.handle_crossterm(key('y')).is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "timeout copy must return from the terminal handler immediately"
+        );
+        tick_until_toast(&mut v, "Clipboard unavailable").await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "1s timeout must finish without waiting for the 5s clipboard"
+        );
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(v.selection, selected);
+        assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
+        assert!(!transcript_blob(&v).contains("timeout"));
     }
 }

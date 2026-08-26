@@ -343,7 +343,7 @@ fn tool_line(name: &str, summary: &str, status: ToolStatus) -> String {
     format!("{body}{suffix}")
 }
 
-fn tool_label(name: &str) -> &str {
+pub(crate) fn tool_label(name: &str) -> &str {
     match name {
         "read_file" => "Read",
         "list_dir" => "List",

@@ -13,6 +13,13 @@ const TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntryId(u64);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyPayload {
+    Thought(String),
+    Tool(String),
+    ThoughtUnavailable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
     Running,
@@ -133,6 +140,28 @@ impl TranscriptModel {
             Some(TranscriptEntry::Thought { collapsed, .. })
             | Some(TranscriptEntry::Tool { collapsed, .. }) => *collapsed = !*collapsed,
             _ => {}
+        }
+    }
+
+    pub(crate) fn copy_payload(&self, id: EntryId) -> Option<CopyPayload> {
+        match self.entry(id)? {
+            TranscriptEntry::Thought { text: None, .. } => Some(CopyPayload::ThoughtUnavailable),
+            TranscriptEntry::Thought {
+                text: Some(text), ..
+            } => Some(CopyPayload::Thought(text.clone())),
+            TranscriptEntry::Tool {
+                name,
+                summary,
+                output,
+                output_truncated,
+                ..
+            } => Some(CopyPayload::Tool(format_tool_copy(
+                name,
+                summary,
+                output,
+                *output_truncated,
+            ))),
+            _ => None,
         }
     }
 
@@ -646,6 +675,25 @@ pub fn format_thought(duration: Duration) -> String {
     } else {
         format!("{:.1}s", duration.as_secs_f64())
     }
+}
+
+fn format_tool_copy(name: &str, summary: &str, output: &str, truncated: bool) -> String {
+    let mut text = if summary.is_empty() {
+        super::render::tool_label(name).to_string()
+    } else {
+        format!("{}  {summary}", super::render::tool_label(name))
+    };
+    if !output.is_empty() {
+        text.push('\n');
+        text.push_str(output);
+    }
+    if truncated {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[output truncated]");
+    }
+    text
 }
 
 fn format_timestamp(now: DateTime<Local>) -> String {
@@ -1768,5 +1816,156 @@ mod tests {
         assert!(after_text > revision);
         t.apply_event(&SessionEvent::TextDelta { text: "B".into() }, now(), tick());
         assert!(t.content_revision() > after_text);
+    }
+
+    #[test]
+    fn copy_thought_returns_raw_reasoning() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta { text: "sec".into() },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ReasoningDelta { text: "ret".into() },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "visible answer".into(),
+            },
+            now(),
+            tick(),
+        );
+        let id = t.entries()[0].id();
+        match t.copy_payload(id) {
+            Some(CopyPayload::Thought(text)) => {
+                assert_eq!(text, "secret");
+                assert!(!text.contains("Thought"));
+                assert!(!text.contains("visible answer"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(t.copy_payload(t.entries()[1].id()), None));
+    }
+
+    #[test]
+    fn copy_tool_includes_label_summary_and_full_bounded_preview() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        let mut output = String::new();
+        for i in 0..12 {
+            output.push_str(&format!("copy-row-{i:02}\n"));
+        }
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: output,
+            },
+            now(),
+            tick(),
+        );
+        let id = t.entries()[0].id();
+        let payload = match t.copy_payload(id) {
+            Some(CopyPayload::Tool(text)) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            payload.starts_with("Bash  build\n"),
+            "friendly label/summary must lead the payload: {payload:?}"
+        );
+        assert!(payload.contains("copy-row-00"));
+        assert!(payload.contains("copy-row-11"));
+        assert!(
+            !payload.contains("◆"),
+            "copy must not include the painted header mark: {payload:?}"
+        );
+        assert!(
+            !payload.contains(" running") && !payload.contains(" ok"),
+            "copy must not include tool status: {payload:?}"
+        );
+
+        let rendered = render_entry(&t.entries()[0], 80).join("\n");
+        assert!(
+            !rendered.contains("copy-row-00"),
+            "visible tool preview is bounded to the last 8 lines: {rendered}"
+        );
+        assert!(rendered.contains("copy-row-11"));
+    }
+
+    #[test]
+    fn copy_tool_appends_truncated_marker() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                summary: "src/main.rs".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: "src/main.rs".into(),
+                preview: format!("start\n{}", "x".repeat(TOOL_OUTPUT_BYTES + 64)),
+                preview_truncated: true,
+            },
+            now(),
+            tick(),
+        );
+        let (output, truncated) = match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                output,
+                output_truncated,
+                ..
+            } => (output.clone(), *output_truncated),
+            other => panic!("{other:?}"),
+        };
+        assert!(truncated);
+        assert!(output.len() <= TOOL_OUTPUT_BYTES);
+
+        let payload = match t.copy_payload(t.entries()[0].id()) {
+            Some(CopyPayload::Tool(text)) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(payload.starts_with("Read  src/main.rs\n"));
+        assert!(payload.contains(&output));
+        assert!(
+            payload.ends_with("\n[output truncated]"),
+            "truncated copy must append a marker line: {payload:?}"
+        );
+        let copied_output = payload
+            .strip_prefix("Read  src/main.rs\n")
+            .and_then(|rest| rest.strip_suffix("\n[output truncated]"))
+            .expect("label and marker wrapping");
+        assert!(copied_output.len() <= TOOL_OUTPUT_BYTES);
+        assert_eq!(copied_output, output);
+    }
+
+    #[test]
+    fn copy_thought_unavailable_when_text_is_none() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[reasoning_item(None), reasoning_item(Some(""))]);
+        assert_eq!(t.entries().len(), 2);
+        for entry in t.entries() {
+            assert!(matches!(
+                t.copy_payload(entry.id()),
+                Some(CopyPayload::ThoughtUnavailable)
+            ));
+        }
     }
 }
