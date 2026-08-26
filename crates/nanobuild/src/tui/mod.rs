@@ -1,4 +1,5 @@
 mod app;
+mod card;
 mod clipboard;
 mod git_header;
 mod input_box;

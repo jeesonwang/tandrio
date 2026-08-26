@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -25,6 +25,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::card::{
+    allocate_screen, layout_card, permission_footer, permission_title, render_card, slash_row,
+    wrap_card_lines, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
+};
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
 use super::turn_status::TurnStatus;
@@ -32,10 +36,10 @@ use super::CopyPayload;
 #[cfg(test)]
 use super::TranscriptEntry;
 use super::{
-    render_footer, render_header, shorten_cwd, slash_matches, EntryId, Focus, InputBox, LineStyle,
-    PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
+    render_footer, render_header, shorten_cwd, slash_matches, tool_label, EntryId, Focus, InputBox,
+    LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
     TranscriptModel, BG_RESET, BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING,
-    SLASH_SEL, USER_BG,
+    USER_BG,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
@@ -110,7 +114,7 @@ pub struct TuiView {
     bypass: bool,
     accept_edits: bool,
     queued: usize,
-    permission_ask: Option<String>,
+    permission: Option<PermissionCardState>,
     confirmation: Option<String>,
     follow: bool,
     scroll: usize,
@@ -131,6 +135,8 @@ pub struct TuiView {
     header_hits: Vec<(EntryId, Rect)>,
     body_hits: Vec<(EntryId, Rect)>,
     transcript_area: Rect,
+    confirmation_area: Rect,
+    card_layout: Option<CardLayout>,
     toast: Option<Toast>,
     replace_pending: bool,
     clipboard: Arc<dyn Clipboard>,
@@ -195,7 +201,7 @@ impl TuiView {
             bypass: false,
             accept_edits: false,
             queued: 0,
-            permission_ask: None,
+            permission: None,
             confirmation: None,
             follow: true,
             scroll: 0,
@@ -216,6 +222,8 @@ impl TuiView {
             header_hits: Vec::new(),
             body_hits: Vec::new(),
             transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
+            confirmation_area: Rect::default(),
+            card_layout: None,
             toast: None,
             replace_pending: false,
             clipboard: Arc::new(SystemClipboard::new()),
@@ -239,53 +247,147 @@ impl TuiView {
                 KeyCode::Char('d' | 'D') => Some(InputEvent::Eof),
                 _ => None,
             },
-            Event::Key(key) if self.permission_ask.is_some() => match key.code {
-                KeyCode::PageUp => {
-                    self.scroll_by(-(self.page.max(1) as i32));
-                    None
-                }
-                KeyCode::PageDown => {
-                    self.scroll_by(self.page.max(1) as i32);
-                    None
-                }
-                _ => permission_key(key),
-            },
-            Event::Key(key) if self.confirmation.is_some() => match key.code {
-                KeyCode::PageUp => {
-                    self.scroll_by(-(self.page.max(1) as i32));
-                    None
-                }
-                KeyCode::PageDown => {
-                    self.scroll_by(self.page.max(1) as i32);
-                    None
-                }
-                _ => confirmation_key(key),
-            },
-            Event::Key(key) => self.handle_key(key),
-            Event::Mouse(mouse) => {
-                match mouse.kind {
-                    MouseEventKind::ScrollUp => self.scroll_by(-3),
-                    MouseEventKind::ScrollDown => self.scroll_by(3),
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        self.handle_click(mouse.column, mouse.row);
-                    }
-                    _ => {}
-                }
-                None
-            }
-            Event::Paste(_) if self.permission_ask.is_some() || self.confirmation.is_some() => None,
-            Event::Paste(text) => {
-                self.input.insert_str(&text);
-                None
-            }
             Event::Resize(w, h) => {
                 self.width = w;
                 self.height = h;
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
+            Event::Paste(_) if self.permission.is_some() || self.confirmation.is_some() => None,
+            Event::Paste(text) => {
+                self.input.insert_str(&text);
+                None
+            }
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse);
+                None
+            }
+            Event::Key(key) => self.dispatch_key(key),
             _ => None,
         }
+    }
+
+    fn slash_card_open(&self) -> bool {
+        self.permission.is_none() && self.input.overlay_open()
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if self.permission.is_some() {
+            return self.handle_permission_key(key);
+        }
+        if self.confirmation.is_some() {
+            return self.handle_confirmation_key(key);
+        }
+        if self.slash_card_open() {
+            return self.handle_slash_key(key);
+        }
+        self.handle_key(key)
+    }
+
+    fn handle_permission_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::PageUp | KeyCode::PageDown if self.confirmation.is_some() => None,
+            KeyCode::PageUp => {
+                self.scroll_permission(-(self.permission_page() as i32));
+                None
+            }
+            KeyCode::PageDown => {
+                self.scroll_permission(self.permission_page() as i32);
+                None
+            }
+            _ => permission_key(key),
+        }
+    }
+
+    fn handle_confirmation_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::PageUp | KeyCode::PageDown => None,
+            _ => confirmation_key(key),
+        }
+    }
+
+    fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::PageUp | KeyCode::PageDown => None,
+            KeyCode::Up => {
+                self.input.move_slash(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.input.move_slash(1);
+                None
+            }
+            KeyCode::Tab => {
+                self.input.tab_complete();
+                None
+            }
+            KeyCode::Esc => {
+                self.input.dismiss_slash();
+                None
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n');
+                None
+            }
+            KeyCode::Enter if self.replace_pending => {
+                self.toast("session operation in progress", Duration::from_secs(2));
+                None
+            }
+            KeyCode::Enter => self.input.submit().map(InputEvent::Line),
+            _ => self.handle_key(key),
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.handle_wheel(-1),
+            MouseEventKind::ScrollDown => self.handle_wheel(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_click(mouse.column, mouse.row);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_wheel(&mut self, dir: i32) {
+        if self.permission.is_some() && self.confirmation.is_none() {
+            self.scroll_permission(dir.saturating_mul(3));
+            return;
+        }
+        if self.confirmation.is_some() {
+            return;
+        }
+        if self.slash_card_open() {
+            self.input.move_slash(dir);
+            return;
+        }
+        self.scroll_by(dir.saturating_mul(3));
+    }
+
+    fn permission_page(&self) -> usize {
+        self.card_layout
+            .as_ref()
+            .map(|layout| (layout.body.height as usize).max(1))
+            .unwrap_or(1)
+    }
+
+    fn scroll_permission(&mut self, delta: i32) {
+        let Some(state) = self.permission.as_mut() else {
+            return;
+        };
+        let visible = self
+            .card_layout
+            .as_ref()
+            .map(|layout| layout.body.height as usize)
+            .unwrap_or(1)
+            .max(1);
+        let inner = self.width.saturating_sub(2) as usize;
+        let body_len = wrap_card_lines(&state.summary, inner).len();
+        state.scroll_by(delta, visible, body_len);
     }
 
     pub fn draw(&mut self) -> io::Result<()> {
@@ -304,6 +406,40 @@ impl TuiView {
                 self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
             }
         }
+        let inner_w = self.width.saturating_sub(2) as usize;
+        let slash_open = self.slash_card_open();
+        let slash_entries = if slash_open {
+            slash_matches(self.input.buffer())
+        } else {
+            Vec::new()
+        };
+        let permission_footer_lines = if self.permission.is_some() {
+            permission_footer(inner_w).len() as u16
+        } else {
+            1
+        };
+        let permission_body_lines = self
+            .permission
+            .as_ref()
+            .map(|state| wrap_card_lines(&state.summary, inner_w).len())
+            .unwrap_or(0);
+        let buffer = self.input.buffer().to_string();
+        let cursor = self.input.cursor().min(buffer.len());
+        let estimated = layout_input(&buffer, cursor, self.width.saturating_sub(2) as usize, 6);
+        let status_line = self.turn_status.line(now, width, self.used_tokens);
+        let screen = allocate_screen(LayoutRequest {
+            width: self.width.max(1),
+            height: self.height,
+            permission: self.permission.is_some(),
+            permission_body_lines,
+            permission_footer_lines,
+            slash_rows: slash_entries.len(),
+            confirmation: self.confirmation.is_some(),
+            cue: self.new_output,
+            toast: self.toast.is_some(),
+            status: status_line.is_some(),
+            input_content_rows: estimated.lines.len() as u16,
+        });
         let header = render_header(
             self.branch.as_deref(),
             &self.cwd_disp,
@@ -319,48 +455,122 @@ impl TuiView {
                 Style::default().fg(rgb(DIM)),
             ))
         });
-        let toast_h = u16::from(toast_line.is_some());
-        let status_line = self.turn_status.line(now, width, self.used_tokens);
-        let status_h = u16::from(status_line.is_some());
-        let cue_h = u16::from(self.new_output);
-        let chrome = toast_h.saturating_add(status_h).saturating_add(cue_h);
-        let mut overlay = self.overlay_lines(width);
-        let max_overlay = self.height.saturating_sub(6 + chrome) as usize;
-        overlay.truncate(max_overlay);
-        let buffer = self.input.buffer().to_string();
-        let cursor = self.input.cursor().min(buffer.len());
-        let overlay_h = overlay.len() as u16;
-        let max_input_rows = self
-            .height
-            .saturating_sub(overlay_h.saturating_add(5 + chrome))
-            .clamp(1, 6) as usize;
-        let input_layout = layout_input(
-            &buffer,
-            cursor,
-            self.width.saturating_sub(2) as usize,
-            max_input_rows,
-        );
-        let input_h = input_layout.lines.len() as u16 + 2;
-        let permission = self.permission_ask.is_some() || self.confirmation.is_some();
-        let follow = self.follow;
-        let scroll = self.scroll;
-        let page = self
-            .height
-            .saturating_sub(1 + overlay_h + chrome + input_h + 1)
-            .max(1);
-        let total = self.scrollback.total_lines();
-        let max_off = total.saturating_sub(page as usize);
-        let offset = if follow { max_off } else { scroll.min(max_off) };
-        let transcript_lines = self.visible_transcript_lines(offset, page as usize);
-        let cue_line = self.new_output.then(|| {
+        let cue_line = (screen.cue.height > 0 && self.new_output).then(|| {
             Line::from(Span::styled(
                 truncate_cols(NEW_OUTPUT_CUE, width),
                 Style::default().fg(rgb(RUNNING)),
             ))
         });
+        let max_input_rows = screen.input.height.saturating_sub(2).clamp(1, 6) as usize;
+        let input_inner = if screen.input.height >= 2 {
+            self.width.saturating_sub(2) as usize
+        } else {
+            self.width.max(1) as usize
+        };
+        let input_layout = layout_input(&buffer, cursor, input_inner, max_input_rows);
+        let follow = self.follow;
+        let scroll = self.scroll;
+        let page = screen.transcript.height;
+        let total = self.scrollback.total_lines();
+        let max_off = total.saturating_sub(page as usize);
+        let offset = if follow { max_off } else { scroll.min(max_off) };
+        let transcript_lines = if page > 0 {
+            self.visible_transcript_lines(offset, page as usize)
+        } else {
+            Vec::new()
+        };
+
+        let mut card_layout = None;
+        let mut card_title = String::new();
+        let mut card_header_lines = Vec::new();
+        let mut card_body_lines = Vec::new();
+        let mut card_footer_lines = Vec::new();
+        let mut card_selected = None;
+        if self.permission.is_some() && screen.card.height > 0 {
+            let body_scroll = self
+                .permission
+                .as_ref()
+                .map(|state| {
+                    card_title = permission_title(screen.card.width).to_string();
+                    card_header_lines = vec![tool_label(&state.tool_name).to_string()];
+                    card_body_lines = wrap_card_lines(&state.summary, inner_w);
+                    card_footer_lines = permission_footer(inner_w);
+                    state.body_scroll
+                })
+                .unwrap_or(0);
+            let layout = layout_card(
+                screen.card,
+                1,
+                card_body_lines.len(),
+                card_footer_lines.len() as u16,
+                body_scroll,
+            );
+            if let Some(state) = self.permission.as_mut() {
+                let vis = layout.body.height as usize;
+                let max = card_body_lines.len().saturating_sub(vis);
+                state.body_scroll = state.body_scroll.min(max);
+            }
+            card_layout = Some(layout);
+        } else if slash_open && screen.card.height > 0 {
+            let selected = self.input.slash_index();
+            let show_help = screen.mode != LayoutMode::SlashTiny;
+            card_title = "Commands".to_string();
+            card_body_lines = slash_entries
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    slash_row(entry.command, entry.help, i == selected, inner_w, show_help)
+                })
+                .collect();
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = Some(selected);
+        }
+
+        let overlay: Vec<Line<'static>> = self
+            .overlay_lines(width)
+            .into_iter()
+            .take(screen.confirmation.height as usize)
+            .collect();
+        let input_blocked = self.permission.is_some() || self.confirmation.is_some();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
+        debug_assert!(screen.heights_sum() <= self.height);
+        let constraints = [
+            Constraint::Length(screen.header.height),
+            Constraint::Length(screen.transcript.height),
+            Constraint::Length(screen.card.height),
+            Constraint::Length(screen.confirmation.height),
+            Constraint::Length(screen.cue.height),
+            Constraint::Length(screen.toast.height),
+            Constraint::Length(screen.status.height),
+            Constraint::Length(screen.input.height),
+            Constraint::Length(screen.footer.height),
+        ];
+        let draw_card = card_layout.clone();
+        let draw_status = if screen.status.height > 0 {
+            status_line
+        } else {
+            None
+        };
+        let draw_toast = if screen.toast.height > 0 {
+            toast_line
+        } else {
+            None
+        };
 
         self.terminal.draw(move |f| {
             let area = f.area();
@@ -370,84 +580,96 @@ impl TuiView {
             );
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                    Constraint::Length(overlay_h),
-                    Constraint::Length(cue_h),
-                    Constraint::Length(toast_h),
-                    Constraint::Length(status_h),
-                    Constraint::Length(input_h),
-                    Constraint::Length(1),
-                ])
+                .constraints(constraints)
                 .split(area);
             let header_a = chunks[0];
             let trans_a = chunks[1];
-            let overlay_a = chunks[2];
-            let cue_a = chunks[3];
-            let toast_a = chunks[4];
-            let status_a = chunks[5];
-            let input_a = chunks[6];
-            let footer_a = chunks[7];
+            let card_a = chunks[2];
+            let overlay_a = chunks[3];
+            let cue_a = chunks[4];
+            let toast_a = chunks[5];
+            let status_a = chunks[6];
+            let input_a = chunks[7];
+            let footer_a = chunks[8];
 
-            f.render_widget(Paragraph::new(header_line), header_a);
-            f.render_widget(Paragraph::new(transcript_lines), trans_a);
-            if overlay_h > 0 {
+            if header_a.height > 0 {
+                f.render_widget(Paragraph::new(header_line), header_a);
+            }
+            if trans_a.height > 0 {
+                f.render_widget(Paragraph::new(transcript_lines), trans_a);
+            }
+            if let Some(layout) = draw_card.as_ref() {
+                let _ = card_a;
+                render_card(
+                    f,
+                    layout,
+                    &card_title,
+                    &card_header_lines,
+                    &card_body_lines,
+                    &card_footer_lines,
+                    card_selected,
+                );
+            }
+            if overlay_a.height > 0 && !overlay.is_empty() {
                 f.render_widget(Paragraph::new(overlay), overlay_a);
             }
             if let Some(cue_line) = cue_line {
                 f.render_widget(Paragraph::new(cue_line), cue_a);
             }
-            if let Some(toast_line) = toast_line {
+            if let Some(toast_line) = draw_toast {
                 f.render_widget(Paragraph::new(toast_line), toast_a);
             }
-            if let Some(status_line) = status_line {
+            if let Some(status_line) = draw_status {
                 f.render_widget(Paragraph::new(status_line), status_a);
             }
-
-            let border = if permission {
-                rgb(INPUT_BORDER)
-            } else {
-                rgb(INPUT_FOCUS)
-            };
-            f.render_widget(
-                Paragraph::new(input_lines)
-                    .style(Style::default().fg(rgb(FG)))
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(border)),
-                    ),
-                input_a,
-            );
-            f.render_widget(
-                Paragraph::new(footer)
-                    .alignment(Alignment::Right)
-                    .style(Style::default().fg(rgb(DIM))),
-                footer_a,
-            );
-
-            if !permission {
-                let inner = input_a.inner(Margin::new(1, 1));
-                if inner.width > 0 && inner.height > 0 {
-                    let x = inner
-                        .x
-                        .saturating_add(cursor_col)
-                        .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
-                    let y = inner
-                        .y
-                        .saturating_add(cursor_row)
-                        .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
-                    f.set_cursor_position(Position::new(x, y));
+            if input_a.height > 0 {
+                let border = if input_blocked {
+                    rgb(INPUT_BORDER)
+                } else {
+                    rgb(INPUT_FOCUS)
+                };
+                let mut block = Block::default().border_style(Style::default().fg(border));
+                if input_a.height >= 2 {
+                    block = block.borders(Borders::ALL);
                 }
+                f.render_widget(
+                    Paragraph::new(input_lines)
+                        .style(Style::default().fg(rgb(FG)))
+                        .block(block),
+                    input_a,
+                );
+                if !input_blocked && input_a.height >= 2 {
+                    let inner = input_a.inner(Margin::new(1, 1));
+                    if inner.width > 0 && inner.height > 0 {
+                        let x = inner
+                            .x
+                            .saturating_add(cursor_col)
+                            .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
+                        let y = inner
+                            .y
+                            .saturating_add(cursor_row)
+                            .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
+                        f.set_cursor_position(Position::new(x, y));
+                    }
+                }
+            }
+            if footer_a.height > 0 {
+                f.render_widget(
+                    Paragraph::new(footer)
+                        .alignment(Alignment::Right)
+                        .style(Style::default().fg(rgb(DIM))),
+                    footer_a,
+                );
             }
         })?;
         self.scroll = offset;
         self.page = page;
         self.last_total = total;
-        self.transcript_area = Rect::new(0, 1, self.width.max(1), page.max(1));
+        self.transcript_area = screen.transcript;
+        self.confirmation_area = screen.confirmation;
+        self.card_layout = card_layout;
         self.rebuild_hits(offset, page as usize);
-        if self.page > 0 && self.scroll >= self.last_total.saturating_sub(self.page as usize) {
+        if page > 0 && self.scroll >= self.last_total.saturating_sub(page as usize) {
             self.follow = true;
             self.new_output = false;
             self.anchor = None;
@@ -500,6 +722,25 @@ impl TuiView {
 
     fn handle_click(&mut self, col: u16, row: u16) {
         let pos = Position::new(col, row);
+        if let Some(layout) = &self.card_layout {
+            if layout.outer.contains(pos) {
+                if self.slash_card_open() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        self.input.select_slash(idx);
+                        self.dirty = true;
+                    }
+                }
+                return;
+            }
+        }
+        if self.permission.is_some() || self.slash_card_open() {
+            return;
+        }
+        if self.confirmation.is_some() || self.confirmation_area.contains(pos) {
+            return;
+        }
         if let Some(&(id, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
             self.focus = Focus::Scrollback;
             self.selection = Some(id);
@@ -515,7 +756,7 @@ impl TuiView {
     }
 
     fn tool_animation_active(&self) -> bool {
-        if self.permission_ask.is_some()
+        if self.permission.is_some()
             || self.confirmation.is_some()
             || !self.transcript.has_running_tool()
         {
@@ -873,44 +1114,19 @@ impl TuiView {
     }
 
     fn overlay_lines(&self, width: usize) -> Vec<Line<'static>> {
-        if let Some(name) = &self.permission_ask {
-            return vec![
-                Line::from(Span::styled(name.clone(), Style::default().fg(rgb(FG)))),
-                Line::from(Span::styled(
-                    "y once   a this session   n deny",
-                    Style::default().fg(rgb(DIM)),
-                )),
-            ];
-        }
-        if let Some(label) = &self.confirmation {
-            return vec![
-                Line::from(Span::styled(label.clone(), Style::default().fg(rgb(FG)))),
-                Line::from(Span::styled(
-                    "y confirm   n cancel",
-                    Style::default().fg(rgb(DIM)),
-                )),
-            ];
-        }
-        if !self.input.overlay_open() {
+        let Some(label) = &self.confirmation else {
             return Vec::new();
-        }
-        let matches = slash_matches(self.input.buffer());
-        let selected = self.input.slash_index();
-        matches
-            .iter()
-            .take(8)
-            .enumerate()
-            .map(|(i, entry)| {
-                let mut text = format!(" {:<16} {}", entry.command, entry.help);
-                pad_cols(&mut text, width);
-                let style = if i == selected {
-                    Style::default().fg(rgb(FG)).bg(rgb(SLASH_SEL))
-                } else {
-                    Style::default().fg(rgb(FG))
-                };
-                Line::from(Span::styled(text, style))
-            })
-            .collect()
+        };
+        vec![
+            Line::from(Span::styled(
+                truncate_cols(label, width),
+                Style::default().fg(rgb(FG)),
+            )),
+            Line::from(Span::styled(
+                truncate_cols("y confirm   n cancel", width),
+                Style::default().fg(rgb(DIM)),
+            )),
+        ]
     }
 }
 
@@ -933,7 +1149,7 @@ impl SessionView for TuiView {
         if matches!(
             event,
             SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
-        ) && self.permission_ask.take().is_some()
+        ) && self.permission.take().is_some()
         {
             self.transcript.permission_resolved(false);
         }
@@ -957,12 +1173,12 @@ impl SessionView for TuiView {
         match ask {
             Some((name, summary)) => {
                 self.transcript.set_permission_ask(name, summary);
-                self.permission_ask = Some(name.to_string());
+                self.permission = Some(PermissionCardState::new(name, summary));
                 self.turn_status
                     .set_permission_waiting(true, Instant::now());
             }
             None => {
-                self.permission_ask = None;
+                self.permission = None;
                 self.turn_status
                     .set_permission_waiting(false, Instant::now());
             }
@@ -977,7 +1193,7 @@ impl SessionView for TuiView {
 
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
-        self.permission_ask = None;
+        self.permission = None;
         self.turn_status
             .set_permission_waiting(false, Instant::now());
         self.dirty = true;
@@ -1346,13 +1562,6 @@ fn truncate_cols(text: &str, max_cols: usize) -> String {
     out
 }
 
-fn pad_cols(s: &mut String, width: usize) {
-    let w = UnicodeWidthStr::width(s.as_str());
-    if w < width {
-        s.push_str(&" ".repeat(width - w));
-    }
-}
-
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -1443,10 +1652,32 @@ mod tests {
         }
         let _ = v.draw();
         assert!(v.follow);
-        v.set_permission_ask(Some(("search_replace", "--- a\n+++ b\n")));
-        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
-        assert!(!v.follow);
+        let summary = (0..20)
+            .map(|i| format!("perm-body-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        v.set_permission_ask(Some(("search_replace", &summary)));
+        let _ = v.draw();
+        assert_eq!(
+            v.permission.as_ref().map(|state| state.body_scroll),
+            Some(0)
+        );
         assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        assert!(
+            v.follow,
+            "permission card page keys must not hit the transcript"
+        );
+        let scrolled = v.permission.as_ref().map(|state| state.body_scroll);
+        assert!(
+            scrolled.unwrap_or(0) > 0,
+            "PageDown should scroll card body"
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(v.follow);
+        assert_eq!(
+            v.permission.as_ref().map(|state| state.body_scroll),
+            Some(0)
+        );
         assert!(matches!(
             v.handle_crossterm(key('y')),
             Some(InputEvent::Line(s)) if s == "y"
@@ -1496,6 +1727,19 @@ mod tests {
     fn slash_overlay_tab_and_enter() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('/'));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Commands"),
+            "slash palette must render as a card\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "/help"));
+        assert!(
+            (0..v.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&v, y).contains('╭') || buffer_row(&v, y).contains('╮')),
+            "slash card must use a rounded border\n{}",
+            v.test_backend()
+        );
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert!(matches!(
             v.handle_crossterm(key_enter()),
@@ -1504,6 +1748,9 @@ mod tests {
         v.handle_crossterm(key('/'));
         v.handle_crossterm(key('e'));
         v.handle_crossterm(key('x'));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Commands"));
+        assert!(buffer_has(&v, "/exit"));
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(s)) if s == "/exit"
@@ -2354,7 +2601,7 @@ mod tests {
             outcome: nanobuild_shell::TurnOutcome::Cancelled,
         });
 
-        assert!(v.permission_ask.is_none());
+        assert!(v.permission.is_none());
         assert!(v.turn_status.line(now, 80, None).is_none());
         assert!(!v.turn_status.animation_active());
     }
@@ -2694,6 +2941,283 @@ mod tests {
         assert!(
             cue_y < toast_y && toast_y < status_y,
             "cue, toast, status order"
+        );
+    }
+
+    #[test]
+    fn permission_card_keeps_footer_while_body_scrolls() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let summary = (0..20)
+            .map(|i| format!("perm-body-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        v.set_permission_ask(Some(("bash", &summary)));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Permission required"));
+        assert!(buffer_has(&v, "Bash"));
+        assert!(buffer_has(&v, "[y] Allow once"));
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let in_card_body = |v: &TuiView, needle: &str| {
+            (body.y..body.y.saturating_add(body.height)).any(|y| buffer_row(v, y).contains(needle))
+        };
+        assert!(
+            in_card_body(&v, "perm-body-00"),
+            "first summary line starts in the card body\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        let _ = v.draw();
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        assert!(
+            buffer_has(&v, "[y] Allow once"),
+            "footer must stay while the body scrolls\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !(body.y..body.y.saturating_add(body.height))
+                .any(|y| buffer_row(&v, y).contains("perm-body-00")),
+            "scrolled body should hide the first summary line\n{}",
+            v.test_backend()
+        );
+        assert!(v
+            .permission
+            .as_ref()
+            .is_some_and(|state| state.body_scroll > 0));
+        assert!(v.follow);
+    }
+
+    #[test]
+    fn slash_card_click_selects_without_executing() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('/'));
+        let _ = v.draw();
+        assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/help"));
+        let exit_y = find_row(&v, "/exit").expect("slash row");
+        assert!(v.handle_crossterm(mouse_down(4, exit_y)).is_none());
+        assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/exit"));
+        assert_eq!(v.input.buffer(), "/");
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Commands"));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(s)) if s == "/exit"
+        ));
+    }
+
+    #[test]
+    fn event_is_consumed_by_highest_priority_layer() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        assert!(v.follow);
+
+        v.set_permission_ask(Some(("bash", "echo")));
+        let _ = v.draw();
+        let header_y = find_row(&v, "Bash").expect("permission or tool label");
+        v.handle_crossterm(mouse_down(2, header_y));
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "permission clicks must not fold transcript"
+        );
+        assert!(v.handle_crossterm(key('h')).is_none());
+        assert!(v.input_is_empty());
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(v.follow);
+        v.permission_resolved(true);
+        v.clear_input();
+
+        v.set_confirmation(Some("confirm rewind?"));
+        let scroll = v.scroll;
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(v.follow);
+        assert_eq!(v.scroll, scroll);
+        assert!(v.handle_crossterm(key('a')).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.set_confirmation(None);
+
+        v.handle_crossterm(key('/'));
+        let _ = v.draw();
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(v.follow);
+        v.input.dismiss_slash();
+        v.clear_input();
+
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(!v.follow);
+    }
+
+    #[test]
+    fn confirmation_overlay_survives_card_refactor() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_confirmation(Some("confirm rewind?"));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "confirm rewind?"));
+        assert!(buffer_has(&v, "y confirm"));
+        assert!(buffer_has(&v, "n cancel"));
+        assert_eq!(v.overlay_lines(80).len(), 2);
+        assert!(v.overlay_lines(80).iter().all(|line| {
+            !line.spans.iter().any(|span| {
+                span.content.contains("Allow once") || span.content.contains("Commands")
+            })
+        }));
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::Line(s)) if s == "y"
+        ));
+        v.set_confirmation(Some("confirm rewind?"));
+        assert!(v.handle_crossterm(key('a')).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+
+        let long = (0..16)
+            .map(|i| format!("perm-body-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        v.set_permission_ask(Some(("bash", &long)));
+        let _ = v.draw();
+        let card_y = find_row(&v, "Permission required").expect("permission card");
+        let conf_y = find_row(&v, "confirm rewind?").expect("confirmation");
+        assert!(
+            card_y < conf_y,
+            "confirmation must draw below the card\n{}",
+            v.test_backend()
+        );
+        let before = v.permission.as_ref().map(|state| state.body_scroll);
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert_eq!(
+            v.permission.as_ref().map(|state| state.body_scroll),
+            before,
+            "confirmation PageUp must not scroll the permission card"
+        );
+        assert!(v.follow);
+    }
+
+    #[test]
+    fn cue_hidden_while_card_open_but_state_kept() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "fresh".into(),
+        });
+        let _ = v.draw();
+        assert!(v.new_output);
+        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+
+        v.set_permission_ask(Some(("bash", "echo")));
+        let _ = v.draw();
+        assert!(v.new_output, "card must keep cue state");
+        assert!(
+            !buffer_has(&v, NEW_OUTPUT_CUE),
+            "cue row is hidden while a card is open\n{}",
+            v.test_backend()
+        );
+
+        v.permission_resolved(true);
+        let _ = v.draw();
+        assert!(v.new_output);
+        assert!(
+            buffer_has(&v, NEW_OUTPUT_CUE),
+            "cue returns after the card closes\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn layout_20x6_permission_slash_and_no_card() {
+        let mut perm = TuiView::headless_for_test(20, 6);
+        perm.set_permission_ask(Some(("bash", "cargo test --workspace")));
+        let _ = perm.draw();
+        assert!(
+            buffer_has(&perm, "Permission"),
+            "tiny permission title\n{}",
+            perm.test_backend()
+        );
+        assert!(buffer_has(&perm, "Bash"));
+        assert!(buffer_has(&perm, "cargo test"));
+        assert!(
+            buffer_has(&perm, "y once") || buffer_has(&perm, "y / a / n"),
+            "tiny permission actions\n{}",
+            perm.test_backend()
+        );
+        assert!(
+            !(0..perm.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&perm, y).starts_with('┌')),
+            "permission tiny mode hides the input box\n{}",
+            perm.test_backend()
+        );
+        assert!(!buffer_has(&perm, NEW_OUTPUT_CUE));
+
+        let mut slash = TuiView::headless_for_test(20, 6);
+        slash.handle_crossterm(key('/'));
+        let _ = slash.draw();
+        assert!(
+            buffer_has(&slash, "/help") || buffer_has(&slash, "Commands"),
+            "slash tiny keeps the selected command\n{}",
+            slash.test_backend()
+        );
+        let input_top = (0..slash.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&slash, y).contains('┌'))
+            .expect("slash tiny keeps input");
+        let input_bot = (0..slash.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&slash, y).contains('└'))
+            .expect("input bottom");
+        assert_eq!(input_bot.saturating_sub(input_top) + 1, 3);
+
+        let mut none = TuiView::headless_for_test(20, 6);
+        none.echo_user("hello-transcript");
+        let _ = none.draw();
+        assert!(
+            buffer_has(&none, "hello-transcript"),
+            "no-card 20x6 keeps a transcript row\n{}",
+            none.test_backend()
+        );
+        let input_top = (0..none.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&none, y).contains('┌'))
+            .expect("no-card input");
+        let input_bot = (0..none.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&none, y).contains('└'))
+            .expect("no-card input bottom");
+        assert_eq!(input_bot.saturating_sub(input_top) + 1, 3);
+    }
+
+    #[test]
+    fn layout_40x10_and_80x24_keep_required_rows() {
+        let mut mid = TuiView::headless_for_test(40, 10);
+        mid.set_permission_ask(Some(("bash", "cargo test")));
+        mid.begin_turn();
+        let _ = mid.draw();
+        assert!(buffer_has(&mid, "Permission"));
+        assert!(buffer_has(&mid, "Bash") || buffer_has(&mid, "y once") || buffer_has(&mid, "[y]"));
+        assert!(
+            (0..mid.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&mid, y).contains('┌')),
+            "40x10 permission keeps input\n{}",
+            mid.test_backend()
+        );
+
+        let mut wide = TuiView::headless_for_test(80, 24);
+        fill_users(&mut wide, 8);
+        wide.begin_turn();
+        wide.set_permission_ask(Some(("bash", "echo")));
+        wide.toast("clipboard ping", Duration::from_secs(2));
+        let now = Instant::now();
+        wide.handle_crossterm(key_code(KeyCode::PageUp));
+        wide.apply_event(&SessionEvent::TextDelta {
+            text: "stream".into(),
+        });
+        let _ = wide.draw_at(now);
+        assert!(buffer_has(&wide, "Permission required"));
+        assert!(buffer_has(&wide, "[y] Allow once"));
+        assert!(buffer_has(&wide, "Waiting for approval") || buffer_has(&wide, "Responding"));
+        assert!(
+            !buffer_has(&wide, NEW_OUTPUT_CUE),
+            "cue stays hidden while the card is open"
+        );
+        assert!(
+            buffer_row(&wide, 0).contains('[') || !buffer_row(&wide, 0).contains("Permission"),
+            "80x24 keeps the screen header above the card"
         );
     }
 

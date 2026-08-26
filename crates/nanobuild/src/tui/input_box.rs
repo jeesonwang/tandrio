@@ -157,6 +157,17 @@ impl InputBox {
         self.slash_idx = (self.slash_idx as i32 + delta).clamp(0, n - 1) as usize;
     }
 
+    pub fn select_slash(&mut self, index: usize) {
+        if !self.overlay_open() {
+            return;
+        }
+        let n = slash_matches(&self.buffer).len();
+        if n == 0 {
+            return;
+        }
+        self.slash_idx = index.min(n - 1);
+    }
+
     pub fn history(&mut self, delta: i32) {
         if self.overlay_open() || self.history.is_empty() || delta == 0 {
             return;
@@ -400,6 +411,22 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("hello\n\tworld\u{1b}!");
         assert_eq!(box_.buffer(), "hello\n\tworld!");
+    }
+
+    #[test]
+    fn slash_select_changes_index_without_submitting() {
+        let mut box_ = InputBox::default();
+        box_.insert('/');
+        assert_eq!(box_.selected_slash().map(|e| e.command), Some("/help"));
+        box_.select_slash(7);
+        assert_eq!(box_.selected_slash().map(|e| e.command), Some("/exit"));
+        assert_eq!(box_.buffer(), "/");
+        box_.select_slash(2);
+        assert_eq!(
+            box_.selected_slash().map(|e| e.command),
+            Some("/accept-edits")
+        );
+        assert_eq!(box_.buffer(), "/");
     }
 
     #[test]
