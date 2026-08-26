@@ -329,17 +329,6 @@ fn useful_card_height(req: &LayoutRequest) -> u16 {
     }
 }
 
-fn min_card_height(req: &LayoutRequest) -> u16 {
-    if req.permission {
-        let foot = req.permission_footer_lines.max(1).min(2);
-        2u16.saturating_add(foot)
-    } else if req.slash_rows > 0 {
-        3
-    } else {
-        0
-    }
-}
-
 fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 9]) -> ScreenLayout {
     let mut total = parts
         .iter()
@@ -393,7 +382,6 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     let has_slash = !has_perm && req.slash_rows > 0;
     let preferred_card = preferred_card_height(&req);
     let useful_card = useful_card_height(&req);
-    let min_card = min_card_height(&req);
 
     let mut header = 1u16;
     let mut footer = 1u16;
@@ -534,19 +522,6 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     }
     if !fits_with_trans {
         footer = 0;
-        fits_with_trans = refresh(
-            header,
-            card,
-            confirmation,
-            cue,
-            toast,
-            status,
-            input,
-            footer,
-        );
-    }
-    while !fits_with_trans && card > min_card {
-        card -= 1;
         fits_with_trans = refresh(
             header,
             card,
@@ -985,6 +960,28 @@ mod tests {
         assert_eq!(none.mode, LayoutMode::Normal);
         assert_eq!(none.input.height, 3);
         assert_eq!(none.transcript.height, 1);
+    }
+
+    #[test]
+    fn permission_tiny_before_cutting_useful_card() {
+        let mut perm = req(20, 8);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = 2;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.card.height, 8);
+        assert_eq!(screen.input.height, 0);
+        assert_eq!(screen.transcript.height, 0);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.status.height, 0);
+        let card = layout_card(screen.card, 1, 8, 2, 0);
+        assert_eq!(card.header.height, 1);
+        assert!(
+            card.body.height >= 1,
+            "tool + one summary stay visible at 20x8"
+        );
+        assert_eq!(card.footer.height, 2);
     }
 
     #[test]
