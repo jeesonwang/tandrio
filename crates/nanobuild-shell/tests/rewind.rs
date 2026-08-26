@@ -8,7 +8,10 @@ use nanobuild_chat::rewind::{
 };
 use nanobuild_chat::{list_session_paths, ChatStateHandle};
 use nanobuild_sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, RewindReport, SessionCommand, SessionWiring, TurnOutcome};
+use nanobuild_shell::{
+    AgentHost, RewindReport, SessionCommand, SessionEvent, SessionOperation, SessionWiring,
+    TurnOutcome,
+};
 use nanobuild_tools::AtomicPermission;
 use nanobuild_types::{
     ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
@@ -108,6 +111,19 @@ async fn rewind_and_wait(
         .unwrap()
 }
 
+fn operation_marks(events: &[SessionEvent], want: SessionOperation) -> Vec<&'static str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::OperationStarted { operation } if *operation == want => Some("started"),
+            SessionEvent::OperationFinished { operation } if *operation == want => Some("finished"),
+            SessionEvent::OperationStarted { .. } => Some("started_other"),
+            SessionEvent::OperationFinished { .. } => Some("finished_other"),
+            _ => None,
+        })
+        .collect()
+}
+
 fn user_indices(items: &[ConversationItem]) -> Vec<u64> {
     items
         .iter()
@@ -116,6 +132,48 @@ fn user_indices(items: &[ConversationItem]) -> Vec<u64> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn operation_rewind_success_emits_started_finished_pair() {
+    let spawned = spawn_allowed(vec![completed_text("hi")]).await;
+    let mut ev = spawned.handle.subscribe().unwrap();
+    let _ = prompt_and_wait(&spawned.handle, "p1", "hello").await;
+    while ev.try_recv().is_ok() {}
+    let report = rewind_and_wait(&spawned.handle, None).await;
+    assert_eq!(report.message, "rewound");
+    let mut events = Vec::new();
+    while let Ok(event) = ev.try_recv() {
+        events.push(event);
+    }
+    assert_eq!(
+        operation_marks(&events, SessionOperation::Rewinding),
+        ["started", "finished"],
+        "expected exactly one Rewinding started/finished pair, events={events:?}"
+    );
+    let mut phase = 0u8;
+    for event in &events {
+        match event {
+            SessionEvent::OperationStarted {
+                operation: SessionOperation::Rewinding,
+            } => phase = 1,
+            SessionEvent::Usage { .. } if phase == 1 => phase = 2,
+            SessionEvent::OperationFinished {
+                operation: SessionOperation::Rewinding,
+            } => {
+                assert_eq!(
+                    phase, 2,
+                    "expected Usage between OperationStarted and OperationFinished, events={events:?}"
+                );
+                phase = 3;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        phase, 3,
+        "expected OperationStarted → Usage → OperationFinished, events={events:?}"
+    );
 }
 
 #[tokio::test]

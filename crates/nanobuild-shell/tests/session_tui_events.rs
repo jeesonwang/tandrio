@@ -5,7 +5,8 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
+    AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionOperation,
+    SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::AtomicPermission;
 use nanobuild_types::{ApiBackend, ConversationResponse, ProviderScope};
@@ -174,4 +175,201 @@ async fn rewind_success_emits_usage() {
         }
     }
     assert!(saw, "rewind success must emit Usage");
+}
+
+fn drain_pending(ev: &mut SessionEventReceiver) -> Vec<SessionEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = ev.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+fn operation_marks(events: &[SessionEvent], want: SessionOperation) -> Vec<&'static str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::OperationStarted { operation } if *operation == want => Some("started"),
+            SessionEvent::OperationFinished { operation } if *operation == want => Some("finished"),
+            SessionEvent::OperationStarted { .. } => Some("started_other"),
+            SessionEvent::OperationFinished { .. } => Some("finished_other"),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_started_then_finished(events: &[SessionEvent], want: SessionOperation) {
+    assert_eq!(
+        operation_marks(events, want),
+        ["started", "finished"],
+        "expected exactly one {want:?} started/finished pair, events={events:?}"
+    );
+}
+
+fn assert_started_usage_finished(events: &[SessionEvent], want: SessionOperation) {
+    assert_started_then_finished(events, want);
+    let mut phase = 0u8;
+    for event in events {
+        match event {
+            SessionEvent::OperationStarted { operation } if *operation == want => phase = 1,
+            SessionEvent::Usage { .. } if phase == 1 => phase = 2,
+            SessionEvent::OperationFinished { operation } if *operation == want => {
+                assert_eq!(
+                    phase, 2,
+                    "expected Usage between OperationStarted and OperationFinished, events={events:?}"
+                );
+                phase = 3;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        phase, 3,
+        "expected OperationStarted → Usage → OperationFinished, events={events:?}"
+    );
+}
+
+#[tokio::test]
+async fn operation_compact_success_emits_started_usage_finished() {
+    let scripts = vec![
+        completed_text("a"),
+        completed_text("b"),
+        completed_text("c"),
+        completed_text("summary"),
+    ];
+    let handle = spawn_session(scripts).await;
+    let mut ev = handle.subscribe().unwrap();
+    let _ = prompt(&handle, "1", "one").await;
+    let _ = prompt(&handle, "2", "two").await;
+    let _ = prompt(&handle, "3", "three").await;
+    while ev.try_recv().is_ok() {}
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact { respond_to: tx });
+    let compacted = rx.await.unwrap().expect("compact command");
+    assert!(
+        compacted,
+        "3 user turns with KEEP=2 must compact the middle"
+    );
+    let events = drain_pending(&mut ev);
+    assert_started_usage_finished(&events, SessionOperation::Compacting);
+}
+
+#[tokio::test]
+async fn operation_compact_cancel_emits_started_finished_pair() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handle = spawn_session(vec![
+        completed_text("a"),
+        completed_text("b"),
+        completed_text("c"),
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release,
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("summary", vec![]),
+            }],
+        },
+    ])
+    .await;
+    let mut ev = handle.subscribe().unwrap();
+    let _ = prompt(&handle, "1", "one").await;
+    let _ = prompt(&handle, "2", "two").await;
+    let _ = prompt(&handle, "3", "three").await;
+    while ev.try_recv().is_ok() {}
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact { respond_to: tx });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("compact cancel ack timed out")
+        .unwrap();
+    let compacted = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact reply timed out")
+        .unwrap();
+    assert_eq!(compacted, Err("compact cancelled".into()));
+
+    let events = drain_pending(&mut ev);
+    assert_started_then_finished(&events, SessionOperation::Compacting);
+}
+
+#[tokio::test]
+async fn operation_compact_nothing_to_compact_emits_no_operation_events() {
+    let handle = spawn_session(vec![completed_text("unused")]).await;
+    let mut ev = handle.subscribe().unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact { respond_to: tx });
+    let compacted = rx.await.unwrap().expect("compact command");
+    assert!(!compacted, "history shorter than KEEP must not compact");
+    let events = drain_pending(&mut ev);
+    assert!(
+        operation_marks(&events, SessionOperation::Compacting).is_empty(),
+        "NothingToCompact must not emit operation events, events={events:?}"
+    );
+}
+
+#[tokio::test]
+async fn operation_rewind_error_emits_started_finished_pair() {
+    let handle = spawn_session(vec![completed_text("unused")]).await;
+    let mut ev = handle.subscribe().unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    let report = rx.await.unwrap();
+    assert_eq!(report.message, "no rewind points recorded yet");
+    let events = drain_pending(&mut ev);
+    assert_started_then_finished(&events, SessionOperation::Rewinding);
+}
+
+#[tokio::test]
+async fn operation_rewind_busy_emits_no_operation_events() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handle = spawn_session(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("later", vec![]),
+        }],
+    }])
+    .await;
+    let mut ev = handle.subscribe().unwrap();
+    let (tx, _rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "hang".into(),
+        text: "wait".into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn started");
+    while ev.try_recv().is_ok() {}
+    let (rw_tx, rw_rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: rw_tx,
+    });
+    let report = timeout(Duration::from_secs(2), rw_rx)
+        .await
+        .expect("rewind reply")
+        .unwrap();
+    assert_eq!(report.message, "a turn or queued prompt is already pending");
+    let events = drain_pending(&mut ev);
+    assert!(
+        operation_marks(&events, SessionOperation::Rewinding).is_empty(),
+        "busy rewind must not emit operation events, events={events:?}"
+    );
+    release.notify_one();
 }

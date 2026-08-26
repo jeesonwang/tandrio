@@ -10,6 +10,12 @@ use super::TurnOutcome;
 const MAX_PENDING_TOOL_OUTPUT_COST: usize = 256 * 1024;
 const TOOL_OUTPUT_EVENT_OVERHEAD: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOperation {
+    Compacting,
+    Rewinding,
+}
+
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     StreamStarted,
@@ -61,6 +67,12 @@ pub enum SessionEvent {
     },
     Usage {
         used_tokens: u64,
+    },
+    OperationStarted {
+        operation: SessionOperation,
+    },
+    OperationFinished {
+        operation: SessionOperation,
     },
 }
 

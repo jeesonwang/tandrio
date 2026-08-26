@@ -124,7 +124,9 @@ impl TranscriptModel {
             | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
-            | SessionEvent::Usage { .. } => {}
+            | SessionEvent::Usage { .. }
+            | SessionEvent::OperationStarted { .. }
+            | SessionEvent::OperationFinished { .. } => {}
             SessionEvent::Error { message } => {
                 self.system(message, SystemKind::Error);
             }

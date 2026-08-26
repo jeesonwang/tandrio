@@ -127,7 +127,9 @@ impl TurnStatus {
             SessionEvent::ToolOutputDelta { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
-            | SessionEvent::Usage { .. } => {}
+            | SessionEvent::Usage { .. }
+            | SessionEvent::OperationStarted { .. }
+            | SessionEvent::OperationFinished { .. } => {}
         }
     }
 

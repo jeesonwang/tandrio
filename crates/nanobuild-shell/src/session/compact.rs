@@ -1,9 +1,31 @@
-use nanobuild_chat::{split_for_compact, ChatError};
+use nanobuild_chat::{split_for_compact, ChatError, CompactSplit};
 use nanobuild_types::{ConversationItem, ConversationRequest};
 use tokio_util::sync::CancellationToken;
 
 use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
-use super::{session_event_channel, TurnCtx, TurnOutcome};
+use super::{
+    session_event_channel, SessionEvent, SessionEventSender, SessionOperation, TurnCtx, TurnOutcome,
+};
+
+pub(crate) struct SessionOperationGuard {
+    events: SessionEventSender,
+    operation: SessionOperation,
+}
+
+impl SessionOperationGuard {
+    pub(crate) fn start(events: SessionEventSender, operation: SessionOperation) -> Self {
+        let _ = events.send(SessionEvent::OperationStarted { operation });
+        Self { events, operation }
+    }
+}
+
+impl Drop for SessionOperationGuard {
+    fn drop(&mut self) {
+        let _ = self.events.send(SessionEvent::OperationFinished {
+            operation: self.operation,
+        });
+    }
+}
 
 pub const COMPACT_KEEP_USER_TURNS: usize = 2;
 pub const COMPACT_STUB: &str = "Earlier turns were dropped after a context overflow.";
@@ -27,6 +49,17 @@ pub async fn compact_chat(
         Some(split) => split,
         None => return Ok(CompactOutcome::NothingToCompact),
     };
+    let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
+    let result = compact_after_split(ctx, cancel, split).await;
+    drop(guard);
+    result
+}
+
+async fn compact_after_split(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    split: CompactSplit,
+) -> Result<CompactOutcome, ChatError> {
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }

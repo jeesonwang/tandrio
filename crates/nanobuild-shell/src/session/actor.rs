@@ -4,10 +4,12 @@ use nanobuild_agent::Agent;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::compact::{compact_chat, CompactOutcome};
+use super::compact::{compact_chat, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
-use super::{RewindReport, RunningTurn, SessionCommand, SessionEvent, TurnCtx, TurnOutcome};
+use super::{
+    RewindReport, RunningTurn, SessionCommand, SessionEvent, SessionOperation, TurnCtx, TurnOutcome,
+};
 
 struct QueuedPrompt {
     prompt_id: String,
@@ -268,10 +270,15 @@ impl SessionActor {
                             ));
                             continue;
                         }
+                        let guard = SessionOperationGuard::start(
+                            self.turn_ctx.events.clone(),
+                            SessionOperation::Rewinding,
+                        );
                         let report = run_rewind(&self.turn_ctx, target).await;
                         if report.message == "rewound" {
                             self.turn_ctx.emit_usage().await;
                         }
+                        drop(guard);
                         let _ = respond_to.send(report);
                     }
                     Some(SessionCommand::GetItems { respond_to }) => {

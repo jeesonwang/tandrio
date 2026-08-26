@@ -12,7 +12,8 @@ pub mod turn;
 
 pub use commands::{RewindReport, SessionCommand, TurnOutcome};
 pub use events::{
-    session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender, SubscribeError,
+    session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender,
+    SessionOperation, SubscribeError,
 };
 pub use handle::SessionHandle;
 pub use rewind_state::RewindState;
