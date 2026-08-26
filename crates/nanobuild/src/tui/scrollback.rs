@@ -723,6 +723,88 @@ mod tests {
     }
 
     #[test]
+    fn blank_content_line_roundtrips_without_jumping_to_entry_start() {
+        let mut model = TranscriptModel::default();
+        model.echo_user("hello\n\nworld", now());
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "para\n\n```\nkeep\n\nlater\n```".into(),
+            },
+            now(),
+            tick(),
+        );
+        let user_id = model.entries()[0].id();
+        let assistant_id = model.entries()[1].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+
+        let blanks: Vec<(usize, ScrollAnchor)> = (0..cache.total_lines())
+            .filter_map(|offset| {
+                let line = cache.visible_painted(offset, 1).into_iter().next()?;
+                if !flatten(line).trim().is_empty() {
+                    return None;
+                }
+                Some((offset, cache.anchor_at(offset)?))
+            })
+            .collect();
+        assert!(
+            blanks.len() >= 3,
+            "user \\n\\n plus markdown paragraph and fenced blanks, got {blanks:?}"
+        );
+
+        for (offset, anchor) in &blanks {
+            let (start, _) = cache.entry_span(anchor.entry_id).expect("blank line entry");
+            assert_ne!(
+                *offset, start,
+                "blank line at {offset} must not be the entry start"
+            );
+            match anchor.point {
+                AnchorPoint::Content {
+                    region: ContentRegion::Body,
+                    source_offset,
+                } => assert!(
+                    source_offset > 0,
+                    "blank at {offset} needs a body offset, not the entry start"
+                ),
+                other => panic!("blank at {offset} must be Body, not {other:?}"),
+            }
+            assert_eq!(
+                cache.resolve(&model, anchor),
+                *offset,
+                "blank at {offset} must roundtrip to itself, not the entry first line"
+            );
+        }
+        assert!(blanks.iter().any(|(_, a)| a.entry_id == user_id));
+        assert!(blanks.iter().any(|(_, a)| a.entry_id == assistant_id));
+
+        cache.sync(&model, 20);
+        for (offset, anchor) in &blanks {
+            let resolved = cache.resolve(&model, anchor);
+            let (start, _) = cache.entry_span(anchor.entry_id).unwrap();
+            assert_ne!(
+                resolved, start,
+                "resize from blank {offset} must not jump to the entry first line"
+            );
+            match cache.anchor_at(resolved).unwrap().point {
+                AnchorPoint::Content {
+                    region: ContentRegion::Body,
+                    source_offset,
+                } => {
+                    let AnchorPoint::Content {
+                        source_offset: expected,
+                        ..
+                    } = anchor.point
+                    else {
+                        unreachable!();
+                    };
+                    assert_eq!(source_offset, expected);
+                }
+                other => panic!("resize must keep body anchor, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn deleted_entry_selects_nearest_survivor() {
         let mut old = TranscriptModel::default();
         let now = now();

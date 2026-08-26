@@ -269,13 +269,12 @@ fn wrap_plain(
 }
 
 fn wrap_span_rows(spans: &[MdSpan], width: usize, line_style: LineStyle) -> Vec<PaintedLine> {
-    let empty = spans.is_empty() || spans.iter().all(|s| s.text.is_empty());
-    let rows = if empty {
-        vec![Vec::new()]
+    let rows = if spans.iter().all(|s| s.text.is_empty()) {
+        vec![spans.to_vec()]
     } else {
         let wrapped = wrap_spans(spans, width);
         if wrapped.is_empty() {
-            vec![Vec::new()]
+            vec![spans.to_vec()]
         } else {
             wrapped
         }
@@ -306,16 +305,26 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
         LineStyle::ToolOutput => ContentRegion::ToolOutput,
         _ => ContentRegion::Body,
     };
-    match spans
+    if let Some(source_offset) = spans
         .iter()
         .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
         .min()
     {
-        Some(source_offset) => AnchorPoint::Content {
+        return AnchorPoint::Content {
             region,
             source_offset,
+        };
+    }
+    match style {
+        LineStyle::ToolOutput => AnchorPoint::Content {
+            region: ContentRegion::ToolOutput,
+            source_offset: 0,
         },
-        None => AnchorPoint::Header,
+        LineStyle::User | LineStyle::Heading => AnchorPoint::Content {
+            region: ContentRegion::Body,
+            source_offset: 0,
+        },
+        _ => AnchorPoint::Header,
     }
 }
 

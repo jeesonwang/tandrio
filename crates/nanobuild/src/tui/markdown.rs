@@ -280,6 +280,13 @@ fn parse_inline(s: &str, base: usize, inherited: SpanStyle) -> Vec<MdSpan> {
     }
 
     flush_plain(&s[plain_start..], base + plain_start, inherited, &mut spans);
+    if spans.is_empty() {
+        spans.push(MdSpan {
+            text: String::new(),
+            style: inherited,
+            source_range: Some(byte_range(base, base)),
+        });
+    }
     spans
 }
 

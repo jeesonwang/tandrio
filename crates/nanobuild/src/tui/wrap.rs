@@ -46,7 +46,16 @@ pub fn wrap_spans(spans: &[MdSpan], width: usize) -> Vec<Vec<MdSpan>> {
             let end = start + grapheme.len();
             let newline = grapheme.contains('\n');
             if newline {
-                rows.push(line.flush(spans));
+                let row = line.flush(spans);
+                if row.is_empty() {
+                    rows.push(vec![MdSpan {
+                        text: String::new(),
+                        style: span.style,
+                        source_range: slice_range(&span.source_range, start, start),
+                    }]);
+                } else {
+                    rows.push(row);
+                }
                 continue;
             }
             let g_width = UnicodeWidthStr::width(grapheme);
