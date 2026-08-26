@@ -4,8 +4,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::markdown::parse_markdown_lines;
 use super::{
-    content_width, format_thought, format_worked, wrap_spans, MdSpan, SpanStyle, SystemKind,
-    ToolStatus, TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
+    content_width, format_thought, format_worked, wrap_spans, AnchorPoint, ContentRegion, MdSpan,
+    SpanStyle, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -43,6 +43,7 @@ pub(crate) struct PaintedLine {
     pub spans: Vec<PaintedSpan>,
     pub timestamp: Option<String>,
     pub style: LineStyle,
+    pub anchor: AnchorPoint,
 }
 
 pub fn fmt_tokens(n: u64) -> String {
@@ -280,12 +281,42 @@ fn wrap_span_rows(spans: &[MdSpan], width: usize, line_style: LineStyle) -> Vec<
         }
     };
     rows.into_iter()
-        .map(|spans| PaintedLine {
-            spans: spans.into_iter().map(PaintedSpan::from).collect(),
-            timestamp: None,
-            style: line_style,
+        .map(|spans| {
+            let spans: Vec<PaintedSpan> = spans.into_iter().map(PaintedSpan::from).collect();
+            painted_line(spans, line_style)
         })
         .collect()
+}
+
+fn painted_line(spans: Vec<PaintedSpan>, style: LineStyle) -> PaintedLine {
+    let anchor = infer_anchor(style, &spans);
+    PaintedLine {
+        spans,
+        timestamp: None,
+        style,
+        anchor,
+    }
+}
+
+fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
+    if matches!(style, LineStyle::ToolHeader(_)) {
+        return AnchorPoint::Header;
+    }
+    let region = match style {
+        LineStyle::ToolOutput => ContentRegion::ToolOutput,
+        _ => ContentRegion::Body,
+    };
+    match spans
+        .iter()
+        .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
+        .min()
+    {
+        Some(source_offset) => AnchorPoint::Content {
+            region,
+            source_offset,
+        },
+        None => AnchorPoint::Header,
+    }
 }
 
 fn tool_line(name: &str, summary: &str, status: ToolStatus) -> String {
@@ -351,15 +382,14 @@ fn painted_tool(
         output_rows.drain(..hidden);
     }
     if output_truncated || hidden > 0 {
-        lines.push(PaintedLine {
-            spans: vec![PaintedSpan {
+        lines.push(painted_line(
+            vec![PaintedSpan {
                 text: "  … earlier output hidden".to_string(),
                 style: dim_style(),
                 source_range: None,
             }],
-            timestamp: None,
-            style: LineStyle::ToolOutput,
-        });
+            LineStyle::ToolOutput,
+        ));
     }
     lines.extend(output_rows.into_iter().map(|row| {
         let mut spans = vec![PaintedSpan {
@@ -368,11 +398,7 @@ fn painted_tool(
             source_range: None,
         }];
         spans.extend(row.into_iter().map(PaintedSpan::from));
-        PaintedLine {
-            spans,
-            timestamp: None,
-            style: LineStyle::ToolOutput,
-        }
+        painted_line(spans, LineStyle::ToolOutput)
     }));
     lines
 }
@@ -426,11 +452,7 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<Painte
 
 fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: &str, content_w: usize) {
     if lines.is_empty() {
-        lines.push(PaintedLine {
-            spans: Vec::new(),
-            timestamp: None,
-            style: LineStyle::Plain,
-        });
+        lines.push(painted_line(Vec::new(), LineStyle::Plain));
     }
     pad_line(&mut lines[0], content_w);
     lines[0].timestamp = Some(format!("{stamp:>width$}", width = TIMESTAMP_COLS));

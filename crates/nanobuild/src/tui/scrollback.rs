@@ -1,0 +1,642 @@
+use std::collections::HashMap;
+
+use super::{
+    render_entry_painted, EntryId, LineStyle, PaintedLine, ToolStatus, TranscriptEntry,
+    TranscriptModel,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Input,
+    Scrollback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentRegion {
+    Body,
+    ToolOutput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorPoint {
+    Header,
+    Content {
+        region: ContentRegion,
+        source_offset: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollAnchor {
+    pub entry_id: EntryId,
+    pub point: AnchorPoint,
+}
+
+struct CachedLine {
+    painted: PaintedLine,
+    interactive_header: bool,
+}
+
+struct CachedEntry {
+    id: EntryId,
+    entry_index: usize,
+    start_line: usize,
+    lines: Vec<CachedLine>,
+    snapshot: TranscriptEntry,
+}
+
+pub(crate) struct LineHit {
+    pub id: EntryId,
+    pub interactive: bool,
+    pub interactive_header: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollbackCache {
+    width: usize,
+    entries: Vec<CachedEntry>,
+    last_index: HashMap<EntryId, usize>,
+    total_lines: usize,
+}
+
+impl ScrollbackCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn sync(&mut self, model: &TranscriptModel, width: usize) {
+        let width = width.max(1);
+        let entries = model.entries();
+        if self.width != width {
+            self.entries.clear();
+            self.width = width;
+        }
+
+        let common = self
+            .entries
+            .iter()
+            .zip(entries)
+            .take_while(|(cached, entry)| cached.id == entry.id() && cached.snapshot == **entry)
+            .count();
+        self.entries.truncate(common);
+
+        let mut start_line = self
+            .entries
+            .last()
+            .map(|entry| entry.start_line + entry.lines.len())
+            .unwrap_or(0);
+        for cached in &self.entries {
+            self.last_index.insert(cached.id, cached.entry_index);
+        }
+        for (entry_index, entry) in entries.iter().enumerate().skip(common) {
+            let lines = cached_lines(entry, width);
+            let len = lines.len();
+            self.last_index.insert(entry.id(), entry_index);
+            self.entries.push(CachedEntry {
+                id: entry.id(),
+                entry_index,
+                start_line,
+                lines,
+                snapshot: entry.clone(),
+            });
+            start_line += len;
+        }
+        self.total_lines = start_line;
+    }
+
+    pub(crate) fn total_lines(&self) -> usize {
+        self.total_lines
+    }
+
+    pub(crate) fn visible_painted(&self, offset: usize, height: usize) -> Vec<&PaintedLine> {
+        if height == 0 || offset >= self.total_lines {
+            return Vec::new();
+        }
+        let first = self
+            .entries
+            .partition_point(|entry| entry.start_line + entry.lines.len() <= offset);
+        let mut out = Vec::with_capacity(height);
+        for entry in self.entries.iter().skip(first) {
+            let start = offset.saturating_sub(entry.start_line);
+            for line in entry.lines.iter().skip(start) {
+                out.push(&line.painted);
+                if out.len() == height {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn anchor_at(&self, offset: usize) -> Option<ScrollAnchor> {
+        let (entry, line) = self.line_at(offset)?;
+        Some(ScrollAnchor {
+            entry_id: entry.id,
+            point: line.painted.anchor,
+        })
+    }
+
+    pub(crate) fn resolve(&self, model: &TranscriptModel, anchor: &ScrollAnchor) -> usize {
+        if model.entry(anchor.entry_id).is_some() {
+            return self.resolve_existing(model, anchor);
+        }
+        let lost = self.last_index.get(&anchor.entry_id).copied().unwrap_or(0);
+        match nearest_surviving(model.entries(), lost) {
+            Some(id) => self.entry_span(id).map(|(start, _)| start).unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    pub(crate) fn entry_span(&self, id: EntryId) -> Option<(usize, usize)> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| (entry.start_line, entry.lines.len()))
+    }
+
+    pub(crate) fn line_hit(&self, offset: usize) -> Option<LineHit> {
+        let (entry, line) = self.line_at(offset)?;
+        Some(LineHit {
+            id: entry.id,
+            interactive: matches!(
+                entry.snapshot,
+                TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+            ),
+            interactive_header: line.interactive_header,
+        })
+    }
+
+    pub(crate) fn running_tool_in_view(&self, offset: usize, height: usize) -> bool {
+        let visible_end = offset.saturating_add(height);
+        self.entries.iter().any(|entry| {
+            let running = matches!(
+                entry.snapshot,
+                TranscriptEntry::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            );
+            if !running {
+                return false;
+            }
+            let end = entry.start_line + entry.lines.len();
+            entry.start_line < visible_end && end > offset
+        })
+    }
+
+    pub(crate) fn user_line_starts(&self) -> Vec<(EntryId, usize)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry.snapshot {
+                TranscriptEntry::User { .. } => Some((entry.id, entry.start_line)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn interactive_in_view(&self, offset: usize, height: usize) -> Vec<EntryId> {
+        let visible_end = offset.saturating_add(height);
+        let mut ids = Vec::new();
+        for entry in &self.entries {
+            let end = entry.start_line + entry.lines.len();
+            if end <= offset || entry.start_line >= visible_end {
+                continue;
+            }
+            if matches!(
+                entry.snapshot,
+                TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+            ) {
+                ids.push(entry.id);
+            }
+        }
+        ids
+    }
+
+    fn resolve_existing(&self, model: &TranscriptModel, anchor: &ScrollAnchor) -> usize {
+        let Some(entry) = model.entry(anchor.entry_id) else {
+            return 0;
+        };
+        let Some(cached) = self.entries.iter().find(|item| item.id == anchor.entry_id) else {
+            return 0;
+        };
+        match anchor.point {
+            AnchorPoint::Header => cached.start_line,
+            AnchorPoint::Content {
+                region,
+                source_offset,
+            } => {
+                let mut offset = source_offset;
+                if region == ContentRegion::ToolOutput {
+                    if let TranscriptEntry::Tool {
+                        output_base_offset,
+                        output,
+                        ..
+                    } = entry
+                    {
+                        if output.is_empty() {
+                            return cached.start_line;
+                        }
+                        if offset < *output_base_offset {
+                            offset = *output_base_offset;
+                        }
+                    }
+                }
+                resolve_content_line(cached, region, offset)
+            }
+        }
+    }
+
+    fn line_at(&self, offset: usize) -> Option<(&CachedEntry, &CachedLine)> {
+        if offset >= self.total_lines {
+            return None;
+        }
+        let idx = self
+            .entries
+            .partition_point(|entry| entry.start_line + entry.lines.len() <= offset);
+        let entry = self.entries.get(idx)?;
+        let line = entry.lines.get(offset - entry.start_line)?;
+        Some((entry, line))
+    }
+}
+
+fn cached_lines(entry: &TranscriptEntry, width: usize) -> Vec<CachedLine> {
+    render_entry_painted(entry, width)
+        .into_iter()
+        .map(|painted| CachedLine {
+            interactive_header: is_interactive_header(entry, &painted),
+            painted,
+        })
+        .collect()
+}
+
+fn is_interactive_header(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
+    match entry {
+        TranscriptEntry::Tool { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
+        TranscriptEntry::Thought { .. } => {
+            matches!(line.anchor, AnchorPoint::Header)
+                && !line
+                    .spans
+                    .iter()
+                    .any(|span| span.text.contains("unavailable"))
+        }
+        _ => false,
+    }
+}
+
+fn resolve_content_line(cached: &CachedEntry, region: ContentRegion, offset: u64) -> usize {
+    let mut last = None;
+    for (i, line) in cached.lines.iter().enumerate() {
+        if !anchor_region_matches(line.painted.anchor, region) {
+            continue;
+        }
+        let start = content_start(&line.painted).unwrap_or(0);
+        let end = content_end(&line.painted).unwrap_or(start);
+        if start <= offset && offset < end {
+            return cached.start_line + i;
+        }
+        if start == end && start == offset {
+            return cached.start_line + i;
+        }
+        if start > offset {
+            return cached.start_line + i;
+        }
+        last = Some(i);
+    }
+    match last {
+        Some(i) => cached.start_line + i,
+        None => cached.start_line,
+    }
+}
+
+fn anchor_region_matches(point: AnchorPoint, region: ContentRegion) -> bool {
+    matches!(point, AnchorPoint::Content { region: got, .. } if got == region)
+}
+
+fn content_start(line: &PaintedLine) -> Option<u64> {
+    line.spans
+        .iter()
+        .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
+        .min()
+}
+
+fn content_end(line: &PaintedLine) -> Option<u64> {
+    line.spans
+        .iter()
+        .filter_map(|span| span.source_range.as_ref().map(|range| range.end))
+        .max()
+}
+
+fn nearest_surviving(entries: &[TranscriptEntry], lost_index: usize) -> Option<EntryId> {
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries[lost_index.min(entries.len() - 1)].id())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use nanobuild_shell::SessionEvent;
+
+    use super::*;
+    use crate::tui::TranscriptModel;
+
+    fn now() -> chrono::DateTime<chrono::Local> {
+        chrono::Local::now()
+    }
+
+    fn tick() -> Instant {
+        Instant::now()
+    }
+
+    fn sample_model() -> TranscriptModel {
+        let mut model = TranscriptModel::default();
+        let now = now();
+        let tick = tick();
+        model.echo_user("hello world", now);
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "alpha beta gamma delta epsilon zeta eta theta ".repeat(4),
+            },
+            now,
+            tick,
+        );
+        model.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "pondering the details of this wrapping body text".into(),
+            },
+            now,
+            tick,
+        );
+        let thought = model.interactive_ids()[0];
+        model.set_collapsed(thought, false);
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "ls".into(),
+            },
+            now,
+            tick,
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "line-one\nline-two\nline-three\n".into(),
+            },
+            now,
+            tick,
+        );
+        model
+    }
+
+    fn flatten(line: &PaintedLine) -> String {
+        line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn offset_anchor_offset_roundtrip() {
+        let model = sample_model();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 32);
+        assert!(
+            cache.total_lines() > 4,
+            "fixture should wrap into several lines"
+        );
+        for offset in 0..cache.total_lines() {
+            let anchor = cache
+                .anchor_at(offset)
+                .unwrap_or_else(|| panic!("missing anchor at {offset}"));
+            let resolved = cache.resolve(&model, &anchor);
+            match &anchor.point {
+                AnchorPoint::Header => {
+                    let (start, _) = cache
+                        .entry_span(anchor.entry_id)
+                        .expect("header entry must remain in cache");
+                    assert_eq!(resolved, start, "header roundtrip at {offset}");
+                }
+                AnchorPoint::Content { .. } => {
+                    assert_eq!(resolved, offset, "content roundtrip at {offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_keeps_source_position() {
+        let model = sample_model();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 36);
+        let offset = (0..cache.total_lines())
+            .find(|&i| {
+                matches!(
+                    cache.anchor_at(i).map(|a| a.point),
+                    Some(AnchorPoint::Content {
+                        region: ContentRegion::Body,
+                        source_offset,
+                    }) if source_offset > 0
+                )
+            })
+            .expect("body content line");
+        let anchor = cache.anchor_at(offset).unwrap();
+        let AnchorPoint::Content {
+            source_offset,
+            region,
+        } = anchor.point
+        else {
+            panic!("expected content anchor");
+        };
+        cache.sync(&model, 20);
+        let resolved = cache.resolve(&model, &anchor);
+        let window = cache.visible_painted(resolved, 1);
+        let line = window.first().expect("resolved line");
+        let contains = line.spans.iter().any(|span| {
+            span.source_range
+                .as_ref()
+                .is_some_and(|range| range.start <= source_offset && source_offset < range.end)
+        });
+        assert!(
+            contains || content_start(line) == Some(source_offset),
+            "resize must keep source {source_offset} in view, got {:?}",
+            line.spans
+        );
+        match cache.anchor_at(resolved).unwrap().point {
+            AnchorPoint::Content {
+                region: got_region, ..
+            } => assert_eq!(got_region, region),
+            other => panic!("expected content after resize, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thought_fold_falls_back_to_header() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "a folded thought body that should disappear".into(),
+            },
+            now(),
+            tick(),
+        );
+        let id = model.interactive_ids()[0];
+        model.set_collapsed(id, false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 40);
+        let body_offset = (0..cache.total_lines())
+            .find(|&i| {
+                cache.anchor_at(i).is_some_and(|a| {
+                    a.entry_id == id
+                        && matches!(
+                            a.point,
+                            AnchorPoint::Content {
+                                region: ContentRegion::Body,
+                                ..
+                            }
+                        )
+                })
+            })
+            .expect("expanded thought body");
+        let anchor = cache.anchor_at(body_offset).unwrap();
+        model.set_collapsed(id, true);
+        cache.sync(&model, 40);
+        let resolved = cache.resolve(&model, &anchor);
+        assert_eq!(resolved, cache.entry_span(id).unwrap().0);
+        assert_eq!(
+            cache.anchor_at(resolved).unwrap().point,
+            AnchorPoint::Header
+        );
+    }
+
+    #[test]
+    fn tool_prefix_eviction_falls_back_to_output_base_offset() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "HEAD-MARKER\n".into(),
+            },
+            now(),
+            tick(),
+        );
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let head_offset = (0..cache.total_lines())
+            .find(|&i| {
+                cache
+                    .visible_painted(i, 1)
+                    .first()
+                    .is_some_and(|line| flatten(line).contains("HEAD-MARKER"))
+            })
+            .expect("tool output head");
+        let anchor = cache.anchor_at(head_offset).unwrap();
+        assert!(
+            matches!(
+                anchor.point,
+                AnchorPoint::Content {
+                    region: ContentRegion::ToolOutput,
+                    source_offset: 0
+                }
+            ),
+            "head marker should sit at output offset 0, got {:?}",
+            anchor.point
+        );
+
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "y".repeat(16 * 1024 + 64),
+            },
+            now(),
+            tick(),
+        );
+        let base = match &model.entries()[0] {
+            TranscriptEntry::Tool {
+                output_base_offset,
+                output_truncated: true,
+                ..
+            } => *output_base_offset,
+            other => panic!("{other:?}"),
+        };
+        assert!(base > 0, "prefix must be evicted");
+        cache.sync(&model, 80);
+        let via_old = cache.resolve(&model, &anchor);
+        let via_base = cache.resolve(
+            &model,
+            &ScrollAnchor {
+                entry_id: id,
+                point: AnchorPoint::Content {
+                    region: ContentRegion::ToolOutput,
+                    source_offset: base,
+                },
+            },
+        );
+        assert_eq!(via_old, via_base);
+        let resolved_anchor = cache.anchor_at(via_old).unwrap();
+        assert_eq!(resolved_anchor.entry_id, id);
+        match resolved_anchor.point {
+            AnchorPoint::Content {
+                region: ContentRegion::ToolOutput,
+                source_offset,
+            } => assert!(
+                source_offset >= base,
+                "clamped output offset {source_offset} < base {base}"
+            ),
+            AnchorPoint::Header => {}
+            other => panic!("evicted tool should stay on the tool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deleted_entry_selects_nearest_survivor() {
+        let mut old = TranscriptModel::default();
+        let now = now();
+        old.echo_user("a", now);
+        old.echo_user("b", now);
+        old.echo_user("c", now);
+        let lost = old.entries()[1].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&old, 40);
+        let anchor = ScrollAnchor {
+            entry_id: lost,
+            point: AnchorPoint::Header,
+        };
+
+        let mut new = TranscriptModel::default();
+        new.echo_user("a", now);
+        new.echo_user("c", now);
+        cache.sync(&new, 40);
+        let resolved = cache.resolve(&new, &anchor);
+        let survivor = new.entries()[1].id();
+        assert_eq!(resolved, cache.entry_span(survivor).unwrap().0);
+    }
+
+    #[test]
+    fn visible_lines_extracts_window_without_full_scan_result() {
+        let mut model = TranscriptModel::default();
+        let now = now();
+        for i in 0..12 {
+            model.echo_user(&format!("row-{i}"), now);
+        }
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 40);
+        let window = cache.visible_painted(5, 3);
+        assert_eq!(window.len(), 3);
+        assert!(flatten(window[0]).contains("row-5"));
+        assert!(flatten(window[2]).contains("row-7"));
+    }
+}

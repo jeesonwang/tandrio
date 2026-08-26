@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,12 +24,15 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::scrollback::ScrollbackCache;
 use super::turn_status::TurnStatus;
+#[cfg(test)]
+use super::TranscriptEntry;
 use super::{
-    render_entry_painted, render_footer, render_header, shorten_cwd, slash_matches, InputBox,
-    LineStyle, PaintedLine, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
-    TranscriptEntry, TranscriptModel, BG_RESET, BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SLASH_SEL, USER_BG,
+    render_footer, render_header, shorten_cwd, slash_matches, EntryId, Focus, InputBox, LineStyle,
+    PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
+    TranscriptModel, BG_RESET, BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING,
+    SLASH_SEL, USER_BG,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
@@ -37,16 +40,12 @@ use crate::session_ui::{InputEvent, PromptQueueView, UiOperation};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
+const NEW_OUTPUT_CUE: &str = "↓ New output · End to follow";
 
 enum TuiTerminal {
     Crossterm(Terminal<CrosstermBackend<Stdout>>),
     #[cfg(test)]
     Test(Terminal<TestBackend>),
-}
-
-struct CachedEntry {
-    entry: TranscriptEntry,
-    lines: Vec<Line<'static>>,
 }
 
 struct InputLayout {
@@ -112,6 +111,11 @@ pub struct TuiView {
     confirmation: Option<String>,
     follow: bool,
     scroll: usize,
+    focus: Focus,
+    selection: Option<EntryId>,
+    anchor: Option<ScrollAnchor>,
+    seen_revision: u64,
+    new_output: bool,
     width: u16,
     height: u16,
     page: u16,
@@ -120,8 +124,10 @@ pub struct TuiView {
     animation_tick: u64,
     last_animation_frame: Instant,
     turn_status: TurnStatus,
-    cache_width: usize,
-    transcript_cache: Vec<CachedEntry>,
+    scrollback: ScrollbackCache,
+    header_hits: Vec<(EntryId, Rect)>,
+    body_hits: Vec<(EntryId, Rect)>,
+    transcript_area: Rect,
     toast: Option<Toast>,
     replace_pending: bool,
 }
@@ -185,6 +191,11 @@ impl TuiView {
             confirmation: None,
             follow: true,
             scroll: 0,
+            focus: Focus::Input,
+            selection: None,
+            anchor: None,
+            seen_revision: 0,
+            new_output: false,
             width,
             height,
             page: height.saturating_sub(5),
@@ -193,8 +204,10 @@ impl TuiView {
             animation_tick: 0,
             last_animation_frame: Instant::now(),
             turn_status: TurnStatus::default(),
-            cache_width: 0,
-            transcript_cache: Vec::new(),
+            scrollback: ScrollbackCache::new(),
+            header_hits: Vec::new(),
+            body_hits: Vec::new(),
+            transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
             toast: None,
             replace_pending: false,
         }
@@ -236,6 +249,9 @@ impl TuiView {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => self.scroll_by(-3),
                     MouseEventKind::ScrollDown => self.scroll_by(3),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        self.handle_click(mouse.column, mouse.row);
+                    }
                     _ => {}
                 }
                 None
@@ -265,7 +281,12 @@ impl TuiView {
             self.height = size.height;
         }
         let width = self.width.max(1) as usize;
-        self.refresh_transcript_cache(width);
+        self.sync_scrollback();
+        if !self.follow {
+            if let Some(anchor) = self.anchor {
+                self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
+            }
+        }
         let header = render_header(
             self.branch.as_deref(),
             &self.cwd_disp,
@@ -284,7 +305,8 @@ impl TuiView {
         let toast_h = u16::from(toast_line.is_some());
         let status_line = self.turn_status.line(now, width, self.used_tokens);
         let status_h = u16::from(status_line.is_some());
-        let chrome = toast_h.saturating_add(status_h);
+        let cue_h = u16::from(self.new_output);
+        let chrome = toast_h.saturating_add(status_h).saturating_add(cue_h);
         let mut overlay = self.overlay_lines(width);
         let max_overlay = self.height.saturating_sub(6 + chrome) as usize;
         overlay.truncate(max_overlay);
@@ -309,14 +331,16 @@ impl TuiView {
             .height
             .saturating_sub(1 + overlay_h + chrome + input_h + 1)
             .max(1);
-        let total = self
-            .transcript_cache
-            .iter()
-            .map(|entry| entry.lines.len())
-            .sum::<usize>();
+        let total = self.scrollback.total_lines();
         let max_off = total.saturating_sub(page as usize);
         let offset = if follow { max_off } else { scroll.min(max_off) };
         let transcript_lines = self.visible_transcript_lines(offset, page as usize);
+        let cue_line = self.new_output.then(|| {
+            Line::from(Span::styled(
+                truncate_cols(NEW_OUTPUT_CUE, width),
+                Style::default().fg(rgb(RUNNING)),
+            ))
+        });
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -333,6 +357,7 @@ impl TuiView {
                     Constraint::Length(1),
                     Constraint::Min(1),
                     Constraint::Length(overlay_h),
+                    Constraint::Length(cue_h),
                     Constraint::Length(toast_h),
                     Constraint::Length(status_h),
                     Constraint::Length(input_h),
@@ -342,15 +367,19 @@ impl TuiView {
             let header_a = chunks[0];
             let trans_a = chunks[1];
             let overlay_a = chunks[2];
-            let toast_a = chunks[3];
-            let status_a = chunks[4];
-            let input_a = chunks[5];
-            let footer_a = chunks[6];
+            let cue_a = chunks[3];
+            let toast_a = chunks[4];
+            let status_a = chunks[5];
+            let input_a = chunks[6];
+            let footer_a = chunks[7];
 
             f.render_widget(Paragraph::new(header_line), header_a);
             f.render_widget(Paragraph::new(transcript_lines), trans_a);
             if overlay_h > 0 {
                 f.render_widget(Paragraph::new(overlay), overlay_a);
+            }
+            if let Some(cue_line) = cue_line {
+                f.render_widget(Paragraph::new(cue_line), cue_a);
             }
             if let Some(toast_line) = toast_line {
                 f.render_widget(Paragraph::new(toast_line), toast_a);
@@ -399,56 +428,73 @@ impl TuiView {
         self.scroll = offset;
         self.page = page;
         self.last_total = total;
+        self.transcript_area = Rect::new(0, 1, self.width.max(1), page.max(1));
+        self.rebuild_hits(offset, page as usize);
         if self.page > 0 && self.scroll >= self.last_total.saturating_sub(self.page as usize) {
             self.follow = true;
+            self.new_output = false;
+            self.anchor = None;
+        } else if !self.follow {
+            self.anchor = self.scrollback.anchor_at(self.scroll);
         }
         self.dirty = false;
         Ok(())
     }
 
-    fn refresh_transcript_cache(&mut self, width: usize) {
-        if self.cache_width != width {
-            self.cache_width = width;
-            self.transcript_cache.clear();
-        }
-
-        let entries = self.transcript.entries();
-        let common = self
-            .transcript_cache
-            .iter()
-            .zip(entries)
-            .take_while(|(cached, entry)| {
-                cached.entry == **entry
-                    && !matches!(
-                        entry,
-                        TranscriptEntry::Tool {
-                            status: ToolStatus::Running,
-                            ..
-                        }
-                    )
-            })
-            .count();
-        self.transcript_cache.truncate(common);
-        for entry in entries.iter().skip(common) {
-            let lines = render_entry_painted(entry, width)
-                .into_iter()
-                .map(|line| paint_entry_line(line, width, self.animation_tick))
-                .collect();
-            self.transcript_cache.push(CachedEntry {
-                entry: entry.clone(),
-                lines,
-            });
-        }
+    fn sync_scrollback(&mut self) {
+        self.scrollback
+            .sync(&self.transcript, self.width.max(1) as usize);
+        self.last_total = self.scrollback.total_lines();
     }
 
     fn visible_transcript_lines(&self, offset: usize, height: usize) -> Vec<Line<'static>> {
-        self.transcript_cache
-            .iter()
-            .flat_map(|entry| entry.lines.iter())
-            .skip(offset)
-            .take(height)
-            .cloned()
+        let width = self.width.max(1) as usize;
+        self.scrollback
+            .visible_painted(offset, height)
+            .into_iter()
+            .map(|line| paint_entry_line(line.clone(), width, self.animation_tick))
             .collect()
+    }
+
+    fn rebuild_hits(&mut self, offset: usize, height: usize) {
+        self.header_hits.clear();
+        self.body_hits.clear();
+        let area = self.transcript_area;
+        for row in 0..height {
+            let Some(hit) = self.scrollback.line_hit(offset.saturating_add(row)) else {
+                continue;
+            };
+            if !hit.interactive {
+                continue;
+            }
+            let rect = Rect {
+                x: area.x,
+                y: area.y.saturating_add(row as u16),
+                width: area.width,
+                height: 1,
+            };
+            if hit.interactive_header {
+                self.header_hits.push((hit.id, rect));
+            } else {
+                self.body_hits.push((hit.id, rect));
+            }
+        }
+    }
+
+    fn handle_click(&mut self, col: u16, row: u16) {
+        let pos = Position::new(col, row);
+        if let Some(&(id, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
+            self.focus = Focus::Scrollback;
+            self.selection = Some(id);
+            self.transcript.toggle_collapsed(id);
+            self.dirty = true;
+            return;
+        }
+        if let Some(&(id, _)) = self.body_hits.iter().find(|(_, rect)| rect.contains(pos)) {
+            self.focus = Focus::Scrollback;
+            self.selection = Some(id);
+            self.dirty = true;
+        }
     }
 
     fn tool_animation_active(&self) -> bool {
@@ -458,32 +504,33 @@ impl TuiView {
         {
             return false;
         }
-        if self.dirty || self.transcript_cache.len() != self.transcript.entries().len() {
-            return true;
-        }
-
-        let visible_start = self.scroll;
-        let visible_end = visible_start.saturating_add(self.page.max(1) as usize);
-        let mut entry_start = 0usize;
-        for cached in &self.transcript_cache {
-            let entry_end = entry_start.saturating_add(cached.lines.len());
-            if matches!(
-                cached.entry,
-                TranscriptEntry::Tool {
-                    status: ToolStatus::Running,
-                    ..
-                }
-            ) && entry_end > visible_start
-                && entry_start < visible_end
-            {
-                return true;
-            }
-            entry_start = entry_end;
-        }
-        false
+        let page = self.page.max(1) as usize;
+        let visible_start = if self.follow {
+            self.scrollback.total_lines().saturating_sub(page)
+        } else {
+            self.scroll
+        };
+        self.scrollback.running_tool_in_view(visible_start, page)
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::PageUp => {
+                self.scroll_by(-(self.page.max(1) as i32));
+                None
+            }
+            KeyCode::PageDown => {
+                self.scroll_by(self.page.max(1) as i32);
+                None
+            }
+            _ => match self.focus {
+                Focus::Scrollback => self.handle_scrollback_key(key),
+                Focus::Input => self.handle_input_key(key),
+            },
+        }
+    }
+
+    fn handle_input_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::Enter
                 if key
@@ -511,7 +558,11 @@ impl TuiView {
                 None
             }
             KeyCode::Esc => {
-                self.input.dismiss_slash();
+                if self.input.overlay_open() {
+                    self.input.dismiss_slash();
+                } else {
+                    self.enter_scrollback();
+                }
                 None
             }
             KeyCode::Up => {
@@ -550,14 +601,6 @@ impl TuiView {
                 self.input.move_end();
                 None
             }
-            KeyCode::PageUp => {
-                self.scroll_by(-(self.page.max(1) as i32));
-                None
-            }
-            KeyCode::PageDown => {
-                self.scroll_by(self.page.max(1) as i32);
-                None
-            }
             KeyCode::Char(c) if !c.is_control() => {
                 self.input.insert(c);
                 None
@@ -566,21 +609,190 @@ impl TuiView {
         }
     }
 
+    fn handle_scrollback_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::Esc => {
+                self.focus = Focus::Input;
+                None
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.move_selection(1);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.move_selection(-1);
+                None
+            }
+            KeyCode::Enter => {
+                if let Some(id) = self.selection {
+                    self.transcript.toggle_collapsed(id);
+                    self.dirty = true;
+                }
+                None
+            }
+            KeyCode::Right => {
+                if let Some(id) = self.selection {
+                    self.transcript.set_collapsed(id, false);
+                    self.dirty = true;
+                }
+                None
+            }
+            KeyCode::Left => {
+                if let Some(id) = self.selection {
+                    self.transcript.set_collapsed(id, true);
+                    self.dirty = true;
+                }
+                None
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.scroll_to_top();
+                None
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.return_to_bottom();
+                None
+            }
+            KeyCode::Char('[') => {
+                self.jump_user(-1);
+                None
+            }
+            KeyCode::Char(']') => {
+                self.jump_user(1);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn enter_scrollback(&mut self) {
+        self.sync_scrollback();
+        self.focus = Focus::Scrollback;
+        let ids = self
+            .scrollback
+            .interactive_in_view(self.scroll, self.page.max(1) as usize);
+        self.selection = ids.last().copied();
+    }
+
+    fn move_selection(&mut self, dir: i32) {
+        let ids = self.transcript.interactive_ids();
+        if ids.is_empty() {
+            self.selection = None;
+            return;
+        }
+        let next = match self
+            .selection
+            .and_then(|id| ids.iter().position(|item| *item == id))
+        {
+            Some(idx) => {
+                let n = ids.len() as i32;
+                ids[(idx as i32 + dir).clamp(0, n - 1) as usize]
+            }
+            None if dir >= 0 => ids[0],
+            None => ids[ids.len() - 1],
+        };
+        self.selection = Some(next);
+        self.reveal(next);
+    }
+
+    fn reveal(&mut self, id: EntryId) {
+        self.sync_scrollback();
+        let Some((start, _)) = self.scrollback.entry_span(id) else {
+            return;
+        };
+        let page = self.page.max(1) as usize;
+        if start < self.scroll {
+            self.leave_bottom_at(start);
+        } else if start >= self.scroll.saturating_add(page) {
+            self.leave_bottom_at(start.saturating_add(1).saturating_sub(page));
+        }
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.leave_bottom_at(0);
+    }
+
+    fn return_to_bottom(&mut self) {
+        self.follow = true;
+        self.new_output = false;
+        self.anchor = None;
+    }
+
+    fn jump_user(&mut self, dir: i32) {
+        self.sync_scrollback();
+        let users = self.scrollback.user_line_starts();
+        if users.is_empty() {
+            return;
+        }
+        let current = self.scroll;
+        let target = if dir < 0 {
+            users
+                .iter()
+                .rev()
+                .find(|(_, start)| *start < current)
+                .or_else(|| users.first())
+        } else {
+            users
+                .iter()
+                .find(|(_, start)| *start > current)
+                .or_else(|| users.last())
+        };
+        let Some((_, start)) = target else {
+            return;
+        };
+        let max = self
+            .scrollback
+            .total_lines()
+            .saturating_sub(self.page.max(1) as usize);
+        if *start >= max {
+            self.return_to_bottom();
+        } else {
+            self.leave_bottom_at(*start);
+        }
+    }
+
+    fn leave_bottom_at(&mut self, scroll: usize) {
+        self.sync_scrollback();
+        if self.follow {
+            self.seen_revision = self.transcript.content_revision();
+            self.new_output = false;
+        }
+        self.follow = false;
+        let max = self.last_total.saturating_sub(self.page.max(1) as usize);
+        self.scroll = scroll.min(max);
+        if self.page > 0 && self.scroll >= max {
+            self.return_to_bottom();
+        } else {
+            self.anchor = self.scrollback.anchor_at(self.scroll);
+        }
+    }
+
+    fn note_new_output(&mut self) {
+        if !self.follow && self.transcript.content_revision() > self.seen_revision {
+            self.new_output = true;
+        }
+    }
+
     fn scroll_by(&mut self, delta: i32) {
+        self.sync_scrollback();
         let max = self.last_total.saturating_sub(self.page.max(1) as usize);
         if delta < 0 {
             if self.follow {
-                self.scroll = max;
+                self.seen_revision = self.transcript.content_revision();
+                self.new_output = false;
                 self.follow = false;
+                self.scroll = max;
             }
             self.scroll = self.scroll.saturating_sub((-delta) as usize);
+            self.anchor = self.scrollback.anchor_at(self.scroll);
         } else {
             if self.follow {
                 return;
             }
             self.scroll = (self.scroll + delta as usize).min(max);
             if self.scroll >= max {
-                self.follow = true;
+                self.return_to_bottom();
+            } else {
+                self.anchor = self.scrollback.anchor_at(self.scroll);
             }
         }
     }
@@ -637,7 +849,7 @@ impl TuiView {
 
 impl SessionView for TuiView {
     fn echo_user(&mut self, text: &str) {
-        self.follow = true;
+        self.return_to_bottom();
         self.transcript.echo_user(text, Local::now());
         self.dirty = true;
     }
@@ -664,11 +876,13 @@ impl SessionView for TuiView {
         }
         self.transcript
             .apply_event(event, Local::now(), Instant::now());
+        self.note_new_output();
         self.dirty = true;
     }
 
     fn system(&mut self, text: &str, kind: SystemKind) {
         self.transcript.system(text, kind);
+        self.note_new_output();
         self.dirty = true;
     }
 
@@ -736,6 +950,8 @@ impl SessionView for TuiView {
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.transcript.replace_items(items);
+        self.return_to_bottom();
+        self.selection = None;
         self.dirty = true;
     }
 
@@ -1090,7 +1306,9 @@ fn install_panic_hook() {
 mod tests {
     use super::*;
     use crate::tui::{can_start_interactive_tui, fmt_tokens};
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     fn key(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
@@ -2243,5 +2461,402 @@ mod tests {
             "expired toast must leave the buffer\n{}",
             v.test_backend()
         );
+    }
+
+    fn fill_users(v: &mut TuiView, n: usize) {
+        for i in 0..n {
+            v.echo_user(&format!("line {i}"));
+        }
+    }
+
+    fn buffer_has(v: &TuiView, needle: &str) -> bool {
+        (0..v.test_backend().buffer().area().height).any(|y| buffer_row(v, y).contains(needle))
+    }
+
+    fn find_row(v: &TuiView, needle: &str) -> Option<u16> {
+        (0..v.test_backend().buffer().area().height).find(|&y| buffer_row(v, y).contains(needle))
+    }
+
+    fn mouse_down(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn off_bottom_delta_sets_cue_resize_and_fold_do_not() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "ponder".into(),
+        });
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert!(!v.follow);
+        let thought = v.transcript.interactive_ids()[0];
+        let rev = v.transcript.content_revision();
+
+        let _ = v.terminal.resize(Rect::new(0, 0, 60, 20));
+        assert!(v.handle_crossterm(Event::Resize(60, 20)).is_none());
+        let _ = v.draw();
+        assert!(!v.new_output, "resize must not set the new-output cue");
+        assert!(!buffer_has(&v, NEW_OUTPUT_CUE));
+        assert_eq!(v.transcript.content_revision(), rev);
+
+        v.transcript.toggle_collapsed(thought);
+        let _ = v.draw();
+        assert!(!v.new_output, "fold must not set the new-output cue");
+        assert_eq!(v.transcript.content_revision(), rev);
+
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "fresh assistant".into(),
+        });
+        let _ = v.draw();
+        assert!(v.new_output);
+        assert!(
+            buffer_has(&v, NEW_OUTPUT_CUE),
+            "assistant delta while off-bottom must show cue\n{}",
+            v.test_backend()
+        );
+
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "more thought".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "out\n".into(),
+        });
+        let _ = v.draw();
+        assert!(v.new_output);
+        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+    }
+
+    #[test]
+    fn cue_clears_on_end_g_echo_user_and_replace() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "delta".into(),
+        });
+        let _ = v.draw();
+        assert!(v.new_output);
+
+        v.handle_crossterm(key('x'));
+        let cursor_before = v.input.cursor();
+        v.handle_crossterm(key_code(KeyCode::End));
+        assert_eq!(v.input.cursor(), cursor_before);
+        assert!(!v.follow, "Input End must not jump the transcript");
+        assert!(v.new_output, "Input End must not clear the cue");
+
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key('G'));
+        let _ = v.draw();
+        assert!(v.follow);
+        assert!(!v.new_output);
+        assert!(!buffer_has(&v, NEW_OUTPUT_CUE));
+
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "again".into(),
+        });
+        let _ = v.draw();
+        assert!(v.new_output);
+        assert_eq!(v.focus, Focus::Scrollback);
+        v.handle_crossterm(key_code(KeyCode::End));
+        let _ = v.draw();
+        assert!(v.follow);
+        assert!(!v.new_output);
+
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "third".into(),
+        });
+        assert!(v.new_output);
+        v.echo_user("next prompt");
+        assert!(v.follow);
+        assert!(!v.new_output);
+
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "fourth".into(),
+        });
+        v.selection = Some(v.transcript.entries()[0].id());
+        v.replace_items(&[]);
+        assert!(v.follow);
+        assert!(!v.new_output);
+        assert!(v.selection.is_none());
+        assert!(v.anchor.is_none());
+    }
+
+    #[test]
+    fn cue_status_and_toast_coexist_at_normal_height() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let now = Instant::now();
+        v.begin_turn();
+        let _ = v.draw_at(now);
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "stream".into(),
+        });
+        v.toast("clipboard ping", Duration::from_secs(2));
+        let _ = v.draw_at(now);
+        let cue_y = find_row(&v, NEW_OUTPUT_CUE).expect("cue row");
+        let toast_y = find_row(&v, "clipboard ping").expect("toast row");
+        let status_y = find_row(&v, "Responding")
+            .or_else(|| find_row(&v, "Waiting for response"))
+            .expect("status row");
+        assert_ne!(cue_y, toast_y);
+        assert_ne!(cue_y, status_y);
+        assert_ne!(toast_y, status_y);
+        assert!(
+            cue_y < toast_y && toast_y < status_y,
+            "cue, toast, status order"
+        );
+    }
+
+    #[test]
+    fn input_home_end_do_not_scroll_transcript() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        let scroll = v.scroll;
+        v.handle_crossterm(Event::Paste("hello".into()));
+        v.handle_crossterm(key_code(KeyCode::Home));
+        assert_eq!(v.input.cursor(), 0);
+        assert_eq!(v.scroll, scroll);
+        assert!(!v.follow);
+        v.handle_crossterm(key_code(KeyCode::End));
+        assert_eq!(v.input.cursor(), 5);
+        assert_eq!(v.scroll, scroll);
+        assert_eq!(v.focus, Focus::Input);
+    }
+
+    #[test]
+    fn esc_enters_scrollback_and_restores_input() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('/'));
+        assert!(v.input.overlay_open());
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(!v.input.overlay_open());
+        assert_eq!(v.focus, Focus::Input);
+        v.clear_input();
+
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "think".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        let _ = v.draw();
+        let ids = v.transcript.interactive_ids();
+        assert_eq!(ids.len(), 2);
+        v.handle_crossterm(Event::Paste("hello".into()));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let cursor = v.input.cursor();
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(ids[1]), "lowest interactive in viewport");
+        assert_eq!(v.input.buffer(), "hello");
+        assert_eq!(v.input.cursor(), cursor);
+
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Input);
+        assert_eq!(v.input.buffer(), "hello");
+        assert_eq!(v.input.cursor(), cursor);
+    }
+
+    #[test]
+    fn scrollback_keys_navigate_fold_and_users() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("user-one");
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "assistant-one".into(),
+        });
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "thought body".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "tool-body\n".into(),
+        });
+        v.echo_user("user-two");
+        let _ = v.draw();
+        let ids = v.transcript.interactive_ids();
+        let thought = ids[0];
+        let tool = ids[1];
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: true,
+                ..
+            }
+        )));
+
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.selection, Some(tool));
+        v.handle_crossterm(key('k'));
+        assert_eq!(v.selection, Some(thought));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(v.selection, Some(tool));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.selection, Some(thought));
+
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: false,
+                ..
+            }
+        )));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: true,
+                ..
+            }
+        )));
+        v.handle_crossterm(key_code(KeyCode::Right));
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: false,
+                ..
+            }
+        )));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Thought {
+                collapsed: true,
+                ..
+            }
+        )));
+
+        fill_users(&mut v, 30);
+        let _ = v.draw();
+        if v.focus == Focus::Scrollback {
+            v.handle_crossterm(key_code(KeyCode::Esc));
+        }
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key('g'));
+        assert!(!v.follow);
+        assert_eq!(v.scroll, 0);
+        v.handle_crossterm(key_code(KeyCode::Home));
+        assert_eq!(v.scroll, 0);
+
+        let users = v
+            .transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { id, text, .. }
+                    if text == "user-one" || text == "user-two" =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users.len(), 2);
+        v.handle_crossterm(key(']'));
+        let after_first = v.scroll;
+        assert!(after_first > 0);
+        v.handle_crossterm(key(']'));
+        assert!(v.scroll >= after_first);
+        v.handle_crossterm(key('['));
+        v.handle_crossterm(key('G'));
+        assert!(v.follow);
+    }
+
+    #[test]
+    fn mouse_header_toggles_and_body_selects() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "tool-body-line\n".into(),
+        });
+        let _ = v.draw();
+        let id = v.transcript.interactive_ids()[0];
+        assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            }
+        )));
+
+        let header_y = find_row(&v, "Bash").expect("tool header");
+        v.handle_crossterm(mouse_down(2, header_y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(id));
+        assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            }
+        )));
+
+        v.transcript.set_collapsed(id, false);
+        let _ = v.draw();
+        let body_y = find_row(&v, "tool-body-line").expect("tool body");
+        v.handle_crossterm(mouse_down(4, body_y));
+        assert_eq!(v.selection, Some(id));
+        assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn offscreen_running_tool_does_not_drive_header_animation() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        fill_users(&mut v, 80);
+        let now = Instant::now();
+        let _ = v.draw_at(now);
+        assert!(
+            !v.tool_animation_active(),
+            "offscreen running tool must not animate the header"
+        );
+        let tick = v.animation_tick;
+        v.tick(now + TOOL_ANIMATION_INTERVAL * 3);
+        assert_eq!(v.animation_tick, tick);
     }
 }
