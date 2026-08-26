@@ -56,11 +56,8 @@ pub trait SessionView: Send {
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
     fn clear_input(&mut self);
-    #[allow(dead_code)]
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
-    #[allow(dead_code)]
     fn set_session_replace_pending(&mut self, pending: bool);
-    #[allow(dead_code)]
     fn toast(&mut self, text: &str, duration: Duration);
 }
 

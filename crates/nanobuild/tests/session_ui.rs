@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nanobuild::{
     handle_clear, handle_exit, parse_input, resolve_resume_path, resolve_slash_resume,
-    run_session_loop, run_session_ui_with_input, split_continuation, InputEvent, InputPolicy,
-    InteractivePermission, ParsedInput, PromptQueueView, SlashCommand,
+    run_session_loop, run_session_loop_with_factory, run_session_ui_with_input, split_continuation,
+    InputEvent, InputPolicy, InteractivePermission, NullView, ParsedInput, PreparedSession,
+    PromptQueueView, SessionFactory, SessionView, SlashCommand, SystemKind, TerminalEvents,
+    UiOperation,
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
@@ -79,6 +81,113 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     }
 }
 
+struct RecordingView {
+    inner: NullView,
+    toasts: Arc<Mutex<Vec<String>>>,
+    ticks: Arc<AtomicUsize>,
+    terminal_events: Arc<AtomicUsize>,
+}
+
+impl RecordingView {
+    fn new() -> Self {
+        Self {
+            inner: NullView::default(),
+            toasts: Arc::new(Mutex::new(Vec::new())),
+            ticks: Arc::new(AtomicUsize::new(0)),
+            terminal_events: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl SessionView for RecordingView {
+    fn echo_user(&mut self, text: &str) {
+        self.inner.echo_user(text);
+    }
+    fn begin_turn(&mut self) {
+        self.inner.begin_turn();
+    }
+    fn apply_event(&mut self, event: &SessionEvent) {
+        self.inner.apply_event(event);
+    }
+    fn system(&mut self, text: &str, kind: SystemKind) {
+        self.inner.system(text, kind);
+    }
+    fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        self.inner.set_permission_ask(ask);
+    }
+    fn set_confirmation(&mut self, confirmation: Option<&str>) {
+        self.inner.set_confirmation(confirmation);
+    }
+    fn permission_resolved(&mut self, allowed: bool) {
+        self.inner.permission_resolved(allowed);
+    }
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+        self.inner.set_permission_mode(bypass, accept_edits);
+    }
+    fn set_cancelling(&mut self) {
+        self.inner.set_cancelling();
+    }
+    fn set_queue(&mut self, queue: &PromptQueueView) {
+        self.inner.set_queue(queue);
+    }
+    fn set_model(&mut self, model: &str) {
+        self.inner.set_model(model);
+    }
+    fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
+        self.inner.set_header(branch, cwd);
+    }
+    fn set_context_window(&mut self, window: u64) {
+        self.inner.set_context_window(window);
+    }
+    fn replace_items(&mut self, items: &[nanobuild_types::ConversationItem]) {
+        self.inner.replace_items(items);
+    }
+    fn reset_usage(&mut self) {
+        self.inner.reset_usage();
+    }
+    fn frame_interval(&self) -> Duration {
+        Duration::from_millis(5)
+    }
+    fn needs_frame(&self) -> bool {
+        true
+    }
+    fn tick(&mut self, now: std::time::Instant) {
+        self.ticks.fetch_add(1, Ordering::SeqCst);
+        self.inner.tick(now);
+    }
+    fn input_is_empty(&self) -> bool {
+        self.inner.input_is_empty()
+    }
+    fn clear_input(&mut self) {
+        self.inner.clear_input();
+    }
+    fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        self.inner.set_ui_operation(operation);
+    }
+    fn set_session_replace_pending(&mut self, pending: bool) {
+        self.inner.set_session_replace_pending(pending);
+    }
+    fn toast(&mut self, text: &str, _duration: Duration) {
+        self.toasts.lock().expect("toasts").push(text.to_string());
+        self.inner.toast(text, _duration);
+    }
+}
+
+impl TerminalEvents for RecordingView {
+    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+        self.terminal_events.fetch_add(1, Ordering::SeqCst);
+        let _ = event;
+        None
+    }
+}
+
+fn hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
+    Arc::new(move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { std::future::pending().await })
+    })
+}
+
 fn dummy_handle() -> SessionHandle {
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
     let (_event_tx, event_rx) = session_event_channel();
@@ -93,6 +202,14 @@ fn dummy_handle() -> SessionHandle {
 }
 
 fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
+    spawn_latched_handle_at(open, PathBuf::from("/tmp/latched.jsonl"), false)
+}
+
+fn spawn_latched_handle_at(
+    open: oneshot::Receiver<()>,
+    session_path: PathBuf,
+    emit_queued: bool,
+) -> SessionHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = session_event_channel();
     tokio::spawn(async move {
@@ -112,7 +229,17 @@ fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt {
+                    prompt_id,
+                    respond_to,
+                    ..
+                } => {
+                    if emit_queued {
+                        let _ = event_tx.send(SessionEvent::PromptQueueState {
+                            running_prompt_id: Some(prompt_id),
+                            queued_count: 1,
+                        });
+                    }
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -124,12 +251,16 @@ fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
         }
         drop(event_tx);
     });
+    let cwd = session_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     SessionHandle::from_parts(
         cmd_tx,
         event_rx,
         "latched".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/latched.jsonl"),
+        cwd,
+        session_path,
         Arc::new(AtomicPermission::deny_by_default()),
     )
 }
@@ -825,23 +956,23 @@ async fn slash_resume_loads_named_session() {
     input_tx
         .send(InputEvent::Line(format!("/resume {id_b}")))
         .unwrap();
+    let ui = tokio::spawn(run_session_ui_with_input(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        permission,
+        asks_rx,
+        Some(path_a.clone()),
+        None,
+        Some(input_rx),
+        test_wiring(),
+    ));
+    sleep(Duration::from_millis(500)).await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    let code = timeout(
-        Duration::from_secs(5),
-        run_session_ui_with_input(
-            dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
-            test_sampler_config(),
-            permission,
-            asks_rx,
-            Some(path_a.clone()),
-            None,
-            Some(input_rx),
-            test_wiring(),
-        ),
-    )
-    .await
-    .expect("ui should finish");
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
     assert_eq!(code, 0);
 
     let jsonl_a = std::fs::read_to_string(&path_a).unwrap();
@@ -1071,34 +1202,43 @@ struct RewindLatch {
     rewind_started: Arc<Notify>,
     rewind_count: Arc<AtomicUsize>,
     prompt_count: Arc<AtomicUsize>,
+    cancel_count: Arc<AtomicUsize>,
 }
 
 fn spawn_latched_rewind_handle(cancel_open: oneshot::Receiver<()>) -> (SessionHandle, RewindLatch) {
+    spawn_latched_rewind_handle_at(cancel_open, PathBuf::from("/tmp/rewind-latch.jsonl"))
+}
+
+fn spawn_latched_rewind_handle_at(
+    complete: oneshot::Receiver<()>,
+    session_path: PathBuf,
+) -> (SessionHandle, RewindLatch) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = session_event_channel();
     let rewind_started = Arc::new(Notify::new());
     let rewind_count = Arc::new(AtomicUsize::new(0));
     let prompt_count = Arc::new(AtomicUsize::new(0));
+    let cancel_count = Arc::new(AtomicUsize::new(0));
     let latch = RewindLatch {
         rewind_started: rewind_started.clone(),
         rewind_count: rewind_count.clone(),
         prompt_count: prompt_count.clone(),
+        cancel_count: cancel_count.clone(),
     };
     tokio::spawn(async move {
-        let mut gate = Some(cancel_open);
-        let mut rewind_respond = None;
+        let mut gate = Some(complete);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::Rewind { respond_to, .. } => {
                     rewind_count.fetch_add(1, Ordering::SeqCst);
                     rewind_started.notify_waiters();
-                    rewind_respond = Some(respond_to);
-                }
-                SessionCommand::Cancel { respond_to } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
-                    drop(rewind_respond.take());
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Cancel { respond_to } => {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Prompt { respond_to, .. } => {
@@ -1118,13 +1258,17 @@ fn spawn_latched_rewind_handle(cancel_open: oneshot::Receiver<()>) -> (SessionHa
         }
         drop(event_tx);
     });
+    let cwd = session_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     (
         SessionHandle::from_parts(
             cmd_tx,
             event_rx,
             "rewind-latch".into(),
-            PathBuf::from("/tmp"),
-            PathBuf::from("/tmp/rewind-latch.jsonl"),
+            cwd,
+            session_path,
             Arc::new(AtomicPermission::deny_by_default()),
         ),
         latch,
@@ -1181,12 +1325,14 @@ async fn rewind_does_not_block_prompt_input() {
     assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 1);
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
     let _ = open_tx.send(());
     let code = timeout(Duration::from_secs(2), ui)
         .await
         .expect("ui should finish after /exit")
         .expect("ui task");
     assert_eq!(code, 0);
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1204,12 +1350,14 @@ async fn rewind_in_flight_is_busy() {
     assert_eq!(latch.prompt_count.load(Ordering::SeqCst), 0);
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
     let _ = open_tx.send(());
     let code = timeout(Duration::from_secs(2), ui)
         .await
         .expect("ui should finish after /exit")
         .expect("ui task");
     assert_eq!(code, 0);
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1229,4 +1377,441 @@ async fn rewind_confirmation_can_be_cancelled() {
         .expect("ui should finish after cancelling rewind")
         .expect("ui task");
     assert_eq!(code, 0);
+}
+
+fn two_session_files() -> (tempfile::TempDir, String, PathBuf, String, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let (id_a, path_a) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (id_b, path_b) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    std::fs::write(&path_a, "{\"type\":\"system\",\"content\":\"a\"}\n").unwrap();
+    std::fs::write(&path_b, "{\"type\":\"system\",\"content\":\"b\"}\n").unwrap();
+    (dir, id_a, path_a, id_b, path_b)
+}
+
+async fn spawn_ui_with_factory(
+    handle: SessionHandle,
+    factory: SessionFactory,
+    first_prompt: Option<String>,
+    term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+) {
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let ui = tokio::spawn(async move {
+        let mut view = NullView::default();
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            term_rx,
+            first_prompt,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    (ui, input_tx)
+}
+
+fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let prompt_count = prompts.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Prompt { respond_to, .. } => {
+                    prompt_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+            }
+        }
+        drop(event_tx);
+    });
+    (
+        SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "live".into(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/live.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        ),
+        prompts,
+    )
+}
+
+fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => {
+                    shutdown.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+            }
+        }
+        drop(event_tx);
+    });
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "candidate".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/candidate.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+}
+
+#[tokio::test]
+async fn busy_resume_waits_for_cancel_ack_before_factory() {
+    let (_dir, _id_a, path_a, id_b, _path_b) = two_session_files();
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let handle = spawn_latched_handle_at(open_rx, path_a, false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = hanging_factory(calls.clone());
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, Some("hi".into()), None).await;
+
+    sleep(Duration::from_millis(50)).await;
+    input_tx
+        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .unwrap();
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "factory must wait for cancel ack"
+    );
+
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("factory should start after cancel ack");
+
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn queued_prompt_resume_enters_cancelling_not_creating() {
+    let (_dir, _id_a, path_a, id_b, _path_b) = two_session_files();
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let handle = spawn_latched_handle_at(open_rx, path_a, true);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = hanging_factory(calls.clone());
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, Some("one".into()), None).await;
+
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("two".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    input_tx
+        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .unwrap();
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "queued prompt must enter Cancelling, not Creating"
+    );
+
+    let _ = open_tx.send(());
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn resume_waits_for_rewind_without_cancel() {
+    let (_dir, _id_a, path_a, id_b, _path_b) = two_session_files();
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (handle, latch) = spawn_latched_rewind_handle_at(open_rx, path_a);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = hanging_factory(calls.clone());
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let ui = tokio::spawn(async move {
+        let mut view = NullView::default();
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    confirm_rewind(&input_tx, &latch).await;
+    input_tx
+        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .unwrap();
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
+
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("factory should start after rewind finishes");
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
+
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (handle, latch) = spawn_latched_rewind_handle(open_rx);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let toasts = view.toasts.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+    confirm_rewind(&input_tx, &latch).await;
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|t| t == "rewind cannot be stopped"),
+        "ctrl-c during rewind must toast"
+    );
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
+
+    let mut ui = ui;
+    assert_ui_still_running(&mut ui, "ctrl-c during rewind").await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after rewind")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn eof_during_rewind_waits_without_cancel() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (mut ui, input_tx, latch) = start_rewind_ui(open_rx).await;
+    confirm_rewind(&input_tx, &latch).await;
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_ui_still_running(&mut ui, "eof during rewind").await;
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
+
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after rewind")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn replacement_future_keeps_terminal_and_tick_progressing() {
+    let (handle, _) = spawn_live_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let ticks = view.ticks.clone();
+    let terminals = view.terminal_events.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = hanging_factory(calls.clone());
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            Some(term_rx),
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("creating should start");
+
+    let before_ticks = ticks.load(Ordering::SeqCst);
+    term_tx
+        .send(crossterm::event::Event::Resize(80, 24))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("terminal and tick must progress during replacement");
+
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn replacement_failure_keeps_old_session_alive() {
+    let (handle, prompts) = spawn_live_handle();
+    let factory: SessionFactory = Arc::new(|_| Box::pin(async { Err("injected failure".into()) }));
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    sleep(Duration::from_millis(80)).await;
+    input_tx
+        .send(InputEvent::Line("hello after fail".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while prompts.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("old session must still accept Prompt after replacement failure");
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn uninstalled_candidate_is_shutdown_on_input_exit() {
+    let (handle, _) = spawn_live_handle();
+    let shutdown = Arc::new(AtomicUsize::new(0));
+    let created = Arc::new(Notify::new());
+    let factory_shutdown = shutdown.clone();
+    let factory_created = created.clone();
+    let factory: SessionFactory = Arc::new(move |_| {
+        let shutdown = factory_shutdown.clone();
+        let created = factory_created.clone();
+        Box::pin(async move {
+            let candidate = spawn_shutdown_counting_handle(shutdown);
+            let prepared = PreparedSession::from_handle(candidate).await?;
+            created.notify_waiters();
+            std::future::pending::<()>().await;
+            Ok(prepared)
+        })
+    });
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    timeout(Duration::from_secs(2), created.notified())
+        .await
+        .expect("candidate should be created");
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(
+        shutdown.load(Ordering::SeqCst) >= 1,
+        "dropping Creating must Shutdown the uninstalled candidate"
+    );
 }

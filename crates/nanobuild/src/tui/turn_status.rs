@@ -203,6 +203,10 @@ impl TurnStatus {
         self.last_animation_frame = now;
     }
 
+    pub(crate) fn clear_cancelling(&mut self) {
+        self.cancelling_started_at = None;
+    }
+
     pub(crate) fn set_ui_operation(&mut self, operation: Option<UiOperation>, now: Instant) {
         self.ui_operation = operation.map(|kind| OperationState {
             kind,

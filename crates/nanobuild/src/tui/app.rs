@@ -122,7 +122,6 @@ pub struct TuiView {
     cache_width: usize,
     transcript_cache: Vec<CachedEntry>,
     toast: Option<Toast>,
-    #[allow(dead_code)]
     replace_pending: bool,
 }
 
@@ -493,6 +492,10 @@ impl TuiView {
                 self.input.insert('\n');
                 None
             }
+            KeyCode::Enter if self.replace_pending => {
+                self.toast("session operation in progress", Duration::from_secs(2));
+                None
+            }
             KeyCode::Enter => self.input.submit().map(InputEvent::Line),
             KeyCode::Backspace => {
                 self.input.backspace();
@@ -778,6 +781,9 @@ impl SessionView for TuiView {
     }
 
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        if operation.is_some() {
+            self.turn_status.clear_cancelling();
+        }
         self.turn_status.set_ui_operation(operation, Instant::now());
         self.dirty = true;
     }
@@ -1264,6 +1270,30 @@ mod tests {
             !header.contains("0 /"),
             "reset_usage should hide token pair: {header:?}"
         );
+    }
+
+    #[test]
+    fn replace_pending_enter_toasts_and_keeps_draft() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_replace_pending(true);
+        assert!(v.handle_crossterm(key('h')).is_none());
+        assert!(v.handle_crossterm(key('i')).is_none());
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "Enter during replace_pending must not submit"
+        );
+        assert!(!v.input_is_empty(), "draft must remain editable");
+        v.tick(Instant::now());
+        assert!(
+            (0..v.test_backend().buffer().area().height)
+                .any(|y| buffer_row(&v, y).contains("session operation in progress")),
+            "Enter must toast while replacement is pending\n{}",
+            v.test_backend()
+        );
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::SHIFT))
+            .is_none());
+        assert!(!v.input_is_empty());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use nanobuild_agent::AgentDefinition;
@@ -18,7 +19,7 @@ use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind, TuiView};
 
-trait TerminalEvents {
+pub trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
         let _ = event;
         None
@@ -72,10 +73,302 @@ impl PromptQueueView {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum UiOperation {
     LoadingSession,
     ClearingSession,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReplaceRequest {
+    pub operation: UiOperation,
+    pub resume_path: Option<PathBuf>,
+}
+
+pub enum SessionReplacePhase {
+    WaitingForOperation(SessionReplaceRequest),
+    Cancelling(SessionReplaceRequest),
+    Creating {
+        request: SessionReplaceRequest,
+        future: SessionCreateFuture,
+    },
+}
+
+pub type SessionCreateFuture =
+    Pin<Box<dyn Future<Output = Result<PreparedSession, String>> + Send>>;
+pub type SessionFactory = Arc<dyn Fn(Option<PathBuf>) -> SessionCreateFuture + Send + Sync>;
+
+pub struct UninstalledHandleGuard {
+    handle: Option<SessionHandle>,
+}
+
+impl UninstalledHandleGuard {
+    pub fn capture(handle: SessionHandle) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    pub fn take(&mut self) -> Option<SessionHandle> {
+        self.handle.take()
+    }
+}
+
+impl Drop for UninstalledHandleGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.send(SessionCommand::Shutdown);
+        }
+    }
+}
+
+pub struct PreparedSession {
+    pub guard: UninstalledHandleGuard,
+    pub events: SessionEventReceiver,
+    pub items: Vec<ConversationItem>,
+}
+
+impl PreparedSession {
+    pub async fn from_handle(handle: SessionHandle) -> Result<Self, String> {
+        let guard = UninstalledHandleGuard::capture(handle);
+        let events = guard
+            .handle
+            .as_ref()
+            .ok_or_else(|| "replacement handle missing".to_string())?
+            .subscribe()
+            .map_err(|err| format!("{err:?}"))?;
+        let items = guard
+            .handle
+            .as_ref()
+            .ok_or_else(|| "replacement handle missing".to_string())?
+            .items()
+            .await?;
+        Ok(Self {
+            guard,
+            events,
+            items,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplaceBusy {
+    queue: bool,
+    compact: bool,
+    rewind: bool,
+}
+
+impl ReplaceBusy {
+    fn from_state(
+        queue: &PromptQueueView,
+        compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+        rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    ) -> Self {
+        Self {
+            queue: queue.busy(),
+            compact: compact_rx.is_some(),
+            rewind: rewind_rx.is_some(),
+        }
+    }
+}
+
+fn start_session_replace(
+    request: SessionReplaceRequest,
+    busy: ReplaceBusy,
+    factory: &SessionFactory,
+) -> SessionReplacePhase {
+    if busy.rewind {
+        SessionReplacePhase::WaitingForOperation(request)
+    } else if busy.queue || busy.compact {
+        SessionReplacePhase::Cancelling(request)
+    } else {
+        enter_creating(request, factory)
+    }
+}
+
+fn enter_creating(request: SessionReplaceRequest, factory: &SessionFactory) -> SessionReplacePhase {
+    let future = factory(request.resume_path.clone());
+    SessionReplacePhase::Creating { request, future }
+}
+
+fn advance_cancelling_to_creating(
+    phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
+) -> bool {
+    match phase.take() {
+        Some(SessionReplacePhase::Cancelling(request)) => {
+            *phase = Some(enter_creating(request, factory));
+            true
+        }
+        other => {
+            *phase = other;
+            false
+        }
+    }
+}
+
+fn advance_waiting_to_creating(
+    phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
+) -> bool {
+    match phase.take() {
+        Some(SessionReplacePhase::WaitingForOperation(request)) => {
+            *phase = Some(enter_creating(request, factory));
+            true
+        }
+        other => {
+            *phase = other;
+            false
+        }
+    }
+}
+
+fn apply_replace_phase_to_view(phase: &SessionReplacePhase, view: &mut dyn SessionView) {
+    view.set_session_replace_pending(true);
+    match phase {
+        SessionReplacePhase::Creating { request, .. } => {
+            view.set_ui_operation(Some(request.operation));
+        }
+        SessionReplacePhase::Cancelling(_) => view.set_cancelling(),
+        SessionReplacePhase::WaitingForOperation(_) => {}
+    }
+}
+
+fn clear_replace_ui(view: &mut dyn SessionView) {
+    view.set_ui_operation(None);
+    view.set_session_replace_pending(false);
+}
+
+fn cancellable_busy(
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+) -> bool {
+    queue.busy() || compact_rx.is_some()
+}
+
+fn maybe_enter_creating_from_cancel(
+    phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
+    view: &mut dyn SessionView,
+) -> bool {
+    if advance_cancelling_to_creating(phase, factory) {
+        if let Some(phase) = phase.as_ref() {
+            apply_replace_phase_to_view(phase, view);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn maybe_enter_creating_from_waiting(
+    phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
+    view: &mut dyn SessionView,
+) -> bool {
+    if advance_waiting_to_creating(phase, factory) {
+        if let Some(phase) = phase.as_ref() {
+            apply_replace_phase_to_view(phase, view);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn finish_session_loop(
+    view: &mut dyn SessionView,
+    replace_phase: Option<SessionReplacePhase>,
+    code: i32,
+) -> i32 {
+    drop(replace_phase);
+    clear_replace_ui(view);
+    code
+}
+
+fn request_session_replace(
+    request: SessionReplaceRequest,
+    handle: &SessionHandle,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    replace_phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
+    view: &mut dyn SessionView,
+) {
+    let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx);
+    if (busy.queue || busy.compact) && !busy.rewind {
+        request_cancel(handle, cancel_ack);
+    }
+    let phase = start_session_replace(request, busy, factory);
+    apply_replace_phase_to_view(&phase, view);
+    *replace_phase = Some(phase);
+}
+
+fn install_prepared_session(
+    handle: &mut SessionHandle,
+    events: &mut SessionEventReceiver,
+    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
+    queue: &mut PromptQueueView,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    pending_line: &mut Option<String>,
+    pending_rewind: &mut Option<PendingRewind>,
+    view: &mut dyn SessionView,
+    mut prepared: PreparedSession,
+    branch: Option<&str>,
+) {
+    let Some(new_handle) = prepared.guard.take() else {
+        view.system("replacement handle missing", SystemKind::Error);
+        clear_replace_ui(view);
+        return;
+    };
+    handle.send(SessionCommand::Shutdown);
+    *handle = new_handle;
+    *events = prepared.events;
+    *queue = PromptQueueView::default();
+    *active_ask = None;
+    *cancel_ack = None;
+    *compact_rx = None;
+    *rewind_rx = None;
+    *pending_line = None;
+    *pending_rewind = None;
+    while asks_rx.try_recv().is_ok() {}
+    apply_replaced_session_to_view(view, queue, &prepared.items);
+    view.set_header(branch, &handle.cwd());
+}
+
+fn host_session_factory(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    max_turns: Option<u32>,
+    wiring: SessionWiring,
+) -> SessionFactory {
+    Arc::new(move |resume_path| {
+        let cwd = cwd.clone();
+        let definition = definition.clone();
+        let sampler = sampler.clone();
+        let permission = permission.clone();
+        let wiring = wiring.clone();
+        Box::pin(async move {
+            let handle = AgentHost::new_session_with_max_turns(
+                cwd,
+                definition,
+                sampler,
+                permission,
+                resume_path,
+                max_turns,
+                wiring,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            PreparedSession::from_handle(handle).await
+        })
+    })
 }
 
 /// `apply` ignores `TurnEnded`, so `running_prompt_id` is still the turn that just ended.
@@ -229,6 +522,14 @@ pub async fn run_session_ui_with_input_options(
     let items = handle.items().await.unwrap_or_default();
     // spec §9: GetItems → git branch (500ms) → then alt-screen.
     let branch = git_branch(&handle.cwd());
+    let factory = host_session_factory(
+        handle.cwd(),
+        definition.clone(),
+        sampler.clone(),
+        permission.clone(),
+        max_turns,
+        wiring.clone(),
+    );
     if let Some(input_rx) = input_rx {
         let mut view = NullView::default();
         view.replace_items(&items);
@@ -241,11 +542,9 @@ pub async fn run_session_ui_with_input_options(
             Some(input_rx),
             None,
             first_prompt,
-            definition,
             sampler,
-            max_turns,
-            wiring,
             branch,
+            factory,
             &mut view,
         )
         .await
@@ -270,11 +569,9 @@ pub async fn run_session_ui_with_input_options(
             None,
             Some(term_rx),
             first_prompt,
-            definition,
             sampler,
-            max_turns,
-            wiring,
             branch,
+            factory,
             &mut view,
         )
         .await
@@ -293,22 +590,60 @@ pub async fn run_session_loop(
     sampler: SamplerConfig,
     wiring: SessionWiring,
 ) -> i32 {
-    let branch = git_branch(&handle.cwd());
+    let factory = host_session_factory(
+        handle.cwd(),
+        definition.clone(),
+        sampler.clone(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+    );
     let mut view = NullView::default();
+    run_session_loop_with_factory(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        None,
+        first_prompt,
+        definition,
+        sampler,
+        wiring,
+        factory,
+        &mut view,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_loop_with_factory<V: SessionView + TerminalEvents>(
+    handle: SessionHandle,
+    events: SessionEventReceiver,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+    first_prompt: Option<String>,
+    _definition: AgentDefinition,
+    sampler: SamplerConfig,
+    _wiring: SessionWiring,
+    factory: SessionFactory,
+    view: &mut V,
+) -> i32 {
+    let branch = git_branch(&handle.cwd());
     run_session_loop_with_max_turns(
         handle,
         events,
         permission,
         asks_rx,
         Some(input_rx),
-        None,
+        term_rx,
         first_prompt,
-        definition,
         sampler,
-        None,
-        wiring,
         branch,
-        &mut view,
+        factory,
+        view,
     )
     .await
 }
@@ -340,11 +675,9 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     mut input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
     mut term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
     first_prompt: Option<String>,
-    definition: AgentDefinition,
     sampler: SamplerConfig,
-    max_turns: Option<u32>,
-    wiring: SessionWiring,
     branch: Option<String>,
+    factory: SessionFactory,
     view: &mut V,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
@@ -355,6 +688,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     let mut pending_rewind: Option<PendingRewind> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
+    let mut replace_phase: Option<SessionReplacePhase> = None;
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -391,36 +725,26 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     }
                     if let SessionEvent::TurnEnded { .. } = &event {
                         cancel_ack = None;
-                        if should_begin_turn_after_ended(&queue) {
+                        let replacing = matches!(
+                            replace_phase,
+                            Some(SessionReplacePhase::Cancelling(_))
+                        );
+                        if !replacing && should_begin_turn_after_ended(&queue) {
                             view.begin_turn();
                         }
-                        if let Some(code) = apply_after_cancel(
-                            &mut after_cancel,
-                            &mut handle,
-                            &mut events,
-                            &permission,
-                            &mut asks_rx,
-                            &mut queue,
-                            &mut active_ask,
-                            &mut cancel_ack,
-                            &mut compact_rx,
-                            &mut rewind_rx,
-                            &mut pending_line,
-                            &definition,
-                            &sampler,
-                            max_turns,
-                            &wiring,
+                        maybe_enter_creating_from_cancel(
+                            &mut replace_phase,
+                            &factory,
                             view,
-                        )
-                        .await
-                        {
-                            return code;
+                        );
+                        if let Some(code) = apply_after_cancel(&mut after_cancel, &handle).await {
+                            return finish_session_loop(view, replace_phase, code);
                         }
                     }
                 }
                 None => {
                     view.system("session actor exited unexpectedly", SystemKind::Error);
-                    return 1;
+                    return finish_session_loop(view, replace_phase, 1);
                 }
             },
             _ack = async {
@@ -430,27 +754,9 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 }
             }, if cancel_ack.is_some() => {
                 cancel_ack = None;
-                if let Some(code) = apply_after_cancel(
-                    &mut after_cancel,
-                    &mut handle,
-                    &mut events,
-                    &permission,
-                    &mut asks_rx,
-                    &mut queue,
-                    &mut active_ask,
-                    &mut cancel_ack,
-                    &mut compact_rx,
-                    &mut rewind_rx,
-                    &mut pending_line,
-                    &definition,
-                    &sampler,
-                    max_turns,
-                    &wiring,
-                    view,
-                )
-                .await
-                {
-                    return code;
+                maybe_enter_creating_from_cancel(&mut replace_phase, &factory, view);
+                if let Some(code) = apply_after_cancel(&mut after_cancel, &handle).await {
+                    return finish_session_loop(view, replace_phase, code);
                 }
             },
             compact = async {
@@ -483,6 +789,42 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     }
                     Some(Err(_)) | None => view.system("rewind failed", SystemKind::Error),
                 }
+                if let Some(code) = apply_after_cancel(&mut after_cancel, &handle).await {
+                    return finish_session_loop(view, replace_phase, code);
+                }
+                let _ = maybe_enter_creating_from_waiting(&mut replace_phase, &factory, view);
+            },
+            prepared = async {
+                match replace_phase.as_mut() {
+                    Some(SessionReplacePhase::Creating { future, .. }) => {
+                        Some(future.as_mut().await)
+                    }
+                    _ => None,
+                }
+            }, if matches!(replace_phase, Some(SessionReplacePhase::Creating { .. })) => {
+                let Some(result) = prepared else { continue };
+                replace_phase = None;
+                match result {
+                    Ok(prepared) => install_prepared_session(
+                        &mut handle,
+                        &mut events,
+                        &mut asks_rx,
+                        &mut queue,
+                        &mut active_ask,
+                        &mut cancel_ack,
+                        &mut compact_rx,
+                        &mut rewind_rx,
+                        &mut pending_line,
+                        &mut pending_rewind,
+                        view,
+                        prepared,
+                        branch.as_deref(),
+                    ),
+                    Err(err) => {
+                        view.system(&err, SystemKind::Error);
+                        clear_replace_ui(view);
+                    }
+                }
             },
             input = async {
                 match input_rx.as_mut() {
@@ -494,9 +836,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     if let Some(code) = dispatch_input(
                         ev,
                         &mut handle,
-                        &mut events,
                         &permission,
-                        &mut asks_rx,
                         &mut queue,
                         &mut active_ask,
                         &mut cancel_ack,
@@ -505,20 +845,23 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut pending_rewind,
                         &mut after_cancel,
                         &mut pending_line,
-                        &definition,
-                        &sampler,
-                        max_turns,
-                        &wiring,
+                        &mut replace_phase,
+                        &factory,
                         view,
                     )
                     .await
                     {
-                        return code;
+                        return finish_session_loop(view, replace_phase, code);
                     }
                 }
                 None => {
-                    handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
-                    return 0;
+                    input_rx = None;
+                    if rewind_rx.is_some() {
+                        after_cancel = AfterCancel::Exit(0);
+                    } else {
+                        handle_exit(&handle, cancellable_busy(&queue, &compact_rx)).await;
+                        return finish_session_loop(view, replace_phase, 0);
+                    }
                 }
             },
             term = async {
@@ -532,9 +875,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         if let Some(code) = dispatch_input(
                             input,
                             &mut handle,
-                            &mut events,
                             &permission,
-                            &mut asks_rx,
                             &mut queue,
                             &mut active_ask,
                             &mut cancel_ack,
@@ -543,21 +884,24 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut pending_rewind,
                             &mut after_cancel,
                             &mut pending_line,
-                            &definition,
-                            &sampler,
-                            max_turns,
-                            &wiring,
+                            &mut replace_phase,
+                            &factory,
                             view,
                         )
                         .await
                         {
-                            return code;
+                            return finish_session_loop(view, replace_phase, code);
                         }
                     }
                 }
                 None => {
-                    handle_exit(&handle, session_busy(&queue, &compact_rx, &rewind_rx)).await;
-                    return 0;
+                    term_rx = None;
+                    if rewind_rx.is_some() {
+                        after_cancel = AfterCancel::Exit(0);
+                    } else {
+                        handle_exit(&handle, cancellable_busy(&queue, &compact_rx)).await;
+                        return finish_session_loop(view, replace_phase, 0);
+                    }
                 }
             },
             _ = ticks.tick(), if view.needs_frame() => view.tick(Instant::now()),
@@ -578,7 +922,16 @@ where
         wait_cancel_ack(handle).await;
     }
     let new_handle = create_new().await.map_err(|err| err.to_string())?;
-    let events = new_handle.subscribe().map_err(|err| format!("{err:?}"))?;
+    let mut guard = UninstalledHandleGuard::capture(new_handle);
+    let events = guard
+        .handle
+        .as_ref()
+        .ok_or_else(|| "replacement handle missing".to_string())?
+        .subscribe()
+        .map_err(|err| format!("{err:?}"))?;
+    let new_handle = guard
+        .take()
+        .ok_or_else(|| "replacement handle missing".to_string())?;
     handle.send(SessionCommand::Shutdown);
     Ok((new_handle, events))
 }
@@ -680,13 +1033,11 @@ fn show_session_list(view: &mut dyn SessionView, current: &Path) {
     view.system("usage: /resume <id>", SystemKind::Info);
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 enum AfterCancel {
     #[default]
     None,
-    Clear,
-    Exit,
-    Resume(PathBuf),
+    Exit(i32),
 }
 
 fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Receiver<()>>) {
@@ -697,129 +1048,13 @@ fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Recei
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_after_cancel(
-    after_cancel: &mut AfterCancel,
-    handle: &mut SessionHandle,
-    events: &mut SessionEventReceiver,
-    permission: &Arc<InteractivePermission>,
-    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
-    queue: &mut PromptQueueView,
-    active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
-    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
-    pending_line: &mut Option<String>,
-    definition: &AgentDefinition,
-    sampler: &SamplerConfig,
-    max_turns: Option<u32>,
-    wiring: &SessionWiring,
-    view: &mut dyn SessionView,
-) -> Option<i32> {
+async fn apply_after_cancel(after_cancel: &mut AfterCancel, handle: &SessionHandle) -> Option<i32> {
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
-        AfterCancel::Exit => {
+        AfterCancel::Exit(code) => {
             handle_exit(handle, false).await;
-            Some(0)
+            Some(code)
         }
-        AfterCancel::Clear => {
-            replace_session(
-                handle,
-                events,
-                permission,
-                asks_rx,
-                queue,
-                active_ask,
-                cancel_ack,
-                compact_rx,
-                rewind_rx,
-                pending_line,
-                definition,
-                sampler,
-                None,
-                max_turns,
-                wiring,
-                view,
-            )
-            .await;
-            None
-        }
-        AfterCancel::Resume(path) => {
-            replace_session(
-                handle,
-                events,
-                permission,
-                asks_rx,
-                queue,
-                active_ask,
-                cancel_ack,
-                compact_rx,
-                rewind_rx,
-                pending_line,
-                definition,
-                sampler,
-                Some(path),
-                max_turns,
-                wiring,
-                view,
-            )
-            .await;
-            None
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn replace_session(
-    handle: &mut SessionHandle,
-    events: &mut SessionEventReceiver,
-    permission: &Arc<InteractivePermission>,
-    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
-    queue: &mut PromptQueueView,
-    active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
-    compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
-    pending_line: &mut Option<String>,
-    definition: &AgentDefinition,
-    sampler: &SamplerConfig,
-    resume_path: Option<PathBuf>,
-    max_turns: Option<u32>,
-    wiring: &SessionWiring,
-    view: &mut dyn SessionView,
-) {
-    let next_cwd = handle.cwd();
-    let next_definition = definition.clone();
-    let next_sampler = sampler.clone();
-    let next_permission = permission.clone();
-    let next_wiring = wiring.clone();
-    match handle_clear(handle, false, move || {
-        AgentHost::new_session_with_max_turns(
-            next_cwd,
-            next_definition,
-            next_sampler,
-            next_permission,
-            resume_path,
-            max_turns,
-            next_wiring,
-        )
-    })
-    .await
-    {
-        Ok((new_handle, new_events)) => {
-            *handle = new_handle;
-            *events = new_events;
-            *queue = PromptQueueView::default();
-            *active_ask = None;
-            *cancel_ack = None;
-            *compact_rx = None;
-            *rewind_rx = None;
-            *pending_line = None;
-            while asks_rx.try_recv().is_ok() {}
-            apply_replaced_session_to_view(view, queue, &handle.items().await.unwrap_or_default());
-            // cwd is unchanged; do not spawn git while the TUI is in raw/alt-screen.
-        }
-        Err(err) => view.system(&err, SystemKind::Error),
     }
 }
 
@@ -830,8 +1065,11 @@ fn apply_replaced_session_to_view(
 ) {
     view.set_queue(queue);
     view.set_permission_ask(None);
+    view.set_confirmation(None);
     view.replace_items(items);
     view.reset_usage();
+    view.set_ui_operation(None);
+    view.set_session_replace_pending(false);
 }
 
 fn send_prompt(handle: &SessionHandle, text: String) -> String {
@@ -865,9 +1103,7 @@ fn start_rewind(
 async fn dispatch_input(
     input: InputEvent,
     handle: &mut SessionHandle,
-    events: &mut SessionEventReceiver,
     permission: &Arc<InteractivePermission>,
-    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
@@ -876,20 +1112,20 @@ async fn dispatch_input(
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
-    definition: &AgentDefinition,
-    sampler: &SamplerConfig,
-    max_turns: Option<u32>,
-    wiring: &SessionWiring,
+    replace_phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     match input {
         InputEvent::Line(line) => {
+            if replace_phase.is_some() {
+                view.toast("session operation in progress", Duration::from_secs(2));
+                return None;
+            }
             handle_line(
                 line,
                 handle,
-                events,
                 permission,
-                asks_rx,
                 queue,
                 active_ask,
                 cancel_ack,
@@ -898,10 +1134,8 @@ async fn dispatch_input(
                 pending_rewind,
                 after_cancel,
                 pending_line,
-                definition,
-                sampler,
-                max_turns,
-                wiring,
+                replace_phase,
+                factory,
                 view,
             )
             .await
@@ -912,15 +1146,22 @@ async fn dispatch_input(
                 view.system("rewind cancelled", SystemKind::Info);
                 return None;
             }
+            if rewind_rx.is_some() {
+                view.toast("rewind cannot be stopped", Duration::from_secs(2));
+                return None;
+            }
+            if matches!(replace_phase, Some(SessionReplacePhase::Creating { .. })) {
+                return None;
+            }
             let had_ask = active_ask.is_some();
-            let busy = session_busy(queue, compact_rx, rewind_rx) || had_ask;
+            let busy = cancellable_busy(queue, compact_rx) || had_ask;
             if !busy && !view.input_is_empty() {
                 view.clear_input();
             } else if let Some(code) = handle_ctrl_c(
                 handle,
                 active_ask,
                 cancel_ack,
-                session_busy(queue, compact_rx, rewind_rx),
+                cancellable_busy(queue, compact_rx),
             ) {
                 return Some(code);
             } else {
@@ -935,12 +1176,20 @@ async fn dispatch_input(
             None
         }
         InputEvent::Eof => {
-            handle_exit(handle, session_busy(queue, compact_rx, rewind_rx)).await;
+            if rewind_rx.is_some() {
+                *after_cancel = AfterCancel::Exit(0);
+                return None;
+            }
+            handle_exit(handle, cancellable_busy(queue, compact_rx)).await;
             Some(0)
         }
         InputEvent::Error(message) => {
             view.system(&message, SystemKind::Error);
-            handle_exit(handle, session_busy(queue, compact_rx, rewind_rx)).await;
+            if rewind_rx.is_some() {
+                *after_cancel = AfterCancel::Exit(1);
+                return None;
+            }
+            handle_exit(handle, cancellable_busy(queue, compact_rx)).await;
             Some(1)
         }
     }
@@ -973,9 +1222,7 @@ fn handle_ctrl_c(
 async fn handle_line(
     line: String,
     handle: &mut SessionHandle,
-    events: &mut SessionEventReceiver,
     permission: &Arc<InteractivePermission>,
-    asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
@@ -984,10 +1231,8 @@ async fn handle_line(
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
-    definition: &AgentDefinition,
-    sampler: &SamplerConfig,
-    max_turns: Option<u32>,
-    wiring: &SessionWiring,
+    replace_phase: &mut Option<SessionReplacePhase>,
+    factory: &SessionFactory,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     if let Some(PendingRewind { target }) = *pending_rewind {
@@ -1078,34 +1323,20 @@ async fn handle_line(
                     view.system(&format!("already on {id}"), SystemKind::Info);
                 }
                 Ok(path) => {
-                    if session_busy(queue, compact_rx, rewind_rx) {
-                        request_cancel(handle, cancel_ack);
-                        if queue.busy() {
-                            view.set_cancelling();
-                        }
-                        *after_cancel = AfterCancel::Resume(path);
-                    } else if let Some(code) = apply_after_cancel(
-                        &mut AfterCancel::Resume(path),
+                    request_session_replace(
+                        SessionReplaceRequest {
+                            operation: UiOperation::LoadingSession,
+                            resume_path: Some(path),
+                        },
                         handle,
-                        events,
-                        permission,
-                        asks_rx,
                         queue,
-                        active_ask,
-                        cancel_ack,
                         compact_rx,
                         rewind_rx,
-                        pending_line,
-                        definition,
-                        sampler,
-                        max_turns,
-                        wiring,
+                        cancel_ack,
+                        replace_phase,
+                        factory,
                         view,
-                    )
-                    .await
-                    {
-                        return Some(code);
-                    }
+                    );
                 }
                 Err(err) => view.system(&err, SystemKind::Error),
             }
@@ -1153,42 +1384,30 @@ async fn handle_line(
             view.set_confirmation(Some("confirm rewind?"));
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
-            if session_busy(queue, compact_rx, rewind_rx) {
-                request_cancel(handle, cancel_ack);
-                if queue.busy() {
-                    view.set_cancelling();
-                }
-                *after_cancel = AfterCancel::Clear;
-            } else if let Some(code) = apply_after_cancel(
-                &mut AfterCancel::Clear,
+            request_session_replace(
+                SessionReplaceRequest {
+                    operation: UiOperation::ClearingSession,
+                    resume_path: None,
+                },
                 handle,
-                events,
-                permission,
-                asks_rx,
                 queue,
-                active_ask,
-                cancel_ack,
                 compact_rx,
                 rewind_rx,
-                pending_line,
-                definition,
-                sampler,
-                max_turns,
-                wiring,
+                cancel_ack,
+                replace_phase,
+                factory,
                 view,
-            )
-            .await
-            {
-                return Some(code);
-            }
+            );
         }
         ParsedInput::Slash(SlashCommand::Exit) => {
-            if session_busy(queue, compact_rx, rewind_rx) {
+            if rewind_rx.is_some() {
+                *after_cancel = AfterCancel::Exit(0);
+            } else if cancellable_busy(queue, compact_rx) {
                 request_cancel(handle, cancel_ack);
                 if queue.busy() {
                     view.set_cancelling();
                 }
-                *after_cancel = AfterCancel::Exit;
+                *after_cancel = AfterCancel::Exit(0);
             } else {
                 handle_exit(handle, false).await;
                 return Some(0);
@@ -1211,6 +1430,143 @@ mod tests {
     use nanobuild_sampler::derive_provider_scope;
     use nanobuild_tools::{PolicyVerdict, ToolAccess};
     use nanobuild_types::ProviderScope;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn counting_hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { std::future::pending().await })
+        })
+    }
+
+    fn sample_replace_request() -> SessionReplaceRequest {
+        SessionReplaceRequest {
+            operation: UiOperation::ClearingSession,
+            resume_path: None,
+        }
+    }
+
+    #[test]
+    fn session_replace_idle_enters_creating() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: false,
+                compact: false,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(
+            matches!(phase, SessionReplacePhase::Creating { .. }),
+            "idle /clear|/resume must start Creating immediately"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_replace_turn_enters_cancelling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: true,
+                compact: false,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::Cancelling(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "busy turn must not create a session before cancel ack"
+        );
+    }
+
+    #[test]
+    fn session_replace_queue_enters_cancelling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: true,
+                compact: false,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::Cancelling(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn session_replace_compact_enters_cancelling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: false,
+                compact: true,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::Cancelling(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn session_replace_rewind_enters_waiting_for_operation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: false,
+                compact: false,
+                rewind: true,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::WaitingForOperation(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "rewind must not create a session or send work to the factory"
+        );
+    }
+
+    #[test]
+    fn session_replace_duplicate_cancel_ack_does_not_create_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let mut phase = Some(SessionReplacePhase::Cancelling(sample_replace_request()));
+        assert!(advance_cancelling_to_creating(&mut phase, &factory));
+        assert!(matches!(phase, Some(SessionReplacePhase::Creating { .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!advance_cancelling_to_creating(&mut phase, &factory));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_replace_duplicate_turn_ended_does_not_create_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let mut phase = Some(SessionReplacePhase::Cancelling(sample_replace_request()));
+        assert!(advance_cancelling_to_creating(&mut phase, &factory));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !advance_cancelling_to_creating(&mut phase, &factory),
+            "matching TurnEnded after cancel ack must not start a second factory call"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn apply_replaced_session_to_view_clears_permission_overlay() {
@@ -1362,17 +1718,28 @@ mod tests {
 
         let next_resume = dir.path().join("cleared.jsonl");
         write_resume_jsonl(&next_resume);
+        let factory = host_session_factory(
+            handle.cwd(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission.clone(),
+            None,
+            wiring.clone(),
+        );
+        let prepared = factory(Some(next_resume))
+            .await
+            .expect("prepare replacement");
         let mut queue = PromptQueueView::default();
         let mut active_ask = None;
         let mut cancel_ack = None;
         let mut compact_rx = None;
         let mut rewind_rx = None;
         let mut pending_line = None;
+        let mut pending_rewind = None;
         let mut view = NullView::default();
-        replace_session(
+        install_prepared_session(
             &mut handle,
             &mut events,
-            &permission,
             &mut asks_rx,
             &mut queue,
             &mut active_ask,
@@ -1380,14 +1747,11 @@ mod tests {
             &mut compact_rx,
             &mut rewind_rx,
             &mut pending_line,
-            &AgentDefinition::builtin(),
-            &unused_sampler_config(),
-            Some(next_resume),
-            None,
-            &wiring,
+            &mut pending_rewind,
             &mut view,
-        )
-        .await;
+            prepared,
+            None,
+        );
         assert_empty_config_policy(&handle);
         handle.send(SessionCommand::Shutdown);
     }
@@ -1401,8 +1765,7 @@ mod tests {
         let (permission, asks_rx) = InteractivePermission::pair();
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         input_tx.send(InputEvent::Line("/clear".into())).unwrap();
-        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-        let code = run_session_ui_with_input(
+        let ui = tokio::spawn(run_session_ui_with_input(
             dir.path().to_path_buf(),
             AgentDefinition::builtin(),
             unused_sampler_config(),
@@ -1412,8 +1775,10 @@ mod tests {
             None,
             Some(input_rx),
             wiring,
-        )
-        .await;
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        let code = ui.await.expect("ui task");
         assert_eq!(code, 0);
     }
 }
