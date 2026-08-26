@@ -1,16 +1,48 @@
+use std::ops::Range;
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::markdown::parse_markdown_lines;
 use super::{
-    content_width, format_thought, format_worked, parse_markdown, wrap_display, Mark, SystemKind,
+    content_width, format_thought, format_worked, wrap_spans, MdSpan, SpanStyle, SystemKind,
     ToolStatus, TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
+const TOOL_OUTPUT_PREFIX: &str = "  │ ";
 
-pub(crate) struct PaintedLine {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaintedSpan {
     pub text: String,
+    pub style: SpanStyle,
+    pub source_range: Option<Range<u64>>,
+}
+
+impl From<MdSpan> for PaintedSpan {
+    fn from(span: MdSpan) -> Self {
+        Self {
+            text: span.text,
+            style: span.style,
+            source_range: span.source_range,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineStyle {
+    Plain,
+    User,
+    Heading,
+    ToolHeader(ToolStatus),
+    ToolOutput,
+    System(SystemKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PaintedLine {
+    pub spans: Vec<PaintedSpan>,
     pub timestamp: Option<String>,
-    pub mark: Mark,
+    pub style: LineStyle,
 }
 
 pub fn fmt_tokens(n: u64) -> String {
@@ -94,9 +126,14 @@ pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String>
 
 pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec<PaintedLine> {
     match entry {
-        TranscriptEntry::User { text, time, .. } => {
-            painted_timed_plain(text, time.as_deref(), width)
-        }
+        TranscriptEntry::User { text, time, .. } => painted_timed(
+            text,
+            time.as_deref(),
+            width,
+            LineStyle::User,
+            SpanStyle::default(),
+            Some(0),
+        ),
         TranscriptEntry::Assistant { text, time, .. } => {
             painted_assistant(text, time.as_deref(), width)
         }
@@ -111,36 +148,65 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
             name,
             summary,
             output,
+            output_base_offset,
             output_truncated,
             collapsed,
             status,
             ..
         } => {
             if *collapsed {
-                wrap_painted(&tool_line(name, summary, *status), width, Mark::Plain)
+                wrap_plain(
+                    &tool_line(name, summary, *status),
+                    width,
+                    SpanStyle::default(),
+                    LineStyle::ToolHeader(*status),
+                    None,
+                )
             } else {
-                painted_tool(name, summary, output, *output_truncated, *status, width)
+                painted_tool(
+                    name,
+                    summary,
+                    output,
+                    *output_base_offset,
+                    *output_truncated,
+                    *status,
+                    width,
+                )
             }
         }
-        TranscriptEntry::Worked { duration, .. } => wrap_painted(
+        TranscriptEntry::Worked { duration, .. } => wrap_plain(
             &format!("Worked {}", format_worked(*duration)),
             width,
-            Mark::Dim,
+            dim_style(),
+            LineStyle::Plain,
+            None,
         ),
-        TranscriptEntry::System { text, kind, .. } => {
-            let mark = match kind {
-                SystemKind::Info => Mark::Dim,
-                SystemKind::Error => Mark::Plain,
-            };
-            wrap_painted(text, width, mark)
-        }
+        TranscriptEntry::System { text, kind, .. } => wrap_plain(
+            text,
+            width,
+            if matches!(kind, SystemKind::Info) {
+                dim_style()
+            } else {
+                SpanStyle::default()
+            },
+            LineStyle::System(*kind),
+            Some(0),
+        ),
     }
 }
 
 fn flatten_painted(line: PaintedLine) -> String {
+    let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
     match line.timestamp {
-        Some(ts) => format!("{}{}", line.text, ts),
-        None => line.text,
+        Some(ts) => format!("{text}{ts}"),
+        None => text,
+    }
+}
+
+fn dim_style() -> SpanStyle {
+    SpanStyle {
+        dim: true,
+        ..SpanStyle::default()
     }
 }
 
@@ -158,32 +224,66 @@ fn painted_thought(
     } else {
         "◆ Thought".to_string()
     };
-    let mut lines = wrap_painted(&header, width, Mark::Dim);
+    let mut lines = wrap_plain(&header, width, dim_style(), LineStyle::Plain, None);
     if collapsed {
         return lines;
     }
     match text {
         Some(body) if !body.is_empty() => {
-            lines.extend(wrap_painted(body, width, Mark::Dim));
+            lines.extend(wrap_plain(
+                body,
+                width,
+                dim_style(),
+                LineStyle::Plain,
+                Some(0),
+            ));
         }
         _ => {
-            lines.extend(wrap_painted(
+            lines.extend(wrap_plain(
                 "Thought details unavailable",
                 width,
-                Mark::Dim,
+                dim_style(),
+                LineStyle::Plain,
+                None,
             ));
         }
     }
     lines
 }
 
-fn wrap_painted(text: &str, width: usize, mark: Mark) -> Vec<PaintedLine> {
-    wrap_display(text, width)
-        .into_iter()
-        .map(|text| PaintedLine {
-            text,
+fn wrap_plain(
+    text: &str,
+    width: usize,
+    style: SpanStyle,
+    line_style: LineStyle,
+    source_base: Option<u64>,
+) -> Vec<PaintedLine> {
+    let source_range = source_base.map(|base| base..base + text.len() as u64);
+    let span = MdSpan {
+        text: text.to_string(),
+        style,
+        source_range,
+    };
+    wrap_span_rows(&[span], width, line_style)
+}
+
+fn wrap_span_rows(spans: &[MdSpan], width: usize, line_style: LineStyle) -> Vec<PaintedLine> {
+    let empty = spans.is_empty() || spans.iter().all(|s| s.text.is_empty());
+    let rows = if empty {
+        vec![Vec::new()]
+    } else {
+        let wrapped = wrap_spans(spans, width);
+        if wrapped.is_empty() {
+            vec![Vec::new()]
+        } else {
+            wrapped
+        }
+    };
+    rows.into_iter()
+        .map(|spans| PaintedLine {
+            spans: spans.into_iter().map(PaintedSpan::from).collect(),
             timestamp: None,
-            mark,
+            style: line_style,
         })
         .collect()
 }
@@ -221,45 +321,77 @@ fn painted_tool(
     name: &str,
     summary: &str,
     output: &str,
+    output_base_offset: u64,
     output_truncated: bool,
     status: ToolStatus,
     width: usize,
 ) -> Vec<PaintedLine> {
-    let mut lines = wrap_painted(&tool_line(name, summary, status), width, Mark::Plain);
+    let mut lines = wrap_plain(
+        &tool_line(name, summary, status),
+        width,
+        SpanStyle::default(),
+        LineStyle::ToolHeader(status),
+        None,
+    );
     if output.is_empty() {
         return lines;
     }
 
-    let prefix = "  │ ";
-    let output_width = width.saturating_sub(display_cols(prefix)).max(1);
-    let mut output_lines = wrap_display(output, output_width);
-    let hidden = output_lines.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
+    let output_width = width
+        .saturating_sub(display_cols(TOOL_OUTPUT_PREFIX))
+        .max(1);
+    let output_span = MdSpan {
+        text: output.to_string(),
+        style: dim_style(),
+        source_range: Some(output_base_offset..output_base_offset + output.len() as u64),
+    };
+    let mut output_rows = wrap_spans(&[output_span], output_width);
+    let hidden = output_rows.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
     if hidden > 0 {
-        output_lines.drain(..hidden);
+        output_rows.drain(..hidden);
     }
     if output_truncated || hidden > 0 {
         lines.push(PaintedLine {
-            text: "  … earlier output hidden".to_string(),
+            spans: vec![PaintedSpan {
+                text: "  … earlier output hidden".to_string(),
+                style: dim_style(),
+                source_range: None,
+            }],
             timestamp: None,
-            mark: Mark::Dim,
+            style: LineStyle::ToolOutput,
         });
     }
-    lines.extend(output_lines.into_iter().map(|text| PaintedLine {
-        text: format!("{prefix}{text}"),
-        timestamp: None,
-        mark: Mark::Dim,
+    lines.extend(output_rows.into_iter().map(|row| {
+        let mut spans = vec![PaintedSpan {
+            text: TOOL_OUTPUT_PREFIX.to_string(),
+            style: dim_style(),
+            source_range: None,
+        }];
+        spans.extend(row.into_iter().map(PaintedSpan::from));
+        PaintedLine {
+            spans,
+            timestamp: None,
+            style: LineStyle::ToolOutput,
+        }
     }));
     lines
 }
 
-fn painted_timed_plain(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
+fn painted_timed(
+    text: &str,
+    time: Option<&str>,
+    width: usize,
+    line_style: LineStyle,
+    style: SpanStyle,
+    source_base: Option<u64>,
+) -> Vec<PaintedLine> {
     let show_time = width >= 40 && time.is_some();
     let wrap_w = if show_time {
         content_width(width)
     } else {
         width
     };
-    let mut lines = wrap_painted(text, wrap_w, Mark::Plain);
+    let mut lines = wrap_plain(text, wrap_w, style, line_style, source_base);
     if show_time {
         if let Some(stamp) = time {
             apply_timestamp(&mut lines, stamp, wrap_w);
@@ -276,23 +408,13 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<Painte
         width
     };
     let mut lines: Vec<PaintedLine> = Vec::new();
-    for row in parse_markdown(text) {
-        let mark = row
-            .iter()
-            .find(|s| !s.text.is_empty())
-            .map(|s| s.mark)
-            .unwrap_or(Mark::Plain);
-        let joined: String = row.iter().map(|s| s.text.as_str()).collect();
-        let wrapped = if joined.is_empty() {
-            vec![String::new()]
+    for row in parse_markdown_lines(text) {
+        let line_style = if row.heading {
+            LineStyle::Heading
         } else {
-            wrap_display(&joined, wrap_w)
+            LineStyle::Plain
         };
-        lines.extend(wrapped.into_iter().map(|text| PaintedLine {
-            text,
-            timestamp: None,
-            mark,
-        }));
+        lines.extend(wrap_span_rows(&row.spans, wrap_w, line_style));
     }
     if show_time {
         if let Some(stamp) = time {
@@ -305,19 +427,27 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<Painte
 fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: &str, content_w: usize) {
     if lines.is_empty() {
         lines.push(PaintedLine {
-            text: String::new(),
+            spans: Vec::new(),
             timestamp: None,
-            mark: Mark::Plain,
+            style: LineStyle::Plain,
         });
     }
-    pad_display(&mut lines[0].text, content_w);
+    pad_line(&mut lines[0], content_w);
     lines[0].timestamp = Some(format!("{stamp:>width$}", width = TIMESTAMP_COLS));
 }
 
-fn pad_display(s: &mut String, cols: usize) {
-    let w = UnicodeWidthStr::width(s.as_str());
+fn pad_line(line: &mut PaintedLine, cols: usize) {
+    let w = line
+        .spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+        .sum::<usize>();
     if w < cols {
-        s.push_str(&" ".repeat(cols - w));
+        line.spans.push(PaintedSpan {
+            text: " ".repeat(cols - w),
+            style: SpanStyle::default(),
+            source_range: None,
+        });
     }
 }
 
@@ -376,7 +506,12 @@ fn take_suffix_cols(s: &str, cols: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::SpanRole;
     use nanobuild_shell::SessionEvent;
+
+    fn painted_text(line: &PaintedLine) -> String {
+        line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
 
     #[test]
     fn fmt_tokens_and_header_omits_zero_usage() {
@@ -590,11 +725,21 @@ mod tests {
             std::time::Instant::now(),
         );
         let painted = render_entry_painted(&t.entries()[0], 80);
-        assert_eq!(painted[0].mark, Mark::Bold);
-        assert!(painted[0].text.contains("hi"));
-        assert!(!painted[0].text.contains("**"));
-        assert_eq!(painted[1].mark, Mark::Italic);
-        assert_eq!(painted[2].mark, Mark::Code);
+        assert!(painted[0]
+            .spans
+            .iter()
+            .any(|s| s.style.bold && s.text.contains("hi")));
+        assert!(painted_text(&painted[0]).contains("hi"));
+        assert!(!painted_text(&painted[0]).contains("**"));
+        assert!(painted[1].spans.iter().any(|s| s.style.italic));
+        assert_eq!(
+            painted[2]
+                .spans
+                .iter()
+                .find(|s| !s.text.trim().is_empty())
+                .map(|s| s.style.role),
+            Some(SpanRole::InlineCode)
+        );
         let lines = render_transcript(&t, 80);
         assert!(lines.iter().any(|l| l.contains("hi") && !l.contains("**")));
     }
@@ -690,5 +835,69 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
         assert!(!lines.iter().any(|line| line.contains("line-0")));
+    }
+
+    #[test]
+    fn tool_output_prefix_has_no_source_range() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "hello".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let output = painted
+            .iter()
+            .find(|line| line.style == LineStyle::ToolOutput)
+            .expect("tool output line");
+        assert_eq!(output.spans[0].text, "  │ ");
+        assert_eq!(output.spans[0].source_range, None);
+        let body = output
+            .spans
+            .iter()
+            .find(|s| s.text.contains("hello"))
+            .expect("output body");
+        assert_eq!(body.source_range, Some(0..5));
+    }
+
+    #[test]
+    fn timestamp_padding_does_not_inherit_markdown_style() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "**bold**".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert!(painted[0].timestamp.is_some());
+        assert!(painted[0]
+            .spans
+            .iter()
+            .any(|s| s.style.bold && s.text.contains("bold")));
+        let pad = painted[0]
+            .spans
+            .iter()
+            .find(|s| s.text.chars().all(|c| c == ' ') && !s.text.is_empty());
+        if let Some(pad) = pad {
+            assert!(!pad.style.bold);
+            assert!(!pad.style.italic);
+            assert_eq!(pad.style.role, SpanRole::Plain);
+            assert_eq!(pad.source_range, None);
+        }
     }
 }

@@ -1,65 +1,147 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpanRole {
+    #[default]
     Plain,
-    Bold,
-    Italic,
-    Code,
-    Dim,
+    InlineCode,
+    CodeBlock,
+    Link,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpanStyle {
+    pub role: SpanRole,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MdSpan {
     pub text: String,
-    pub mark: Mark,
+    pub style: SpanStyle,
+    pub source_range: Option<Range<u64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MdLine {
+    pub spans: Vec<MdSpan>,
+    pub heading: bool,
 }
 
 /// One group of spans per source line; does not wrap.
+#[allow(dead_code)]
 pub fn parse_markdown(src: &str) -> Vec<Vec<MdSpan>> {
+    parse_markdown_lines(src)
+        .into_iter()
+        .map(|line| line.spans)
+        .collect()
+}
+
+pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
+    let lines = src_lines(src);
     let mut rows = Vec::new();
-    let mut in_fence = false;
+    let mut i = 0;
+    let inherited = SpanStyle::default();
 
-    for line in src.lines() {
-        if line.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.text.starts_with("```") {
+            if let Some(close) = (i + 1..lines.len()).find(|&k| lines[k].text.starts_with("```")) {
+                for k in i + 1..close {
+                    rows.push(MdLine {
+                        spans: vec![code_block_span(lines[k])],
+                        heading: false,
+                    });
+                }
+                i = close + 1;
+                continue;
+            }
         }
 
-        if in_fence {
-            rows.push(vec![MdSpan {
-                text: line.to_string(),
-                mark: Mark::Plain,
-            }]);
-            continue;
-        }
-
-        if let Some(rest) = strip_heading(line) {
-            rows.push(vec![MdSpan {
-                text: rest.to_string(),
-                mark: Mark::Bold,
-            }]);
-            continue;
-        }
-
-        if let Some((prefix, rest)) = strip_list_prefix(line) {
-            let mut spans = Vec::new();
-            spans.push(MdSpan {
-                text: prefix.to_string(),
-                mark: Mark::Plain,
+        if let Some((prefix_len, rest)) = strip_heading(line.text) {
+            let style = SpanStyle {
+                bold: true,
+                ..inherited
+            };
+            rows.push(MdLine {
+                spans: parse_inline(rest, line.start + prefix_len, style),
+                heading: true,
             });
-            spans.extend(parse_inline(rest));
-            rows.push(spans);
+            i += 1;
             continue;
         }
 
-        rows.push(parse_inline(line));
+        if let Some((prefix, rest)) = strip_list_prefix(line.text) {
+            let mut spans = vec![MdSpan {
+                text: prefix.to_string(),
+                style: inherited,
+                source_range: None,
+            }];
+            spans.extend(parse_inline(rest, line.start + prefix.len(), inherited));
+            rows.push(MdLine {
+                spans,
+                heading: false,
+            });
+            i += 1;
+            continue;
+        }
+
+        rows.push(MdLine {
+            spans: parse_inline(line.text, line.start, inherited),
+            heading: false,
+        });
+        i += 1;
     }
 
     rows
 }
 
-fn strip_heading(line: &str) -> Option<&str> {
+#[derive(Clone, Copy)]
+struct SrcLine<'a> {
+    text: &'a str,
+    start: usize,
+}
+
+fn src_lines(src: &str) -> Vec<SrcLine<'_>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < src.len() {
+        let rel = src[start..].find('\n').unwrap_or(src.len() - start);
+        let mut end = start + rel;
+        let next = if start + rel < src.len() {
+            start + rel + 1
+        } else {
+            src.len()
+        };
+        if end > start && src.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(SrcLine {
+            text: &src[start..end],
+            start,
+        });
+        start = next;
+    }
+    lines
+}
+
+fn code_block_span(line: SrcLine<'_>) -> MdSpan {
+    MdSpan {
+        text: line.text.to_string(),
+        style: SpanStyle {
+            role: SpanRole::CodeBlock,
+            ..SpanStyle::default()
+        },
+        source_range: Some(byte_range(line.start, line.start + line.text.len())),
+    }
+}
+
+fn strip_heading(line: &str) -> Option<(usize, &str)> {
     for prefix in ["### ", "## ", "# "] {
         if let Some(rest) = line.strip_prefix(prefix) {
-            return Some(rest);
+            return Some((prefix.len(), rest));
         }
     }
     None
@@ -83,65 +165,128 @@ fn strip_list_prefix(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_inline(s: &str) -> Vec<MdSpan> {
+fn parse_inline(s: &str, base: usize, inherited: SpanStyle) -> Vec<MdSpan> {
     let mut spans = Vec::new();
-    let mut plain = String::new();
-    let bytes = s.as_bytes();
+    let mut plain_start = 0;
     let mut i = 0;
+    let bytes = s.as_bytes();
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
             if let Some(end) = find_byte(bytes, i + 1, b'`') {
-                flush_plain(&mut plain, &mut spans);
-                spans.push(MdSpan {
-                    text: s[i + 1..end].to_string(),
-                    mark: Mark::Code,
-                });
-                i = end + 1;
+                if end > i + 1 {
+                    flush_plain(
+                        &s[plain_start..i],
+                        base + plain_start,
+                        inherited,
+                        &mut spans,
+                    );
+                    spans.push(MdSpan {
+                        text: s[i + 1..end].to_string(),
+                        style: SpanStyle {
+                            role: SpanRole::InlineCode,
+                            ..inherited
+                        },
+                        source_range: Some(byte_range(base + i + 1, base + end)),
+                    });
+                    i = end + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'[' {
+            if let Some((label_start, label_end, end)) = find_link(s, i) {
+                flush_plain(
+                    &s[plain_start..i],
+                    base + plain_start,
+                    inherited,
+                    &mut spans,
+                );
+                let mut inner =
+                    parse_inline(&s[label_start..label_end], base + label_start, inherited);
+                for span in &mut inner {
+                    span.style.role = SpanRole::Link;
+                }
+                spans.extend(inner);
+                i = end;
+                plain_start = i;
                 continue;
             }
         }
 
         if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             if let Some(end) = find_slice(bytes, i + 2, b"**") {
-                flush_plain(&mut plain, &mut spans);
-                spans.push(MdSpan {
-                    text: s[i + 2..end].to_string(),
-                    mark: Mark::Bold,
-                });
-                i = end + 2;
-                continue;
+                if end > i + 2 {
+                    flush_plain(
+                        &s[plain_start..i],
+                        base + plain_start,
+                        inherited,
+                        &mut spans,
+                    );
+                    let inner_style = SpanStyle {
+                        bold: true,
+                        ..inherited
+                    };
+                    spans.extend(parse_inline(&s[i + 2..end], base + i + 2, inner_style));
+                    i = end + 2;
+                    plain_start = i;
+                    continue;
+                }
             }
         }
 
         if bytes[i] == b'*' {
             if let Some(end) = find_byte(bytes, i + 1, b'*') {
-                flush_plain(&mut plain, &mut spans);
-                spans.push(MdSpan {
-                    text: s[i + 1..end].to_string(),
-                    mark: Mark::Italic,
-                });
-                i = end + 1;
-                continue;
+                if end > i + 1 {
+                    flush_plain(
+                        &s[plain_start..i],
+                        base + plain_start,
+                        inherited,
+                        &mut spans,
+                    );
+                    let inner_style = SpanStyle {
+                        italic: true,
+                        ..inherited
+                    };
+                    spans.extend(parse_inline(&s[i + 1..end], base + i + 1, inner_style));
+                    i = end + 1;
+                    plain_start = i;
+                    continue;
+                }
             }
         }
 
-        let len = utf8_len(bytes[i]);
-        plain.push_str(&s[i..i + len]);
-        i += len;
+        i += utf8_len(bytes[i]);
     }
 
-    flush_plain(&mut plain, &mut spans);
+    flush_plain(&s[plain_start..], base + plain_start, inherited, &mut spans);
     spans
 }
 
-fn flush_plain(plain: &mut String, spans: &mut Vec<MdSpan>) {
-    if !plain.is_empty() {
-        spans.push(MdSpan {
-            text: std::mem::take(plain),
-            mark: Mark::Plain,
-        });
+fn flush_plain(text: &str, base: usize, style: SpanStyle, spans: &mut Vec<MdSpan>) {
+    if text.is_empty() {
+        return;
     }
+    spans.push(MdSpan {
+        text: text.to_string(),
+        style,
+        source_range: Some(byte_range(base, base + text.len())),
+    });
+}
+
+fn find_link(s: &str, open: usize) -> Option<(usize, usize, usize)> {
+    let rest = s.get(open + 1..)?;
+    let rel = rest.find("](")?;
+    let label_start = open + 1;
+    let label_end = label_start + rel;
+    if label_end == label_start {
+        return None;
+    }
+    let url_start = label_end + 2;
+    let close = s.get(url_start..)?.find(')')?;
+    Some((label_start, label_end, url_start + close + 1))
 }
 
 fn find_byte(hay: &[u8], from: usize, needle: u8) -> Option<usize> {
@@ -173,6 +318,10 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+fn byte_range(start: usize, end: usize) -> Range<u64> {
+    start as u64..end as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,16 +330,20 @@ mod tests {
     fn bold_and_list_and_fence() {
         let src = "**hi**\n- item\n```\ncode **not**\n```\n";
         let rows = parse_markdown(src);
-        assert_eq!(rows[0][0].mark, Mark::Bold);
+        assert!(rows[0][0].style.bold);
+        assert_eq!(rows[0][0].style.role, SpanRole::Plain);
         assert_eq!(rows[0][0].text, "hi");
         assert!(rows[1].iter().any(|s| s.text.contains("item")));
+        assert_eq!(rows[1][0].text, "- ");
+        assert_eq!(rows[1][0].source_range, None);
         let code_line = rows
             .iter()
             .find(|row| row.iter().any(|s| s.text.contains("not")))
             .unwrap();
         assert!(code_line
             .iter()
-            .all(|s| s.mark == Mark::Code || s.text.contains("not")));
+            .all(|s| s.style.role == SpanRole::CodeBlock));
+        assert!(code_line.iter().any(|s| s.text.contains("**not**")));
     }
 
     #[test]
@@ -220,6 +373,136 @@ mod tests {
         );
         assert!(rows
             .iter()
-            .all(|row| row.iter().all(|s| s.mark == Mark::Plain)));
+            .all(|row| row.iter().all(|s| s.style.role == SpanRole::CodeBlock)));
+    }
+
+    fn texts(row: &[MdSpan]) -> Vec<&str> {
+        row.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn src_slice<'a>(src: &'a str, span: &MdSpan) -> &'a str {
+        let range = span
+            .source_range
+            .as_ref()
+            .expect("body span must have source_range");
+        let start = range.start as usize;
+        let end = range.end as usize;
+        &src[start..end]
+    }
+
+    #[test]
+    fn mixed_inline_keeps_combined_styles_and_hides_delimiters() {
+        let src = "plain **bold** and `code`";
+        let rows = parse_markdown(src);
+        assert_eq!(texts(&rows[0]), ["plain ", "bold", " and ", "code"]);
+        assert_eq!(
+            rows[0][0].style,
+            SpanStyle {
+                role: SpanRole::Plain,
+                ..SpanStyle::default()
+            }
+        );
+        assert_eq!(
+            rows[0][1].style,
+            SpanStyle {
+                role: SpanRole::Plain,
+                bold: true,
+                ..SpanStyle::default()
+            }
+        );
+        assert_eq!(
+            rows[0][3].style,
+            SpanStyle {
+                role: SpanRole::InlineCode,
+                ..SpanStyle::default()
+            }
+        );
+        assert!(!rows[0]
+            .iter()
+            .any(|s| s.text.contains('*') || s.text.contains('`')));
+        assert_eq!(src_slice(src, &rows[0][0]), "plain ");
+        assert_eq!(src_slice(src, &rows[0][1]), "bold");
+        assert_eq!(src_slice(src, &rows[0][3]), "code");
+        assert_ne!(rows[0][3].style.role, SpanRole::Link);
+        assert!(rows[0].iter().all(|s| s.style.role != SpanRole::Link));
+    }
+
+    #[test]
+    fn link_hides_url_and_is_the_only_underline_role() {
+        let src = "[label](http://example.com)";
+        let rows = parse_markdown(src);
+        assert_eq!(texts(&rows[0]), ["label"]);
+        assert_eq!(rows[0][0].style.role, SpanRole::Link);
+        assert!(!rows[0][0].style.bold);
+        assert_eq!(src_slice(src, &rows[0][0]), "label");
+        let range = rows[0][0].source_range.as_ref().unwrap();
+        assert!(!src[range.start as usize..range.end as usize].contains("http"));
+        assert!(!src[range.start as usize..range.end as usize].contains('('));
+    }
+
+    #[test]
+    fn heading_link_and_bold_link_keep_nested_modifiers() {
+        let heading_src = "# [label](url)";
+        let heading = parse_markdown(heading_src);
+        assert_eq!(texts(&heading[0]), ["label"]);
+        assert_eq!(heading[0][0].style.role, SpanRole::Link);
+        assert!(heading[0][0].style.bold);
+        assert_eq!(src_slice(heading_src, &heading[0][0]), "label");
+
+        let bold_src = "**[label](url)**";
+        let bold = parse_markdown(bold_src);
+        assert_eq!(texts(&bold[0]), ["label"]);
+        assert_eq!(bold[0][0].style.role, SpanRole::Link);
+        assert!(bold[0][0].style.bold);
+        assert!(!bold[0][0].style.italic);
+        assert_eq!(src_slice(bold_src, &bold[0][0]), "label");
+        let range = bold[0][0].source_range.as_ref().unwrap();
+        assert!(!bold_src[range.start as usize..range.end as usize].contains("url"));
+    }
+
+    #[test]
+    fn unclosed_inline_and_fence_degrade_to_plain_including_markers() {
+        let inline_src = "**bold `code";
+        let inline = parse_markdown(inline_src);
+        let joined: String = inline[0].iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "**bold `code");
+        assert!(inline[0]
+            .iter()
+            .all(|s| { s.style.role == SpanRole::Plain && !s.style.bold && !s.style.italic }));
+        assert_eq!(src_slice(inline_src, &inline[0][0]), joined);
+
+        let fence_src = "```\nstill";
+        let fence = parse_markdown(fence_src);
+        let joined: String = fence
+            .iter()
+            .flat_map(|row| row.iter().map(|s| s.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("```"), "{joined:?}");
+        assert!(joined.contains("still"), "{joined:?}");
+        assert!(fence
+            .iter()
+            .all(|row| row.iter().all(|s| s.style.role == SpanRole::Plain)));
+    }
+
+    #[test]
+    fn list_markers_have_no_source_range() {
+        let src = "- item\n1. numbered";
+        let rows = parse_markdown(src);
+        assert_eq!(rows[0][0].text, "- ");
+        assert_eq!(rows[0][0].source_range, None);
+        assert_eq!(src_slice(src, &rows[0][1]), "item");
+        assert_eq!(rows[1][0].text, "1. ");
+        assert_eq!(rows[1][0].source_range, None);
+        assert_eq!(src_slice(src, &rows[1][1]), "numbered");
+    }
+
+    #[test]
+    fn fenced_code_keeps_internal_spaces_and_indent() {
+        let src = "```\n  keep  spaces\n```\n";
+        let rows = parse_markdown(src);
+        assert_eq!(rows[0][0].text, "  keep  spaces");
+        assert_eq!(rows[0][0].style.role, SpanRole::CodeBlock);
+        assert_eq!(src_slice(src, &rows[0][0]), "  keep  spaces");
     }
 }

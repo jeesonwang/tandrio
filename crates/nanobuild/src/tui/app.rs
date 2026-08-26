@@ -26,9 +26,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::turn_status::TurnStatus;
 use super::{
-    render_entry_painted, render_footer, render_header, shorten_cwd, slash_matches, InputBox, Mark,
-    PaintedLine, SessionView, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, BG_RESET,
-    BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SLASH_SEL, USER_BG,
+    render_entry_painted, render_footer, render_header, shorten_cwd, slash_matches, InputBox,
+    LineStyle, PaintedLine, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
+    TranscriptEntry, TranscriptModel, BG_RESET, BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
+    OK, RUNNING, SLASH_SEL, USER_BG,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
@@ -431,7 +432,7 @@ impl TuiView {
         for entry in entries.iter().skip(common) {
             let lines = render_entry_painted(entry, width)
                 .into_iter()
-                .map(|line| paint_entry_line(entry, line, width, self.animation_tick))
+                .map(|line| paint_entry_line(line, width, self.animation_tick))
                 .collect();
             self.transcript_cache.push(CachedEntry {
                 entry: entry.clone(),
@@ -908,51 +909,58 @@ fn paint_header(header: &str, branch: Option<&str>) -> Line<'static> {
     ))
 }
 
-fn mark_style(mark: Mark) -> Style {
-    match mark {
-        Mark::Plain => Style::default().fg(rgb(FG)),
-        Mark::Bold => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
-        Mark::Italic => Style::default().fg(rgb(FG)).add_modifier(Modifier::ITALIC),
-        Mark::Code => Style::default().fg(rgb(BRANCH)),
-        Mark::Dim => Style::default().fg(rgb(DIM)),
+fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
+    let mut style = match line {
+        LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
+        LineStyle::Heading => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+        LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
+        LineStyle::ToolOutput => Style::default().fg(rgb(DIM)),
+        LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(DIM)),
+        LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
+        LineStyle::Plain => Style::default().fg(rgb(FG)),
+    };
+    match span.role {
+        SpanRole::InlineCode | SpanRole::CodeBlock => {
+            style = style.fg(rgb(BRANCH));
+        }
+        SpanRole::Link | SpanRole::Plain => {}
     }
+    if span.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if span.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if span.dim {
+        style = style.fg(rgb(DIM));
+    }
+    if span.role == SpanRole::Link {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
 }
 
-fn paint_entry_line(
-    entry: &TranscriptEntry,
-    line: PaintedLine,
-    width: usize,
-    animation_tick: u64,
-) -> Line<'static> {
-    match entry {
-        TranscriptEntry::User { .. } => paint_user_line(line, width),
-        TranscriptEntry::Assistant { .. } => {
-            let mut spans = vec![Span::styled(line.text, mark_style(line.mark))];
+fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Line<'static> {
+    match line.style {
+        LineStyle::User => paint_user_line(line, width),
+        LineStyle::ToolHeader(status) => {
+            let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+            match status {
+                ToolStatus::Ok => paint_tool_status(text, " ok", rgb(OK)),
+                ToolStatus::Failed => paint_tool_status(text, " failed", rgb(FAILED)),
+                ToolStatus::Running => paint_running_tool(text, animation_tick),
+            }
+        }
+        line_style => {
+            let mut spans: Vec<Span> = line
+                .spans
+                .into_iter()
+                .map(|span| Span::styled(span.text, compose_style(line_style, &span.style)))
+                .collect();
             if let Some(ts) = line.timestamp {
                 spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
             }
             Line::from(spans)
-        }
-        TranscriptEntry::Thought { .. } | TranscriptEntry::Worked { .. } => {
-            Line::from(Span::styled(line.text, Style::default().fg(rgb(DIM))))
-        }
-        TranscriptEntry::System { kind, .. } => {
-            let color = match kind {
-                SystemKind::Info => rgb(DIM),
-                SystemKind::Error => rgb(FAILED),
-            };
-            Line::from(Span::styled(line.text, Style::default().fg(color)))
-        }
-        TranscriptEntry::Tool { status, .. } => {
-            if line.mark == Mark::Dim {
-                Line::from(Span::styled(line.text, Style::default().fg(rgb(DIM))))
-            } else {
-                match status {
-                    ToolStatus::Ok => paint_tool_status(line.text, " ok", rgb(OK)),
-                    ToolStatus::Failed => paint_tool_status(line.text, " failed", rgb(FAILED)),
-                    ToolStatus::Running => paint_running_tool(line.text, animation_tick),
-                }
-            }
         }
     }
 }
@@ -1005,10 +1013,16 @@ fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
 }
 
 fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
-    let body = Style::default().fg(rgb(FG)).bg(rgb(USER_BG));
     let dim = Style::default().fg(rgb(DIM)).bg(rgb(USER_BG));
-    let mut used = UnicodeWidthStr::width(line.text.as_str());
-    let mut spans = vec![Span::styled(line.text, body)];
+    let mut used = 0usize;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        used += UnicodeWidthStr::width(span.text.as_str());
+        spans.push(Span::styled(
+            span.text,
+            compose_style(LineStyle::User, &span.style),
+        ));
+    }
     if let Some(ts) = line.timestamp {
         used += UnicodeWidthStr::width(ts.as_str());
         spans.push(Span::styled(ts, dim));
@@ -1428,6 +1442,175 @@ mod tests {
         assert!(
             !underlined,
             "fenced code must not be underlined\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn mixed_markdown_preserves_styles_on_one_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "plain **bold** and `code`".into(),
+        });
+        v.tick(Instant::now());
+        let buf = v.test_backend().buffer();
+        let mut saw_row = false;
+        for y in 0..buf.area().height {
+            let mut row = String::new();
+            for x in 0..buf.area().width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            if !row.contains("plain") || !row.contains("bold") || !row.contains("code") {
+                continue;
+            }
+            saw_row = true;
+            let mut saw_plain = false;
+            let mut saw_bold = false;
+            let mut saw_code = false;
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch == " " {
+                    continue;
+                }
+                if "plain".contains(ch)
+                    && !cell.modifier.contains(Modifier::BOLD)
+                    && !cell.modifier.contains(Modifier::ITALIC)
+                    && !cell.modifier.contains(Modifier::UNDERLINED)
+                    && cell.fg == rgb(FG)
+                {
+                    saw_plain = true;
+                }
+                if cell.modifier.contains(Modifier::BOLD) && "bold".contains(ch) {
+                    saw_bold = true;
+                    assert!(
+                        !cell.modifier.contains(Modifier::UNDERLINED),
+                        "bold must not be underlined"
+                    );
+                }
+                if cell.fg == rgb(BRANCH) && "code".contains(ch) {
+                    saw_code = true;
+                    assert!(
+                        !cell.modifier.contains(Modifier::UNDERLINED),
+                        "inline code must not be underlined"
+                    );
+                }
+            }
+            let ts_start = buf.area().width.saturating_sub(11);
+            for x in ts_start..buf.area().width {
+                let cell = &buf[(x, y)];
+                if cell.symbol() == " " {
+                    continue;
+                }
+                assert!(
+                    !cell.modifier.contains(Modifier::BOLD)
+                        && !cell.modifier.contains(Modifier::ITALIC)
+                        && !cell.modifier.contains(Modifier::UNDERLINED),
+                    "timestamp inherited markdown style at col {x}: {:?}",
+                    cell.modifier
+                );
+            }
+            assert!(saw_plain, "plain span missing on mixed row\n{row}");
+            assert!(saw_bold, "bold span missing on mixed row\n{row}");
+            assert!(saw_code, "code span missing on mixed row\n{row}");
+        }
+        assert!(
+            saw_row,
+            "mixed markdown did not stay on one row\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn only_links_are_underlined() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "see [docs](http://example.com) and `code`\n# [head](url)\n**[boldlink](url)**\n```\nexport KEY=1\n```\n".into(),
+        });
+        v.tick(Instant::now());
+        let buf = v.test_backend().buffer();
+        let mut underlined = String::new();
+        let mut saw_code = false;
+        let mut saw_export = false;
+        for y in 0..buf.area().height {
+            let mut row = String::new();
+            for x in 0..buf.area().width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            if row.contains("export KEY") {
+                saw_export = true;
+                for x in 0..buf.area().width {
+                    assert!(
+                        !buf[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                        "fenced code must not be underlined\n{row}"
+                    );
+                }
+            }
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch != " " && cell.fg == rgb(BRANCH) && row.contains("code") {
+                    saw_code = true;
+                    assert!(
+                        !cell.modifier.contains(Modifier::UNDERLINED),
+                        "inline code underlined\n{row}"
+                    );
+                }
+                if ch != " " && cell.modifier.contains(Modifier::UNDERLINED) {
+                    underlined.push_str(ch);
+                }
+            }
+        }
+        assert!(saw_code, "code missing\n{}", v.test_backend());
+        assert!(saw_export, "fence body missing\n{}", v.test_backend());
+        assert!(
+            underlined.contains("docs"),
+            "link label not underlined: {underlined:?}\n{}",
+            v.test_backend()
+        );
+        assert!(
+            underlined.contains("head"),
+            "heading link not underlined: {underlined:?}\n{}",
+            v.test_backend()
+        );
+        assert!(
+            underlined.contains("boldlink"),
+            "bold link not underlined: {underlined:?}\n{}",
+            v.test_backend()
+        );
+        for forbidden in ["see", "and", "code", "export", "http", "url", "KEY"] {
+            assert!(
+                !underlined.contains(forbidden),
+                "{forbidden} should not be underlined: {underlined:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn styled_spans_survive_wrapping() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: format!("start **{}** end", "boldword ".repeat(16)),
+        });
+        v.tick(Instant::now());
+        let buf = v.test_backend().buffer();
+        let mut bold_rows = 0usize;
+        for y in 0..buf.area().height {
+            let mut row_has_bold = false;
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch != " " && cell.modifier.contains(Modifier::BOLD) && "boldword".contains(ch) {
+                    row_has_bold = true;
+                }
+            }
+            if row_has_bold {
+                bold_rows += 1;
+            }
+        }
+        assert!(
+            bold_rows >= 2,
+            "bold style did not survive wrapping ({bold_rows} rows)\n{}",
             v.test_backend()
         );
     }
