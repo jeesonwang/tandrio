@@ -602,6 +602,127 @@ mod tests {
     }
 
     #[test]
+    fn tool_truncation_notice_roundtrips_to_output_base_offset() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "HEAD-MARKER\n".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "y".repeat(16 * 1024 + 64),
+            },
+            now(),
+            tick(),
+        );
+        let (id, base) = match &model.entries()[0] {
+            TranscriptEntry::Tool {
+                id,
+                output_base_offset,
+                output_truncated: true,
+                ..
+            } => (*id, *output_base_offset),
+            other => panic!("{other:?}"),
+        };
+        assert!(base > 0, "prefix must be evicted");
+
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let notice = (0..cache.total_lines())
+            .find(|&i| {
+                cache
+                    .visible_painted(i, 1)
+                    .first()
+                    .is_some_and(|line| flatten(line).contains("earlier output hidden"))
+            })
+            .expect("truncation notice");
+        let (start, _) = cache.entry_span(id).unwrap();
+        assert_ne!(notice, start, "notice sits under the tool header");
+
+        let anchor = cache.anchor_at(notice).unwrap();
+        assert_eq!(anchor.entry_id, id);
+        assert_eq!(
+            anchor.point,
+            AnchorPoint::Content {
+                region: ContentRegion::ToolOutput,
+                source_offset: base,
+            },
+            "truncation notice must be ToolOutput at output_base_offset, not Header"
+        );
+        assert_eq!(cache.resolve(&model, &anchor), notice);
+
+        cache.sync(&model, 60);
+        let resolved = cache.resolve(&model, &anchor);
+        let (start, _) = cache.entry_span(id).unwrap();
+        assert_ne!(resolved, start, "rebuild must not jump to the tool header");
+        assert_eq!(
+            cache.anchor_at(resolved).unwrap().point,
+            AnchorPoint::Content {
+                region: ContentRegion::ToolOutput,
+                source_offset: base,
+            }
+        );
+    }
+
+    #[test]
+    fn thought_details_unavailable_is_body_not_header() {
+        let mut model = TranscriptModel::default();
+        model.replace_items(&[nanobuild_types::ConversationItem::Reasoning(
+            nanobuild_types::ReasoningItem {
+                scope: nanobuild_types::ProviderScope::new(
+                    nanobuild_types::ApiBackend::Responses,
+                    "test",
+                    "test-model",
+                ),
+                text: None,
+                encrypted: Some("opaque".into()),
+                id: None,
+                raw: None,
+            },
+        )]);
+        let id = model.interactive_ids()[0];
+        model.set_collapsed(id, false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let notice = (0..cache.total_lines())
+            .find(|&i| {
+                cache
+                    .visible_painted(i, 1)
+                    .first()
+                    .is_some_and(|line| flatten(line).contains("Thought details unavailable"))
+            })
+            .expect("unavailable line");
+        let (start, _) = cache.entry_span(id).unwrap();
+        assert_ne!(notice, start);
+        let anchor = cache.anchor_at(notice).unwrap();
+        assert_eq!(
+            anchor.point,
+            AnchorPoint::Content {
+                region: ContentRegion::Body,
+                source_offset: 0,
+            },
+            "unavailable placeholder must be Body, not Header"
+        );
+        assert_eq!(cache.resolve(&model, &anchor), notice);
+    }
+
+    #[test]
     fn deleted_entry_selects_nearest_survivor() {
         let mut old = TranscriptModel::default();
         let now = now();

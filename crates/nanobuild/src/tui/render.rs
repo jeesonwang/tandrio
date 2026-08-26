@@ -245,7 +245,7 @@ fn painted_thought(
                 width,
                 dim_style(),
                 LineStyle::Plain,
-                None,
+                Some(0),
             ));
         }
     }
@@ -386,7 +386,7 @@ fn painted_tool(
             vec![PaintedSpan {
                 text: "  … earlier output hidden".to_string(),
                 style: dim_style(),
-                source_range: None,
+                source_range: Some(output_base_offset..output_base_offset),
             }],
             LineStyle::ToolOutput,
         ));

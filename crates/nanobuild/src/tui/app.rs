@@ -667,9 +667,13 @@ impl TuiView {
     fn enter_scrollback(&mut self) {
         self.sync_scrollback();
         self.focus = Focus::Scrollback;
-        let ids = self
-            .scrollback
-            .interactive_in_view(self.scroll, self.page.max(1) as usize);
+        let page = self.page.max(1) as usize;
+        let start = if self.follow {
+            self.scrollback.total_lines().saturating_sub(page)
+        } else {
+            self.scroll
+        };
+        let ids = self.scrollback.interactive_in_view(start, page);
         self.selection = ids.last().copied();
     }
 
@@ -2642,6 +2646,48 @@ mod tests {
         assert_eq!(v.input.cursor(), 5);
         assert_eq!(v.scroll, scroll);
         assert_eq!(v.focus, Focus::Input);
+    }
+
+    #[test]
+    fn enter_scrollback_after_echo_user_uses_follow_viewport() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "top".into(),
+            name: "bash".into(),
+            summary: "top".into(),
+        });
+        fill_users(&mut v, 40);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "bottom thought".into(),
+        });
+        let _ = v.draw();
+        let ids = v.transcript.interactive_ids();
+        assert_eq!(ids.len(), 2);
+        let top_tool = ids[0];
+        let bottom_thought = ids[1];
+
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        assert!(!v.follow);
+        let stale = v.scroll;
+        let page = v.page.max(1) as usize;
+        let stale_ids = v.scrollback.interactive_in_view(stale, page);
+        assert!(
+            !stale_ids.contains(&bottom_thought),
+            "page-up viewport must not include the bottom thought"
+        );
+
+        v.echo_user("next prompt");
+        assert!(v.follow);
+        assert_eq!(v.scroll, stale, "echo_user must leave scroll unsynced");
+
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(
+            v.selection,
+            Some(bottom_thought),
+            "follow viewport should select the bottom thought, not the stale window"
+        );
+        assert_ne!(v.selection, Some(top_tool));
     }
 
     #[test]
