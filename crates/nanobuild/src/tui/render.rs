@@ -94,34 +94,40 @@ pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String>
 
 pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec<PaintedLine> {
     match entry {
-        TranscriptEntry::User { text, time } => painted_timed_plain(text, time.as_deref(), width),
-        TranscriptEntry::Assistant { text, time } => {
+        TranscriptEntry::User { text, time, .. } => {
+            painted_timed_plain(text, time.as_deref(), width)
+        }
+        TranscriptEntry::Assistant { text, time, .. } => {
             painted_assistant(text, time.as_deref(), width)
         }
-        TranscriptEntry::Thought { duration, live } => {
-            let text = if *live {
-                "◆ Thinking…".to_string()
-            } else if let Some(d) = duration {
-                format!("◆ Thought for {}", format_thought(*d))
-            } else {
-                "◆ Thought".to_string()
-            };
-            wrap_painted(&text, width, Mark::Dim)
-        }
+        TranscriptEntry::Thought {
+            text,
+            duration,
+            live,
+            collapsed,
+            ..
+        } => painted_thought(text.as_deref(), *duration, *live, *collapsed, width),
         TranscriptEntry::Tool {
             name,
             summary,
             output,
             output_truncated,
+            collapsed,
             status,
             ..
-        } => painted_tool(name, summary, output, *output_truncated, *status, width),
-        TranscriptEntry::Worked { duration } => wrap_painted(
+        } => {
+            if *collapsed {
+                wrap_painted(&tool_line(name, summary, *status), width, Mark::Plain)
+            } else {
+                painted_tool(name, summary, output, *output_truncated, *status, width)
+            }
+        }
+        TranscriptEntry::Worked { duration, .. } => wrap_painted(
             &format!("Worked {}", format_worked(*duration)),
             width,
             Mark::Dim,
         ),
-        TranscriptEntry::System { text, kind } => {
+        TranscriptEntry::System { text, kind, .. } => {
             let mark = match kind {
                 SystemKind::Info => Mark::Dim,
                 SystemKind::Error => Mark::Plain,
@@ -136,6 +142,39 @@ fn flatten_painted(line: PaintedLine) -> String {
         Some(ts) => format!("{}{}", line.text, ts),
         None => line.text,
     }
+}
+
+fn painted_thought(
+    text: Option<&str>,
+    duration: Option<std::time::Duration>,
+    live: bool,
+    collapsed: bool,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let header = if live {
+        "◆ Thinking…".to_string()
+    } else if let Some(d) = duration {
+        format!("◆ Thought: {}", format_thought(d))
+    } else {
+        "◆ Thought".to_string()
+    };
+    let mut lines = wrap_painted(&header, width, Mark::Dim);
+    if collapsed {
+        return lines;
+    }
+    match text {
+        Some(body) if !body.is_empty() => {
+            lines.extend(wrap_painted(body, width, Mark::Dim));
+        }
+        _ => {
+            lines.extend(wrap_painted(
+                "Thought details unavailable",
+                width,
+                Mark::Dim,
+            ));
+        }
+    }
+    lines
 }
 
 fn wrap_painted(text: &str, width: usize, mark: Mark) -> Vec<PaintedLine> {
@@ -558,5 +597,98 @@ mod tests {
         assert_eq!(painted[2].mark, Mark::Code);
         let lines = render_transcript(&t, 80);
         assert!(lines.iter().any(|l| l.contains("hi") && !l.contains("**")));
+    }
+
+    #[test]
+    fn thought_header_and_fold_rendering() {
+        let mut t = TranscriptModel::default();
+        let start = std::time::Instant::now();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "secret plan".into(),
+            },
+            chrono::Local::now(),
+            start,
+        );
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thinking…"]);
+
+        let later = start + std::time::Duration::from_millis(3200);
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "hi".into() },
+            chrono::Local::now(),
+            later,
+        );
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought: 3.2s"]);
+        assert!(!render_transcript(&t, 80)
+            .iter()
+            .any(|line| line.contains("secret plan")));
+
+        let id = match &t.entries()[0] {
+            TranscriptEntry::Thought { id, .. } => *id,
+            other => panic!("{other:?}"),
+        };
+        t.toggle_collapsed(id);
+        let lines = render_entry(&t.entries()[0], 80);
+        assert_eq!(lines[0], "◆ Thought: 3.2s");
+        assert!(lines.iter().any(|line| line.contains("secret plan")));
+    }
+
+    #[test]
+    fn expanded_thought_without_text_is_unavailable() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[nanobuild_types::ConversationItem::Reasoning(
+            nanobuild_types::ReasoningItem {
+                scope: nanobuild_types::ProviderScope::new(
+                    nanobuild_types::ApiBackend::Responses,
+                    "test",
+                    "test-model",
+                ),
+                text: None,
+                encrypted: Some("opaque".into()),
+                id: None,
+                raw: None,
+            },
+        )]);
+        let id = match &t.entries()[0] {
+            TranscriptEntry::Thought { id, .. } => *id,
+            other => panic!("{other:?}"),
+        };
+        t.toggle_collapsed(id);
+        assert_eq!(
+            render_entry(&t.entries()[0], 80),
+            ["◆ Thought", "Thought details unavailable"]
+        );
+    }
+
+    #[test]
+    fn collapsed_tool_renders_header_only() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "line-0\nline-1\n".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let id = match &t.entries()[0] {
+            TranscriptEntry::Tool { id, .. } => *id,
+            other => panic!("{other:?}"),
+        };
+        t.set_collapsed(id, true);
+        let lines = render_entry(&t.entries()[0], 80);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
+        assert!(!lines.iter().any(|line| line.contains("line-0")));
     }
 }

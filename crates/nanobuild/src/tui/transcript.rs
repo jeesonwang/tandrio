@@ -4,10 +4,14 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use nanobuild_shell::{SessionEvent, TurnOutcome};
 use nanobuild_types::ConversationItem;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 const TOOL_SUMMARY_COLS: usize = 80;
 const TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EntryId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -25,37 +29,62 @@ pub enum SystemKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranscriptEntry {
     User {
+        id: EntryId,
         text: String,
         time: Option<String>,
     },
     Assistant {
+        id: EntryId,
         text: String,
         time: Option<String>,
     },
     Thought {
+        id: EntryId,
+        text: Option<String>,
         duration: Option<Duration>,
         live: bool,
+        collapsed: bool,
     },
     Tool {
+        id: EntryId,
         call_id: Option<String>,
         name: String,
         summary: String,
         output: String,
+        output_base_offset: u64,
         output_truncated: bool,
+        collapsed: bool,
         status: ToolStatus,
     },
     Worked {
+        id: EntryId,
         duration: Duration,
     },
     System {
+        id: EntryId,
         text: String,
         kind: SystemKind,
     },
 }
 
+impl TranscriptEntry {
+    pub fn id(&self) -> EntryId {
+        match self {
+            Self::User { id, .. }
+            | Self::Assistant { id, .. }
+            | Self::Thought { id, .. }
+            | Self::Tool { id, .. }
+            | Self::Worked { id, .. }
+            | Self::System { id, .. } => *id,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TranscriptModel {
     entries: Vec<TranscriptEntry>,
+    next_entry_id: u64,
+    content_revision: u64,
     turn_started: Option<Instant>,
     thought_started: Option<Instant>,
 }
@@ -63,6 +92,48 @@ pub struct TranscriptModel {
 impl TranscriptModel {
     pub fn entries(&self) -> &[TranscriptEntry] {
         &self.entries
+    }
+
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    pub fn entry(&self, id: EntryId) -> Option<&TranscriptEntry> {
+        self.entries.iter().find(|entry| entry.id() == id)
+    }
+
+    pub fn entry_index(&self, id: EntryId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id() == id)
+    }
+
+    pub fn interactive_ids(&self) -> Vec<EntryId> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Thought { id, .. } | TranscriptEntry::Tool { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn set_collapsed(&mut self, id: EntryId, collapsed: bool) {
+        match self.entry_mut(id) {
+            Some(TranscriptEntry::Thought {
+                collapsed: flag, ..
+            })
+            | Some(TranscriptEntry::Tool {
+                collapsed: flag, ..
+            }) => *flag = collapsed,
+            _ => {}
+        }
+    }
+
+    pub fn toggle_collapsed(&mut self, id: EntryId) {
+        match self.entry_mut(id) {
+            Some(TranscriptEntry::Thought { collapsed, .. })
+            | Some(TranscriptEntry::Tool { collapsed, .. }) => *collapsed = !*collapsed,
+            _ => {}
+        }
     }
 
     pub fn has_running_tool(&self) -> bool {
@@ -79,7 +150,9 @@ impl TranscriptModel {
 
     /// Insert a User row only. Does not call `begin_turn` / does not touch `turn_started`.
     pub fn echo_user(&mut self, text: &str, now: DateTime<Local>) {
-        self.entries.push(TranscriptEntry::User {
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::User {
+            id,
             text: text.to_string(),
             time: Some(format_timestamp(now)),
         });
@@ -91,8 +164,9 @@ impl TranscriptModel {
                 self.finish_thought(tick);
                 self.append_assistant(text, now);
             }
-            SessionEvent::ReasoningDelta { .. } => {
+            SessionEvent::ReasoningDelta { text } => {
                 self.ensure_live_thought(tick);
+                self.append_thought_text(text);
             }
             SessionEvent::ToolStarted {
                 call_id,
@@ -139,19 +213,25 @@ impl TranscriptModel {
     }
 
     pub fn system(&mut self, text: &str, kind: SystemKind) {
-        self.entries.push(TranscriptEntry::System {
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::System {
+            id,
             text: text.to_string(),
             kind,
         });
     }
 
     pub fn set_permission_ask(&mut self, name: &str, summary: &str) {
-        self.entries.push(TranscriptEntry::Tool {
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::Tool {
+            id,
             call_id: None,
             name: name.to_string(),
             summary: summary.to_string(),
             output: String::new(),
+            output_base_offset: 0,
             output_truncated: false,
+            collapsed: false,
             status: ToolStatus::Running,
         });
     }
@@ -160,13 +240,17 @@ impl TranscriptModel {
         if allowed {
             return;
         }
+        let mut failed = false;
         if let Some(TranscriptEntry::Tool { status, .. }) = self.last_running_mut() {
             *status = ToolStatus::Failed;
+            failed = true;
+        }
+        if failed {
+            self.bump_revision();
         }
     }
 
     pub fn replace_items(&mut self, items: &[ConversationItem]) {
-        self.entries.clear();
         self.turn_started = None;
         self.thought_started = None;
 
@@ -177,6 +261,7 @@ impl TranscriptModel {
             }
         }
 
+        let mut entries = Vec::new();
         for item in items {
             match item {
                 ConversationItem::System(_)
@@ -184,20 +269,29 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_) => {}
                 ConversationItem::User(user) => {
-                    self.entries.push(TranscriptEntry::User {
+                    entries.push(TranscriptEntry::User {
+                        id: self.alloc_id(),
                         text: user.content.clone(),
                         time: None,
                     });
                 }
-                ConversationItem::Reasoning(_) => {
-                    self.entries.push(TranscriptEntry::Thought {
+                ConversationItem::Reasoning(item) => {
+                    let text = match item.text.as_deref() {
+                        Some(body) if !body.is_empty() => Some(body.to_string()),
+                        _ => None,
+                    };
+                    entries.push(TranscriptEntry::Thought {
+                        id: self.alloc_id(),
+                        text,
                         duration: None,
                         live: false,
+                        collapsed: true,
                     });
                 }
                 ConversationItem::Assistant(assistant) => {
                     if !assistant.content.is_empty() {
-                        self.entries.push(TranscriptEntry::Assistant {
+                        entries.push(TranscriptEntry::Assistant {
+                            id: self.alloc_id(),
                             text: assistant.content.clone(),
                             time: None,
                         });
@@ -210,35 +304,72 @@ impl TranscriptModel {
                         };
                         let mut output = String::new();
                         let mut output_truncated = false;
+                        let mut output_base_offset = 0u64;
                         if call.name != "read_file" {
                             if let Some(content) = results.get(call.id.as_str()) {
-                                append_capped_output(&mut output, &mut output_truncated, content);
+                                output_base_offset =
+                                    output_base_offset.saturating_add(append_capped_output(
+                                        &mut output,
+                                        &mut output_truncated,
+                                        content,
+                                    ));
                             }
                         }
-                        self.entries.push(TranscriptEntry::Tool {
+                        entries.push(TranscriptEntry::Tool {
+                            id: self.alloc_id(),
                             call_id: Some(call.id.clone()),
                             name: call.name.clone(),
                             summary: tool_summary_from_arguments(&call.name, &call.arguments),
                             output,
+                            output_base_offset,
                             output_truncated,
+                            collapsed: false,
                             status,
                         });
                     }
                 }
             }
         }
+        self.entries = entries;
+        self.bump_revision();
     }
 
     pub fn begin_turn(&mut self, at: Instant) {
         self.turn_started = Some(at);
     }
 
+    fn alloc_id(&mut self) -> EntryId {
+        let id = EntryId(self.next_entry_id);
+        self.next_entry_id = self.next_entry_id.saturating_add(1);
+        id
+    }
+
+    fn push_entry(&mut self, entry: TranscriptEntry) {
+        self.entries.push(entry);
+        self.bump_revision();
+    }
+
+    fn bump_revision(&mut self) {
+        self.content_revision = self.content_revision.saturating_add(1);
+    }
+
+    fn entry_mut(&mut self, id: EntryId) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().find(|entry| entry.id() == id)
+    }
+
     fn append_assistant(&mut self, text: &str, now: DateTime<Local>) {
+        let mut merged = false;
         if let Some(TranscriptEntry::Assistant { text: buf, .. }) = self.entries.last_mut() {
             buf.push_str(text);
+            merged = true;
+        }
+        if merged {
+            self.bump_revision();
             return;
         }
-        self.entries.push(TranscriptEntry::Assistant {
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::Assistant {
+            id,
             text: text.to_string(),
             time: Some(format_timestamp(now)),
         });
@@ -253,16 +384,43 @@ impl TranscriptModel {
             return;
         }
         self.thought_started = Some(tick);
-        self.entries.push(TranscriptEntry::Thought {
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::Thought {
+            id,
+            text: Some(String::new()),
             duration: None,
             live: true,
+            collapsed: true,
         });
+    }
+
+    fn append_thought_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut appended = false;
+        for entry in self.entries.iter_mut().rev() {
+            if let TranscriptEntry::Thought {
+                live: true,
+                text: buf,
+                ..
+            } = entry
+            {
+                buf.get_or_insert_with(String::new).push_str(text);
+                appended = true;
+                break;
+            }
+        }
+        if appended {
+            self.bump_revision();
+        }
     }
 
     fn finish_thought(&mut self, tick: Instant) {
         let started = self.thought_started.take();
+        let mut finished = false;
         for entry in self.entries.iter_mut().rev() {
-            if let TranscriptEntry::Thought { live, duration } = entry {
+            if let TranscriptEntry::Thought { live, duration, .. } = entry {
                 if *live {
                     *live = false;
                     *duration = Some(
@@ -270,13 +428,18 @@ impl TranscriptModel {
                             .map(|at| tick.saturating_duration_since(at))
                             .unwrap_or(Duration::ZERO),
                     );
+                    finished = true;
                     break;
                 }
             }
         }
+        if finished {
+            self.bump_revision();
+        }
     }
 
     fn tool_started(&mut self, call_id: &str, name: &str, summary: &str) {
+        let mut merged = false;
         if let Some(TranscriptEntry::Tool {
             call_id: last_call_id,
             name: last_name,
@@ -287,15 +450,23 @@ impl TranscriptModel {
             if last_name == name && last_call_id.is_none() {
                 *last_call_id = Some(call_id.to_string());
                 *last_summary = summary.to_string();
-                return;
+                merged = true;
             }
         }
-        self.entries.push(TranscriptEntry::Tool {
+        if merged {
+            self.bump_revision();
+            return;
+        }
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::Tool {
+            id,
             call_id: Some(call_id.to_string()),
             name: name.to_string(),
             summary: summary.to_string(),
             output: String::new(),
+            output_base_offset: 0,
             output_truncated: false,
+            collapsed: false,
             status: ToolStatus::Running,
         });
     }
@@ -313,15 +484,24 @@ impl TranscriptModel {
     }
 
     fn append_tool_output(&mut self, call_id: &str, name: &str, text: &str) {
-        let Some(TranscriptEntry::Tool {
+        let mut found = false;
+        if let Some(TranscriptEntry::Tool {
             output,
+            output_base_offset,
             output_truncated,
             ..
         }) = self.tool_mut(call_id, name)
-        else {
-            return;
-        };
-        append_capped_output(output, output_truncated, text);
+        {
+            *output_base_offset = output_base_offset.saturating_add(append_capped_output(
+                output,
+                output_truncated,
+                text,
+            ));
+            found = true;
+        }
+        if found {
+            self.bump_revision();
+        }
     }
 
     fn tool_mut(&mut self, call_id: &str, name: &str) -> Option<&mut TranscriptEntry> {
@@ -361,8 +541,10 @@ impl TranscriptModel {
         preview: &str,
         preview_truncated: bool,
     ) {
+        let mut found = false;
         if let Some(TranscriptEntry::Tool {
             output,
+            output_base_offset,
             output_truncated,
             summary,
             status,
@@ -373,7 +555,11 @@ impl TranscriptModel {
                 *summary = final_summary.to_string();
             }
             if output.is_empty() && !preview.is_empty() {
-                append_capped_output(output, output_truncated, preview);
+                *output_base_offset = output_base_offset.saturating_add(append_capped_output(
+                    output,
+                    output_truncated,
+                    preview,
+                ));
                 *output_truncated |= preview_truncated;
             }
             *status = if ok {
@@ -381,6 +567,10 @@ impl TranscriptModel {
             } else {
                 ToolStatus::Failed
             };
+            found = true;
+        }
+        if found {
+            self.bump_revision();
         }
     }
 
@@ -388,7 +578,9 @@ impl TranscriptModel {
         match outcome {
             TurnOutcome::Completed { .. } | TurnOutcome::Empty => {
                 if let Some(started) = self.turn_started {
-                    self.entries.push(TranscriptEntry::Worked {
+                    let id = self.alloc_id();
+                    self.push_entry(TranscriptEntry::Worked {
+                        id,
                         duration: tick.saturating_duration_since(started),
                     });
                 }
@@ -409,7 +601,7 @@ impl TranscriptModel {
     }
 }
 
-fn append_capped_output(output: &mut String, truncated: &mut bool, text: &str) {
+fn append_capped_output(output: &mut String, truncated: &mut bool, text: &str) -> u64 {
     output.extend(text.chars().filter_map(|c| {
         if c == '\r' {
             Some('\n')
@@ -420,15 +612,20 @@ fn append_capped_output(output: &mut String, truncated: &mut bool, text: &str) {
         }
     }));
     if output.len() <= TOOL_OUTPUT_BYTES {
-        return;
+        return 0;
     }
 
     let mut start = output.len() - TOOL_OUTPUT_BYTES;
-    while !output.is_char_boundary(start) {
+    while start < output.len() && !output.is_char_boundary(start) {
         start += 1;
     }
+    start = output
+        .grapheme_indices(true)
+        .find_map(|(idx, _)| (idx >= start).then_some(idx))
+        .unwrap_or(output.len());
     output.drain(..start);
     *truncated = true;
+    start as u64
 }
 
 pub fn format_worked(duration: Duration) -> String {
@@ -443,10 +640,11 @@ pub fn format_worked(duration: Duration) -> String {
 }
 
 pub fn format_thought(duration: Duration) -> String {
-    if duration.as_secs() < 1 {
-        format!("{:.1}s", duration.as_secs_f64())
+    let secs = duration.as_secs();
+    if secs >= 1 && duration.subsec_millis() == 0 {
+        format!("{secs}s")
     } else {
-        format!("{}s", duration.as_secs())
+        format!("{:.1}s", duration.as_secs_f64())
     }
 }
 
@@ -495,12 +693,35 @@ fn truncate_display(text: &str, max_cols: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::render::render_entry;
+    use nanobuild_types::{ApiBackend, ProviderScope, ReasoningItem};
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::Local::now()
     }
     fn tick() -> std::time::Instant {
         std::time::Instant::now()
+    }
+
+    fn reasoning_item(text: Option<&str>) -> ConversationItem {
+        ConversationItem::Reasoning(ReasoningItem {
+            scope: ProviderScope::new(ApiBackend::Responses, "test", "test-model"),
+            text: text.map(str::to_string),
+            encrypted: Some("opaque".into()),
+            id: None,
+            raw: None,
+        })
+    }
+
+    fn entry_id(entry: &TranscriptEntry) -> EntryId {
+        match entry {
+            TranscriptEntry::User { id, .. }
+            | TranscriptEntry::Assistant { id, .. }
+            | TranscriptEntry::Thought { id, .. }
+            | TranscriptEntry::Tool { id, .. }
+            | TranscriptEntry::Worked { id, .. }
+            | TranscriptEntry::System { id, .. } => *id,
+        }
     }
 
     #[test]
@@ -884,7 +1105,7 @@ mod tests {
             .iter()
             .find(|e| matches!(e, TranscriptEntry::Worked { .. }))
         {
-            Some(TranscriptEntry::Worked { duration }) => {
+            Some(TranscriptEntry::Worked { duration, .. }) => {
                 assert!(*duration >= std::time::Duration::from_millis(50));
             }
             other => panic!("{other:?}"),
@@ -896,35 +1117,99 @@ mod tests {
         let mut t = TranscriptModel::default();
         let start = Instant::now();
         t.apply_event(
-            &SessionEvent::ReasoningDelta {
-                text: "secret".into(),
-            },
+            &SessionEvent::ReasoningDelta { text: "sec".into() },
+            now(),
+            start,
+        );
+        t.apply_event(
+            &SessionEvent::ReasoningDelta { text: "ret".into() },
             now(),
             start,
         );
         match &t.entries()[0] {
             TranscriptEntry::Thought {
+                text,
                 live: true,
                 duration: None,
-            } => {}
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(t.entries().len(), 1);
-        let later = start + Duration::from_millis(50);
-        t.apply_event(&SessionEvent::TextDelta { text: "hi".into() }, now(), later);
-        match &t.entries()[0] {
-            TranscriptEntry::Thought {
-                live: false,
-                duration: Some(d),
+                collapsed: true,
+                ..
             } => {
-                assert!(*d >= Duration::from_millis(50));
+                assert_eq!(text.as_deref(), Some("secret"));
             }
             other => panic!("{other:?}"),
         }
+        assert_eq!(t.entries().len(), 1);
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thinking…"]);
+
+        let later = start + Duration::from_millis(3200);
+        t.apply_event(&SessionEvent::TextDelta { text: "hi".into() }, now(), later);
+        match &t.entries()[0] {
+            TranscriptEntry::Thought {
+                text,
+                live: false,
+                duration: Some(d),
+                collapsed: true,
+                ..
+            } => {
+                assert_eq!(*d, Duration::from_millis(3200));
+                assert_eq!(text.as_deref(), Some("secret"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought: 3.2s"]);
         match &t.entries()[1] {
             TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "hi"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn replay_reasoning_text_none_and_empty_are_unavailable() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            reasoning_item(Some("visible thought")),
+            reasoning_item(None),
+            reasoning_item(Some("")),
+        ]);
+        assert_eq!(t.entries().len(), 3);
+
+        match &t.entries()[0] {
+            TranscriptEntry::Thought {
+                text,
+                live: false,
+                duration: None,
+                collapsed: true,
+                ..
+            } => assert_eq!(text.as_deref(), Some("visible thought")),
+            other => panic!("{other:?}"),
+        }
+        match &t.entries()[1] {
+            TranscriptEntry::Thought {
+                text: None,
+                live: false,
+                duration: None,
+                collapsed: true,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        match &t.entries()[2] {
+            TranscriptEntry::Thought {
+                text: None,
+                live: false,
+                duration: None,
+                collapsed: true,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+
+        let empty_id = entry_id(&t.entries()[1]);
+        t.toggle_collapsed(empty_id);
+        assert_eq!(
+            render_entry(&t.entries()[1], 80),
+            ["◆ Thought", "Thought details unavailable"]
+        );
     }
 
     #[test]
@@ -952,6 +1237,7 @@ mod tests {
         assert_eq!(format_worked(Duration::from_secs(88)), "1m28s");
         assert_eq!(format_thought(Duration::from_millis(800)), "0.8s");
         assert_eq!(format_thought(Duration::from_secs(2)), "2s");
+        assert_eq!(format_thought(Duration::from_millis(3200)), "3.2s");
     }
 
     #[test]
@@ -977,7 +1263,7 @@ mod tests {
             .iter()
             .find(|e| matches!(e, TranscriptEntry::Worked { .. }))
         {
-            Some(TranscriptEntry::Worked { duration }) => {
+            Some(TranscriptEntry::Worked { duration, .. }) => {
                 assert!(*duration >= Duration::from_millis(700));
                 let text = format_worked(*duration);
                 assert_ne!(
@@ -1003,7 +1289,7 @@ mod tests {
         );
         assert!(t.entries().iter().any(|e| matches!(
             e,
-            TranscriptEntry::System { text, kind: SystemKind::Info }
+            TranscriptEntry::System { text, kind: SystemKind::Info, .. }
                 if text == "stopped after repeated identical tool calls"
         )));
 
@@ -1046,6 +1332,7 @@ mod tests {
             TranscriptEntry::System {
                 text,
                 kind: SystemKind::Error,
+                ..
             } => assert_eq!(text, "boom"),
             other => panic!("{other:?}"),
         }
@@ -1191,5 +1478,295 @@ mod tests {
             TranscriptEntry::Tool { summary, .. } => assert_eq!(summary, ""),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn running_and_replay_tools_default_expanded() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                collapsed: false,
+                output_base_offset: 0,
+                status: ToolStatus::Running,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+
+        let mut replay = TranscriptModel::default();
+        replay.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "ok files"),
+        ]);
+        match &replay.entries()[0] {
+            TranscriptEntry::Tool {
+                collapsed: false,
+                status: ToolStatus::Ok,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_keeps_user_fold_and_output_base_offset() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        let emoji = "👨‍👩‍👧‍👦";
+        let prefix = "x".repeat(50);
+        let suffix = "y".repeat(TOOL_OUTPUT_BYTES - 10);
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: format!("{prefix}{emoji}{suffix}"),
+            },
+            now(),
+            tick(),
+        );
+
+        let (id, offset_before) = match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                id,
+                output,
+                output_base_offset,
+                output_truncated: true,
+                collapsed: false,
+                ..
+            } => {
+                assert!(
+                    output.chars().all(|c| c == 'y'),
+                    "eviction must land on a grapheme boundary, got {output:?}"
+                );
+                assert_eq!(
+                    *output_base_offset,
+                    (prefix.len() + emoji.len()) as u64,
+                    "output_base_offset should count the evicted normalized prefix"
+                );
+                (*id, *output_base_offset)
+            }
+            other => panic!("{other:?}"),
+        };
+
+        let revision = t.content_revision();
+        t.set_collapsed(id, true);
+        assert_eq!(t.content_revision(), revision);
+
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "exit 0".into(),
+                preview: "final output".into(),
+                preview_truncated: false,
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                collapsed: true,
+                output_base_offset,
+                status: ToolStatus::Ok,
+                ..
+            } => {
+                assert_eq!(*output_base_offset, offset_before);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(render_entry(&t.entries()[0], 80).len(), 1);
+    }
+
+    #[test]
+    fn concurrent_same_name_tools_finish_by_call_id_without_clobbering_fold() {
+        let mut t = TranscriptModel::default();
+        for (call_id, summary) in [("c1", "first"), ("c2", "second")] {
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: call_id.into(),
+                    name: "bash".into(),
+                    summary: summary.into(),
+                },
+                now(),
+                tick(),
+            );
+        }
+        let first_id = entry_id(&t.entries()[0]);
+        t.set_collapsed(first_id, true);
+
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c2".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "second".into(),
+                preview: "second body".into(),
+                preview_truncated: false,
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: false,
+                summary: "first".into(),
+                preview: "first body".into(),
+                preview_truncated: false,
+            },
+            now(),
+            tick(),
+        );
+
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                call_id: Some(call_id),
+                collapsed: true,
+                status: ToolStatus::Failed,
+                output,
+                ..
+            } => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(output, "first body");
+            }
+            other => panic!("{other:?}"),
+        }
+        match &t.entries()[1] {
+            TranscriptEntry::Tool {
+                call_id: Some(call_id),
+                collapsed: false,
+                status: ToolStatus::Ok,
+                output,
+                ..
+            } => {
+                assert_eq!(call_id, "c2");
+                assert_eq!(output, "second body");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_thought_does_not_overwrite_user_collapsed() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "plan".into(),
+            },
+            now(),
+            tick(),
+        );
+        let id = entry_id(&t.entries()[0]);
+        t.toggle_collapsed(id);
+        match &t.entries()[0] {
+            TranscriptEntry::Thought {
+                collapsed: false, ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "done".into(),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Thought {
+                live: false,
+                collapsed: false,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        let lines = render_entry(&t.entries()[0], 80);
+        assert!(lines.iter().any(|line| line.contains("plan")));
+    }
+
+    #[test]
+    fn replace_items_does_not_reuse_ids_and_revision_is_monotonic() {
+        let mut t = TranscriptModel::default();
+        t.echo_user("first", now());
+        let old_id = entry_id(&t.entries()[0]);
+        let after_echo = t.content_revision();
+        assert!(after_echo > 0);
+
+        t.replace_items(&[ConversationItem::user("second")]);
+        let new_id = entry_id(&t.entries()[0]);
+        assert_ne!(old_id, new_id);
+        assert!(t.entry(old_id).is_none());
+        assert_eq!(t.entry_index(new_id), Some(0));
+        let after_replace = t.content_revision();
+        assert!(after_replace > after_echo);
+
+        t.replace_items(&[ConversationItem::user("third")]);
+        let newer_id = entry_id(&t.entries()[0]);
+        assert_ne!(newer_id, new_id);
+        assert_ne!(newer_id, old_id);
+        assert!(t.content_revision() > after_replace);
+    }
+
+    #[test]
+    fn fold_lookups_do_not_bump_revision() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ReasoningDelta { text: "hmm".into() },
+            now(),
+            tick(),
+        );
+        let revision = t.content_revision();
+        let ids = t.interactive_ids();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(t.content_revision(), revision);
+        assert!(t.entry(ids[0]).is_some());
+        assert_eq!(t.entry_index(ids[0]), Some(0));
+        assert_eq!(t.entry_index(ids[1]), Some(1));
+
+        t.set_collapsed(ids[0], true);
+        t.toggle_collapsed(ids[1]);
+        t.set_collapsed(EntryId(u64::MAX), true);
+        t.toggle_collapsed(EntryId(u64::MAX));
+        assert_eq!(t.content_revision(), revision);
+
+        t.apply_event(&SessionEvent::TextDelta { text: "A".into() }, now(), tick());
+        let after_text = t.content_revision();
+        assert!(after_text > revision);
+        t.apply_event(&SessionEvent::TextDelta { text: "B".into() }, now(), tick());
+        assert!(t.content_revision() > after_text);
     }
 }
