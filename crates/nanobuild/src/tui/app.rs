@@ -3730,8 +3730,54 @@ mod tests {
         }
     }
 
-    fn assert_code_cells_not_underlined(v: &TuiView) {
+    fn buffer_blob(v: &TuiView) -> String {
         let buf = v.test_backend().buffer();
+        let width = buf.area().width;
+        (0..buf.area().height)
+            .map(|y| {
+                let mut s = String::new();
+                let mut x = 0u16;
+                while x < width {
+                    let symbol = buf[(x, y)].symbol();
+                    if symbol.is_empty() {
+                        x = x.saturating_add(1);
+                        continue;
+                    }
+                    let w = UnicodeWidthStr::width(symbol).max(1) as u16;
+                    s.push_str(symbol);
+                    x = x.saturating_add(w);
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn assert_visible_rich_markdown(v: &TuiView) {
+        let blob = buffer_blob(v);
+        assert!(
+            blob.contains("docs"),
+            "link label missing\n{}",
+            v.test_backend()
+        );
+        assert!(
+            blob.contains("code"),
+            "inline code missing\n{}",
+            v.test_backend()
+        );
+        assert!(blob.contains("bold"), "bold missing\n{}", v.test_backend());
+        assert!(blob.contains("你好"), "CJK missing\n{}", v.test_backend());
+        assert!(blob.contains("👨‍👩‍👧‍👦"), "emoji missing\n{}", v.test_backend());
+        assert!(
+            !blob.contains("http://example.com"),
+            "link URL must stay hidden\n{}",
+            v.test_backend()
+        );
+
+        let buf = v.test_backend().buffer();
+        let mut underlined = String::new();
+        let mut saw_code = false;
+        let mut saw_bold = false;
         for y in 0..buf.area().height {
             let row = buffer_row(v, y);
             for x in 0..buf.area().width {
@@ -3740,14 +3786,39 @@ mod tests {
                 if ch == " " || ch.is_empty() {
                     continue;
                 }
-                if cell.fg == rgb(BRANCH) && row.contains("code") {
+                if cell.modifier.contains(Modifier::UNDERLINED) {
+                    underlined.push_str(ch);
+                }
+                if cell.fg == rgb(BRANCH) && row.contains("code") && "code".contains(ch) {
+                    saw_code = true;
                     assert!(
                         !cell.modifier.contains(Modifier::UNDERLINED),
                         "code must not be underlined\n{row}"
                     );
                 }
+                if cell.modifier.contains(Modifier::BOLD)
+                    && row.contains("bold")
+                    && "bold".contains(ch)
+                {
+                    saw_bold = true;
+                }
             }
         }
+        assert!(
+            underlined.contains("docs"),
+            "link cells must be underlined: {underlined:?}\n{}",
+            v.test_backend()
+        );
+        assert!(
+            saw_code,
+            "code cells missing from the visible buffer\n{}",
+            v.test_backend()
+        );
+        assert!(
+            saw_bold,
+            "bold cells missing from the visible buffer\n{}",
+            v.test_backend()
+        );
     }
 
     fn rich_markdown() -> &'static str {
@@ -3962,62 +4033,59 @@ mod tests {
         )));
 
         let compact_at = t0 + Duration::from_secs(10);
+        v.apply_event(&SessionEvent::OperationStarted {
+            operation: nanobuild_shell::SessionOperation::Compacting,
+        });
+        // apply_event stamps Instant::now(); restamp so draw_at can tell compact's clock from the turn.
         v.turn_status.apply_event(
             &SessionEvent::OperationStarted {
                 operation: nanobuild_shell::SessionOperation::Compacting,
             },
             compact_at,
         );
-        let compacting = v
-            .turn_status
-            .line(compact_at, 80, None)
-            .expect("compacting status");
-        let compacting_text = compacting
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
+        let _ = v.draw_at(compact_at);
         assert!(
-            compacting_text.contains("Compacting…"),
-            "{compacting_text:?}"
+            buffer_has(&v, "Compacting…"),
+            "compact must paint through TuiView draw\n{}",
+            v.test_backend()
         );
         assert!(
-            compacting_text.contains("0.0s"),
-            "compact elapsed is compact's clock: {compacting_text:?}"
+            buffer_has(&v, "0.0s"),
+            "compact elapsed is compact's clock\n{}",
+            v.test_backend()
         );
-        assert!(!compacting_text.contains("10.0s"), "{compacting_text:?}");
+        assert!(
+            !buffer_has(&v, "10.0s"),
+            "must not use the whole-turn clock while compact is visible\n{}",
+            v.test_backend()
+        );
         v.apply_event(&SessionEvent::TextDelta {
             text: "answer".into(),
         });
-        let still_compact = v
-            .turn_status
-            .line(compact_at + Duration::from_secs(2), 80, None)
-            .expect("compact still visible");
-        let still_text = still_compact
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
-        assert!(still_text.contains("Compacting…"), "{still_text:?}");
-        assert!(still_text.contains("2.0s"), "{still_text:?}");
-        v.turn_status.apply_event(
-            &SessionEvent::OperationFinished {
-                operation: nanobuild_shell::SessionOperation::Compacting,
-            },
-            compact_at + Duration::from_secs(2),
-        );
-        let restored = v
-            .turn_status
-            .line(compact_at + Duration::from_secs(2), 80, None)
-            .expect("restored activity");
-        let restored_text = restored
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
+        let _ = v.draw_at(compact_at + Duration::from_secs(2));
         assert!(
-            restored_text.contains("Responding…") || restored_text.contains("Thinking…"),
-            "finish compact restores Thinking/Responding: {restored_text:?}"
+            buffer_has(&v, "Compacting…"),
+            "TextDelta during compact stays masked\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "Responding"),
+            "Responding must stay masked during compact\n{}",
+            v.test_backend()
+        );
+        v.apply_event(&SessionEvent::OperationFinished {
+            operation: nanobuild_shell::SessionOperation::Compacting,
+        });
+        let _ = v.draw_at(compact_at + Duration::from_secs(2));
+        assert!(
+            buffer_has(&v, "Responding…") || buffer_has(&v, "Thinking…"),
+            "finish compact restores Thinking/Responding\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "Compacting…"),
+            "finished compact must leave the status row\n{}",
+            v.test_backend()
         );
         assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
             e,
@@ -4070,18 +4138,11 @@ mod tests {
                 final_text: String::new(),
             },
         });
-        let loading = v
-            .turn_status
-            .line(compact_at, 80, None)
-            .expect("creating ui operation");
-        let loading_text = loading
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
+        let _ = v.draw_at(compact_at);
         assert!(
-            loading_text.contains("Loading session…"),
-            "TurnEnded must not clear UI Creating operation: {loading_text:?}"
+            buffer_has(&v, "Loading session…"),
+            "TurnEnded must not clear UI Creating operation\n{}",
+            v.test_backend()
         );
     }
 
@@ -4093,11 +4154,14 @@ mod tests {
         mid.apply_event(&SessionEvent::TextDelta {
             text: markdown.into(),
         });
+        let _ = mid.draw();
+        assert_no_horizontal_overflow(&mid);
+        assert_visible_rich_markdown(&mid);
+
         mid.set_permission_ask(Some(("bash", "cargo test")));
         mid.begin_turn();
         let _ = mid.draw();
         assert_no_horizontal_overflow(&mid);
-        assert_code_cells_not_underlined(&mid);
         assert!(
             buffer_has(&mid, "Permission") || buffer_has(&mid, "Bash"),
             "40x10 must keep required permission rows\n{}",
@@ -4121,7 +4185,6 @@ mod tests {
         });
         let _ = tiny.draw();
         assert_no_horizontal_overflow(&tiny);
-        assert_code_cells_not_underlined(&tiny);
         let input_top = (0..tiny.test_backend().buffer().area().height)
             .find(|&y| buffer_row(&tiny, y).contains('┌'))
             .expect("20x6 no-card keeps input");
