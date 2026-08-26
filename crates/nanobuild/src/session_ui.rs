@@ -1431,12 +1431,34 @@ mod tests {
     use nanobuild_tools::{PolicyVerdict, ToolAccess};
     use nanobuild_types::ProviderScope;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::timeout;
 
     fn counting_hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
         Arc::new(move |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { std::future::pending().await })
         })
+    }
+
+    /// `/exit` during SessionReplacePhase is toasted and ignored; retry until idle.
+    async fn exit_ui_after_session_replace(
+        input_tx: mpsc::UnboundedSender<InputEvent>,
+        ui: tokio::task::JoinHandle<i32>,
+    ) -> i32 {
+        timeout(Duration::from_secs(15), async move {
+            let mut ui = ui;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut ui => return res.expect("ui task"),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                        let _ = input_tx.send(InputEvent::Line("/exit".into()));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("session UI should finish after replacement")
     }
 
     fn sample_replace_request() -> SessionReplaceRequest {
@@ -1776,9 +1798,7 @@ mod tests {
             Some(input_rx),
             wiring,
         ));
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-        let code = ui.await.expect("ui task");
+        let code = exit_ui_after_session_replace(input_tx, ui).await;
         assert_eq!(code, 0);
     }
 }

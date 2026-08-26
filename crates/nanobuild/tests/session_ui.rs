@@ -188,6 +188,37 @@ fn hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
     })
 }
 
+fn live_host_factory(
+    cwd: PathBuf,
+    permission: Arc<InteractivePermission>,
+    done: Arc<AtomicUsize>,
+) -> SessionFactory {
+    Arc::new(move |resume_path| {
+        let cwd = cwd.clone();
+        let permission = permission.clone();
+        let done = done.clone();
+        Box::pin(async move {
+            let result = async {
+                let handle = AgentHost::new_session_with_max_turns(
+                    cwd,
+                    AgentDefinition::builtin(),
+                    test_sampler_config(),
+                    permission,
+                    resume_path,
+                    None,
+                    test_wiring(),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+                PreparedSession::from_handle(handle).await
+            }
+            .await;
+            done.fetch_add(1, Ordering::SeqCst);
+            result
+        })
+    })
+}
+
 fn dummy_handle() -> SessionHandle {
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
     let (_event_tx, event_rx) = session_event_channel();
@@ -951,28 +982,33 @@ async fn slash_resume_loads_named_session() {
     chat_b.push_user_message("from B".into()).await.unwrap();
     drop(chat_b);
 
-    let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    input_tx
-        .send(InputEvent::Line(format!("/resume {id_b}")))
-        .unwrap();
-    let ui = tokio::spawn(run_session_ui_with_input(
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let done = Arc::new(AtomicUsize::new(0));
+    let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
+    let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
         AgentDefinition::builtin(),
         test_sampler_config(),
         permission,
-        asks_rx,
         Some(path_a.clone()),
         None,
-        Some(input_rx),
         test_wiring(),
-    ));
-    sleep(Duration::from_millis(500)).await;
-    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    let code = timeout(Duration::from_secs(5), ui)
-        .await
-        .expect("ui should finish")
-        .expect("ui task");
+    )
+    .await
+    .unwrap();
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx
+        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .unwrap();
+    let code = timeout(Duration::from_secs(15), async {
+        while done.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        ui.await.expect("ui task")
+    })
+    .await
+    .expect("ui should finish after /resume replacement");
     assert_eq!(code, 0);
 
     let jsonl_a = std::fs::read_to_string(&path_a).unwrap();
