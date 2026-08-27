@@ -3,13 +3,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nanobuild::{
-    handle_clear, handle_exit, parse_input, resolve_resume_path, resolve_slash_resume,
-    run_session_loop, run_session_loop_with_factory, run_session_ui_with_input, split_continuation,
-    InputEvent, InputPolicy, InteractivePermission, NullView, ParsedInput, PreparedSession,
-    PromptQueueView, SessionFactory, SessionView, SlashCommand, SystemKind, TerminalEvents,
-    UiOperation,
+use crate::cli::resolve_resume_path;
+use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
+use crate::permission_ui::InteractivePermission;
+use crate::session_ui::{
+    handle_clear, handle_exit, resolve_slash_resume, run_session_loop,
+    run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
+    PromptQueueView, SessionFactory, TerminalEvents, UiOperation,
 };
+use crate::tui::{NullView, SessionView, SystemKind};
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::derive_provider_scope;

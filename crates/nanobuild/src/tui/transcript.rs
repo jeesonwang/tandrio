@@ -166,18 +166,6 @@ impl TranscriptModel {
         }
     }
 
-    pub fn has_running_tool(&self) -> bool {
-        self.entries.iter().any(|entry| {
-            matches!(
-                entry,
-                TranscriptEntry::Tool {
-                    status: ToolStatus::Running,
-                    ..
-                }
-            )
-        })
-    }
-
     /// Insert a User row only. Does not call `begin_turn` / does not touch `turn_started`.
     pub fn echo_user(&mut self, text: &str, now: DateTime<Local>) {
         let id = self.alloc_id();
@@ -584,14 +572,21 @@ impl TranscriptModel {
             if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
                 *summary = final_summary.to_string();
             }
-            if output.is_empty() && !preview.is_empty() {
-                *output_base_offset = output_base_offset.saturating_add(append_capped_output(
+            let preview_already_present = if preview_truncated {
+                output.ends_with(preview)
+            } else {
+                output == preview
+            };
+            if !preview.is_empty() && !preview_already_present {
+                let prior_base_offset = *output_base_offset;
+                output.clear();
+                *output_base_offset = prior_base_offset.saturating_add(append_capped_output(
                     output,
                     output_truncated,
                     preview,
                 ));
-                *output_truncated |= preview_truncated;
             }
+            *output_truncated |= preview_truncated;
             *status = if ok {
                 ToolStatus::Ok
             } else {
@@ -1955,6 +1950,60 @@ mod tests {
             .expect("label and marker wrapping");
         assert!(copied_output.len() <= TOOL_OUTPUT_BYTES);
         assert_eq!(copied_output, output);
+    }
+
+    #[test]
+    fn finish_replaces_partial_stream_with_authoritative_truncated_preview() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "build".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "partial prefix\n".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "exit 0".into(),
+                preview: "authoritative tail\n".into(),
+                preview_truncated: true,
+            },
+            now(),
+            tick(),
+        );
+
+        let (id, output, truncated) = match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                id,
+                output,
+                output_truncated,
+                ..
+            } => (*id, output.as_str(), *output_truncated),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(output, "authoritative tail\n");
+        assert!(truncated);
+
+        let payload = match t.copy_payload(id) {
+            Some(CopyPayload::Tool(text)) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(!payload.contains("partial prefix"));
+        assert!(payload.ends_with("authoritative tail\n[output truncated]"));
     }
 
     #[test]

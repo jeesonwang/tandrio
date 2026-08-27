@@ -756,10 +756,7 @@ impl TuiView {
     }
 
     fn tool_animation_active(&self) -> bool {
-        if self.permission.is_some()
-            || self.confirmation.is_some()
-            || !self.transcript.has_running_tool()
-        {
+        if self.permission.is_some() || self.confirmation.is_some() {
             return false;
         }
         let page = self.page.max(1) as usize;
@@ -1173,6 +1170,7 @@ impl SessionView for TuiView {
         match ask {
             Some((name, summary)) => {
                 self.transcript.set_permission_ask(name, summary);
+                self.note_new_output();
                 self.permission = Some(PermissionCardState::new(name, summary));
                 self.turn_status
                     .set_permission_waiting(true, Instant::now());
@@ -1193,6 +1191,7 @@ impl SessionView for TuiView {
 
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
+        self.note_new_output();
         self.permission = None;
         self.turn_status
             .set_permission_waiting(false, Instant::now());
@@ -3124,6 +3123,32 @@ mod tests {
             "cue returns after the card closes\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn off_bottom_permission_audit_sets_cue_without_prior_output() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        assert!(!v.follow);
+        assert!(!v.new_output);
+
+        v.set_permission_ask(Some(("bash", "cargo test")));
+        assert!(
+            v.new_output,
+            "opening a permission audit entry must record unseen output"
+        );
+
+        v.new_output = false;
+        v.seen_revision = v.transcript.content_revision();
+        v.permission_resolved(false);
+        let _ = v.draw();
+        assert!(
+            v.new_output,
+            "denying the permission audit entry must record its status change"
+        );
+        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
     }
 
     #[test]

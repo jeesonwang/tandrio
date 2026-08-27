@@ -5,6 +5,8 @@ mod input;
 mod permission_headless;
 mod permission_ui;
 mod session_ui;
+#[cfg(test)]
+mod session_ui_tests;
 mod tui;
 
 use std::io::{self, IsTerminal, Read};
@@ -31,13 +33,10 @@ pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use session_ui::{
-    handle_clear, handle_exit, resolve_slash_resume, run_session_loop,
-    run_session_loop_with_factory, run_session_ui, run_session_ui_with_input,
-    run_session_ui_with_input_options, run_session_ui_with_options, InputEvent, PreparedSession,
-    PromptQueueView, SessionFactory, SessionUiOptions, TerminalEvents, UiOperation,
-    UninstalledHandleGuard,
+    handle_clear, handle_exit, resolve_slash_resume, run_session_loop, run_session_ui,
+    run_session_ui_with_input, run_session_ui_with_input_options, run_session_ui_with_options,
+    InputEvent, PromptQueueView, SessionUiOptions,
 };
-pub use tui::{NullView, SessionView, SystemKind};
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {

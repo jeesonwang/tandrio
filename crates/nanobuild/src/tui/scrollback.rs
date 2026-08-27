@@ -166,21 +166,27 @@ impl ScrollbackCache {
         })
     }
 
-    pub(crate) fn running_tool_in_view(&self, offset: usize, height: usize) -> bool {
+    fn entries_in_view(&self, offset: usize, height: usize) -> &[CachedEntry] {
+        if height == 0 || offset >= self.total_lines {
+            return &[];
+        }
         let visible_end = offset.saturating_add(height);
-        self.entries.iter().any(|entry| {
-            let running = matches!(
+        let first = self
+            .entries
+            .partition_point(|entry| entry.start_line + entry.lines.len() <= offset);
+        let len = self.entries[first..].partition_point(|entry| entry.start_line < visible_end);
+        &self.entries[first..first + len]
+    }
+
+    pub(crate) fn running_tool_in_view(&self, offset: usize, height: usize) -> bool {
+        self.entries_in_view(offset, height).iter().any(|entry| {
+            matches!(
                 entry.snapshot,
                 TranscriptEntry::Tool {
                     status: ToolStatus::Running,
                     ..
                 }
-            );
-            if !running {
-                return false;
-            }
-            let end = entry.start_line + entry.lines.len();
-            entry.start_line < visible_end && end > offset
+            )
         })
     }
 
@@ -395,6 +401,21 @@ mod tests {
 
     fn flatten(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn entries_in_view_partitions_directly_to_the_visible_span() {
+        let model = sample_model();
+        let tool_id = model.entries().last().expect("tool entry").id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 32);
+        let (tool_start, _) = cache.entry_span(tool_id).expect("cached tool span");
+
+        let visible = cache.entries_in_view(tool_start, 1);
+
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, tool_id);
+        assert!(cache.entries_in_view(tool_start, 0).is_empty());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind, TuiView};
 
-pub trait TerminalEvents {
+pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
         let _ = event;
         None
@@ -73,18 +73,18 @@ impl PromptQueueView {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiOperation {
+pub(crate) enum UiOperation {
     LoadingSession,
     ClearingSession,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionReplaceRequest {
-    pub operation: UiOperation,
-    pub resume_path: Option<PathBuf>,
+struct SessionReplaceRequest {
+    operation: UiOperation,
+    resume_path: Option<PathBuf>,
 }
 
-pub enum SessionReplacePhase {
+enum SessionReplacePhase {
     WaitingForOperation(SessionReplaceRequest),
     Cancelling(SessionReplaceRequest),
     Creating {
@@ -93,22 +93,22 @@ pub enum SessionReplacePhase {
     },
 }
 
-pub type SessionCreateFuture =
+pub(crate) type SessionCreateFuture =
     Pin<Box<dyn Future<Output = Result<PreparedSession, String>> + Send>>;
-pub type SessionFactory = Arc<dyn Fn(Option<PathBuf>) -> SessionCreateFuture + Send + Sync>;
+pub(crate) type SessionFactory = Arc<dyn Fn(Option<PathBuf>) -> SessionCreateFuture + Send + Sync>;
 
-pub struct UninstalledHandleGuard {
+pub(crate) struct UninstalledHandleGuard {
     handle: Option<SessionHandle>,
 }
 
 impl UninstalledHandleGuard {
-    pub fn capture(handle: SessionHandle) -> Self {
+    pub(crate) fn capture(handle: SessionHandle) -> Self {
         Self {
             handle: Some(handle),
         }
     }
 
-    pub fn take(&mut self) -> Option<SessionHandle> {
+    pub(crate) fn take(&mut self) -> Option<SessionHandle> {
         self.handle.take()
     }
 }
@@ -121,14 +121,14 @@ impl Drop for UninstalledHandleGuard {
     }
 }
 
-pub struct PreparedSession {
-    pub guard: UninstalledHandleGuard,
-    pub events: SessionEventReceiver,
-    pub items: Vec<ConversationItem>,
+pub(crate) struct PreparedSession {
+    pub(crate) guard: UninstalledHandleGuard,
+    pub(crate) events: SessionEventReceiver,
+    pub(crate) items: Vec<ConversationItem>,
 }
 
 impl PreparedSession {
-    pub async fn from_handle(handle: SessionHandle) -> Result<Self, String> {
+    pub(crate) async fn from_handle(handle: SessionHandle) -> Result<Self, String> {
         let guard = UninstalledHandleGuard::capture(handle);
         let events = guard
             .handle
@@ -619,7 +619,7 @@ pub async fn run_session_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_session_loop_with_factory<V: SessionView + TerminalEvents>(
+pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvents>(
     handle: SessionHandle,
     events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
