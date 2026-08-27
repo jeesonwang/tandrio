@@ -18,7 +18,7 @@ use nanobuild_types::ConversationItem;
 use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
 use ratatui::backend::TestBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Position, Rect};
+use ratatui::layout::{Alignment, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -455,12 +455,14 @@ impl TuiView {
                 Style::default().fg(rgb(DIM)),
             ))
         });
-        let cue_line = (screen.cue.height > 0 && self.new_output).then(|| {
-            Line::from(Span::styled(
-                truncate_cols(NEW_OUTPUT_CUE, width),
-                Style::default().fg(rgb(RUNNING)),
-            ))
-        });
+        let cue_line =
+            (screen.cue.height > 0 && self.new_output && self.permission.is_none() && !slash_open)
+                .then(|| {
+                    Line::from(Span::styled(
+                        truncate_cols(NEW_OUTPUT_CUE, width),
+                        Style::default().fg(rgb(RUNNING)),
+                    ))
+                });
         let max_input_rows = screen.input.height.saturating_sub(2).clamp(1, 6) as usize;
         let input_inner = if screen.input.height >= 2 {
             self.width.saturating_sub(2) as usize
@@ -549,17 +551,6 @@ impl TuiView {
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
         debug_assert!(screen.heights_sum() <= self.height);
-        let constraints = [
-            Constraint::Length(screen.header.height),
-            Constraint::Length(screen.transcript.height),
-            Constraint::Length(screen.card.height),
-            Constraint::Length(screen.confirmation.height),
-            Constraint::Length(screen.cue.height),
-            Constraint::Length(screen.toast.height),
-            Constraint::Length(screen.status.height),
-            Constraint::Length(screen.input.height),
-            Constraint::Length(screen.footer.height),
-        ];
         let draw_card = card_layout.clone();
         let draw_status = if screen.status.height > 0 {
             status_line
@@ -578,37 +569,20 @@ impl TuiView {
                 Block::default().style(Style::default().bg(reset_bg()).fg(rgb(FG))),
                 area,
             );
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints(constraints)
-                .split(area);
-            let header_a = chunks[0];
-            let trans_a = chunks[1];
-            let card_a = chunks[2];
-            let overlay_a = chunks[3];
-            let cue_a = chunks[4];
-            let toast_a = chunks[5];
-            let status_a = chunks[6];
-            let input_a = chunks[7];
-            let footer_a = chunks[8];
+            let header_a = screen.header;
+            let trans_a = screen.transcript;
+            let overlay_a = screen.confirmation;
+            let cue_a = screen.cue;
+            let toast_a = screen.toast;
+            let status_a = screen.status;
+            let input_a = screen.input;
+            let footer_a = screen.footer;
 
             if header_a.height > 0 {
                 f.render_widget(Paragraph::new(header_line), header_a);
             }
             if trans_a.height > 0 {
                 f.render_widget(Paragraph::new(transcript_lines), trans_a);
-            }
-            if let Some(layout) = draw_card.as_ref() {
-                let _ = card_a;
-                render_card(
-                    f,
-                    layout,
-                    &card_title,
-                    &card_header_lines,
-                    &card_body_lines,
-                    &card_footer_lines,
-                    card_selected,
-                );
             }
             if overlay_a.height > 0 && !overlay.is_empty() {
                 f.render_widget(Paragraph::new(overlay), overlay_a);
@@ -659,6 +633,17 @@ impl TuiView {
                         .alignment(Alignment::Right)
                         .style(Style::default().fg(rgb(DIM))),
                     footer_a,
+                );
+            }
+            if let Some(layout) = draw_card.as_ref() {
+                render_card(
+                    f,
+                    layout,
+                    &card_title,
+                    &card_header_lines,
+                    &card_body_lines,
+                    &card_footer_lines,
+                    card_selected,
                 );
             }
         })?;
@@ -2942,6 +2927,63 @@ mod tests {
         assert!(
             cue_y < toast_y && toast_y < status_y,
             "cue, toast, status order"
+        );
+    }
+
+    #[test]
+    fn slash_card_overlays_scrollback_without_moving_history() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        let before_area = v.transcript_area;
+        let before_page = v.page;
+        let before_scroll = v.scroll;
+        let before_top = buffer_row(&v, before_area.y);
+
+        v.handle_crossterm(key('/'));
+        let _ = v.draw();
+
+        assert_eq!(v.transcript_area, before_area);
+        assert_eq!(v.page, before_page);
+        assert_eq!(v.scroll, before_scroll);
+        assert_eq!(buffer_row(&v, before_area.y), before_top);
+        let card = v.card_layout.as_ref().expect("slash card");
+        assert!(
+            card.outer.y >= v.transcript_area.y
+                && card.outer.bottom() <= v.transcript_area.bottom(),
+            "slash card must be painted inside the scrollback surface\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn permission_card_overlays_scrollback_without_changing_baseline_geometry() {
+        let now = Instant::now();
+        let mut baseline = TuiView::headless_for_test(80, 24);
+        fill_users(&mut baseline, 40);
+        baseline.set_permission_ask(Some(("bash", "cargo test")));
+        baseline.permission = None;
+        let _ = baseline.draw_at(now);
+        let expected_area = baseline.transcript_area;
+        let expected_page = baseline.page;
+        let expected_scroll = baseline.scroll;
+        let expected_top = buffer_row(&baseline, expected_area.y);
+
+        let mut overlay = TuiView::headless_for_test(80, 24);
+        fill_users(&mut overlay, 40);
+        overlay.set_permission_ask(Some(("bash", "cargo test")));
+        let _ = overlay.draw_at(now);
+
+        assert_eq!(overlay.transcript_area, expected_area);
+        assert_eq!(overlay.page, expected_page);
+        assert_eq!(overlay.scroll, expected_scroll);
+        assert_eq!(buffer_row(&overlay, expected_area.y), expected_top);
+        let card = overlay.card_layout.as_ref().expect("permission card");
+        assert!(
+            card.outer.y >= overlay.transcript_area.y
+                && card.outer.bottom() <= overlay.transcript_area.bottom(),
+            "permission card must be painted inside the scrollback surface\n{}",
+            overlay.test_backend()
         );
     }
 

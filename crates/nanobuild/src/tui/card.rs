@@ -3,7 +3,7 @@ use std::ops::Range;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -87,16 +87,21 @@ pub(crate) struct ScreenLayout {
 
 impl ScreenLayout {
     pub(crate) fn heights_sum(&self) -> u16 {
-        self.header
+        let stacked = self
+            .header
             .height
             .saturating_add(self.transcript.height)
-            .saturating_add(self.card.height)
             .saturating_add(self.confirmation.height)
             .saturating_add(self.cue.height)
             .saturating_add(self.toast.height)
             .saturating_add(self.status.height)
             .saturating_add(self.input.height)
-            .saturating_add(self.footer.height)
+            .saturating_add(self.footer.height);
+        if self.mode == LayoutMode::Normal {
+            stacked
+        } else {
+            stacked.saturating_add(self.card.height)
+        }
     }
 }
 
@@ -371,7 +376,7 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 9]) 
     }
 }
 
-pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
+fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     let h = req.height;
     let w = req.width;
     if h == 0 {
@@ -630,6 +635,40 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     )
 }
 
+pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
+    let has_card = req.permission || req.slash_rows > 0;
+    if !has_card {
+        return allocate_stacked_screen(req);
+    }
+
+    let mut fallback = allocate_stacked_screen(req.clone());
+    let mut base_req = req.clone();
+    base_req.permission = false;
+    base_req.permission_body_lines = 0;
+    base_req.slash_rows = 0;
+    let mut base = allocate_stacked_screen(base_req);
+    let useful = useful_card_height(&req);
+    if base.transcript.height < useful {
+        if fallback.mode == LayoutMode::Normal {
+            fallback.mode = if req.permission {
+                LayoutMode::PermissionTiny
+            } else {
+                LayoutMode::SlashTiny
+            };
+        }
+        return fallback;
+    }
+
+    let height = preferred_card_height(&req).min(base.transcript.height);
+    base.card = Rect::new(
+        base.transcript.x,
+        base.transcript.bottom().saturating_sub(height),
+        base.transcript.width,
+        height,
+    );
+    base
+}
+
 pub(crate) fn render_card(
     frame: &mut Frame<'_>,
     layout: &CardLayout,
@@ -642,6 +681,8 @@ pub(crate) fn render_card(
     if layout.outer.width == 0 || layout.outer.height == 0 {
         return;
     }
+
+    frame.render_widget(Clear, layout.outer);
 
     let first_inner_y = if layout.header.height > 0 {
         layout.header.y
@@ -888,18 +929,28 @@ mod tests {
                                         screen.heights_sum(),
                                         screen.mode
                                     );
-                                    let mut y = 0u16;
-                                    for part in [
-                                        screen.header,
-                                        screen.transcript,
-                                        screen.card,
+                                    if screen.mode == LayoutMode::Normal && screen.card.height > 0 {
+                                        assert!(
+                                            screen.card.y >= screen.transcript.y
+                                                && screen.card.bottom()
+                                                    <= screen.transcript.bottom(),
+                                            "normal card must overlay the transcript at {w}x{h}"
+                                        );
+                                    }
+                                    let mut parts = vec![screen.header, screen.transcript];
+                                    if screen.mode != LayoutMode::Normal {
+                                        parts.push(screen.card);
+                                    }
+                                    parts.extend([
                                         screen.confirmation,
                                         screen.cue,
                                         screen.toast,
                                         screen.status,
                                         screen.input,
                                         screen.footer,
-                                    ] {
+                                    ]);
+                                    let mut y = 0u16;
+                                    for part in parts {
                                         if part.height == 0 {
                                             continue;
                                         }
@@ -1008,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn cue_hidden_when_card_requested() {
+    fn cue_row_is_reserved_while_card_requested() {
         let mut r = req(80, 24);
         r.permission = true;
         r.permission_body_lines = 2;
@@ -1016,9 +1067,11 @@ mod tests {
         r.cue = true;
         r.status = true;
         let screen = allocate_screen(r);
-        assert_eq!(screen.cue.height, 0);
+        assert_eq!(screen.cue.height, 1);
         assert_eq!(screen.status.height, 1);
         assert!(screen.card.height >= 5);
+        assert!(screen.card.y >= screen.transcript.y);
+        assert!(screen.card.bottom() <= screen.transcript.bottom());
         assert!(screen.input.height >= 3);
         assert!(screen.transcript.height >= 1);
     }
