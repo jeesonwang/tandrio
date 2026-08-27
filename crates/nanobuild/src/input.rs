@@ -6,7 +6,11 @@ pub enum SlashCommand {
     Clear,
     Compact,
     Rewind { target: Option<String> },
-    Resume { id: Option<String> },
+    Resume,
+    InvalidUsage {
+        command: &'static str,
+        usage: &'static str,
+    },
     Unknown(String),
 }
 
@@ -34,8 +38,10 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/rewind" => SlashCommand::Rewind {
                 target: parts.next().map(str::to_string),
             },
-            "/resume" => SlashCommand::Resume {
-                id: parts.next().map(str::to_string),
+            "/resume" if parts.next().is_none() => SlashCommand::Resume,
+            "/resume" => SlashCommand::InvalidUsage {
+                command: "/resume",
+                usage: "/resume",
             },
             other => SlashCommand::Unknown(other.to_string()),
         });
@@ -74,6 +80,21 @@ mod tests {
         assert!(matches!(
             parse_input("/rewind abc"),
             ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "abc"
+        ));
+    }
+
+    #[test]
+    fn resume_is_tui_picker_only_and_rejects_session_id_arguments() {
+        assert!(matches!(
+            parse_input("/resume"),
+            ParsedInput::Slash(SlashCommand::Resume)
+        ));
+        assert!(matches!(
+            parse_input("/resume abc"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/resume",
+                usage: "/resume"
+            })
         ));
     }
 }

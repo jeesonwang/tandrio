@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -38,9 +39,17 @@ impl TerminalEvents for TuiView {
 
 pub enum InputEvent {
     Line(String),
+    ResumeSession(PathBuf),
     CtrlC,
     Eof,
     Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPickerEntry {
+    pub path: PathBuf,
+    pub title: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -997,42 +1006,79 @@ fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
     }
 }
 
-pub fn resolve_slash_resume(current: &Path, id: &str) -> Result<PathBuf, String> {
+const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
+const SESSION_PREVIEW_MAX_LINES: usize = 64;
+const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
+
+fn session_id(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn session_preview_title(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    for _ in 0..SESSION_PREVIEW_MAX_LINES {
+        let mut bytes = Vec::new();
+        let n = Read::by_ref(&mut reader)
+            .take((SESSION_PREVIEW_MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut bytes)
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() > SESSION_PREVIEW_MAX_LINE_BYTES {
+            break;
+        }
+        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+            bytes.pop();
+        }
+        let line = std::str::from_utf8(&bytes).ok()?.trim();
+        let Ok(item) = serde_json::from_str::<ConversationItem>(line) else {
+            continue;
+        };
+        let ConversationItem::User(user) = item else {
+            continue;
+        };
+        let normalized = user.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            continue;
+        }
+        return Some(normalized.chars().take(SESSION_PREVIEW_TITLE_CHARS).collect());
+    }
+    None
+}
+
+pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
-    crate::cli::resolve_session_id(dir, id)
+    let paths = nanobuild_chat::list_session_paths(dir).map_err(|err| err.to_string())?;
+    Ok(paths
+        .into_iter()
+        .filter(|path| path != current)
+        .map(|path| {
+            let detail = session_id(&path);
+            let title = session_preview_title(&path).unwrap_or_else(|| "Untitled session".into());
+            SessionPickerEntry {
+                path,
+                title,
+                detail,
+            }
+        })
+        .collect())
 }
 
-fn show_session_list(view: &mut dyn SessionView, current: &Path) {
-    let Some(dir) = current.parent() else {
-        view.system("no session directory", SystemKind::Error);
-        return;
-    };
-    let paths = match nanobuild_chat::list_session_paths(dir) {
-        Ok(paths) => paths,
-        Err(err) => {
-            view.system(&err.to_string(), SystemKind::Error);
-            return;
+pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
+    match resume_picker_entries(current) {
+        Ok(entries) if entries.is_empty() => {
+            view.system("no previous session to resume", SystemKind::Info);
         }
-    };
-    if paths.is_empty() {
-        view.system("no session to resume", SystemKind::Info);
-        return;
+        Ok(entries) => view.set_session_picker(Some(&entries)),
+        Err(err) => view.system(&err, SystemKind::Error),
     }
-    view.system("sessions:", SystemKind::Info);
-    for path in &paths {
-        let id = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("?");
-        if path == current {
-            view.system(&format!("  {id}  (current)"), SystemKind::Info);
-        } else {
-            view.system(&format!("  {id}"), SystemKind::Info);
-        }
-    }
-    view.system("usage: /resume <id>", SystemKind::Info);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1141,6 +1187,32 @@ async fn dispatch_input(
                 view,
             )
             .await
+        }
+        InputEvent::ResumeSession(path) => {
+            view.set_session_picker(None);
+            if replace_phase.is_some() {
+                view.toast("session operation in progress", Duration::from_secs(2));
+                return None;
+            }
+            if path == handle.session_path() {
+                view.toast("already on this session", Duration::from_secs(2));
+                return None;
+            }
+            request_session_replace(
+                SessionReplaceRequest {
+                    operation: UiOperation::LoadingSession,
+                    resume_path: Some(path),
+                },
+                handle,
+                queue,
+                compact_rx,
+                rewind_rx,
+                cancel_ack,
+                replace_phase,
+                factory,
+                view,
+            );
+            None
         }
         InputEvent::CtrlC => {
             if pending_rewind.take().is_some() {
@@ -1316,32 +1388,8 @@ async fn handle_line(
             view.set_permission_mode(permission.bypass(), permission.accept_edits());
             view.system("accept-edits enabled", SystemKind::Info);
         }
-        ParsedInput::Slash(SlashCommand::Resume { id: None }) => {
-            show_session_list(view, &handle.session_path());
-        }
-        ParsedInput::Slash(SlashCommand::Resume { id: Some(id) }) => {
-            match resolve_slash_resume(&handle.session_path(), &id) {
-                Ok(path) if path == handle.session_path() => {
-                    view.system(&format!("already on {id}"), SystemKind::Info);
-                }
-                Ok(path) => {
-                    request_session_replace(
-                        SessionReplaceRequest {
-                            operation: UiOperation::LoadingSession,
-                            resume_path: Some(path),
-                        },
-                        handle,
-                        queue,
-                        compact_rx,
-                        rewind_rx,
-                        cancel_ack,
-                        replace_phase,
-                        factory,
-                        view,
-                    );
-                }
-                Err(err) => view.system(&err, SystemKind::Error),
-            }
+        ParsedInput::Slash(SlashCommand::Resume) => {
+            open_session_picker(view, &handle.session_path());
         }
         ParsedInput::Slash(SlashCommand::Compact) => {
             if session_busy(queue, compact_rx, rewind_rx) {
@@ -1414,6 +1462,12 @@ async fn handle_line(
                 handle_exit(handle, false).await;
                 return Some(0);
             }
+        }
+        ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+            view.system(
+                &format!("invalid usage for {command}; usage: {usage}"),
+                SystemKind::Error,
+            );
         }
         ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
             view.system(&format!("unknown command: {cmd}"), SystemKind::Info);

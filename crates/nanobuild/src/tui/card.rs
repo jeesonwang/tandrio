@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::{wrap_display, FG, INPUT_FOCUS, SLASH_SEL};
+use super::{wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, SLASH_SEL};
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
 
@@ -165,24 +165,30 @@ pub(crate) fn slash_row(
     selected: bool,
     inner_width: usize,
     show_help: bool,
-) -> String {
+) -> Line<'static> {
     if inner_width == 0 {
-        return String::new();
+        return Line::default();
     }
     let marker = if selected { "› " } else { "  " };
-    let mut line = format!("{marker}{command}");
+    let command_text = truncate_width(&format!("{marker}{command}"), inner_width);
+    let mut spans = vec![Span::styled(
+        command_text.clone(),
+        Style::default().fg(rgb(BRANCH)),
+    )];
     if show_help && !help.is_empty() {
-        let used = UnicodeWidthStr::width(line.as_str());
+        let used = UnicodeWidthStr::width(command_text.as_str());
         let budget = inner_width.saturating_sub(used.saturating_add(1));
         if budget > 0 {
             let help = truncate_width(help, budget);
             if !help.is_empty() {
-                line.push(' ');
-                line.push_str(&help);
+                spans.push(Span::styled(
+                    format!(" {help}"),
+                    Style::default().fg(rgb(DIM)),
+                ));
             }
         }
     }
-    truncate_width(&line, inner_width)
+    Line::from(spans)
 }
 
 pub(crate) fn layout_card(
@@ -674,7 +680,7 @@ pub(crate) fn render_card(
     layout: &CardLayout,
     title: &str,
     header_lines: &[String],
-    body_lines: &[String],
+    body_lines: &[Line<'static>],
     footer_lines: &[String],
     selected: Option<usize>,
 ) {
@@ -723,8 +729,29 @@ pub(crate) fn render_card(
     }
     frame.render_widget(block, layout.outer);
 
-    let paint = |frame: &mut Frame<'_>,
-                 lines: &[String],
+    let paint_plain = |frame: &mut Frame<'_>,
+                       lines: &[String],
+                       area: Rect,
+                       start: usize| {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let width = area.width as usize;
+        let rows: Vec<Line> = (0..area.height as usize)
+            .map(|row| {
+                let idx = start.saturating_add(row);
+                let text = lines
+                    .get(idx)
+                    .map(|line| truncate_width(line, width))
+                    .unwrap_or_default();
+                Line::from(Span::styled(text, Style::default().fg(rgb(FG))))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), area);
+    };
+
+    let paint_body = |frame: &mut Frame<'_>,
+                 lines: &[Line<'static>],
                  area: Rect,
                  start: usize,
                  selected: Option<usize>| {
@@ -735,34 +762,29 @@ pub(crate) fn render_card(
         let rows: Vec<Line> = (0..area.height as usize)
             .map(|row| {
                 let idx = start.saturating_add(row);
-                let mut text = lines
-                    .get(idx)
-                    .map(|line| truncate_width(line, width))
-                    .unwrap_or_default();
-                let style = if selected == Some(idx) {
-                    let used = UnicodeWidthStr::width(text.as_str());
+                let mut line = lines.get(idx).cloned().unwrap_or_default();
+                if selected == Some(idx) {
+                    let used = line.width();
                     if used < width {
-                        text.push_str(&" ".repeat(width - used));
+                        line.push_span(Span::raw(" ".repeat(width - used)));
                     }
-                    Style::default().fg(rgb(FG)).bg(rgb(SLASH_SEL))
-                } else {
-                    Style::default().fg(rgb(FG))
-                };
-                Line::from(Span::styled(text, style))
+                    line = line.patch_style(Style::default().bg(rgb(SLASH_SEL)));
+                }
+                line
             })
             .collect();
         frame.render_widget(Paragraph::new(rows), area);
     };
 
-    paint(frame, header_lines, layout.header, 0, None);
-    paint(
+    paint_plain(frame, header_lines, layout.header, 0);
+    paint_body(
         frame,
         body_lines,
         layout.body,
         layout.visible_body.start,
         selected,
     );
-    paint(frame, footer_lines, layout.footer, 0, None);
+    paint_plain(frame, footer_lines, layout.footer, 0);
 }
 
 #[cfg(test)]

@@ -7,9 +7,9 @@ use crate::cli::resolve_resume_path;
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    handle_clear, handle_exit, resolve_slash_resume, run_session_loop,
+    handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
     run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
-    PromptQueueView, SessionFactory, TerminalEvents, UiOperation,
+    PromptQueueView, SessionFactory, SessionPickerEntry, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SystemKind};
 use nanobuild_agent::AgentDefinition;
@@ -89,6 +89,7 @@ struct RecordingView {
     ticks: Arc<AtomicUsize>,
     terminal_events: Arc<AtomicUsize>,
     ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
+    session_pickers: Arc<Mutex<Vec<Option<Vec<SessionPickerEntry>>>>>,
     turn_ended: Arc<AtomicUsize>,
 }
 
@@ -100,6 +101,7 @@ impl RecordingView {
             ticks: Arc::new(AtomicUsize::new(0)),
             terminal_events: Arc::new(AtomicUsize::new(0)),
             ui_ops: Arc::new(Mutex::new(Vec::new())),
+            session_pickers: Arc::new(Mutex::new(Vec::new())),
             turn_ended: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -176,6 +178,13 @@ impl SessionView for RecordingView {
     }
     fn set_session_replace_pending(&mut self, pending: bool) {
         self.inner.set_session_replace_pending(pending);
+    }
+    fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
+        self.session_pickers
+            .lock()
+            .expect("session_pickers")
+            .push(entries.map(<[SessionPickerEntry]>::to_vec));
+        self.inner.set_session_picker(entries);
     }
     fn toast(&mut self, text: &str, _duration: Duration) {
         self.toasts.lock().expect("toasts").push(text.to_string());
@@ -407,11 +416,14 @@ fn parse_slash_commands() {
     ));
     assert!(matches!(
         parse_input("/resume"),
-        ParsedInput::Slash(SlashCommand::Resume { id: None })
+        ParsedInput::Slash(SlashCommand::Resume)
     ));
     assert!(matches!(
         parse_input("/resume abc"),
-        ParsedInput::Slash(SlashCommand::Resume { id: Some(ref s) }) if s == "abc"
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/resume",
+            usage: "/resume"
+        })
     ));
     assert!(matches!(
         parse_input("/yes"),
@@ -950,34 +962,33 @@ async fn session_ui_new_session_receives_resume_path() {
     assert!(!jsonl.lines().next().unwrap().contains("old-sys"));
 }
 
-#[test]
-fn resolve_slash_resume_exact_prefix_and_errors() {
+#[tokio::test]
+async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     let dir = tempfile::tempdir().unwrap();
-    let a_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let b_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab";
-    let c_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    let a = dir.path().join(format!("{a_id}.jsonl"));
-    let b = dir.path().join(format!("{b_id}.jsonl"));
-    let c = dir.path().join(format!("{c_id}.jsonl"));
-    std::fs::write(&a, "").unwrap();
-    std::fs::write(&b, "").unwrap();
-    std::fs::write(&c, "").unwrap();
+    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (previous_id, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("  investigate   picker\nlayout  ".into())
+        .await
+        .unwrap();
+    drop(chat);
 
-    assert_eq!(resolve_slash_resume(&a, c_id).unwrap(), c);
-    assert_eq!(
-        resolve_slash_resume(&a, &format!("{c_id}.jsonl")).unwrap(),
-        c
-    );
-    assert_eq!(resolve_slash_resume(&a, "bbbb").unwrap(), c);
-    assert_eq!(resolve_slash_resume(&a, a_id).unwrap(), a);
-    let err = resolve_slash_resume(&a, "aaaaaaaa").unwrap_err();
-    assert!(err.contains("ambiguous"), "{err}");
-    let err = resolve_slash_resume(&a, "zzz").unwrap_err();
-    assert!(err.contains("no session"), "{err}");
+    let entries = resume_picker_entries(&current).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, previous);
+    assert_eq!(entries[0].title, "investigate picker layout");
+    assert_eq!(entries[0].detail, previous_id);
+
+    let mut view = RecordingView::new();
+    open_session_picker(&mut view, &current);
+    let opened = view.session_pickers.lock().expect("session_pickers");
+    assert_eq!(opened.as_slice(), &[Some(entries)]);
 }
 
 #[tokio::test]
-async fn slash_resume_loads_named_session() {
+async fn resume_picker_selection_loads_selected_session() {
     let dir = tempfile::tempdir().unwrap();
     let (id_a, path_a) = nanobuild_chat::create_session_file(dir.path()).unwrap();
     let (id_b, path_b) = nanobuild_chat::create_session_file(dir.path()).unwrap();
@@ -1008,7 +1019,7 @@ async fn slash_resume_loads_named_session() {
     .unwrap();
     let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
     input_tx
-        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .send(InputEvent::ResumeSession(path_b.clone()))
         .unwrap();
     let code = timeout(Duration::from_secs(15), async {
         while done.load(Ordering::SeqCst) < 1 {
@@ -1554,7 +1565,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
 
 #[tokio::test]
 async fn busy_resume_waits_for_cancel_ack_before_factory() {
-    let (_dir, _id_a, path_a, id_b, _path_b) = two_session_files();
+    let (_dir, _id_a, path_a, _id_b, path_b) = two_session_files();
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let handle = spawn_latched_handle_at(open_rx, path_a, false);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1563,7 +1574,7 @@ async fn busy_resume_waits_for_cancel_ack_before_factory() {
 
     sleep(Duration::from_millis(50)).await;
     input_tx
-        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .send(InputEvent::ResumeSession(path_b))
         .unwrap();
     sleep(Duration::from_millis(80)).await;
     assert_eq!(
@@ -1591,7 +1602,7 @@ async fn busy_resume_waits_for_cancel_ack_before_factory() {
 
 #[tokio::test]
 async fn queued_prompt_resume_enters_cancelling_not_creating() {
-    let (_dir, _id_a, path_a, id_b, _path_b) = two_session_files();
+    let (_dir, _id_a, path_a, _id_b, path_b) = two_session_files();
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let handle = spawn_latched_handle_at(open_rx, path_a, true);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1602,7 +1613,7 @@ async fn queued_prompt_resume_enters_cancelling_not_creating() {
     input_tx.send(InputEvent::Line("two".into())).unwrap();
     sleep(Duration::from_millis(50)).await;
     input_tx
-        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .send(InputEvent::ResumeSession(path_b))
         .unwrap();
     sleep(Duration::from_millis(80)).await;
     assert_eq!(
@@ -1622,7 +1633,7 @@ async fn queued_prompt_resume_enters_cancelling_not_creating() {
 
 #[tokio::test]
 async fn resume_waits_for_rewind_without_cancel() {
-    let (_dir, _id_a, path_a, id_b, _path_b) = two_session_files();
+    let (_dir, _id_a, path_a, _id_b, path_b) = two_session_files();
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let (handle, latch) = spawn_latched_rewind_handle_at(open_rx, path_a);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1650,7 +1661,7 @@ async fn resume_waits_for_rewind_without_cancel() {
     });
     confirm_rewind(&input_tx, &latch).await;
     input_tx
-        .send(InputEvent::Line(format!("/resume {id_b}")))
+        .send(InputEvent::ResumeSession(path_b))
         .unwrap();
     sleep(Duration::from_millis(80)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);

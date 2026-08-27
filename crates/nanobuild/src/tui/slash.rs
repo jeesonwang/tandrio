@@ -7,42 +7,42 @@ pub struct SlashEntry {
 const COMMANDS: &[SlashEntry] = &[
     SlashEntry {
         command: "/help",
-        help: "show this list",
+        help: "Browse commands and keyboard shortcuts",
         tab: "/help",
     },
     SlashEntry {
         command: "/always-approve",
-        help: "auto-approve remaining tool calls",
+        help: "Enable always-approve mode (skip all permission prompts)",
         tab: "/always-approve",
     },
     SlashEntry {
         command: "/accept-edits",
-        help: "auto-approve file edits this session",
+        help: "Enable accept-edits mode (auto-approve file edits)",
         tab: "/accept-edits",
     },
     SlashEntry {
         command: "/resume",
-        help: "list sessions, or switch to one",
-        tab: "/resume ",
+        help: "Resume a previous session",
+        tab: "/resume",
     },
     SlashEntry {
         command: "/clear",
-        help: "start a new session (keeps the old JSONL)",
+        help: "Start a new session",
         tab: "/clear",
     },
     SlashEntry {
         command: "/compact",
-        help: "summarize older turns",
+        help: "Compact conversation history",
         tab: "/compact",
     },
     SlashEntry {
         command: "/rewind",
-        help: "restore files and conversation to prompt N",
+        help: "Rewind to a previous turn",
         tab: "/rewind ",
     },
     SlashEntry {
         command: "/exit",
-        help: "exit",
+        help: "Quit the application",
         tab: "/exit",
     },
 ];
@@ -85,5 +85,38 @@ mod tests {
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
         assert_eq!(slash_matches("/").len(), 8);
+    }
+
+    #[test]
+    fn command_descriptions_follow_grok_build_style_without_renaming_commands() {
+        let rows: Vec<_> = slash_commands()
+            .iter()
+            .map(|entry| (entry.command, entry.help, entry.tab))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "/help",
+                    "Browse commands and keyboard shortcuts",
+                    "/help"
+                ),
+                (
+                    "/always-approve",
+                    "Enable always-approve mode (skip all permission prompts)",
+                    "/always-approve"
+                ),
+                (
+                    "/accept-edits",
+                    "Enable accept-edits mode (auto-approve file edits)",
+                    "/accept-edits"
+                ),
+                ("/resume", "Resume a previous session", "/resume"),
+                ("/clear", "Start a new session", "/clear"),
+                ("/compact", "Compact conversation history", "/compact"),
+                ("/rewind", "Rewind to a previous turn", "/rewind "),
+                ("/exit", "Quit the application", "/exit"),
+            ]
+        );
     }
 }

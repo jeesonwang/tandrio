@@ -29,7 +29,7 @@ use chrono::Local;
 use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
-use crate::session_ui::{PromptQueueView, UiOperation};
+use crate::session_ui::{PromptQueueView, SessionPickerEntry, UiOperation};
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -62,6 +62,7 @@ pub trait SessionView: Send {
     fn clear_input(&mut self);
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
+    fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>);
     fn toast(&mut self, text: &str, duration: Duration);
 }
 
@@ -124,6 +125,8 @@ impl SessionView for NullView {
     fn set_ui_operation(&mut self, _operation: Option<UiOperation>) {}
 
     fn set_session_replace_pending(&mut self, _pending: bool) {}
+
+    fn set_session_picker(&mut self, _entries: Option<&[SessionPickerEntry]>) {}
 
     fn toast(&mut self, _text: &str, _duration: Duration) {}
 }

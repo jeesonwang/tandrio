@@ -43,7 +43,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
-use crate::session_ui::{InputEvent, PromptQueueView, UiOperation};
+use crate::session_ui::{InputEvent, PromptQueueView, SessionPickerEntry, UiOperation};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
@@ -64,6 +64,35 @@ struct InputLayout {
 struct Toast {
     text: String,
     until: Instant,
+}
+
+struct SessionPickerState {
+    entries: Vec<SessionPickerEntry>,
+    selected: usize,
+}
+
+impl SessionPickerState {
+    fn new(entries: &[SessionPickerEntry]) -> Option<Self> {
+        (!entries.is_empty()).then(|| Self {
+            entries: entries.to_vec(),
+            selected: 0,
+        })
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let len = self.entries.len();
+        if len == 0 {
+            self.selected = 0;
+        } else if delta < 0 {
+            self.selected = if self.selected == 0 {
+                len - 1
+            } else {
+                self.selected - 1
+            };
+        } else if delta > 0 {
+            self.selected = (self.selected + 1) % len;
+        }
+    }
 }
 
 impl TuiTerminal {
@@ -115,6 +144,7 @@ pub struct TuiView {
     accept_edits: bool,
     queued: usize,
     permission: Option<PermissionCardState>,
+    session_picker: Option<SessionPickerState>,
     confirmation: Option<String>,
     follow: bool,
     scroll: usize,
@@ -202,6 +232,7 @@ impl TuiView {
             accept_edits: false,
             queued: 0,
             permission: None,
+            session_picker: None,
             confirmation: None,
             follow: true,
             scroll: 0,
@@ -253,7 +284,13 @@ impl TuiView {
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
-            Event::Paste(_) if self.permission.is_some() || self.confirmation.is_some() => None,
+            Event::Paste(_)
+                if self.permission.is_some()
+                    || self.confirmation.is_some()
+                    || self.session_picker.is_some() =>
+            {
+                None
+            }
             Event::Paste(text) => {
                 self.input.insert_str(&text);
                 None
@@ -268,7 +305,7 @@ impl TuiView {
     }
 
     fn slash_card_open(&self) -> bool {
-        self.permission.is_none() && self.input.overlay_open()
+        self.permission.is_none() && self.session_picker.is_none() && self.input.overlay_open()
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
@@ -277,6 +314,9 @@ impl TuiView {
         }
         if self.confirmation.is_some() {
             return self.handle_confirmation_key(key);
+        }
+        if self.session_picker.is_some() {
+            return self.handle_session_picker_key(key);
         }
         if self.slash_card_open() {
             return self.handle_slash_key(key);
@@ -342,6 +382,42 @@ impl TuiView {
         }
     }
 
+    fn handle_session_picker_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::Up => {
+                if let Some(state) = self.session_picker.as_mut() {
+                    state.move_selection(-1);
+                }
+                None
+            }
+            KeyCode::Down => {
+                if let Some(state) = self.session_picker.as_mut() {
+                    state.move_selection(1);
+                }
+                None
+            }
+            KeyCode::Esc => {
+                self.session_picker = None;
+                None
+            }
+            KeyCode::Enter if self.replace_pending => {
+                self.toast("session operation in progress", Duration::from_secs(2));
+                None
+            }
+            KeyCode::Enter => {
+                let path = self
+                    .session_picker
+                    .as_ref()
+                    .and_then(|state| state.entries.get(state.selected))
+                    .map(|entry| entry.path.clone());
+                self.session_picker = None;
+                path.map(InputEvent::ResumeSession)
+            }
+            KeyCode::PageUp | KeyCode::PageDown => None,
+            _ => None,
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.handle_wheel(-1),
@@ -363,6 +439,10 @@ impl TuiView {
         }
         if self.slash_card_open() {
             self.input.move_slash(dir);
+            return;
+        }
+        if let Some(state) = self.session_picker.as_mut() {
+            state.move_selection(dir);
             return;
         }
         self.scroll_by(dir.saturating_mul(3));
@@ -413,6 +493,11 @@ impl TuiView {
         } else {
             Vec::new()
         };
+        let picker_rows = self
+            .session_picker
+            .as_ref()
+            .map(|state| state.entries.len())
+            .unwrap_or(0);
         let permission_footer_lines = if self.permission.is_some() {
             permission_footer(inner_w).len() as u16
         } else {
@@ -433,7 +518,7 @@ impl TuiView {
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
-            slash_rows: slash_entries.len(),
+            slash_rows: picker_rows.max(slash_entries.len()),
             confirmation: self.confirmation.is_some(),
             cue: self.new_output,
             toast: self.toast.is_some(),
@@ -456,7 +541,11 @@ impl TuiView {
             ))
         });
         let cue_line =
-            (screen.cue.height > 0 && self.new_output && self.permission.is_none() && !slash_open)
+            (screen.cue.height > 0
+                && self.new_output
+                && self.permission.is_none()
+                && self.session_picker.is_none()
+                && !slash_open)
                 .then(|| {
                     Line::from(Span::styled(
                         truncate_cols(NEW_OUTPUT_CUE, width),
@@ -495,7 +584,12 @@ impl TuiView {
                 .map(|state| {
                     card_title = permission_title(screen.card.width).to_string();
                     card_header_lines = vec![tool_label(&state.tool_name).to_string()];
-                    card_body_lines = wrap_card_lines(&state.summary, inner_w);
+                    card_body_lines = wrap_card_lines(&state.summary, inner_w)
+                        .into_iter()
+                        .map(|line| {
+                            Line::from(Span::styled(line, Style::default().fg(rgb(FG))))
+                        })
+                        .collect();
                     card_footer_lines = permission_footer(inner_w);
                     state.body_scroll
                 })
@@ -513,6 +607,39 @@ impl TuiView {
                 state.body_scroll = state.body_scroll.min(max);
             }
             card_layout = Some(layout);
+        } else if let Some(state) = self.session_picker.as_ref().filter(|_| screen.card.height > 0) {
+            let selected = state.selected;
+            let show_detail = screen.mode != LayoutMode::SlashTiny;
+            card_title = "Resume session · ↑/↓ select · Enter · Esc".to_string();
+            card_body_lines = state
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    slash_row(
+                        &entry.title,
+                        &entry.detail,
+                        i == selected,
+                        inner_w,
+                        show_detail,
+                    )
+                })
+                .collect();
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = Some(selected);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -546,7 +673,9 @@ impl TuiView {
             .into_iter()
             .take(screen.confirmation.height as usize)
             .collect();
-        let input_blocked = self.permission.is_some() || self.confirmation.is_some();
+        let input_blocked = self.permission.is_some()
+            || self.confirmation.is_some()
+            || self.session_picker.is_some();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -709,7 +838,14 @@ impl TuiView {
         let pos = Position::new(col, row);
         if let Some(layout) = &self.card_layout {
             if layout.outer.contains(pos) {
-                if self.slash_card_open() {
+                if let Some(state) = self.session_picker.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        state.selected = idx.min(state.entries.len().saturating_sub(1));
+                        self.dirty = true;
+                    }
+                } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
@@ -720,7 +856,7 @@ impl TuiView {
                 return;
             }
         }
-        if self.permission.is_some() || self.slash_card_open() {
+        if self.permission.is_some() || self.session_picker.is_some() || self.slash_card_open() {
             return;
         }
         if self.confirmation.is_some() || self.confirmation_area.contains(pos) {
@@ -741,7 +877,10 @@ impl TuiView {
     }
 
     fn tool_animation_active(&self) -> bool {
-        if self.permission.is_some() || self.confirmation.is_some() {
+        if self.permission.is_some()
+            || self.confirmation.is_some()
+            || self.session_picker.is_some()
+        {
             return false;
         }
         let page = self.page.max(1) as usize;
@@ -1281,6 +1420,13 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
+        self.session_picker = entries.and_then(SessionPickerState::new);
+        self.input.clear();
+        self.focus = Focus::Input;
+        self.dirty = true;
+    }
+
     fn toast(&mut self, text: &str, duration: Duration) {
         self.toast = Some(Toast {
             text: text.to_string(),
@@ -1574,6 +1720,7 @@ mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     fn key(c: char) -> Event {
@@ -3045,6 +3192,78 @@ mod tests {
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(s)) if s == "/exit"
         ));
+    }
+
+    #[test]
+    fn slash_card_uses_theme_color_for_command_and_dim_color_for_help() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for c in "/res".chars() {
+            assert!(v.handle_crossterm(key(c)).is_none());
+        }
+        let _ = v.draw();
+
+        let row = find_row(&v, "/resume").expect("resume slash row");
+        let text = buffer_row(&v, row);
+        let command_x = text.find("/resume").expect("command column") as u16;
+        let help_x = text
+            .find("Resume a previous session")
+            .expect("help column") as u16;
+        let buffer = v.test_backend().buffer();
+
+        assert_eq!(buffer[(command_x, row)].fg, rgb(BRANCH));
+        assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
+        assert_eq!(buffer[(command_x, row)].bg, rgb(super::super::SLASH_SEL));
+        assert_eq!(buffer[(help_x, row)].bg, rgb(super::super::SLASH_SEL));
+    }
+
+    #[test]
+    fn resume_picker_overlays_history_and_emits_selected_path() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        let before_area = v.transcript_area;
+        let before_page = v.page;
+        let before_scroll = v.scroll;
+        let entries = vec![
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/first.jsonl"),
+                title: "First conversation".into(),
+                detail: "first".into(),
+            },
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/second.jsonl"),
+                title: "Second conversation".into(),
+                detail: "second".into(),
+            },
+        ];
+
+        v.set_session_picker(Some(&entries));
+        let _ = v.draw();
+        assert_eq!(v.transcript_area, before_area);
+        assert_eq!(v.page, before_page);
+        assert_eq!(v.scroll, before_scroll);
+        assert!(buffer_has(&v, "Resume session"));
+        assert!(buffer_has(&v, "First conversation"));
+        assert!(buffer_has(&v, "Second conversation"));
+
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path)) if path == PathBuf::from("/tmp/second.jsonl")
+        ));
+        assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn resume_picker_escape_closes_without_submitting() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[SessionPickerEntry {
+            path: PathBuf::from("/tmp/first.jsonl"),
+            title: "First conversation".into(),
+            detail: "first".into(),
+        }]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.session_picker.is_none());
     }
 
     #[test]
