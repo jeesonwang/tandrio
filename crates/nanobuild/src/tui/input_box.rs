@@ -355,13 +355,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tab_resume_adds_space_enter_does_not() {
+    fn tab_resume_completes_without_argument_space() {
         let mut box_ = InputBox::default();
         for c in "/res".chars() {
             box_.insert(c);
         }
         box_.tab_complete();
-        assert_eq!(box_.buffer(), "/resume ");
+        assert_eq!(box_.buffer(), "/resume");
+    }
+
+    #[test]
+    fn enter_submits_completed_exit_command() {
         let mut box_ = InputBox::default();
         for c in "/ex".chars() {
             box_.insert(c);

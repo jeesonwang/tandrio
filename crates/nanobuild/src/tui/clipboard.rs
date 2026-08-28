@@ -23,6 +23,7 @@ pub(crate) trait Clipboard: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyKind {
+    Selection,
     Thought,
     Tool,
 }

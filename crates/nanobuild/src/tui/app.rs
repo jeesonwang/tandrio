@@ -32,6 +32,7 @@ use super::card::{
 };
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
+use super::text_selection::{TextPoint, TextSelection};
 use super::turn_status::TurnStatus;
 use super::CopyPayload;
 #[cfg(test)]
@@ -70,6 +71,13 @@ struct Toast {
 struct SessionPickerState {
     entries: Vec<SessionPickerEntry>,
     selected: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TextSelectionState {
+    selection: TextSelection,
+    dragging: bool,
+    generation: u64,
 }
 
 impl SessionPickerState {
@@ -175,6 +183,7 @@ pub struct TuiView {
     copy_tx: tokio::sync::mpsc::UnboundedSender<CopyResult>,
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
+    text_selection: Option<TextSelectionState>,
 }
 
 impl TuiView {
@@ -264,6 +273,7 @@ impl TuiView {
             copy_tx,
             copy_rx,
             copy_in_flight: 0,
+            text_selection: None,
         }
     }
 
@@ -284,6 +294,7 @@ impl TuiView {
             Event::Resize(w, h) => {
                 self.width = w;
                 self.height = h;
+                self.text_selection = None;
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
@@ -447,8 +458,103 @@ impl TuiView {
                 self.handle_permission_hover(mouse.column, mouse.row);
                 None
             }
-            MouseEventKind::Down(MouseButton::Left) => self.handle_click(mouse.column, mouse.row),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.text_selection = None;
+                self.begin_text_selection(mouse.column, mouse.row);
+                self.handle_click(mouse.column, mouse.row)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.update_text_selection(mouse.column, mouse.row);
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.finish_text_selection(mouse.column, mouse.row);
+                None
+            }
             _ => None,
+        }
+    }
+
+    fn begin_text_selection(&mut self, column: u16, row: u16) {
+        if self.permission.is_some()
+            || self.confirmation.is_some()
+            || self.session_picker.is_some()
+            || self.slash_card_open()
+        {
+            return;
+        }
+        self.sync_scrollback();
+        let Some(point) = self.text_point_at(column, row, true, None) else {
+            return;
+        };
+        self.text_selection = Some(TextSelectionState {
+            selection: TextSelection {
+                anchor: point,
+                head: point,
+            },
+            dragging: false,
+            generation: self.scrollback.generation(),
+        });
+    }
+
+    fn update_text_selection(&mut self, column: u16, row: u16) {
+        self.sync_scrollback();
+        let Some(anchor) = self.text_selection.map(|state| state.selection.anchor) else {
+            return;
+        };
+        let Some(point) = self.text_point_at(column, row, false, Some(anchor)) else {
+            return;
+        };
+        if let Some(state) = self.text_selection.as_mut() {
+            state.selection.head = point;
+            state.dragging = !state.selection.is_empty();
+        }
+    }
+
+    fn finish_text_selection(&mut self, column: u16, row: u16) {
+        self.update_text_selection(column, row);
+        let Some(state) = self.text_selection else {
+            return;
+        };
+        if !state.dragging {
+            self.text_selection = None;
+            return;
+        }
+        let Some(text) = self.scrollback.selected_text(state.selection) else {
+            self.text_selection = None;
+            return;
+        };
+        if text.is_empty() {
+            self.text_selection = None;
+            return;
+        }
+        self.spawn_copy(CopyKind::Selection, text);
+    }
+
+    fn text_point_at(
+        &self,
+        column: u16,
+        row: u16,
+        exact: bool,
+        anchor: Option<TextPoint>,
+    ) -> Option<TextPoint> {
+        let area = self.transcript_area;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if exact && !area.contains(Position::new(column, row)) {
+            return None;
+        }
+        let row = row.clamp(area.y, area.bottom().saturating_sub(1));
+        let column = column.clamp(area.x, area.right().saturating_sub(1));
+        let offset = self
+            .scroll
+            .saturating_add(row.saturating_sub(area.y) as usize);
+        let column = column.saturating_sub(area.x) as usize;
+        if exact {
+            self.scrollback.text_point(offset, column, true)
+        } else {
+            self.scrollback.nearest_text_point(offset, column, anchor?)
         }
     }
 
@@ -660,6 +766,7 @@ impl TuiView {
         } else {
             Vec::new()
         };
+        let selection_highlights = self.selection_highlights(offset, page as usize);
 
         let mut card_layout = None;
         let mut card_title = String::new();
@@ -809,6 +916,7 @@ impl TuiView {
             }
             if trans_a.height > 0 {
                 f.render_widget(Paragraph::new(transcript_lines), trans_a);
+                render_text_selection(f, trans_a, &selection_highlights);
             }
             if overlay_a.height > 0 && !overlay.is_empty() {
                 f.render_widget(Paragraph::new(overlay), overlay_a);
@@ -912,6 +1020,12 @@ impl TuiView {
     fn sync_scrollback(&mut self) {
         self.scrollback
             .sync(&self.transcript, self.width.max(1) as usize);
+        if self
+            .text_selection
+            .is_some_and(|state| state.generation != self.scrollback.generation())
+        {
+            self.text_selection = None;
+        }
         self.last_total = self.scrollback.total_lines();
     }
 
@@ -921,6 +1035,23 @@ impl TuiView {
             .visible_painted(offset, height)
             .into_iter()
             .map(|line| paint_entry_line(line.clone(), width, self.animation_tick))
+            .collect()
+    }
+
+    fn selection_highlights(
+        &self,
+        offset: usize,
+        height: usize,
+    ) -> Vec<(usize, std::ops::Range<usize>)> {
+        let Some(state) = self.text_selection.filter(|state| state.dragging) else {
+            return Vec::new();
+        };
+        (0..height)
+            .filter_map(|row| {
+                self.scrollback
+                    .selected_cells(state.selection, offset.saturating_add(row))
+                    .map(|cells| (row, cells))
+            })
             .collect()
     }
 
@@ -1194,6 +1325,7 @@ impl TuiView {
             match result.result {
                 Ok(()) => {
                     let text = match result.kind {
+                        CopyKind::Selection => "Copied selection",
                         CopyKind::Thought => "Copied thought",
                         CopyKind::Tool => "Copied tool output",
                     };
@@ -1715,6 +1847,30 @@ fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Lin
                 spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
             }
             Line::from(spans)
+        }
+    }
+}
+
+fn render_text_selection(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    highlights: &[(usize, std::ops::Range<usize>)],
+) {
+    let buffer = frame.buffer_mut();
+    for (row, columns) in highlights {
+        let Ok(row) = u16::try_from(*row) else {
+            continue;
+        };
+        if row >= area.height {
+            continue;
+        }
+        let y = area.y.saturating_add(row);
+        let start = columns.start.min(area.width as usize) as u16;
+        let end = columns.end.min(area.width as usize) as u16;
+        for column in start..end {
+            buffer[(area.x.saturating_add(column), y)]
+                .modifier
+                .insert(Modifier::REVERSED);
         }
     }
 }
@@ -3157,6 +3313,23 @@ mod tests {
         (0..v.test_backend().buffer().area().height).find(|&y| buffer_row(v, y).contains(needle))
     }
 
+    fn find_visual_row(v: &TuiView, needle: &str) -> Option<u16> {
+        (0..v.test_backend().buffer().area().height)
+            .find(|&y| visual_buffer_row(v, y).contains(needle))
+    }
+
+    fn visual_buffer_row(v: &TuiView, y: u16) -> String {
+        let buffer = v.test_backend().buffer();
+        let mut text = String::new();
+        let mut x = 0u16;
+        while x < buffer.area().width {
+            let symbol = buffer[(x, y)].symbol();
+            text.push_str(symbol);
+            x = x.saturating_add(UnicodeWidthStr::width(symbol).max(1) as u16);
+        }
+        text
+    }
+
     fn mouse_down(column: u16, row: u16) -> Event {
         Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -3169,6 +3342,24 @@ mod tests {
     fn mouse_move(column: u16, row: u16) -> Event {
         Event::Mouse(MouseEvent {
             kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn mouse_drag(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn mouse_up(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
             column,
             row,
             modifiers: KeyModifiers::NONE,
@@ -4007,6 +4198,98 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn mouse_drag_selects_and_copies_transcript_text() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.echo_user("alpha beta gamma");
+        v.draw().expect("initial draw");
+
+        let row = find_row(&v, "alpha beta gamma").expect("user row");
+        let start = buffer_row(&v, row).find("alpha").expect("alpha column") as u16;
+        let end = start + "alpha beta".len() as u16 - 1;
+
+        assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+        v.draw().expect("selection draw");
+        for col in start..=end {
+            assert!(
+                v.test_backend().buffer()[(col, row)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "selected cell {col} must be highlighted\n{}",
+                v.test_backend()
+            );
+        }
+
+        assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+        for _ in 0..20 {
+            v.tick(Instant::now());
+            if !clipboard.texts().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(clipboard.texts(), vec!["alpha beta".to_string()]);
+        assert!(buffer_has(&v, "Copied selection"));
+    }
+
+    #[tokio::test]
+    async fn mouse_drag_copies_cjk_across_markdown_lines() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "第一行 **粗体**\n第二行 `代码`".into(),
+        });
+        v.draw().expect("initial draw");
+
+        let first_row = find_visual_row(&v, "第一行 粗体")
+            .unwrap_or_else(|| panic!("first markdown row\n{}", v.test_backend()));
+        let last_row = find_visual_row(&v, "第二行 代码")
+            .unwrap_or_else(|| panic!("second markdown row\n{}", v.test_backend()));
+        let end = UnicodeWidthStr::width("第二行 代码") as u16 - 1;
+        assert!(v.handle_crossterm(mouse_down(0, first_row)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(end, last_row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(end, last_row)).is_none());
+
+        for _ in 0..20 {
+            v.tick(Instant::now());
+            if !clipboard.texts().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            clipboard.texts(),
+            vec!["第一行 粗体\n第二行 代码".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_reflow_cancels_an_in_progress_mouse_selection() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(40, 16);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.echo_user("select this text");
+        v.draw().expect("initial draw");
+
+        let row = find_row(&v, "select this text").expect("user row");
+        assert!(v.handle_crossterm(mouse_down(0, row)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(5, row)).is_none());
+        assert!(v.text_selection.is_some());
+
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "new output changes the scrollback layout".into(),
+        });
+        assert!(v.handle_crossterm(mouse_up(5, row)).is_none());
+        tokio::task::yield_now().await;
+
+        assert!(v.text_selection.is_none());
+        assert!(clipboard.texts().is_empty());
     }
 
     #[test]

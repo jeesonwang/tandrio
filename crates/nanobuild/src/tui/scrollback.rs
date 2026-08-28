@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 
+use super::text_selection::{
+    point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
+};
 use super::{
     render_entry_painted, EntryId, LineStyle, PaintedLine, ToolStatus, TranscriptEntry,
     TranscriptModel,
@@ -57,6 +60,7 @@ pub(crate) struct ScrollbackCache {
     entries: Vec<CachedEntry>,
     last_index: HashMap<EntryId, usize>,
     total_lines: usize,
+    generation: u64,
 }
 
 impl ScrollbackCache {
@@ -67,7 +71,9 @@ impl ScrollbackCache {
     pub(crate) fn sync(&mut self, model: &TranscriptModel, width: usize) {
         let width = width.max(1);
         let entries = model.entries();
-        if self.width != width {
+        let width_changed = self.width != width;
+        let cached_len = self.entries.len();
+        if width_changed {
             self.entries.clear();
             self.width = width;
         }
@@ -78,6 +84,7 @@ impl ScrollbackCache {
             .zip(entries)
             .take_while(|(cached, entry)| cached.id == entry.id() && cached.snapshot == **entry)
             .count();
+        let changed = width_changed || common != cached_len || common != entries.len();
         self.entries.truncate(common);
 
         let mut start_line = self
@@ -102,6 +109,13 @@ impl ScrollbackCache {
             start_line += len;
         }
         self.total_lines = start_line;
+        if changed {
+            self.generation = self.generation.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn total_lines(&self) -> usize {
@@ -164,6 +178,64 @@ impl ScrollbackCache {
             ),
             interactive_header: line.interactive_header,
         })
+    }
+
+    pub(crate) fn text_point(
+        &self,
+        offset: usize,
+        column: usize,
+        exact: bool,
+    ) -> Option<TextPoint> {
+        let selectable = self.selectable_line(offset)?;
+        point_for_column(selectable, offset, column, exact)
+    }
+
+    pub(crate) fn nearest_text_point(
+        &self,
+        offset: usize,
+        column: usize,
+        anchor: TextPoint,
+    ) -> Option<TextPoint> {
+        if let Some(point) = self.text_point(offset, column, false) {
+            return Some(point);
+        }
+        if offset >= anchor.line {
+            for line in offset.min(self.total_lines)..self.total_lines {
+                if let Some(point) = self.text_point(line, column, false) {
+                    return Some(point);
+                }
+            }
+            for line in (0..offset.min(self.total_lines)).rev() {
+                if let Some(point) = self.text_point(line, usize::MAX, false) {
+                    return Some(point);
+                }
+            }
+        } else {
+            for line in (0..=offset.min(self.total_lines.saturating_sub(1))).rev() {
+                if let Some(point) = self.text_point(line, column, false) {
+                    return Some(point);
+                }
+            }
+            for line in offset.saturating_add(1)..self.total_lines {
+                if let Some(point) = self.text_point(line, 0, false) {
+                    return Some(point);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn selected_text(&self, selection: TextSelection) -> Option<String> {
+        selected_text(selection, |line| self.selectable_line(line).cloned())
+    }
+
+    pub(crate) fn selected_cells(
+        &self,
+        selection: TextSelection,
+        offset: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let selectable = self.selectable_line(offset)?;
+        selected_cell_range(selection, offset, selectable)
     }
 
     fn entries_in_view(&self, offset: usize, height: usize) -> &[CachedEntry] {
@@ -262,6 +334,11 @@ impl ScrollbackCache {
         let entry = self.entries.get(idx)?;
         let line = entry.lines.get(offset - entry.start_line)?;
         Some((entry, line))
+    }
+
+    fn selectable_line(&self, offset: usize) -> Option<&SelectableLine> {
+        let (_, line) = self.line_at(offset)?;
+        line.painted.selectable.as_ref()
     }
 }
 
@@ -401,6 +478,139 @@ mod tests {
 
     fn flatten(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn selection_preserves_semantic_wrap_boundaries() {
+        let mut model = TranscriptModel::default();
+        model.echo_user("hello world", now());
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 5);
+
+        let selection = TextSelection {
+            anchor: cache.text_point(0, 0, true).expect("first character"),
+            head: cache.text_point(1, 4, true).expect("last character"),
+        };
+
+        assert_eq!(
+            cache.selected_text(selection).as_deref(),
+            Some("hello world")
+        );
+
+        let mut model = TranscriptModel::default();
+        model.echo_user("abcdefgh", now());
+        cache.sync(&model, 4);
+        let selection = TextSelection {
+            anchor: cache.text_point(0, 0, true).expect("first character"),
+            head: cache.text_point(1, 3, true).expect("last character"),
+        };
+        assert_eq!(cache.selected_text(selection).as_deref(), Some("abcdefgh"));
+
+        let mut model = TranscriptModel::default();
+        model.echo_user("hello\nworld", now());
+        cache.sync(&model, 20);
+        let selection = TextSelection {
+            anchor: cache.text_point(0, 0, true).expect("first character"),
+            head: cache.text_point(1, 4, true).expect("last character"),
+        };
+        assert_eq!(
+            cache.selected_text(selection).as_deref(),
+            Some("hello\nworld")
+        );
+
+        let mut model = TranscriptModel::default();
+        model.echo_user("hello\n\nworld", now());
+        cache.sync(&model, 20);
+        let last = cache.total_lines().saturating_sub(1);
+        let selection = TextSelection {
+            anchor: cache.text_point(0, 0, true).expect("first character"),
+            head: cache.text_point(last, 4, true).expect("last character"),
+        };
+        assert_eq!(
+            cache.selected_text(selection).as_deref(),
+            Some("hello\n\nworld")
+        );
+    }
+
+    #[test]
+    fn selection_excludes_headers_status_and_tool_prefix() {
+        let mut model = TranscriptModel::default();
+        model.echo_user("prompt", now());
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "ls".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "tool output".into(),
+            },
+            now(),
+            tick(),
+        );
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+
+        assert_eq!(cache.text_point(1, 0, true), None, "tool header is chrome");
+        assert_eq!(
+            cache.text_point(2, 0, true),
+            None,
+            "tool tree prefix is chrome"
+        );
+        let start = cache.text_point(2, 4, true).expect("tool output body");
+        let end = cache.text_point(2, 14, true).expect("tool output end");
+        assert_eq!(
+            cache
+                .selected_text(TextSelection {
+                    anchor: start,
+                    head: end,
+                })
+                .as_deref(),
+            Some("tool output")
+        );
+        assert_eq!(
+            cache
+                .selected_text(TextSelection {
+                    anchor: cache.text_point(0, 0, true).expect("user body"),
+                    head: end,
+                })
+                .as_deref(),
+            Some("prompt\ntool output"),
+            "selection crossing a tool card excludes its header and tree prefix"
+        );
+    }
+
+    #[test]
+    fn layout_generation_changes_for_fold_reflow_only() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "expanded thought body".into(),
+            },
+            now(),
+            tick(),
+        );
+        let id = model.interactive_ids()[0];
+        model.set_collapsed(id, false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 40);
+        let generation = cache.generation();
+
+        cache.sync(&model, 40);
+        assert_eq!(cache.generation(), generation, "unchanged layout is stable");
+
+        model.set_collapsed(id, true);
+        cache.sync(&model, 40);
+        assert!(
+            cache.generation() > generation,
+            "folding changes visual line mapping without changing transcript content"
+        );
     }
 
     #[test]

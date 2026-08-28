@@ -1,6 +1,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::text_selection::SelectionJoiner;
 use super::{MdSpan, SpanStyle};
 
 pub const TIMESTAMP_COLS: usize = 11;
@@ -34,12 +35,25 @@ pub fn wrap_display(text: &str, width: usize) -> Vec<String> {
 }
 
 pub fn wrap_spans(spans: &[MdSpan], width: usize) -> Vec<Vec<MdSpan>> {
+    wrap_spans_with_joiners(spans, width)
+        .into_iter()
+        .map(|row| row.spans)
+        .collect()
+}
+
+pub(crate) struct WrappedRow {
+    pub spans: Vec<MdSpan>,
+    pub joiner: SelectionJoiner,
+}
+
+pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<WrappedRow> {
     if width == 0 {
         return Vec::new();
     }
 
-    let mut rows: Vec<Vec<MdSpan>> = Vec::new();
+    let mut rows: Vec<WrappedRow> = Vec::new();
     let mut line = LineBuf::default();
+    let mut joiner = SelectionJoiner::Boundary;
 
     for (span_idx, span) in spans.iter().enumerate() {
         for (start, grapheme) in span.text.grapheme_indices(true) {
@@ -48,14 +62,18 @@ pub fn wrap_spans(spans: &[MdSpan], width: usize) -> Vec<Vec<MdSpan>> {
             if newline {
                 let row = line.flush(spans);
                 if row.is_empty() {
-                    rows.push(vec![MdSpan {
-                        text: String::new(),
-                        style: span.style,
-                        source_range: slice_range(&span.source_range, start, start),
-                    }]);
+                    rows.push(WrappedRow {
+                        spans: vec![MdSpan {
+                            text: String::new(),
+                            style: span.style,
+                            source_range: slice_range(&span.source_range, start, start),
+                        }],
+                        joiner,
+                    });
                 } else {
-                    rows.push(row);
+                    rows.push(WrappedRow { spans: row, joiner });
                 }
+                joiner = SelectionJoiner::Newline;
                 continue;
             }
             let g_width = UnicodeWidthStr::width(grapheme);
@@ -70,34 +88,57 @@ pub fn wrap_spans(spans: &[MdSpan], width: usize) -> Vec<Vec<MdSpan>> {
             }
             if is_space {
                 if !line.is_empty() {
-                    rows.push(line.flush(spans));
+                    rows.push(WrappedRow {
+                        spans: line.flush(spans),
+                        joiner,
+                    });
+                    joiner = SelectionJoiner::Space;
                 }
                 continue;
             }
             if line.break_at_last_space() {
                 let prefix = line.take_broken_prefix(spans);
                 if !prefix.is_empty() {
-                    rows.push(prefix);
+                    rows.push(WrappedRow {
+                        spans: prefix,
+                        joiner,
+                    });
+                    joiner = SelectionJoiner::Space;
                 }
             } else if !line.is_empty() {
-                rows.push(line.flush(spans));
+                rows.push(WrappedRow {
+                    spans: line.flush(spans),
+                    joiner,
+                });
+                joiner = SelectionJoiner::Empty;
             }
             if line.width + g_width <= width {
                 line.push(span_idx, start, end, g_width, false);
             } else {
                 if !line.is_empty() {
-                    rows.push(line.flush(spans));
+                    rows.push(WrappedRow {
+                        spans: line.flush(spans),
+                        joiner,
+                    });
+                    joiner = SelectionJoiner::Empty;
                 }
                 line.push(span_idx, start, end, g_width, false);
                 if line.width > width {
-                    rows.push(line.flush(spans));
+                    rows.push(WrappedRow {
+                        spans: line.flush(spans),
+                        joiner,
+                    });
+                    joiner = SelectionJoiner::Empty;
                 }
             }
         }
     }
 
     if !line.is_empty() {
-        rows.push(line.flush(spans));
+        rows.push(WrappedRow {
+            spans: line.flush(spans),
+            joiner,
+        });
     }
     rows
 }

@@ -3,9 +3,11 @@ use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::markdown::parse_markdown_lines;
+use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::{
-    content_width, format_thought, format_worked, wrap_spans, AnchorPoint, ContentRegion, MdSpan,
-    SpanStyle, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel, TIMESTAMP_COLS,
+    content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
+    ContentRegion, MdSpan, SpanStyle, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel,
+    WrappedRow, TIMESTAMP_COLS,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -44,6 +46,7 @@ pub(crate) struct PaintedLine {
     pub timestamp: Option<String>,
     pub style: LineStyle,
     pub anchor: AnchorPoint,
+    pub selectable: Option<SelectableLine>,
 }
 
 pub fn fmt_tokens(n: u64) -> String {
@@ -126,7 +129,7 @@ pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String>
 }
 
 pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec<PaintedLine> {
-    match entry {
+    let mut lines = match entry {
         TranscriptEntry::User { text, time, .. } => painted_timed(
             text,
             time.as_deref(),
@@ -134,6 +137,7 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
             LineStyle::User,
             SpanStyle::default(),
             Some(0),
+            true,
         ),
         TranscriptEntry::Assistant { text, time, .. } => {
             painted_assistant(text, time.as_deref(), width)
@@ -162,6 +166,7 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
                     SpanStyle::default(),
                     LineStyle::ToolHeader(*status),
                     None,
+                    false,
                 )
             } else {
                 painted_tool(
@@ -181,6 +186,7 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
             dim_style(),
             LineStyle::Plain,
             None,
+            false,
         ),
         TranscriptEntry::System { text, kind, .. } => wrap_plain(
             text,
@@ -192,8 +198,11 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
             },
             LineStyle::System(*kind),
             Some(0),
+            false,
         ),
-    }
+    };
+    normalize_entry_selection_joiners(&mut lines);
+    lines
 }
 
 fn flatten_painted(line: PaintedLine) -> String {
@@ -225,7 +234,7 @@ fn painted_thought(
     } else {
         "◆ Thought".to_string()
     };
-    let mut lines = wrap_plain(&header, width, dim_style(), LineStyle::Plain, None);
+    let mut lines = wrap_plain(&header, width, dim_style(), LineStyle::Plain, None, false);
     if collapsed {
         return lines;
     }
@@ -237,6 +246,7 @@ fn painted_thought(
                 dim_style(),
                 LineStyle::Plain,
                 Some(0),
+                true,
             ));
         }
         _ => {
@@ -246,6 +256,7 @@ fn painted_thought(
                 dim_style(),
                 LineStyle::Plain,
                 Some(0),
+                false,
             ));
         }
     }
@@ -258,6 +269,7 @@ fn wrap_plain(
     style: SpanStyle,
     line_style: LineStyle,
     source_base: Option<u64>,
+    selectable: bool,
 ) -> Vec<PaintedLine> {
     let source_range = source_base.map(|base| base..base + text.len() as u64);
     let span = MdSpan {
@@ -265,24 +277,44 @@ fn wrap_plain(
         style,
         source_range,
     };
-    wrap_span_rows(&[span], width, line_style)
+    wrap_span_rows(&[span], width, line_style, selectable)
 }
 
-fn wrap_span_rows(spans: &[MdSpan], width: usize, line_style: LineStyle) -> Vec<PaintedLine> {
+fn wrap_span_rows(
+    spans: &[MdSpan],
+    width: usize,
+    line_style: LineStyle,
+    selectable: bool,
+) -> Vec<PaintedLine> {
     let rows = if spans.iter().all(|s| s.text.is_empty()) {
-        vec![spans.to_vec()]
+        vec![WrappedRow {
+            spans: spans.to_vec(),
+            joiner: SelectionJoiner::Boundary,
+        }]
     } else {
-        let wrapped = wrap_spans(spans, width);
+        let wrapped = wrap_spans_with_joiners(spans, width);
         if wrapped.is_empty() {
-            vec![spans.to_vec()]
+            vec![WrappedRow {
+                spans: spans.to_vec(),
+                joiner: SelectionJoiner::Boundary,
+            }]
         } else {
             wrapped
         }
     };
     rows.into_iter()
-        .map(|spans| {
-            let spans: Vec<PaintedSpan> = spans.into_iter().map(PaintedSpan::from).collect();
-            painted_line(spans, line_style)
+        .map(|row| {
+            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+            let spans: Vec<PaintedSpan> = row.spans.into_iter().map(PaintedSpan::from).collect();
+            let mut line = painted_line(spans, line_style);
+            if selectable {
+                line.selectable = Some(SelectableLine {
+                    text,
+                    display_start: 0,
+                    joiner: row.joiner,
+                });
+            }
+            line
         })
         .collect()
 }
@@ -294,6 +326,19 @@ fn painted_line(spans: Vec<PaintedSpan>, style: LineStyle) -> PaintedLine {
         timestamp: None,
         style,
         anchor,
+        selectable: None,
+    }
+}
+
+fn normalize_entry_selection_joiners(lines: &mut [PaintedLine]) {
+    let mut first = true;
+    for selectable in lines.iter_mut().filter_map(|line| line.selectable.as_mut()) {
+        if first {
+            selectable.joiner = SelectionJoiner::Boundary;
+            first = false;
+        } else if selectable.joiner == SelectionJoiner::Boundary {
+            selectable.joiner = SelectionJoiner::Newline;
+        }
     }
 }
 
@@ -372,6 +417,7 @@ fn painted_tool(
         SpanStyle::default(),
         LineStyle::ToolHeader(status),
         None,
+        false,
     );
     if output.is_empty() {
         return lines;
@@ -385,7 +431,7 @@ fn painted_tool(
         style: dim_style(),
         source_range: Some(output_base_offset..output_base_offset + output.len() as u64),
     };
-    let mut output_rows = wrap_spans(&[output_span], output_width);
+    let mut output_rows = wrap_spans_with_joiners(&[output_span], output_width);
     let hidden = output_rows.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
     if hidden > 0 {
         output_rows.drain(..hidden);
@@ -401,13 +447,20 @@ fn painted_tool(
         ));
     }
     lines.extend(output_rows.into_iter().map(|row| {
+        let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
         let mut spans = vec![PaintedSpan {
             text: TOOL_OUTPUT_PREFIX.to_string(),
             style: dim_style(),
             source_range: None,
         }];
-        spans.extend(row.into_iter().map(PaintedSpan::from));
-        painted_line(spans, LineStyle::ToolOutput)
+        spans.extend(row.spans.into_iter().map(PaintedSpan::from));
+        let mut line = painted_line(spans, LineStyle::ToolOutput);
+        line.selectable = Some(SelectableLine {
+            text,
+            display_start: display_cols(TOOL_OUTPUT_PREFIX),
+            joiner: row.joiner,
+        });
+        line
     }));
     lines
 }
@@ -419,6 +472,7 @@ fn painted_timed(
     line_style: LineStyle,
     style: SpanStyle,
     source_base: Option<u64>,
+    selectable: bool,
 ) -> Vec<PaintedLine> {
     let show_time = width >= 40 && time.is_some();
     let wrap_w = if show_time {
@@ -426,7 +480,7 @@ fn painted_timed(
     } else {
         width
     };
-    let mut lines = wrap_plain(text, wrap_w, style, line_style, source_base);
+    let mut lines = wrap_plain(text, wrap_w, style, line_style, source_base, selectable);
     if show_time {
         if let Some(stamp) = time {
             apply_timestamp(&mut lines, stamp, wrap_w);
@@ -449,7 +503,7 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<Painte
         } else {
             LineStyle::Plain
         };
-        lines.extend(wrap_span_rows(&row.spans, wrap_w, line_style));
+        lines.extend(wrap_span_rows(&row.spans, wrap_w, line_style, true));
     }
     if show_time {
         if let Some(stamp) = time {
