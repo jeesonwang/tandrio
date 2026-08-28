@@ -1,20 +1,53 @@
 use std::ops::Range;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::{wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, SLASH_SEL};
+use super::{wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_HOVER, SLASH_SEL, USER_BG};
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
+pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
+const ACCENT_BAR: &str = "┃";
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PermissionChoice {
+    pub key: char,
+    pub submit: &'static str,
+    pub label: &'static str,
+    pub short_label: &'static str,
+}
+
+pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 3] = [
+    PermissionChoice {
+        key: 'y',
+        submit: "y",
+        label: "Allow once",
+        short_label: "Once",
+    },
+    PermissionChoice {
+        key: 'a',
+        submit: "a",
+        label: "This session",
+        short_label: "Session",
+    },
+    PermissionChoice {
+        key: 'n',
+        submit: "n",
+        label: "Deny",
+        short_label: "Deny",
+    },
+];
 
 pub(crate) struct PermissionCardState {
     pub(crate) tool_name: String,
     pub(crate) summary: String,
     pub(crate) body_scroll: usize,
+    pub(crate) selected: usize,
+    pub(crate) hovered: Option<usize>,
 }
 
 impl PermissionCardState {
@@ -23,7 +56,32 @@ impl PermissionCardState {
             tool_name: tool_name.to_string(),
             summary: summary.to_string(),
             body_scroll: 0,
+            selected: 0,
+            hovered: None,
         }
+    }
+
+    pub(crate) fn option_count(&self) -> usize {
+        PERMISSION_CHOICES.len()
+    }
+
+    pub(crate) fn move_selection(&mut self, delta: i32) {
+        let last = self.option_count().saturating_sub(1) as i32;
+        let next = (self.selected as i32).saturating_add(delta).clamp(0, last);
+        self.selected = next as usize;
+    }
+
+    pub(crate) fn select(&mut self, idx: usize) {
+        if idx < self.option_count() {
+            self.selected = idx;
+        }
+    }
+
+    pub(crate) fn submit_key(&self) -> &'static str {
+        PERMISSION_CHOICES
+            .get(self.selected)
+            .map(|choice| choice.submit)
+            .unwrap_or("n")
     }
 
     pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
@@ -137,19 +195,173 @@ pub(crate) fn permission_title(width: u16) -> &'static str {
     }
 }
 
-pub(crate) fn permission_footer(inner_width: usize) -> Vec<String> {
-    let full = "[y] Allow once  [a] This session [n] Deny";
-    if UnicodeWidthStr::width(full) <= inner_width {
-        return vec![full.to_string()];
+pub(crate) fn permission_digit_index(key: char) -> Option<usize> {
+    let idx = key.to_digit(10)?.checked_sub(1)? as usize;
+    (idx < PERMISSION_CHOICES.len()).then_some(idx)
+}
+
+fn permission_content_origin(area: Rect) -> (u16, u16) {
+    if area.width >= 3 {
+        (area.x.saturating_add(2), area.width.saturating_sub(3))
+    } else {
+        (area.x, area.width)
     }
-    let compact = ["y once · n deny", "a session"];
-    if compact
-        .iter()
-        .all(|line| UnicodeWidthStr::width(*line) <= inner_width)
-    {
-        return compact.iter().map(|line| (*line).to_string()).collect();
+}
+
+pub(crate) fn permission_option_line(
+    index: usize,
+    selected: bool,
+    hovered: bool,
+    inner_width: usize,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
     }
-    vec![truncate_width("y / a / n", inner_width)]
+    let Some(choice) = PERMISSION_CHOICES.get(index) else {
+        return Line::default();
+    };
+    let row_bg = if selected {
+        rgb(SLASH_SEL)
+    } else if hovered {
+        rgb(PERMISSION_HOVER)
+    } else {
+        rgb(USER_BG)
+    };
+    let marker = if selected { "●" } else { "○" };
+    let num = format!("{} ", index + 1);
+    let mark = format!("({marker}) ");
+    let prefix_cols = UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
+    let label_budget = inner_width.saturating_sub(prefix_cols);
+    let label = if UnicodeWidthStr::width(choice.label) <= label_budget {
+        choice.label
+    } else {
+        choice.short_label
+    };
+    let label = truncate_width(label, label_budget);
+    let used = prefix_cols.saturating_add(UnicodeWidthStr::width(label.as_str()));
+    let pad = " ".repeat(inner_width.saturating_sub(used));
+    let num_style = Style::default().fg(rgb(BRANCH)).bg(row_bg);
+    let marker_style = if selected {
+        Style::default()
+            .fg(rgb(FG))
+            .bg(row_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(rgb(DIM)).bg(row_bg)
+    };
+    let mut label_style = Style::default().fg(rgb(FG)).bg(row_bg);
+    if selected {
+        label_style = label_style.add_modifier(Modifier::BOLD);
+    }
+    Line::from(vec![
+        Span::styled(num, num_style),
+        Span::styled(mark, marker_style),
+        Span::styled(format!("{label}{pad}"), label_style),
+    ])
+}
+
+pub(crate) fn layout_permission_card(
+    area: Rect,
+    header_lines: u16,
+    body_lines: usize,
+    option_count: u16,
+    body_scroll: usize,
+) -> CardLayout {
+    if area.width == 0 || area.height == 0 {
+        let empty = Rect::new(area.x, area.y, area.width, 0);
+        return CardLayout {
+            outer: area,
+            header: empty,
+            body: empty,
+            footer: empty,
+            visible_body: 0..0,
+            row_hits: Vec::new(),
+        };
+    }
+
+    let mut pad_top = 1u16;
+    let mut header_h = header_lines;
+    let mut options_h = option_count
+        .min(area.height)
+        .max(u16::from(option_count > 0));
+    let mut body_h = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+
+    let fits = |pad_top: u16, header_h: u16, body_h: u16, options_h: u16| {
+        pad_top
+            .saturating_add(header_h)
+            .saturating_add(body_h)
+            .saturating_add(options_h)
+            <= area.height
+    };
+
+    while !fits(pad_top, header_h, body_h, options_h) && body_h > 1 {
+        body_h -= 1;
+    }
+    if !fits(pad_top, header_h, body_h, options_h) && pad_top > 0 {
+        pad_top = 0;
+    }
+    while !fits(pad_top, header_h, body_h, options_h) && body_h > 0 {
+        body_h -= 1;
+    }
+    while !fits(pad_top, header_h, body_h, options_h) && header_h > 1 {
+        header_h -= 1;
+    }
+    while !fits(pad_top, header_h, body_h, options_h) && header_h > 0 {
+        header_h -= 1;
+    }
+    while !fits(pad_top, header_h, body_h, options_h) && options_h > 1 {
+        options_h -= 1;
+    }
+    if !fits(pad_top, header_h, body_h, options_h) {
+        pad_top = 0;
+        header_h = 0;
+        body_h = 0;
+        options_h = area.height;
+    }
+
+    let used = pad_top
+        .saturating_add(header_h)
+        .saturating_add(body_h)
+        .saturating_add(options_h);
+    let extra = area.height.saturating_sub(used);
+    let max_body = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let grow_body = max_body.saturating_sub(body_h).min(extra);
+    body_h = body_h.saturating_add(grow_body);
+
+    let (inner_x, inner_w) = permission_content_origin(area);
+    let mut y = area.y.saturating_add(pad_top);
+    let header = Rect::new(inner_x, y, inner_w, header_h);
+    y = y.saturating_add(header_h);
+    let body = Rect::new(inner_x, y, inner_w, body_h);
+    let footer = Rect::new(
+        inner_x,
+        area.y.saturating_add(area.height.saturating_sub(options_h)),
+        inner_w,
+        options_h,
+    );
+
+    let vis = body_h as usize;
+    let max_scroll = body_lines.saturating_sub(vis);
+    let scroll = body_scroll.min(max_scroll);
+    let end = scroll.saturating_add(vis).min(body_lines);
+    let visible_body = scroll..end;
+    let row_hits = (0..options_h as usize)
+        .map(|idx| {
+            (
+                idx,
+                Rect::new(area.x, footer.y.saturating_add(idx as u16), area.width, 1),
+            )
+        })
+        .collect();
+
+    CardLayout {
+        outer: area,
+        header,
+        body,
+        footer,
+        visible_body,
+        row_hits,
+    }
 }
 
 pub(crate) fn wrap_card_lines(text: &str, inner_width: usize) -> Vec<String> {
@@ -315,8 +527,8 @@ pub(crate) fn layout_card(
 
 fn preferred_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.clamp(1, 2);
-        2u16.saturating_add(1)
+        let foot = req.permission_footer_lines.clamp(1, 3);
+        1u16.saturating_add(2)
             .saturating_add(req.permission_body_lines.min(MAX_BODY_ROWS) as u16)
             .saturating_add(foot)
     } else if req.slash_rows > 0 {
@@ -328,11 +540,9 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
 
 fn useful_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.clamp(1, 2);
+        let foot = req.permission_footer_lines.clamp(1, 3);
         let body = u16::from(req.permission_body_lines > 0);
-        2u16.saturating_add(1)
-            .saturating_add(body)
-            .saturating_add(foot)
+        1u16.saturating_add(body).saturating_add(foot)
     } else if req.slash_rows > 0 {
         3
     } else {
@@ -621,6 +831,11 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
         input = input.saturating_add(grow);
         extra = extra.saturating_sub(grow);
     }
+    // Blank row above the status line, only from leftover height.
+    if extra > 0 && status == 1 {
+        status = 2;
+        extra -= 1;
+    }
     trans = trans.saturating_add(extra);
 
     stack_screen(
@@ -729,10 +944,7 @@ pub(crate) fn render_card(
     }
     frame.render_widget(block, layout.outer);
 
-    let paint_plain = |frame: &mut Frame<'_>,
-                       lines: &[String],
-                       area: Rect,
-                       start: usize| {
+    let paint_plain = |frame: &mut Frame<'_>, lines: &[String], area: Rect, start: usize| {
         if area.height == 0 || area.width == 0 {
             return;
         }
@@ -751,10 +963,10 @@ pub(crate) fn render_card(
     };
 
     let paint_body = |frame: &mut Frame<'_>,
-                 lines: &[Line<'static>],
-                 area: Rect,
-                 start: usize,
-                 selected: Option<usize>| {
+                      lines: &[Line<'static>],
+                      area: Rect,
+                      start: usize,
+                      selected: Option<usize>| {
         if area.height == 0 || area.width == 0 {
             return;
         }
@@ -785,6 +997,112 @@ pub(crate) fn render_card(
         selected,
     );
     paint_plain(frame, footer_lines, layout.footer, 0);
+}
+
+pub(crate) fn render_permission_card(
+    frame: &mut Frame<'_>,
+    layout: &CardLayout,
+    title: &str,
+    header_lines: &[String],
+    body_lines: &[Line<'static>],
+    selected: usize,
+    hovered: Option<usize>,
+) {
+    if layout.outer.width == 0 || layout.outer.height == 0 {
+        return;
+    }
+
+    frame.render_widget(Clear, layout.outer);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(rgb(USER_BG))),
+        layout.outer,
+    );
+
+    let buf = frame.buffer_mut();
+    for y in layout.outer.y..layout.outer.bottom() {
+        if let Some(cell) = buf.cell_mut((layout.outer.x, y)) {
+            cell.set_symbol(ACCENT_BAR);
+            cell.set_style(Style::default().fg(rgb(BRANCH)).bg(rgb(USER_BG)));
+        }
+    }
+
+    if layout.header.height > 0 && layout.header.width > 0 {
+        let mut rows = Vec::with_capacity(layout.header.height as usize);
+        if layout.header.height >= 1 {
+            rows.push(Line::from(Span::styled(
+                truncate_width(title, layout.header.width as usize),
+                Style::default()
+                    .fg(rgb(FG))
+                    .bg(rgb(USER_BG))
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if layout.header.height >= 2 {
+            let tool = header_lines.first().cloned().unwrap_or_default();
+            rows.push(Line::from(Span::styled(
+                truncate_width(&tool, layout.header.width as usize),
+                Style::default().fg(rgb(BRANCH)).bg(rgb(USER_BG)),
+            )));
+        }
+        while rows.len() < layout.header.height as usize {
+            rows.push(Line::default());
+        }
+        frame.render_widget(Paragraph::new(rows), layout.header);
+    }
+
+    if layout.body.height > 0 && layout.body.width > 0 {
+        let start = layout.visible_body.start;
+        let width = layout.body.width as usize;
+        let rows: Vec<Line> = (0..layout.body.height as usize)
+            .map(|row| {
+                let mut line = body_lines
+                    .get(start.saturating_add(row))
+                    .cloned()
+                    .unwrap_or_default();
+                line = line.patch_style(Style::default().fg(rgb(FG)).bg(rgb(USER_BG)));
+                let used = line.width();
+                if used < width {
+                    line.push_span(Span::styled(
+                        " ".repeat(width - used),
+                        Style::default().bg(rgb(USER_BG)),
+                    ));
+                }
+                line
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), layout.body);
+    }
+
+    if layout.footer.height > 0 && layout.footer.width > 0 {
+        let width = layout.footer.width as usize;
+        let rows: Vec<Line> = (0..layout.footer.height as usize)
+            .map(|idx| permission_option_line(idx, selected == idx, hovered == Some(idx), width))
+            .collect();
+        let row_bgs: Vec<Color> = (0..rows.len())
+            .map(|idx| {
+                if selected == idx {
+                    rgb(SLASH_SEL)
+                } else if hovered == Some(idx) {
+                    rgb(PERMISSION_HOVER)
+                } else {
+                    rgb(USER_BG)
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), layout.footer);
+        let buf = frame.buffer_mut();
+        for (idx, row_bg) in row_bgs.into_iter().enumerate() {
+            let y = layout.footer.y.saturating_add(idx as u16);
+            for x in layout.outer.x.saturating_add(1)..layout.outer.right() {
+                if x >= layout.footer.x && x < layout.footer.right() {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(Style::default().bg(row_bg));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -859,29 +1177,55 @@ mod tests {
     }
 
     #[test]
-    fn permission_footer_has_three_width_tiers() {
-        let full = permission_footer(80);
-        assert_eq!(full.len(), 1);
-        assert!(full[0].contains("[y] Allow once"));
-        assert!(full[0].contains("[a] This session"));
-        assert!(full[0].contains("[n] Deny"));
-
-        let compact = permission_footer(18);
-        assert_eq!(compact.len(), 2);
-        assert!(compact.iter().any(|l| l.contains("y once")));
-        assert!(compact.iter().any(|l| l.contains("a session")));
-        assert!(compact
+    fn permission_option_lines_compact_when_narrow() {
+        let wide = permission_option_line(0, true, false, 40);
+        let wide_text: String = wide
+            .spans
             .iter()
-            .all(|l| UnicodeWidthStr::width(l.as_str()) <= 18));
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(wide_text.contains("1 "));
+        assert!(wide_text.contains("Allow once"));
+        assert!(wide_text.contains('●'));
 
-        let keys = permission_footer(10);
-        assert_eq!(keys, vec!["y / a / n".to_string()]);
+        let mid = permission_option_line(1, false, false, 16);
+        let mid_text: String = mid.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert!(mid_text.contains("Session") || mid_text.contains("This session"));
+        assert!(UnicodeWidthStr::width(mid_text.trim_end()) <= 16);
+
+        let narrow = permission_option_line(2, false, false, 10);
+        let narrow_text: String = narrow
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(narrow_text.contains("Deny") || narrow_text.contains('3'));
+        assert!(UnicodeWidthStr::width(narrow_text.trim_end()) <= 10);
     }
 
     #[test]
     fn permission_title_shortens_when_narrow() {
         assert_eq!(permission_title(80), "Permission required");
         assert_eq!(permission_title(20), "Permission");
+    }
+
+    #[test]
+    fn permission_layout_keeps_options_and_click_hits() {
+        let layout = layout_permission_card(area(80, 12), 2, 1, PERMISSION_CHOICES.len() as u16, 0);
+        assert_eq!(layout.header.height, 2);
+        assert_eq!(layout.body.height, 1);
+        assert_eq!(layout.footer.height, 3);
+        assert_eq!(layout.row_hits.len(), 3);
+        assert_eq!(layout.row_hits[0].0, 0);
+        assert_eq!(layout.row_hits[0].1.y, layout.footer.y);
+        assert_eq!(layout.row_hits[2].1.y, layout.footer.y + 2);
+        assert!(layout.footer.y > layout.body.y);
+
+        let tiny = layout_permission_card(area(20, 6), 2, 8, PERMISSION_CHOICES.len() as u16, 0);
+        assert_eq!(tiny.header.height, 2);
+        assert_eq!(tiny.body.height, 1);
+        assert_eq!(tiny.footer.height, 3);
+        assert_eq!(tiny.row_hits.len(), 3);
     }
 
     #[test]
@@ -935,9 +1279,11 @@ mod tests {
                                     let mut r = req(w, h);
                                     r.permission = permission;
                                     r.permission_body_lines = if permission { 20 } else { 0 };
-                                    r.permission_footer_lines =
-                                        permission_footer(w.saturating_sub(2) as usize).len()
-                                            as u16;
+                                    r.permission_footer_lines = if permission {
+                                        PERMISSION_CHOICES.len() as u16
+                                    } else {
+                                        1
+                                    };
                                     r.slash_rows = if permission { 0 } else { slash };
                                     r.confirmation = confirmation;
                                     r.cue = cue;
@@ -997,7 +1343,7 @@ mod tests {
         let mut perm = req(20, 6);
         perm.permission = true;
         perm.permission_body_lines = 8;
-        perm.permission_footer_lines = 2;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
         perm.toast = true;
         perm.status = true;
@@ -1011,10 +1357,10 @@ mod tests {
         assert_eq!(screen.footer.height, 0);
         assert_eq!(screen.cue.height, 0);
         assert_eq!(screen.toast.height, 0);
-        let card = layout_card(screen.card, 1, 8, 2, 0);
-        assert_eq!(card.header.height, 1);
+        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0);
+        assert_eq!(card.header.height, 2);
         assert_eq!(card.body.height, 1);
-        assert_eq!(card.footer.height, 2);
+        assert_eq!(card.footer.height, 3);
 
         let mut slash = req(20, 6);
         slash.slash_rows = 8;
@@ -1040,7 +1386,7 @@ mod tests {
         let mut perm = req(20, 8);
         perm.permission = true;
         perm.permission_body_lines = 8;
-        perm.permission_footer_lines = 2;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         let screen = allocate_screen(perm);
         assert_eq!(screen.mode, LayoutMode::PermissionTiny);
         assert_eq!(screen.card.height, 8);
@@ -1048,13 +1394,29 @@ mod tests {
         assert_eq!(screen.transcript.height, 0);
         assert_eq!(screen.header.height, 0);
         assert_eq!(screen.status.height, 0);
-        let card = layout_card(screen.card, 1, 8, 2, 0);
-        assert_eq!(card.header.height, 1);
+        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0);
+        assert_eq!(card.header.height, 2);
         assert!(
             card.body.height >= 1,
             "tool + one summary stay visible at 20x8"
         );
-        assert_eq!(card.footer.height, 2);
+        assert_eq!(card.footer.height, 3);
+    }
+
+    #[test]
+    fn status_gains_a_blank_row_when_there_is_room() {
+        let mut r = req(80, 24);
+        r.status = true;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.status.height, 2);
+        assert!(screen.transcript.height >= 1);
+
+        let mut tight = req(80, 7);
+        tight.status = true;
+        let screen = allocate_screen(tight);
+        assert_eq!(screen.status.height, 1);
+        assert_eq!(screen.input.height, 3);
+        assert_eq!(screen.transcript.height, 1);
     }
 
     #[test]
@@ -1067,7 +1429,7 @@ mod tests {
         assert_eq!(screen.mode, LayoutMode::Normal);
         assert_eq!(screen.cue.height, 1);
         assert_eq!(screen.toast.height, 1);
-        assert_eq!(screen.status.height, 1);
+        assert_eq!(screen.status.height, 2);
 
         let mut tight = req(80, 7);
         tight.cue = true;
@@ -1085,12 +1447,12 @@ mod tests {
         let mut r = req(80, 24);
         r.permission = true;
         r.permission_body_lines = 2;
-        r.permission_footer_lines = 1;
+        r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         r.cue = true;
         r.status = true;
         let screen = allocate_screen(r);
         assert_eq!(screen.cue.height, 1);
-        assert_eq!(screen.status.height, 1);
+        assert_eq!(screen.status.height, 2);
         assert!(screen.card.height >= 5);
         assert!(screen.card.y >= screen.transcript.y);
         assert!(screen.card.bottom() <= screen.transcript.bottom());
