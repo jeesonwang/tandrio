@@ -32,7 +32,7 @@ impl TerminalEvents for NullView {}
 impl TerminalEvents for TuiView {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
         let out = self.handle_crossterm(event);
-        let _ = self.draw();
+        self.draw_if_dirty();
         out
     }
 }

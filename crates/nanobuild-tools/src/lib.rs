@@ -25,12 +25,14 @@ pub use anchored::{
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
-pub use paths::{canonicalize_nearest_existing, normalize_path, resolve_path};
+pub use paths::{
+    canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
+};
 pub use permission::{
     grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,
     PermissionHandle, AUTO_ALLOW_TOOLS,
 };
-pub use preview::preview_summary;
+pub use preview::{preview_summary, tool_argument_summary};
 pub use rules::{
     accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,
     ApprovalScope, ApprovedAccessSet, AskMatch, BashEnforcement, PermissionPolicy, PermissionRule,

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use nanobuild_tools::implementations::grep::{GrepArgs, GrepTool};
 use nanobuild_tools::implementations::list_dir::{ListDirArgs, ListDirTool};
 use nanobuild_tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
-use nanobuild_tools::{Tool, ToolContext};
+use nanobuild_tools::{preview_summary, Tool, ToolContext};
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
@@ -29,6 +29,36 @@ fn write_numbered_lines(path: &Path, n: usize) {
 }
 
 #[tokio::test]
+async fn read_preview_hides_workspace_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let absolute = dir.path().join("src/main.rs");
+
+    let summary = preview_summary(
+        &ctx_at(&dir),
+        "read_file",
+        &serde_json::json!({ "target_file": absolute }),
+    )
+    .await;
+
+    assert_eq!(summary, "src/main.rs");
+}
+
+#[tokio::test]
+async fn grep_preview_is_human_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let absolute = dir.path().join("src");
+
+    let summary = preview_summary(
+        &ctx_at(&dir),
+        "grep",
+        &serde_json::json!({ "pattern": "fn rgb", "path": absolute }),
+    )
+    .await;
+
+    assert_eq!(summary, r#""fn rgb" in src"#);
+}
+
+#[tokio::test]
 async fn read_file_offset_and_limit_use_original_line_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.txt");
@@ -47,6 +77,28 @@ async fn read_file_offset_and_limit_use_original_line_numbers() {
     assert!(out.ok);
     let lines: Vec<&str> = out.prompt_text.lines().collect();
     assert_eq!(lines, ["5|line-5", "6|line-6", "7|line-7"]);
+}
+
+#[tokio::test]
+async fn read_file_result_summary_hides_workspace_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "hello\n").unwrap();
+
+    let out = ReadFileTool
+        .run(
+            &ctx_at(&dir),
+            ReadFileArgs {
+                target_file: path.to_string_lossy().into_owned(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await;
+
+    assert!(out.ok);
+    assert_eq!(out.summary, "notes.txt (1-1 of 1)");
+    assert_eq!(out.prompt_text, "1|hello");
 }
 
 #[tokio::test]
@@ -140,6 +192,26 @@ async fn list_dir_skips_gitignore_and_does_not_expand_git() {
         ".git must not be expanded: {}",
         out.prompt_text
     );
+}
+
+#[tokio::test]
+async fn list_dir_result_summary_hides_workspace_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let out = ListDirTool
+        .run(
+            &ctx_at(&dir),
+            ListDirArgs {
+                target_directory: src.to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+
+    assert!(out.ok);
+    assert_eq!(out.summary, "src");
 }
 
 #[tokio::test]

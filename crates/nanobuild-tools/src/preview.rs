@@ -2,13 +2,14 @@ use serde_json::Value;
 use similar::TextDiff;
 
 use crate::implementations::search_replace::SearchReplaceArgs;
-use crate::paths::resolve_path;
+use crate::paths::{resolve_path, workspace_display_path};
 use crate::tool::ToolContext;
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
+    if let Some(summary) = tool_argument_summary(&ctx.cwd, name, args) {
+        return summary;
+    }
     match name {
-        "read_file" => argument_summary(args, "target_file"),
-        "list_dir" => argument_summary(args, "target_directory"),
         "write_file" => write_file_summary(args),
         "search_replace" => search_replace_summary(ctx, args).await,
         "bash" => bash_summary(args),
@@ -17,11 +18,52 @@ pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> Str
     }
 }
 
-fn argument_summary(args: &Value, key: &str) -> String {
+pub fn tool_argument_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Option<String> {
+    match name {
+        "read_file" => Some(path_argument_summary(cwd, args, "target_file")),
+        "list_dir" => Some(path_argument_summary(cwd, args, "target_directory")),
+        "grep" => Some(grep_summary(cwd, args)),
+        _ => None,
+    }
+}
+
+fn path_argument_summary(cwd: &std::path::Path, args: &Value, key: &str) -> String {
     args.get(key)
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+        .map(|path| workspace_display_path(cwd, path))
+        .unwrap_or_default()
+}
+
+fn grep_summary(cwd: &std::path::Path, args: &Value) -> String {
+    let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+    let glob = args
+        .get("glob")
+        .and_then(Value::as_str)
+        .filter(|glob| !glob.is_empty());
+    let mut summary = if pattern.is_empty() {
+        glob.unwrap_or("").to_string()
+    } else {
+        let mut summary = format!("{pattern:?}");
+        if let Some(glob) = glob {
+            summary.push_str(" in ");
+            summary.push_str(glob);
+        }
+        summary
+    };
+    if let Some(path) = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+    {
+        let path = workspace_display_path(cwd, path);
+        if path != "." {
+            if !summary.is_empty() {
+                summary.push_str(" in ");
+            }
+            summary.push_str(&path);
+        }
+    }
+    summary
 }
 
 fn task_id_summary(args: &Value) -> String {

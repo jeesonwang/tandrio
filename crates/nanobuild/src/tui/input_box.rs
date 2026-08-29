@@ -17,6 +17,8 @@ pub struct InputBox {
     pending_cont: Option<String>,
     slash_dismissed: bool,
     hist_draft: Option<String>,
+    #[cfg(test)]
+    edit_refreshes: usize,
 }
 
 impl InputBox {
@@ -28,11 +30,17 @@ impl InputBox {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        for c in s.chars() {
-            if c == '\n' || c == '\t' || !c.is_control() {
-                self.insert(c);
-            }
+        let filtered: String = s
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .collect();
+        if filtered.is_empty() {
+            return;
         }
+        self.edit_live();
+        self.buffer.insert_str(self.cursor, &filtered);
+        self.cursor += filtered.len();
+        self.after_edit();
     }
 
     pub fn backspace(&mut self) {
@@ -312,6 +320,10 @@ impl InputBox {
     }
 
     fn after_edit(&mut self) {
+        #[cfg(test)]
+        {
+            self.edit_refreshes = self.edit_refreshes.saturating_add(1);
+        }
         self.slash_dismissed = false;
         let n = slash_matches(&self.buffer).len();
         if n == 0 {
@@ -415,6 +427,17 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("hello\n\tworld\u{1b}!");
         assert_eq!(box_.buffer(), "hello\n\tworld!");
+    }
+
+    #[test]
+    fn paste_refreshes_edit_state_once() {
+        let mut box_ = InputBox::default();
+        let pasted = "x".repeat(4096);
+
+        box_.insert_str(&pasted);
+
+        assert_eq!(box_.buffer(), pasted);
+        assert_eq!(box_.edit_refreshes, 1);
     }
 
     #[test]

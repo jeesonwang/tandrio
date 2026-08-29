@@ -1,5 +1,7 @@
 use std::ops::Range;
+use std::path::Path;
 
+use nanobuild_tools::workspace_display_path;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::markdown::parse_markdown_lines;
@@ -11,7 +13,14 @@ use super::{
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
+const SEARCH_OUTPUT_VISIBLE_LINES: usize = 16;
 const TOOL_OUTPUT_PREFIX: &str = "  │ ";
+
+#[derive(Clone, Copy)]
+struct RenderContext<'a> {
+    width: usize,
+    cwd: Option<&'a Path>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaintedSpan {
@@ -129,6 +138,14 @@ pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String>
 }
 
 pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec<PaintedLine> {
+    render_entry_painted_with_cwd(entry, width, None)
+}
+
+pub(crate) fn render_entry_painted_with_cwd(
+    entry: &TranscriptEntry,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
     let mut lines = match entry {
         TranscriptEntry::User { text, time, .. } => painted_timed(
             text,
@@ -161,7 +178,7 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
         } => {
             if *collapsed {
                 wrap_plain(
-                    &tool_line(name, summary, *status),
+                    &tool_line(name, summary, *status, true),
                     width,
                     SpanStyle::default(),
                     LineStyle::ToolHeader(*status),
@@ -176,7 +193,7 @@ pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec
                     *output_base_offset,
                     *output_truncated,
                     *status,
-                    width,
+                    RenderContext { width, cwd },
                 )
             }
         }
@@ -373,19 +390,41 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
     }
 }
 
-fn tool_line(name: &str, summary: &str, status: ToolStatus) -> String {
-    let name = tool_label(name);
-    let body = if summary.is_empty() {
-        format!("◆ {name}")
+fn tool_line(name: &str, summary: &str, status: ToolStatus, collapsed: bool) -> String {
+    let summary = if collapsed && name == "read_file" {
+        collapsed_read_summary(summary)
     } else {
-        format!("◆ {name}  {summary}")
+        summary.to_string()
+    };
+    let label = tool_label(name);
+    let body = if summary.is_empty() {
+        format!("◆ {label}")
+    } else {
+        format!("◆ {label}  {summary}")
     };
     let suffix = match status {
         ToolStatus::Running => " running",
+        ToolStatus::Ok if matches!(name, "read_file" | "list_dir" | "grep") => "",
         ToolStatus::Ok => " ok",
         ToolStatus::Failed => " failed",
     };
     format!("{body}{suffix}")
+}
+
+fn collapsed_read_summary(summary: &str) -> String {
+    let (path, suffix) = summary
+        .rsplit_once(" (")
+        .map_or((summary, ""), |(path, suffix)| (path, suffix));
+    let basename = path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path);
+    if suffix.is_empty() {
+        basename.to_string()
+    } else {
+        format!("{basename} ({suffix}")
+    }
 }
 
 pub(crate) fn tool_label(name: &str) -> &str {
@@ -409,10 +448,11 @@ fn painted_tool(
     output_base_offset: u64,
     output_truncated: bool,
     status: ToolStatus,
-    width: usize,
+    context: RenderContext<'_>,
 ) -> Vec<PaintedLine> {
+    let RenderContext { width, cwd } = context;
     let mut lines = wrap_plain(
-        &tool_line(name, summary, status),
+        &tool_line(name, summary, status, false),
         width,
         SpanStyle::default(),
         LineStyle::ToolHeader(status),
@@ -426,13 +466,26 @@ fn painted_tool(
     let output_width = width
         .saturating_sub(display_cols(TOOL_OUTPUT_PREFIX))
         .max(1);
+    let display_output = if name == "grep" {
+        cwd.map_or_else(
+            || output.to_string(),
+            |cwd| display_search_output(output, cwd),
+        )
+    } else {
+        output.to_string()
+    };
     let output_span = MdSpan {
-        text: output.to_string(),
+        text: display_output.clone(),
         style: dim_style(),
-        source_range: Some(output_base_offset..output_base_offset + output.len() as u64),
+        source_range: Some(output_base_offset..output_base_offset + display_output.len() as u64),
     };
     let mut output_rows = wrap_spans_with_joiners(&[output_span], output_width);
-    let hidden = output_rows.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
+    let visible_lines = if name == "grep" {
+        SEARCH_OUTPUT_VISIBLE_LINES
+    } else {
+        TOOL_OUTPUT_VISIBLE_LINES
+    };
+    let hidden = output_rows.len().saturating_sub(visible_lines);
     if hidden > 0 {
         output_rows.drain(..hidden);
     }
@@ -463,6 +516,29 @@ fn painted_tool(
         line
     }));
     lines
+}
+
+fn display_search_output(output: &str, cwd: &Path) -> String {
+    output
+        .split('\n')
+        .map(|line| display_search_line(line, cwd))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn display_search_line(line: &str, cwd: &Path) -> String {
+    if Path::new(line).is_absolute() {
+        return workspace_display_path(cwd, line);
+    }
+    if let Some((path, count)) = line.rsplit_once(':') {
+        if !count.is_empty()
+            && count.bytes().all(|byte| byte.is_ascii_digit())
+            && Path::new(path).is_absolute()
+        {
+            return format!("{}:{count}", workspace_display_path(cwd, path));
+        }
+    }
+    line.to_string()
 }
 
 fn painted_timed(
@@ -662,7 +738,7 @@ mod tests {
         );
         let lines = render_transcript(&t, 80);
         assert!(lines.iter().any(|l| l.contains("你是谁？")));
-        assert!(lines.iter().any(|l| l.contains("List") && l.contains("ok")));
+        assert!(lines.iter().any(|line| line == "◆ List  ."));
     }
 
     #[test]
@@ -700,13 +776,13 @@ mod tests {
     }
 
     #[test]
-    fn read_uses_compact_range_summary_without_file_body() {
+    fn successful_collapsed_read_uses_basename_without_ok_suffix() {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "read_file".into(),
-                summary: "tool.rs".into(),
+                summary: "src/tui/tool.rs".into(),
             },
             chrono::Local::now(),
             std::time::Instant::now(),
@@ -716,7 +792,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
-                summary: "tool.rs (131-170 of 195)".into(),
+                summary: "src/tui/tool.rs (131-170 of 195)".into(),
                 preview: String::new(),
                 preview_truncated: false,
             },
@@ -725,7 +801,7 @@ mod tests {
         );
 
         let lines = render_transcript(&t, 80);
-        assert_eq!(lines, ["◆ Read  tool.rs (131-170 of 195) ok"]);
+        assert_eq!(lines, ["◆ Read  tool.rs (131-170 of 195)"]);
     }
 
     #[test]
@@ -756,8 +832,10 @@ mod tests {
             std::time::Instant::now(),
         );
 
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
         let lines = render_transcript(&t, 80);
-        assert!(lines[0].contains("◆ List  . ok"));
+        assert_eq!(lines[0], "◆ List  .");
         assert!(lines.iter().any(|line| line.contains("dir-11/")));
         assert!(!lines.iter().any(|line| line.contains("dir-0/")));
         assert_eq!(

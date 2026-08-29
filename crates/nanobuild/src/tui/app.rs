@@ -1,6 +1,6 @@
 use std::io::{self, stdout, Stdout};
 use std::panic;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,6 @@ use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
 use super::turn_status::TurnStatus;
-use super::CopyPayload;
 #[cfg(test)]
 use super::TranscriptEntry;
 use super::{
@@ -148,6 +147,7 @@ pub struct TuiView {
     context_window: u64,
     model: String,
     branch: Option<String>,
+    cwd: PathBuf,
     cwd_disp: String,
     bypass: bool,
     accept_edits: bool,
@@ -184,6 +184,8 @@ pub struct TuiView {
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
     text_selection: Option<TextSelectionState>,
+    #[cfg(test)]
+    draw_count: usize,
 }
 
 impl TuiView {
@@ -238,6 +240,7 @@ impl TuiView {
             context_window: 0,
             model: String::new(),
             branch: None,
+            cwd: PathBuf::new(),
             cwd_disp: String::new(),
             bypass: false,
             accept_edits: false,
@@ -274,6 +277,8 @@ impl TuiView {
             copy_rx,
             copy_in_flight: 0,
             text_selection: None,
+            #[cfg(test)]
+            draw_count: 0,
         }
     }
 
@@ -283,9 +288,21 @@ impl TuiView {
     }
 
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
+        if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) {
+            return None;
+        }
+        if matches!(
+            event,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                ..
+            })
+        ) && self.permission.is_none()
+        {
+            return None;
+        }
         self.dirty = true;
         match event {
-            Event::Key(key) if key.kind == KeyEventKind::Release => None,
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
                 KeyCode::Char('c' | 'C') => Some(InputEvent::CtrlC),
                 KeyCode::Char('d' | 'D') => Some(InputEvent::Eof),
@@ -306,6 +323,7 @@ impl TuiView {
                 None
             }
             Event::Paste(text) => {
+                self.focus = Focus::Input;
                 self.input.insert_str(&text);
                 None
             }
@@ -671,6 +689,12 @@ impl TuiView {
         self.draw_at(Instant::now())
     }
 
+    pub(crate) fn draw_if_dirty(&mut self) {
+        if self.dirty {
+            let _ = self.draw();
+        }
+    }
+
     fn draw_at(&mut self, now: Instant) -> io::Result<()> {
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
@@ -729,7 +753,10 @@ impl TuiView {
             self.context_window,
             width,
         );
-        let footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
+        let mut footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
+        if self.focus == Focus::Scrollback {
+            footer = format!("↑/↓ select · ←/→ fold · Tab/Esc input · {footer}");
+        }
         let header_line = paint_header(&header, self.branch.as_deref());
         let toast_line = self.toast.as_ref().map(|toast| {
             Line::from(Span::styled(
@@ -877,9 +904,10 @@ impl TuiView {
             .into_iter()
             .take(screen.confirmation.height as usize)
             .collect();
-        let input_blocked = self.permission.is_some()
-            || self.confirmation.is_some()
-            || self.session_picker.is_some();
+        let input_focused = self.focus == Focus::Input
+            && self.permission.is_none()
+            && self.confirmation.is_none()
+            && self.session_picker.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -937,10 +965,10 @@ impl TuiView {
                 f.render_widget(Paragraph::new(status_line), status_row);
             }
             if input_a.height > 0 {
-                let border = if input_blocked {
-                    rgb(INPUT_BORDER)
-                } else {
+                let border = if input_focused {
                     rgb(INPUT_FOCUS)
+                } else {
+                    rgb(INPUT_BORDER)
                 };
                 let mut block = Block::default().border_style(Style::default().fg(border));
                 if input_a.height >= 2 {
@@ -952,7 +980,7 @@ impl TuiView {
                         .block(block),
                     input_a,
                 );
-                if !input_blocked && input_a.height >= 2 {
+                if input_focused && input_a.height >= 2 {
                     let inner = input_a.inner(Margin::new(1, 1));
                     if inner.width > 0 && inner.height > 0 {
                         let x = inner
@@ -999,6 +1027,10 @@ impl TuiView {
                 }
             }
         })?;
+        #[cfg(test)]
+        {
+            self.draw_count = self.draw_count.saturating_add(1);
+        }
         self.scroll = offset;
         self.page = page;
         self.last_total = total;
@@ -1018,8 +1050,11 @@ impl TuiView {
     }
 
     fn sync_scrollback(&mut self) {
-        self.scrollback
-            .sync(&self.transcript, self.width.max(1) as usize);
+        self.scrollback.sync_with_cwd(
+            &self.transcript,
+            self.width.max(1) as usize,
+            Some(&self.cwd),
+        );
         if self
             .text_selection
             .is_some_and(|state| state.generation != self.scrollback.generation())
@@ -1034,7 +1069,21 @@ impl TuiView {
         self.scrollback
             .visible_painted(offset, height)
             .into_iter()
-            .map(|line| paint_entry_line(line.clone(), width, self.animation_tick))
+            .enumerate()
+            .map(|(row, line)| {
+                let rendered = paint_entry_line(line.clone(), width, self.animation_tick);
+                let selected = self.focus == Focus::Scrollback
+                    && self.selection.is_some_and(|selected| {
+                        self.scrollback
+                            .line_hit(offset.saturating_add(row))
+                            .is_some_and(|hit| hit.id == selected)
+                    });
+                if selected {
+                    rendered.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+                } else {
+                    rendered
+                }
+            })
             .collect()
     }
 
@@ -1181,14 +1230,12 @@ impl TuiView {
                 None
             }
             KeyCode::Tab => {
-                self.input.tab_complete();
+                self.enter_scrollback();
                 None
             }
             KeyCode::Esc => {
                 if self.input.overlay_open() {
                     self.input.dismiss_slash();
-                } else {
-                    self.enter_scrollback();
                 }
                 None
             }
@@ -1238,15 +1285,15 @@ impl TuiView {
 
     fn handle_scrollback_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Tab => {
                 self.focus = Focus::Input;
                 None
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 self.move_selection(1);
                 None
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 self.move_selection(-1);
                 None
             }
@@ -1271,11 +1318,11 @@ impl TuiView {
                 }
                 None
             }
-            KeyCode::Char('g') | KeyCode::Home => {
+            KeyCode::Home => {
                 self.scroll_to_top();
                 None
             }
-            KeyCode::Char('G') | KeyCode::End => {
+            KeyCode::End => {
                 self.return_to_bottom();
                 None
             }
@@ -1287,25 +1334,14 @@ impl TuiView {
                 self.jump_user(1);
                 None
             }
-            KeyCode::Char('y') => {
-                self.copy_selection();
-                None
+            KeyCode::Char(c)
+                if (c.is_ascii_alphabetic() || c == '/')
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            {
+                self.focus = Focus::Input;
+                self.handle_input_key(key)
             }
             _ => None,
-        }
-    }
-
-    fn copy_selection(&mut self) {
-        let Some(id) = self.selection else {
-            return;
-        };
-        match self.transcript.copy_payload(id) {
-            Some(CopyPayload::ThoughtUnavailable) => {
-                self.toast("Thought details unavailable", Duration::from_secs(2));
-            }
-            Some(CopyPayload::Thought(text)) => self.spawn_copy(CopyKind::Thought, text),
-            Some(CopyPayload::Tool(text)) => self.spawn_copy(CopyKind::Tool, text),
-            None => {}
         }
     }
 
@@ -1326,8 +1362,6 @@ impl TuiView {
                 Ok(()) => {
                     let text = match result.kind {
                         CopyKind::Selection => "Copied selection",
-                        CopyKind::Thought => "Copied thought",
-                        CopyKind::Tool => "Copied tool output",
                     };
                     self.toast(text, Duration::from_millis(1500));
                 }
@@ -1597,6 +1631,8 @@ impl SessionView for TuiView {
 
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
         self.branch = branch.map(str::to_string);
+        self.cwd = cwd.to_path_buf();
+        self.transcript.set_cwd(cwd);
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
         self.dirty = true;
     }
@@ -1953,7 +1989,7 @@ fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> 
             Span::styled(suffix.to_string(), Style::default().fg(color)),
         ])
     } else {
-        Line::from(Span::styled(text, Style::default().fg(color)))
+        Line::from(Span::styled(text, Style::default().fg(rgb(FG))))
     }
 }
 
@@ -1991,7 +2027,7 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::clipboard::{Clipboard, FailingClipboard, MemoryClipboard, SlowClipboard};
+    use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
     use super::*;
     use crate::tui::{can_start_interactive_tui, fmt_tokens};
     use crossterm::event::{
@@ -2677,6 +2713,121 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_terminal_events_do_not_redraw_but_input_does() {
+        let mut v = TuiView::headless_for_test(40, 10);
+        v.draw().expect("initial draw");
+        let baseline = v.draw_count;
+
+        let release = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert!(crate::session_ui::TerminalEvents::handle_terminal(&mut v, release).is_none());
+        assert!(
+            crate::session_ui::TerminalEvents::handle_terminal(&mut v, mouse_move(2, 2)).is_none()
+        );
+        assert_eq!(v.draw_count, baseline);
+
+        assert!(crate::session_ui::TerminalEvents::handle_terminal(&mut v, key('x')).is_none());
+        assert_eq!(v.draw_count, baseline + 1);
+        assert_eq!(v.input.buffer(), "x");
+    }
+
+    #[test]
+    fn replay_read_summary_hides_workspace_prefix() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(None, Path::new("/workspace/nanobuild"));
+        v.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({
+                        "target_file": "/workspace/nanobuild/src/main.rs"
+                    })
+                    .to_string(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "1|fn main() {}"),
+        ]);
+
+        match &v.transcript.entries()[0] {
+            TranscriptEntry::Tool { summary, .. } => assert_eq!(summary, "src/main.rs"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_search_summary_hides_argument_json() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(None, Path::new("/workspace/nanobuild"));
+        v.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "grep".into(),
+                    arguments: serde_json::json!({
+                        "pattern": "fn rgb",
+                        "path": "/workspace/nanobuild/src/tui"
+                    })
+                    .to_string(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "No matches found"),
+        ]);
+
+        match &v.transcript.entries()[0] {
+            TranscriptEntry::Tool { summary, .. } => {
+                assert_eq!(summary, r#""fn rgb" in src/tui (0 matches)"#)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn expanded_search_uses_relative_paths_without_premature_truncation() {
+        let mut v = TuiView::headless_for_test(100, 30);
+        let cwd = Path::new("/workspace/nanobuild");
+        v.set_header(None, cwd);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "grep".into(),
+            summary: r#""fn rgb" in src/tui"#.into(),
+        });
+        let output = ["turn_status.rs", "card.rs", "app.rs"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, file)| {
+                format!(
+                    "{}/src/tui/{file}\n{}:fn rgb() {{}}",
+                    cwd.display(),
+                    index + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "grep".into(),
+            text: format!("Found 3 matching lines\n{output}"),
+        });
+        let id = v.transcript.interactive_ids()[0];
+        v.transcript.set_collapsed(id, false);
+        v.draw().expect("draw search output");
+
+        let visible = (1..v.test_backend().buffer().area().height)
+            .map(|y| buffer_row(&v, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(visible.contains("src/tui/turn_status.rs"), "{visible}");
+        assert!(!visible.contains("/workspace/nanobuild"), "{visible}");
+        assert!(!visible.contains("earlier output hidden"), "{visible}");
+    }
+
+    #[test]
     fn status_is_separated_from_transcript_by_a_blank_row() {
         let mut v = TuiView::headless_for_test(80, 24);
         fill_users(&mut v, 40);
@@ -3076,6 +3227,14 @@ mod tests {
     }
 
     #[test]
+    fn successful_tool_without_status_suffix_keeps_normal_text_color() {
+        let line = paint_tool_status("◆ Read  tool.rs".into(), " ok", rgb(OK));
+
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].style.fg, Some(rgb(FG)));
+    }
+
+    #[test]
     fn permission_wait_freezes_braille_but_keeps_diamond_pulse() {
         let mut v = TuiView::headless_for_test(80, 12);
         let now = Instant::now();
@@ -3421,7 +3580,7 @@ mod tests {
     }
 
     #[test]
-    fn cue_clears_on_end_g_echo_user_and_replace() {
+    fn cue_clears_on_end_echo_user_and_replace() {
         let mut v = TuiView::headless_for_test(80, 24);
         fill_users(&mut v, 40);
         let _ = v.draw();
@@ -3439,8 +3598,8 @@ mod tests {
         assert!(!v.follow, "Input End must not jump the transcript");
         assert!(v.new_output, "Input End must not clear the cue");
 
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        v.handle_crossterm(key('G'));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::End));
         let _ = v.draw();
         assert!(v.follow);
         assert!(!v.new_output);
@@ -3994,7 +4153,7 @@ mod tests {
         assert!(v.follow);
         assert_eq!(v.scroll, stale, "echo_user must leave scroll unsynced");
 
-        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(
             v.selection,
@@ -4005,7 +4164,141 @@ mod tests {
     }
 
     #[test]
-    fn esc_enters_scrollback_and_restores_input() {
+    fn esc_without_overlay_keeps_input_focus_and_accepts_text() {
+        let mut v = TuiView::headless_for_test(80, 24);
+
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key('x'));
+
+        assert_eq!(v.focus, Focus::Input);
+        assert_eq!(v.input.buffer(), "x");
+    }
+
+    #[test]
+    fn tab_without_overlay_enters_scrollback_preserving_draft() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "think".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        let _ = v.draw();
+        let ids = v.transcript.interactive_ids();
+        v.handle_crossterm(Event::Paste("hello".into()));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let cursor = v.input.cursor();
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(ids[1]), "lowest interactive in viewport");
+        assert_eq!(v.input.buffer(), "hello");
+        assert_eq!(v.input.cursor(), cursor);
+    }
+
+    #[test]
+    fn tab_from_scrollback_returns_input_preserving_draft() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(Event::Paste("hello".into()));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let cursor = v.input.cursor();
+        v.enter_scrollback();
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+
+        assert_eq!(v.focus, Focus::Input);
+        assert_eq!(v.input.buffer(), "hello");
+        assert_eq!(v.input.cursor(), cursor);
+    }
+
+    #[test]
+    fn scrollback_focus_dims_input_and_shows_key_hints() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.draw().expect("initial draw");
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("scrollback draw");
+
+        let input_y = (1..v.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&v, y).starts_with('┌'))
+            .expect("input top border");
+        assert_eq!(
+            v.test_backend().buffer()[(0, input_y)].fg,
+            Color::Rgb(INPUT_BORDER.0, INPUT_BORDER.1, INPUT_BORDER.2)
+        );
+        assert!(buffer_has(&v, "↑/↓ select"));
+        assert!(buffer_has(&v, "Tab/Esc input"));
+    }
+
+    #[test]
+    fn scrollback_selected_entry_is_visually_highlighted() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "ls".into(),
+        });
+        v.draw().expect("initial draw");
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("scrollback draw");
+
+        let row = find_row(&v, "Bash").expect("selected tool row");
+        let buffer = v.test_backend().buffer();
+        assert!(
+            (0..buffer.area().width)
+                .any(|x| buffer[(x, row)].modifier.contains(Modifier::REVERSED)),
+            "selected tool must be highlighted\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn paste_from_scrollback_returns_to_input_and_submits_text() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.enter_scrollback();
+
+        v.handle_crossterm(Event::Paste("pasted text".into()));
+
+        assert_eq!(v.focus, Focus::Input);
+        assert_eq!(v.input.buffer(), "pasted text");
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(text)) if text == "pasted text"
+        ));
+    }
+
+    #[test]
+    fn scrollback_text_keys_return_to_input_and_preserve_keypress() {
+        for character in ['j', 'k', 'g', 'G', 'y', 'a', 'Z', '/'] {
+            let mut v = TuiView::headless_for_test(80, 24);
+            v.enter_scrollback();
+
+            v.handle_crossterm(key(character));
+
+            assert_eq!(v.focus, Focus::Input, "character {character:?}");
+            assert_eq!(
+                v.input.buffer(),
+                character.to_string(),
+                "character {character:?}"
+            );
+            if character == '/' {
+                assert!(v.input.overlay_open());
+            }
+        }
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.enter_scrollback();
+        v.handle_crossterm(key_mod(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(v.focus, Focus::Input);
+        assert_eq!(v.input.buffer(), "G");
+    }
+
+    #[test]
+    fn tab_enters_scrollback_and_esc_restores_input() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('/'));
         assert!(v.input.overlay_open());
@@ -4028,7 +4321,7 @@ mod tests {
         v.handle_crossterm(Event::Paste("hello".into()));
         v.handle_crossterm(key_code(KeyCode::Left));
         let cursor = v.input.cursor();
-        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(v.selection, Some(ids[1]), "lowest interactive in viewport");
         assert_eq!(v.input.buffer(), "hello");
@@ -4073,9 +4366,9 @@ mod tests {
             }
         )));
 
-        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.selection, Some(tool));
-        v.handle_crossterm(key('k'));
+        v.handle_crossterm(key_code(KeyCode::Up));
         assert_eq!(v.selection, Some(thought));
         v.handle_crossterm(key_code(KeyCode::Down));
         assert_eq!(v.selection, Some(tool));
@@ -4120,11 +4413,9 @@ mod tests {
         if v.focus == Focus::Scrollback {
             v.handle_crossterm(key_code(KeyCode::Esc));
         }
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        v.handle_crossterm(key('g'));
-        assert!(!v.follow);
-        assert_eq!(v.scroll, 0);
+        v.handle_crossterm(key_code(KeyCode::Tab));
         v.handle_crossterm(key_code(KeyCode::Home));
+        assert!(!v.follow);
         assert_eq!(v.scroll, 0);
 
         let users = v
@@ -4147,7 +4438,7 @@ mod tests {
         v.handle_crossterm(key(']'));
         assert!(v.scroll >= after_first);
         v.handle_crossterm(key('['));
-        v.handle_crossterm(key('G'));
+        v.handle_crossterm(key_code(KeyCode::End));
         assert!(v.follow);
     }
 
@@ -4312,20 +4603,6 @@ mod tests {
         assert_eq!(v.animation_tick, tick);
     }
 
-    fn reasoning_item(text: Option<&str>) -> ConversationItem {
-        ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
-            scope: nanobuild_types::ProviderScope::new(
-                nanobuild_types::ApiBackend::Responses,
-                "test",
-                "test-model",
-            ),
-            text: text.map(str::to_string),
-            encrypted: Some("opaque".into()),
-            id: None,
-            raw: None,
-        })
-    }
-
     async fn tick_until_toast(v: &mut TuiView, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -4345,178 +4622,6 @@ mod tests {
 
     fn transcript_blob(v: &TuiView) -> String {
         format!("{:?}", v.transcript.entries())
-    }
-
-    #[test]
-    fn copy_y_ignored_outside_scrollback_selection() {
-        let clipboard = MemoryClipboard::new();
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
-        v.apply_event(&SessionEvent::ReasoningDelta {
-            text: "hidden thought".into(),
-        });
-        let _ = v.draw();
-        assert_eq!(v.focus, Focus::Input);
-        assert!(v.handle_crossterm(key('y')).is_none());
-        assert_eq!(v.input.buffer(), "y");
-        assert!(clipboard.texts().is_empty());
-        v.tick(Instant::now());
-        assert!(!buffer_has(&v, "Copied thought"));
-
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
-        fill_users(&mut v, 8);
-        let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        assert_eq!(v.focus, Focus::Scrollback);
-        assert!(v.selection.is_none());
-        assert!(v.handle_crossterm(key('y')).is_none());
-        assert!(clipboard.texts().is_empty());
-        v.tick(Instant::now());
-        assert!(!buffer_has(&v, "Copied thought"));
-        assert!(!buffer_has(&v, "Clipboard unavailable"));
-    }
-
-    #[test]
-    fn copy_thought_unavailable_skips_clipboard() {
-        let clipboard = MemoryClipboard::new();
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
-        v.replace_items(&[reasoning_item(None)]);
-        let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        assert_eq!(v.focus, Focus::Scrollback);
-        assert!(v.selection.is_some());
-        let selected = v.selection;
-        assert!(v.handle_crossterm(key('y')).is_none());
-        v.tick(Instant::now());
-        assert!(
-            buffer_has(&v, "Thought details unavailable"),
-            "unavailable thought must toast without copying\n{}",
-            v.test_backend()
-        );
-        assert!(clipboard.texts().is_empty());
-        assert_eq!(v.selection, selected);
-        assert!(!transcript_blob(&v).contains("Thought details unavailable"));
-        assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
-    }
-
-    #[tokio::test]
-    async fn copy_thought_success_toasts_without_blocking() {
-        let clipboard = MemoryClipboard::new();
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
-        v.apply_event(&SessionEvent::ReasoningDelta {
-            text: "raw reasoning".into(),
-        });
-        let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        let selected = v.selection;
-        let started = Instant::now();
-        assert!(v.handle_crossterm(key('y')).is_none());
-        assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "copy must not block the terminal handler"
-        );
-        tick_until_toast(&mut v, "Copied thought").await;
-        assert_eq!(clipboard.texts(), vec!["raw reasoning".to_string()]);
-        assert_eq!(v.selection, selected);
-        assert!(!transcript_blob(&v).contains("Copied thought"));
-        v.tick(Instant::now() + Duration::from_secs(2));
-        assert!(
-            !buffer_has(&v, "Copied thought"),
-            "success toast lasts 1.5s\n{}",
-            v.test_backend()
-        );
-    }
-
-    #[tokio::test]
-    async fn copy_tool_success_toasts_full_preview() {
-        let clipboard = MemoryClipboard::new();
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
-        v.apply_event(&SessionEvent::ToolStarted {
-            call_id: "c1".into(),
-            name: "bash".into(),
-            summary: "build".into(),
-        });
-        let mut output = String::new();
-        for i in 0..12 {
-            output.push_str(&format!("copy-row-{i:02}\n"));
-        }
-        v.apply_event(&SessionEvent::ToolOutputDelta {
-            call_id: "c1".into(),
-            name: "bash".into(),
-            text: output,
-        });
-        let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        assert!(v.handle_crossterm(key('y')).is_none());
-        tick_until_toast(&mut v, "Copied tool output").await;
-        let copied = clipboard.texts();
-        assert_eq!(copied.len(), 1);
-        assert!(copied[0].starts_with("Bash  build\n"));
-        assert!(copied[0].contains("copy-row-00"));
-        assert!(copied[0].contains("copy-row-11"));
-        assert!(
-            !buffer_has(&v, "copy-row-00"),
-            "on-screen tool preview stays at the last 8 lines\n{}",
-            v.test_backend()
-        );
-        assert!(!transcript_blob(&v).contains("Copied tool output"));
-    }
-
-    #[tokio::test]
-    async fn copy_failure_toasts_clipboard_unavailable() {
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::new(FailingClipboard));
-        v.apply_event(&SessionEvent::ToolStarted {
-            call_id: "c1".into(),
-            name: "bash".into(),
-            summary: "ls".into(),
-        });
-        let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        let selected = v.selection;
-        assert!(v.handle_crossterm(key('y')).is_none());
-        tick_until_toast(&mut v, "Clipboard unavailable").await;
-        assert_eq!(v.selection, selected, "failure must not restore selection");
-        assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
-        assert!(!transcript_blob(&v).contains("clipboard"));
-        v.tick(Instant::now() + Duration::from_secs(3));
-        assert!(
-            !buffer_has(&v, "Clipboard unavailable"),
-            "failure toast lasts 2s\n{}",
-            v.test_backend()
-        );
-    }
-
-    #[tokio::test]
-    async fn copy_timeout_drops_future_and_toasts_failure() {
-        let (clipboard, dropped) = SlowClipboard::new(Duration::from_secs(5));
-        let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(clipboard);
-        v.apply_event(&SessionEvent::ReasoningDelta {
-            text: "slow thought".into(),
-        });
-        let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
-        let selected = v.selection;
-        let started = Instant::now();
-        assert!(v.handle_crossterm(key('y')).is_none());
-        assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "timeout copy must return from the terminal handler immediately"
-        );
-        tick_until_toast(&mut v, "Clipboard unavailable").await;
-        assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "1s timeout must finish without waiting for the 5s clipboard"
-        );
-        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(v.selection, selected);
-        assert!(!transcript_blob(&v).contains("Clipboard unavailable"));
-        assert!(!transcript_blob(&v).contains("timeout"));
     }
 
     fn assert_no_horizontal_overflow(v: &TuiView) {
@@ -4708,9 +4813,7 @@ mod tests {
 
     #[test]
     fn rewind_confirmation_and_status_are_both_visible_and_y_only_confirms_rewind() {
-        let clipboard = MemoryClipboard::new();
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
         v.begin_turn();
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
@@ -4723,7 +4826,7 @@ mod tests {
             text: "tool-body\n".into(),
         });
         let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert!(v.selection.is_some());
         v.set_confirmation(Some("confirm rewind?"));
@@ -4746,13 +4849,6 @@ mod tests {
             Some(InputEvent::Line(s)) if s == "y"
         ));
         assert!(v.input_is_empty());
-        assert!(clipboard.texts().is_empty());
-        v.tick(now);
-        assert!(
-            !buffer_has(&v, "Copied tool output"),
-            "y during rewind confirmation must not copy\n{}",
-            v.test_backend()
-        );
         assert!(v.confirmation.is_some());
     }
 
@@ -4772,7 +4868,7 @@ mod tests {
             text: "old-tool-output\n".into(),
         });
         let _ = v.draw();
-        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Tab));
         let old_id = v.selection.expect("old Tool selected");
         assert!(
             v.header_hits.iter().any(|(id, _)| *id == old_id)
@@ -4783,7 +4879,7 @@ mod tests {
         assert!(!v.follow);
         assert!(v.anchor.is_some(), "leaving follow must keep an anchor");
         assert_eq!(v.selection, Some(old_id));
-        assert!(v.handle_crossterm(key('y')).is_none());
+        v.spawn_copy(CopyKind::Selection, "old-tool-output".into());
         assert!(v.copy_in_flight > 0);
 
         v.replace_items(&[ConversationItem::user("after-replace")]);
@@ -4801,7 +4897,7 @@ mod tests {
             "copy must stay in flight across replace"
         );
 
-        tick_until_toast(&mut v, "Copied tool output").await;
+        tick_until_toast(&mut v, "Copied selection").await;
         assert!(
             v.selection.is_none(),
             "late copy must not restore selection"
@@ -4812,7 +4908,7 @@ mod tests {
                 && v.body_hits.iter().all(|(id, _)| *id != old_id),
             "late copy must not restore old hit rects"
         );
-        assert!(!transcript_blob(&v).contains("Copied tool output"));
+        assert!(!transcript_blob(&v).contains("Copied selection"));
         assert!(buffer_has(&v, "after-replace"));
     }
 
@@ -4834,7 +4930,7 @@ mod tests {
                 ..
             }
         )));
-        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.selection, Some(thought));
         v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(v.transcript.entry(thought).is_some_and(|e| matches!(

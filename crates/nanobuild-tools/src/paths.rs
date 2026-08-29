@@ -13,6 +13,19 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+pub fn workspace_display_path(cwd: &Path, raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let cwd = normalize_lexically(cwd);
+    let resolved = normalize_lexically(&resolve_path(&cwd, raw));
+    match resolved.strip_prefix(&cwd) {
+        Ok(relative) if relative.as_os_str().is_empty() => ".".to_string(),
+        Ok(relative) => path_to_unix(relative),
+        Err(_) => path_to_unix(&resolved),
+    }
+}
+
 pub fn normalize_lexically(path: &Path) -> PathBuf {
     let mut stack: Vec<Component<'_>> = Vec::new();
     for component in path.components() {

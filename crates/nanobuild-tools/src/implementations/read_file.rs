@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::resolve_path;
+use crate::paths::{resolve_path, workspace_display_path};
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 
@@ -118,7 +118,10 @@ impl Tool for ReadFileTool {
 
         ToolRunResult {
             ok: true,
-            summary: format!("{} ({range} of {total})", args.target_file),
+            summary: format!(
+                "{} ({range} of {total})",
+                workspace_display_path(&ctx.cwd, &args.target_file)
+            ),
             prompt_text,
         }
     }

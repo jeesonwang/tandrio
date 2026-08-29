@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
 };
 use super::{
-    render_entry_painted, EntryId, LineStyle, PaintedLine, ToolStatus, TranscriptEntry,
+    render_entry_painted_with_cwd, EntryId, LineStyle, PaintedLine, ToolStatus, TranscriptEntry,
     TranscriptModel,
 };
 
@@ -57,6 +58,7 @@ pub(crate) struct LineHit {
 #[derive(Default)]
 pub(crate) struct ScrollbackCache {
     width: usize,
+    cwd: Option<PathBuf>,
     entries: Vec<CachedEntry>,
     last_index: HashMap<EntryId, usize>,
     total_lines: usize,
@@ -68,14 +70,26 @@ impl ScrollbackCache {
         Self::default()
     }
 
+    #[cfg(test)]
     pub(crate) fn sync(&mut self, model: &TranscriptModel, width: usize) {
+        self.sync_with_cwd(model, width, None);
+    }
+
+    pub(crate) fn sync_with_cwd(
+        &mut self,
+        model: &TranscriptModel,
+        width: usize,
+        cwd: Option<&Path>,
+    ) {
         let width = width.max(1);
         let entries = model.entries();
-        let width_changed = self.width != width;
+        let cwd_changed = self.cwd.as_deref() != cwd;
+        let width_changed = self.width != width || cwd_changed;
         let cached_len = self.entries.len();
         if width_changed {
             self.entries.clear();
             self.width = width;
+            self.cwd = cwd.map(Path::to_path_buf);
         }
 
         let common = self
@@ -96,7 +110,7 @@ impl ScrollbackCache {
             self.last_index.insert(cached.id, cached.entry_index);
         }
         for (entry_index, entry) in entries.iter().enumerate().skip(common) {
-            let lines = cached_lines(entry, width);
+            let lines = cached_lines(entry, width, cwd);
             let len = lines.len();
             self.last_index.insert(entry.id(), entry_index);
             self.entries.push(CachedEntry {
@@ -342,8 +356,8 @@ impl ScrollbackCache {
     }
 }
 
-fn cached_lines(entry: &TranscriptEntry, width: usize) -> Vec<CachedLine> {
-    render_entry_painted(entry, width)
+fn cached_lines(entry: &TranscriptEntry, width: usize, cwd: Option<&Path>) -> Vec<CachedLine> {
+    render_entry_painted_with_cwd(entry, width, cwd)
         .into_iter()
         .map(|painted| CachedLine {
             interactive_header: is_interactive_header(entry, &painted),

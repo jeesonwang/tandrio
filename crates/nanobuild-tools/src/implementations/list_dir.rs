@@ -6,7 +6,7 @@ use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::resolve_path;
+use crate::paths::{resolve_path, workspace_display_path};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
@@ -77,10 +77,11 @@ impl Tool for ListDirTool {
         } else {
             format!("- {}/\n{trimmed_body}", display_path.display())
         };
+        let summary_path = workspace_display_path(&ctx.cwd, &args.target_directory);
         let summary = if truncated || prompt_text.contains("too large to list fully") {
-            format!("{} (truncated)", args.target_directory)
+            format!("{summary_path} (truncated)")
         } else {
-            args.target_directory.clone()
+            summary_path
         };
         ToolRunResult {
             ok: true,

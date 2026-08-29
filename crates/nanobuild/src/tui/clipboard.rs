@@ -24,8 +24,6 @@ pub(crate) trait Clipboard: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyKind {
     Selection,
-    Thought,
-    Tool,
 }
 
 #[derive(Debug)]
@@ -296,12 +294,12 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         spawn_copy(
             Arc::clone(&clipboard) as Arc<dyn Clipboard>,
-            CopyKind::Thought,
+            CopyKind::Selection,
             "raw reasoning".into(),
             tx,
         );
         let result = rx.recv().await.expect("copy result");
-        assert_eq!(result.kind, CopyKind::Thought);
+        assert_eq!(result.kind, CopyKind::Selection);
         assert_eq!(result.result, Ok(()));
         assert_eq!(clipboard.texts(), vec!["raw reasoning".to_string()]);
     }
@@ -311,12 +309,12 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         spawn_copy(
             Arc::new(FailingClipboard),
-            CopyKind::Tool,
+            CopyKind::Selection,
             "tool body".into(),
             tx,
         );
         let result = rx.recv().await.expect("copy result");
-        assert_eq!(result.kind, CopyKind::Tool);
+        assert_eq!(result.kind, CopyKind::Selection);
         assert_eq!(result.result, Err(ClipboardError::Unavailable));
     }
 
@@ -325,7 +323,7 @@ mod tests {
         let (clipboard, dropped) = SlowClipboard::new(Duration::from_secs(5));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let started = Instant::now();
-        spawn_copy(clipboard, CopyKind::Thought, "slow".into(), tx);
+        spawn_copy(clipboard, CopyKind::Selection, "slow".into(), tx);
         let result = tokio::time::timeout(Duration::from_millis(1500), rx.recv())
             .await
             .expect("worker should finish at the 1s timeout")
