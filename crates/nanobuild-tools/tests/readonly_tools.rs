@@ -211,7 +211,7 @@ async fn list_dir_result_summary_hides_workspace_prefix() {
         .await;
 
     assert!(out.ok);
-    assert_eq!(out.summary, "src");
+    assert_eq!(out.summary, "src (1 entry)");
 }
 
 #[tokio::test]

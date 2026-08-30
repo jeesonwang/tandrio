@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
@@ -11,6 +12,11 @@ use unicode_width::UnicodeWidthChar;
 
 const TOOL_SUMMARY_COLS: usize = 80;
 const TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+static NEXT_RENDER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_render_revision() -> u64 {
+    NEXT_RENDER_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntryId(u64);
@@ -82,14 +88,29 @@ impl TranscriptEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TranscriptModel {
     entries: Vec<TranscriptEntry>,
     cwd: PathBuf,
     next_entry_id: u64,
     content_revision: u64,
+    render_revision: u64,
     turn_started: Option<Instant>,
     thought_started: Option<Instant>,
+}
+
+impl Default for TranscriptModel {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            cwd: PathBuf::new(),
+            next_entry_id: 0,
+            content_revision: 0,
+            render_revision: next_render_revision(),
+            turn_started: None,
+            thought_started: None,
+        }
+    }
 }
 
 impl TranscriptModel {
@@ -105,6 +126,10 @@ impl TranscriptModel {
         self.content_revision
     }
 
+    pub fn render_revision(&self) -> u64 {
+        self.render_revision
+    }
+
     pub fn entry(&self, id: EntryId) -> Option<&TranscriptEntry> {
         self.entries.iter().find(|entry| entry.id() == id)
     }
@@ -114,6 +139,7 @@ impl TranscriptModel {
         self.entries.iter().position(|entry| entry.id() == id)
     }
 
+    #[cfg(test)]
     pub fn interactive_ids(&self) -> Vec<EntryId> {
         self.entries
             .iter()
@@ -125,22 +151,35 @@ impl TranscriptModel {
     }
 
     pub fn set_collapsed(&mut self, id: EntryId, collapsed: bool) {
-        match self.entry_mut(id) {
+        let changed = match self.entry_mut(id) {
             Some(TranscriptEntry::Thought {
                 collapsed: flag, ..
             })
             | Some(TranscriptEntry::Tool {
                 collapsed: flag, ..
-            }) => *flag = collapsed,
-            _ => {}
+            }) if *flag != collapsed => {
+                *flag = collapsed;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.bump_render_revision();
         }
     }
 
+    #[cfg(test)]
     pub fn toggle_collapsed(&mut self, id: EntryId) {
-        match self.entry_mut(id) {
+        let changed = match self.entry_mut(id) {
             Some(TranscriptEntry::Thought { collapsed, .. })
-            | Some(TranscriptEntry::Tool { collapsed, .. }) => *collapsed = !*collapsed,
-            _ => {}
+            | Some(TranscriptEntry::Tool { collapsed, .. }) => {
+                *collapsed = !*collapsed;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.bump_render_revision();
         }
     }
 
@@ -320,6 +359,13 @@ impl TranscriptModel {
                             {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
+                        } else if call.name == "list_dir" && status == ToolStatus::Ok {
+                            if let Some(result_summary) = results
+                                .get(call.id.as_str())
+                                .and_then(|content| list_dir_result_summary(content))
+                            {
+                                append_summary_detail(&mut summary, &result_summary);
+                            }
                         }
                         entries.push(TranscriptEntry::Tool {
                             id: self.alloc_id(),
@@ -357,6 +403,11 @@ impl TranscriptModel {
 
     fn bump_revision(&mut self) {
         self.content_revision = self.content_revision.saturating_add(1);
+        self.bump_render_revision();
+    }
+
+    fn bump_render_revision(&mut self) {
+        self.render_revision = next_render_revision();
     }
 
     fn entry_mut(&mut self, id: EntryId) -> Option<&mut TranscriptEntry> {
@@ -701,6 +752,35 @@ fn grep_result_summary(content: &str) -> Option<String> {
         format!("{count} matches (truncated)")
     } else {
         format!("{count} matches")
+    })
+}
+
+fn list_dir_result_summary(content: &str) -> Option<String> {
+    let root = content.lines().next()?;
+    if !root.starts_with("- ") || !root.ends_with('/') {
+        return None;
+    }
+    let entries = content
+        .lines()
+        .skip(1)
+        .filter(|line| line.starts_with("  - "))
+        .count();
+    let noun = if entries == 1 { "entry" } else { "entries" };
+    let incomplete = content.lines().any(|line| {
+        line == "Note: this directory is too large to list fully. Try list_dir on a narrower path, or use grep / bash."
+            || line
+                .strip_prefix("Note: there are more than ")
+                .and_then(|line| {
+                    line.strip_suffix(
+                        " items in the directory, so not all files may be shown.",
+                    )
+                })
+                .is_some_and(|count| count.parse::<usize>().is_ok())
+    });
+    Some(if incomplete {
+        format!("at least {entries} {noun}")
+    } else {
+        format!("{entries} {noun}")
     })
 }
 
@@ -1609,6 +1689,44 @@ mod tests {
                 ),
                 "replayed {name} should be collapsed"
             );
+        }
+    }
+
+    #[test]
+    fn replayed_list_restores_direct_entry_count() {
+        for (content, expected) in [
+            ("- ./", ". (0 entries)"),
+            ("- ./\n  - a.rs\n  - src/\n    - nested.rs", ". (2 entries)"),
+            (
+                "- ./\n  - src/\n    [400 files in subtree: 400 *.rs]",
+                ". (1 entry)",
+            ),
+            (
+                "- ./\n  - a.rs\n    ...\n\nNote: this directory is too large to list fully. Try list_dir on a narrower path, or use grep / bash.",
+                ". (at least 1 entry)",
+            ),
+            (
+                "- ./\n  - not all files may be shown.txt",
+                ". (1 entry)",
+            ),
+        ] {
+            let mut replay = TranscriptModel::default();
+            replay.replace_items(&[
+                ConversationItem::assistant(
+                    "",
+                    vec![nanobuild_types::ToolCall {
+                        id: "list".into(),
+                        name: "list_dir".into(),
+                        arguments: r#"{"target_directory":"."}"#.into(),
+                    }],
+                ),
+                ConversationItem::tool_result("list", content),
+            ]);
+
+            assert!(matches!(
+                &replay.entries()[0],
+                TranscriptEntry::Tool { summary, .. } if summary == expected
+            ));
         }
     }
 

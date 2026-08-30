@@ -64,6 +64,7 @@ impl Tool for ListDirTool {
 
         let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
         let (mut tree, truncated) = build_tree(&root, ctx);
+        let entry_count = tree.files.len().saturating_add(tree.subdirs.len());
         let body = budget_expand(
             &mut tree,
             DEFAULT_MAX_OUTPUT_CHARS,
@@ -78,10 +79,11 @@ impl Tool for ListDirTool {
             format!("- {}/\n{trimmed_body}", display_path.display())
         };
         let summary_path = workspace_display_path(&ctx.cwd, &args.target_directory);
+        let noun = if entry_count == 1 { "entry" } else { "entries" };
         let summary = if truncated || prompt_text.contains("too large to list fully") {
-            format!("{summary_path} (truncated)")
+            format!("{summary_path} (truncated) ({entry_count} {noun})")
         } else {
-            summary_path
+            format!("{summary_path} ({entry_count} {noun})")
         };
         ToolRunResult {
             ok: true,
@@ -585,6 +587,85 @@ mod tests {
             "{}",
             listed.prompt_text
         );
+    }
+
+    #[tokio::test]
+    async fn list_dir_summary_reports_zero_entries_for_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+
+        let listed = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+
+        assert!(listed.ok, "{}", listed.prompt_text);
+        assert!(
+            listed.summary.ends_with("(0 entries)"),
+            "{}",
+            listed.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn list_dir_summary_counts_direct_directory_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "a").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "b").unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+
+        let listed = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+
+        assert!(listed.ok, "{}", listed.prompt_text);
+        assert!(
+            listed.summary.ends_with("(3 entries)"),
+            "{}",
+            listed.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn list_dir_summary_count_ignores_subtree_summary_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        for index in 0..400 {
+            std::fs::write(
+                nested.join(format!("file-{index:03}-with-a-long-name.rs")),
+                "x",
+            )
+            .unwrap();
+        }
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+
+        let listed = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+
+        assert!(listed.ok, "{}", listed.prompt_text);
+        assert!(
+            listed.prompt_text.contains("files in subtree"),
+            "{}",
+            listed.prompt_text
+        );
+        assert!(listed.summary.ends_with("(1 entry)"), "{}", listed.summary);
     }
 
     #[test]

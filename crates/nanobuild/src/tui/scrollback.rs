@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -39,14 +40,30 @@ pub struct ScrollAnchor {
 struct CachedLine {
     painted: PaintedLine,
     interactive_header: bool,
+    anchor_entry_id: EntryId,
 }
 
 struct CachedEntry {
     id: EntryId,
+    member_ids: Vec<EntryId>,
     entry_index: usize,
     start_line: usize,
     lines: Vec<CachedLine>,
     snapshot: TranscriptEntry,
+}
+
+struct DisplayEntry<'a> {
+    entry_index: usize,
+    member_ids: Vec<EntryId>,
+    member_output_ranges: Vec<MemberOutputRange>,
+    snapshot: Cow<'a, TranscriptEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct MemberOutputRange {
+    id: EntryId,
+    start: u64,
+    end: u64,
 }
 
 pub(crate) struct LineHit {
@@ -63,6 +80,9 @@ pub(crate) struct ScrollbackCache {
     last_index: HashMap<EntryId, usize>,
     total_lines: usize,
     generation: u64,
+    render_revision: Option<u64>,
+    #[cfg(test)]
+    display_builds: usize,
 }
 
 impl ScrollbackCache {
@@ -82,9 +102,17 @@ impl ScrollbackCache {
         cwd: Option<&Path>,
     ) {
         let width = width.max(1);
-        let entries = model.entries();
         let cwd_changed = self.cwd.as_deref() != cwd;
         let width_changed = self.width != width || cwd_changed;
+        if !width_changed && self.render_revision == Some(model.render_revision()) {
+            return;
+        }
+        let model_entries = model.entries();
+        #[cfg(test)]
+        {
+            self.display_builds = self.display_builds.saturating_add(1);
+        }
+        let entries = display_entries(model_entries);
         let cached_len = self.entries.len();
         if width_changed {
             self.entries.clear();
@@ -95,8 +123,12 @@ impl ScrollbackCache {
         let common = self
             .entries
             .iter()
-            .zip(entries)
-            .take_while(|(cached, entry)| cached.id == entry.id() && cached.snapshot == **entry)
+            .zip(&entries)
+            .take_while(|(cached, entry)| {
+                cached.id == entry.snapshot.id()
+                    && cached.member_ids == entry.member_ids
+                    && cached.snapshot == *entry.snapshot.as_ref()
+            })
             .count();
         let changed = width_changed || common != cached_len || common != entries.len();
         self.entries.truncate(common);
@@ -107,22 +139,30 @@ impl ScrollbackCache {
             .map(|entry| entry.start_line + entry.lines.len())
             .unwrap_or(0);
         for cached in &self.entries {
-            self.last_index.insert(cached.id, cached.entry_index);
+            for (offset, id) in cached.member_ids.iter().copied().enumerate() {
+                self.last_index
+                    .insert(id, cached.entry_index.saturating_add(offset));
+            }
         }
-        for (entry_index, entry) in entries.iter().enumerate().skip(common) {
+        for entry in entries.iter().skip(common) {
             let lines = cached_lines(entry, width, cwd);
             let len = lines.len();
-            self.last_index.insert(entry.id(), entry_index);
+            for (offset, id) in entry.member_ids.iter().copied().enumerate() {
+                self.last_index
+                    .insert(id, entry.entry_index.saturating_add(offset));
+            }
             self.entries.push(CachedEntry {
-                id: entry.id(),
-                entry_index,
+                id: entry.snapshot.id(),
+                member_ids: entry.member_ids.clone(),
+                entry_index: entry.entry_index,
                 start_line,
                 lines,
-                snapshot: entry.clone(),
+                snapshot: entry.snapshot.as_ref().clone(),
             });
             start_line += len;
         }
         self.total_lines = start_line;
+        self.render_revision = Some(model.render_revision());
         if changed {
             self.generation = self.generation.saturating_add(1);
         }
@@ -130,6 +170,11 @@ impl ScrollbackCache {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    #[cfg(test)]
+    fn display_builds(&self) -> usize {
+        self.display_builds
     }
 
     pub(crate) fn total_lines(&self) -> usize {
@@ -157,9 +202,9 @@ impl ScrollbackCache {
     }
 
     pub(crate) fn anchor_at(&self, offset: usize) -> Option<ScrollAnchor> {
-        let (entry, line) = self.line_at(offset)?;
+        let (_, line) = self.line_at(offset)?;
         Some(ScrollAnchor {
-            entry_id: entry.id,
+            entry_id: line.anchor_entry_id,
             point: line.painted.anchor,
         })
     }
@@ -178,7 +223,7 @@ impl ScrollbackCache {
     pub(crate) fn entry_span(&self, id: EntryId) -> Option<(usize, usize)> {
         self.entries
             .iter()
-            .find(|entry| entry.id == id)
+            .find(|entry| entry.member_ids.contains(&id))
             .map(|entry| (entry.start_line, entry.lines.len()))
     }
 
@@ -304,11 +349,54 @@ impl ScrollbackCache {
         ids
     }
 
+    pub(crate) fn interactive_ids(&self) -> Vec<EntryId> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                matches!(
+                    entry.snapshot,
+                    TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+                )
+                .then_some(entry.id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn representative_id(&self, id: EntryId) -> Option<EntryId> {
+        self.entries
+            .iter()
+            .find(|entry| entry.member_ids.contains(&id))
+            .map(|entry| entry.id)
+    }
+
+    pub(crate) fn member_ids(&self, id: EntryId) -> Option<&[EntryId]> {
+        self.entries
+            .iter()
+            .find(|entry| entry.member_ids.contains(&id))
+            .map(|entry| entry.member_ids.as_slice())
+    }
+
+    pub(crate) fn collapsed(&self, id: EntryId) -> Option<bool> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.member_ids.contains(&id))?;
+        match entry.snapshot {
+            TranscriptEntry::Thought { collapsed, .. }
+            | TranscriptEntry::Tool { collapsed, .. } => Some(collapsed),
+            _ => None,
+        }
+    }
+
     fn resolve_existing(&self, model: &TranscriptModel, anchor: &ScrollAnchor) -> usize {
         let Some(entry) = model.entry(anchor.entry_id) else {
             return 0;
         };
-        let Some(cached) = self.entries.iter().find(|item| item.id == anchor.entry_id) else {
+        let Some(cached) = self
+            .entries
+            .iter()
+            .find(|item| item.member_ids.contains(&anchor.entry_id))
+        else {
             return 0;
         };
         match anchor.point {
@@ -318,7 +406,7 @@ impl ScrollbackCache {
                 source_offset,
             } => {
                 let mut offset = source_offset;
-                if region == ContentRegion::ToolOutput {
+                if region == ContentRegion::ToolOutput && cached.member_ids.len() == 1 {
                     if let TranscriptEntry::Tool {
                         output_base_offset,
                         output,
@@ -333,7 +421,7 @@ impl ScrollbackCache {
                         }
                     }
                 }
-                resolve_content_line(cached, region, offset)
+                resolve_content_line(cached, anchor.entry_id, region, offset)
             }
         }
     }
@@ -356,12 +444,148 @@ impl ScrollbackCache {
     }
 }
 
-fn cached_lines(entry: &TranscriptEntry, width: usize, cwd: Option<&Path>) -> Vec<CachedLine> {
-    render_entry_painted_with_cwd(entry, width, cwd)
+fn display_entries(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
+    let mut display = Vec::with_capacity(entries.len());
+    let mut index = 0usize;
+    while index < entries.len() {
+        let Some(name) = completed_groupable_tool(&entries[index]) else {
+            display.push(single_display_entry(index, &entries[index]));
+            index += 1;
+            continue;
+        };
+
+        let mut end = index + 1;
+        while end < entries.len() && completed_groupable_tool(&entries[end]) == Some(name) {
+            end += 1;
+        }
+        if end - index == 1 {
+            display.push(single_display_entry(index, &entries[index]));
+            index = end;
+            continue;
+        }
+
+        display.push(grouped_display_entry(index, &entries[index..end], name));
+        index = end;
+    }
+    display
+}
+
+fn single_display_entry<'a>(entry_index: usize, entry: &'a TranscriptEntry) -> DisplayEntry<'a> {
+    DisplayEntry {
+        entry_index,
+        member_ids: vec![entry.id()],
+        member_output_ranges: Vec::new(),
+        snapshot: Cow::Borrowed(entry),
+    }
+}
+
+fn grouped_display_entry<'a>(
+    entry_index: usize,
+    members: &'a [TranscriptEntry],
+    name: &str,
+) -> DisplayEntry<'a> {
+    let id = members[0].id();
+    let member_ids = members.iter().map(TranscriptEntry::id).collect::<Vec<_>>();
+    let collapsed = members.iter().all(|entry| {
+        matches!(
+            entry,
+            TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            }
+        )
+    });
+    let mut summaries = String::new();
+    let mut member_output_ranges = Vec::with_capacity(members.len());
+    for member in members {
+        let TranscriptEntry::Tool { summary, .. } = member else {
+            continue;
+        };
+        if !summaries.is_empty() {
+            summaries.push('\n');
+        }
+        let start = summaries.len() as u64;
+        summaries.push_str(summary);
+        member_output_ranges.push(MemberOutputRange {
+            id: member.id(),
+            start,
+            end: summaries.len() as u64,
+        });
+    }
+    let unit = match name {
+        "read_file" => "files",
+        "list_dir" => "directories",
+        _ => unreachable!("only groupable tools reach grouped_display_entry"),
+    };
+    DisplayEntry {
+        entry_index,
+        member_ids,
+        member_output_ranges,
+        snapshot: Cow::Owned(TranscriptEntry::Tool {
+            id,
+            call_id: None,
+            name: match name {
+                "list_dir" => "list_dir_group".to_string(),
+                "read_file" => "read_file_group".to_string(),
+                _ => unreachable!("only groupable tools reach grouped_display_entry"),
+            },
+            summary: format!("{} {unit}", members.len()),
+            output: summaries,
+            output_base_offset: 0,
+            output_truncated: false,
+            collapsed,
+            status: ToolStatus::Ok,
+        }),
+    }
+}
+
+fn completed_groupable_tool(entry: &TranscriptEntry) -> Option<&str> {
+    match entry {
+        TranscriptEntry::Tool {
+            name,
+            status: ToolStatus::Ok,
+            ..
+        } if matches!(name.as_str(), "read_file" | "list_dir") => Some(name),
+        _ => None,
+    }
+}
+
+fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> Vec<CachedLine> {
+    let snapshot = entry.snapshot.as_ref();
+    render_entry_painted_with_cwd(snapshot, width, cwd)
         .into_iter()
-        .map(|painted| CachedLine {
-            interactive_header: is_interactive_header(entry, &painted),
-            painted,
+        .map(|mut painted| {
+            let (anchor_entry_id, source_base) = match painted.anchor {
+                AnchorPoint::Content { source_offset, .. } => entry
+                    .member_output_ranges
+                    .iter()
+                    .find(|range| range.start <= source_offset && source_offset < range.end)
+                    .map_or((snapshot.id(), 0), |range| (range.id, range.start)),
+                AnchorPoint::Header => (snapshot.id(), 0),
+            };
+            if source_base > 0 {
+                if let AnchorPoint::Content {
+                    region,
+                    source_offset,
+                } = painted.anchor
+                {
+                    painted.anchor = AnchorPoint::Content {
+                        region,
+                        source_offset: source_offset.saturating_sub(source_base),
+                    };
+                }
+                for span in &mut painted.spans {
+                    if let Some(range) = span.source_range.as_mut() {
+                        range.start = range.start.saturating_sub(source_base);
+                        range.end = range.end.saturating_sub(source_base);
+                    }
+                }
+            }
+            CachedLine {
+                interactive_header: is_interactive_header(snapshot, &painted),
+                anchor_entry_id,
+                painted,
+            }
         })
         .collect()
 }
@@ -380,9 +604,17 @@ fn is_interactive_header(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
     }
 }
 
-fn resolve_content_line(cached: &CachedEntry, region: ContentRegion, offset: u64) -> usize {
+fn resolve_content_line(
+    cached: &CachedEntry,
+    entry_id: EntryId,
+    region: ContentRegion,
+    offset: u64,
+) -> usize {
     let mut last = None;
     for (i, line) in cached.lines.iter().enumerate() {
+        if line.anchor_entry_id != entry_id {
+            continue;
+        }
         if !anchor_region_matches(line.painted.anchor, region) {
             continue;
         }
@@ -492,6 +724,185 @@ mod tests {
 
     fn flatten(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn finish_tool_with_status(
+        model: &mut TranscriptModel,
+        call_id: &str,
+        name: &str,
+        summary: &str,
+        ok: bool,
+    ) {
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: call_id.into(),
+                name: name.into(),
+                summary: summary.into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: name.into(),
+                ok,
+                summary: summary.into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            now(),
+            tick(),
+        );
+    }
+
+    fn finish_tool(model: &mut TranscriptModel, call_id: &str, name: &str, summary: &str) {
+        finish_tool_with_status(model, call_id, name, summary, true);
+    }
+
+    #[test]
+    fn consecutive_successful_reads_render_as_one_collapsed_group() {
+        let mut model = TranscriptModel::default();
+        finish_tool(&mut model, "c1", "read_file", "src/app.rs");
+        finish_tool(&mut model, "c2", "read_file", "src/render.rs");
+        finish_tool(&mut model, "c3", "read_file", "src/theme.rs");
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, ["◆ Read  3 files"]);
+    }
+
+    #[test]
+    fn expanded_read_group_lists_each_member_summary() {
+        let mut model = TranscriptModel::default();
+        finish_tool(&mut model, "c1", "read_file", "src/app.rs");
+        finish_tool(&mut model, "c2", "read_file", "src/render.rs");
+        finish_tool(&mut model, "c3", "read_file", "src/theme.rs");
+        model.set_collapsed(model.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "◆ Read  3 files",
+                "  │ src/app.rs",
+                "  │ src/render.rs",
+                "  │ src/theme.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn expanded_long_read_group_keeps_every_member() {
+        let mut model = TranscriptModel::default();
+        for index in 0..12 {
+            finish_tool(
+                &mut model,
+                &format!("r{index}"),
+                "read_file",
+                &format!("src/file-{index}.rs"),
+            );
+        }
+        model.set_collapsed(model.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 13, "header plus all members: {lines:?}");
+        assert!(lines.iter().any(|line| line.contains("file-0.rs")));
+        assert!(lines.iter().any(|line| line.contains("file-11.rs")));
+        assert!(!lines.iter().any(|line| line.contains("… +")));
+    }
+
+    #[test]
+    fn expanded_long_list_group_keeps_every_member() {
+        let mut model = TranscriptModel::default();
+        for index in 0..12 {
+            finish_tool(
+                &mut model,
+                &format!("l{index}"),
+                "list_dir",
+                &format!("dir-{index}"),
+            );
+        }
+        model.set_collapsed(model.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 13, "header plus all members: {lines:?}");
+        assert!(lines.iter().any(|line| line.contains("dir-0")));
+        assert!(lines.iter().any(|line| line.contains("dir-11")));
+        assert!(!lines.iter().any(|line| line.contains("… +")));
+    }
+
+    #[test]
+    fn read_and_list_runs_form_separate_groups() {
+        let mut model = TranscriptModel::default();
+        finish_tool(&mut model, "r1", "read_file", "src/app.rs");
+        finish_tool(&mut model, "r2", "read_file", "src/render.rs");
+        finish_tool(&mut model, "l1", "list_dir", "src");
+        finish_tool(&mut model, "l2", "list_dir", "tests");
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, ["◆ Read  2 files", "◆ List  2 directories"]);
+    }
+
+    #[test]
+    fn failed_read_breaks_successful_read_groups() {
+        let mut model = TranscriptModel::default();
+        finish_tool(&mut model, "c1", "read_file", "src/a.rs");
+        finish_tool(&mut model, "c2", "read_file", "src/b.rs");
+        finish_tool_with_status(&mut model, "c3", "read_file", "src/secret.rs", false);
+        finish_tool(&mut model, "c4", "read_file", "src/c.rs");
+        finish_tool(&mut model, "c5", "read_file", "src/d.rs");
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "◆ Read  2 files",
+                "◆ Read  secret.rs failed",
+                "◆ Read  2 files",
+            ]
+        );
     }
 
     #[test]
@@ -628,6 +1039,20 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_sync_reuses_grouped_display_entries() {
+        let mut model = TranscriptModel::default();
+        finish_tool(&mut model, "r1", "read_file", "src/app.rs");
+        finish_tool(&mut model, "r2", "read_file", "src/render.rs");
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+        assert_eq!(cache.display_builds(), 1);
+
+        cache.sync(&model, 80);
+        assert_eq!(cache.display_builds(), 1);
+    }
+
+    #[test]
     fn entries_in_view_partitions_directly_to_the_visible_span() {
         let model = sample_model();
         let tool_id = model.entries().last().expect("tool entry").id();
@@ -668,6 +1093,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grouped_member_anchor_survives_earlier_tool_completion() {
+        let mut model = TranscriptModel::default();
+        let second_summary = "src/components/very-long-directory-name/b.rs";
+        for (call_id, summary) in [
+            ("r1", "src/a.rs"),
+            ("r2", second_summary),
+            ("r3", "src/c.rs"),
+        ] {
+            model.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: call_id.into(),
+                    name: "read_file".into(),
+                    summary: summary.into(),
+                },
+                now(),
+                tick(),
+            );
+        }
+        for (call_id, summary) in [("r2", second_summary), ("r3", "src/c.rs")] {
+            model.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: call_id.into(),
+                    name: "read_file".into(),
+                    ok: true,
+                    summary: summary.into(),
+                    preview: String::new(),
+                    preview_truncated: false,
+                },
+                now(),
+                tick(),
+            );
+        }
+        let second = model.entries()[1].id();
+        model.set_collapsed(second, false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 20);
+        let second_line = (0..cache.total_lines())
+            .find(|&offset| {
+                cache.anchor_at(offset).is_some_and(|anchor| {
+                    anchor.entry_id == second
+                        && matches!(
+                            anchor.point,
+                            AnchorPoint::Content {
+                                region: ContentRegion::ToolOutput,
+                                source_offset,
+                            } if source_offset > 0
+                        )
+                })
+            })
+            .expect("wrapped second read summary");
+        let anchor = cache.anchor_at(second_line).expect("second read anchor");
+        assert_eq!(anchor.entry_id, second, "member row must own its anchor");
+
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: "src/a.rs".into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            now(),
+            tick(),
+        );
+        cache.sync(&model, 80);
+        let resolved = cache.resolve(&model, &anchor);
+
+        assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second);
+        let AnchorPoint::Content { source_offset, .. } = anchor.point else {
+            panic!("expected member content anchor");
+        };
+        assert!(cache.visible_painted(resolved, 1)[0]
+            .spans
+            .iter()
+            .any(|span| span
+                .source_range
+                .as_ref()
+                .is_some_and(|range| range.start <= source_offset && source_offset < range.end)));
     }
 
     #[test]
@@ -894,9 +1401,17 @@ mod tests {
                 cache
                     .visible_painted(i, 1)
                     .first()
-                    .is_some_and(|line| flatten(line).contains("earlier output hidden"))
+                    .is_some_and(|line| flatten(line).contains("output truncated"))
             })
             .expect("truncation notice");
+        let local_notice = (0..cache.total_lines())
+            .find(|&i| {
+                cache
+                    .visible_painted(i, 1)
+                    .first()
+                    .is_some_and(|line| flatten(line).contains("… +"))
+            })
+            .expect("local hidden-lines notice");
         let (start, _) = cache.entry_span(id).unwrap();
         assert_ne!(notice, start, "notice sits under the tool header");
 
@@ -911,6 +1426,18 @@ mod tests {
             "truncation notice must be ToolOutput at output_base_offset, not Header"
         );
         assert_eq!(cache.resolve(&model, &anchor), notice);
+        let local_anchor = cache.anchor_at(local_notice).unwrap();
+        assert!(
+            matches!(
+                local_anchor.point,
+                AnchorPoint::Content {
+                    region: ContentRegion::ToolOutput,
+                    source_offset,
+                } if source_offset > base
+            ),
+            "local hidden-lines notice must anchor at the head/tail boundary"
+        );
+        assert_eq!(cache.resolve(&model, &local_anchor), local_notice);
 
         cache.sync(&model, 60);
         let resolved = cache.resolve(&model, &anchor);

@@ -1061,6 +1061,9 @@ impl TuiView {
         {
             self.text_selection = None;
         }
+        if let Some(selected) = self.selection {
+            self.selection = self.scrollback.representative_id(selected);
+        }
         self.last_total = self.scrollback.total_lines();
     }
 
@@ -1076,7 +1079,7 @@ impl TuiView {
                     && self.selection.is_some_and(|selected| {
                         self.scrollback
                             .line_hit(offset.saturating_add(row))
-                            .is_some_and(|hit| hit.id == selected)
+                            .is_some_and(|hit| hit.id == selected && hit.interactive_header)
                     });
                 if selected {
                     rendered.patch_style(Style::default().add_modifier(Modifier::REVERSED))
@@ -1163,8 +1166,7 @@ impl TuiView {
         if let Some(&(id, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
             self.focus = Focus::Scrollback;
             self.selection = Some(id);
-            self.transcript.toggle_collapsed(id);
-            self.dirty = true;
+            self.toggle_selected_collapsed();
             return None;
         }
         if let Some(&(id, _)) = self.body_hits.iter().find(|(_, rect)| rect.contains(pos)) {
@@ -1298,24 +1300,15 @@ impl TuiView {
                 None
             }
             KeyCode::Enter => {
-                if let Some(id) = self.selection {
-                    self.transcript.toggle_collapsed(id);
-                    self.dirty = true;
-                }
+                self.toggle_selected_collapsed();
                 None
             }
             KeyCode::Right => {
-                if let Some(id) = self.selection {
-                    self.transcript.set_collapsed(id, false);
-                    self.dirty = true;
-                }
+                self.set_selected_collapsed(false);
                 None
             }
             KeyCode::Left => {
-                if let Some(id) = self.selection {
-                    self.transcript.set_collapsed(id, true);
-                    self.dirty = true;
-                }
+                self.set_selected_collapsed(true);
                 None
             }
             KeyCode::Home => {
@@ -1343,6 +1336,31 @@ impl TuiView {
             }
             _ => None,
         }
+    }
+
+    fn toggle_selected_collapsed(&mut self) {
+        self.sync_scrollback();
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(collapsed) = self.scrollback.collapsed(id) else {
+            return;
+        };
+        self.set_selected_collapsed(!collapsed);
+    }
+
+    fn set_selected_collapsed(&mut self, collapsed: bool) {
+        self.sync_scrollback();
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(members) = self.scrollback.member_ids(id).map(<[_]>::to_vec) else {
+            return;
+        };
+        for member in members {
+            self.transcript.set_collapsed(member, collapsed);
+        }
+        self.dirty = true;
     }
 
     fn spawn_copy(&mut self, kind: CopyKind, text: String) {
@@ -1386,7 +1404,8 @@ impl TuiView {
     }
 
     fn move_selection(&mut self, dir: i32) {
-        let ids = self.transcript.interactive_ids();
+        self.sync_scrollback();
+        let ids = self.scrollback.interactive_ids();
         if ids.is_empty() {
             self.selection = None;
             return;
@@ -1983,14 +2002,42 @@ fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
 }
 
 fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> {
-    if let Some(body) = text.strip_suffix(suffix) {
-        Line::from(vec![
-            Span::styled(body.to_string(), Style::default().fg(rgb(FG))),
-            Span::styled(suffix.to_string(), Style::default().fg(color)),
-        ])
+    let (body, status) = text
+        .strip_suffix(suffix)
+        .map_or((text.as_str(), ""), |body| (body, suffix));
+    let (label, summary) = body
+        .split_once("  ")
+        .map_or((body, ""), |(label, summary)| (label, summary));
+    let mut spans = Vec::with_capacity(4);
+    if color == rgb(OK) {
+        let (marker, label) = label
+            .strip_prefix('◆')
+            .map_or(("", label), |label| ("◆", label));
+        if !marker.is_empty() {
+            spans.push(Span::styled(marker, Style::default().fg(rgb(DIM))));
+        }
+        if !label.is_empty() {
+            spans.push(Span::styled(
+                label.to_string(),
+                Style::default().fg(rgb(FG)),
+            ));
+        }
     } else {
-        Line::from(Span::styled(text, Style::default().fg(rgb(FG))))
+        spans.push(Span::styled(
+            label.to_string(),
+            Style::default().fg(rgb(FG)),
+        ));
     }
+    if !summary.is_empty() {
+        spans.push(Span::styled(
+            format!("  {summary}"),
+            Style::default().fg(rgb(FG)),
+        ));
+    }
+    if !status.is_empty() {
+        spans.push(Span::styled(status.to_string(), Style::default().fg(color)));
+    }
+    Line::from(spans)
 }
 
 fn truncate_cols(text: &str, max_cols: usize) -> String {
@@ -2050,6 +2097,94 @@ mod tests {
 
     fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    fn finish_view_tool(v: &mut TuiView, call_id: &str, name: &str, summary: &str) {
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: call_id.into(),
+            name: name.into(),
+            summary: summary.into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: call_id.into(),
+            name: name.into(),
+            ok: true,
+            summary: summary.into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+    }
+
+    #[test]
+    fn scrollback_navigation_skips_members_hidden_inside_read_group() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+        finish_view_tool(&mut v, "b1", "bash", "cargo test");
+        v.sync_scrollback();
+        let read_group = v.transcript.entries()[0].id();
+        let bash = v.transcript.entries()[2].id();
+        v.focus = Focus::Scrollback;
+        v.selection = Some(read_group);
+
+        v.move_selection(1);
+
+        assert_eq!(v.selection, Some(bash));
+    }
+
+    #[test]
+    fn collapsing_read_group_collapses_every_member() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+        let first = v.transcript.entries()[0].id();
+        let second = v.transcript.entries()[1].id();
+        v.transcript.set_collapsed(second, false);
+        v.sync_scrollback();
+        v.focus = Focus::Scrollback;
+        v.selection = Some(first);
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+
+        assert!(matches!(
+            v.transcript.entry(first),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            v.transcript.entry(second),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn clicking_expanded_read_group_collapses_every_member() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+        let first = v.transcript.entries()[0].id();
+        let second = v.transcript.entries()[1].id();
+        v.transcript.set_collapsed(first, false);
+        v.transcript.set_collapsed(second, false);
+        v.sync_scrollback();
+        v.header_hits = vec![(first, Rect::new(0, 0, 80, 1))];
+
+        v.handle_click(1, 0);
+
+        for id in [first, second] {
+            assert!(matches!(
+                v.transcript.entry(id),
+                Some(TranscriptEntry::Tool {
+                    collapsed: true,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -2788,6 +2923,46 @@ mod tests {
     }
 
     #[test]
+    fn long_search_title_fits_complete_tui_transcript_width() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "grep".into(),
+            summary: r#""fn span_style|fn code_style|fn link_style|SpanRole::" in crates/nanobuild/src/tui/markdown.rs"#.into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "grep".into(),
+            ok: true,
+            summary: "19 matches".into(),
+            preview: String::new(),
+            preview_truncated: false,
+        });
+
+        v.draw().expect("draw long search title");
+
+        let row = find_row(&v, "Search").expect("search header");
+        let header = buffer_row(&v, row);
+        assert!(
+            header.contains('…'),
+            "pattern was not compacted: {header:?}"
+        );
+        assert!(
+            header.contains("crates/nanobuild/src/tui/markdown.rs"),
+            "search location was clipped: {header:?}"
+        );
+        assert!(
+            header.trim_end().ends_with("(19 matches)"),
+            "match count was clipped: {header:?}"
+        );
+        let next = buffer_row(&v, row.saturating_add(1));
+        assert!(
+            !next.contains("matches)"),
+            "search header wrapped into a second row: {next:?}"
+        );
+    }
+
+    #[test]
     fn expanded_search_uses_relative_paths_without_premature_truncation() {
         let mut v = TuiView::headless_for_test(100, 30);
         let cwd = Path::new("/workspace/nanobuild");
@@ -2824,7 +2999,8 @@ mod tests {
             .join("\n");
         assert!(visible.contains("src/tui/turn_status.rs"), "{visible}");
         assert!(!visible.contains("/workspace/nanobuild"), "{visible}");
-        assert!(!visible.contains("earlier output hidden"), "{visible}");
+        assert!(!visible.contains("… +"), "{visible}");
+        assert!(!visible.contains("output truncated"), "{visible}");
     }
 
     #[test]
@@ -3227,11 +3403,44 @@ mod tests {
     }
 
     #[test]
-    fn successful_tool_without_status_suffix_keeps_normal_text_color() {
+    fn successful_read_dims_only_marker_and_keeps_label_and_summary_readable() {
         let line = paint_tool_status("◆ Read  tool.rs".into(), " ok", rgb(OK));
 
-        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans.len(), 3);
+        assert_eq!(line.spans[0].content.as_ref(), "◆");
+        assert_eq!(line.spans[0].style.fg, Some(rgb(DIM)));
+        assert_eq!(line.spans[1].content.as_ref(), " Read");
+        assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
+        assert_eq!(line.spans[2].content.as_ref(), "  tool.rs");
+        assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
+    }
+
+    #[test]
+    fn successful_bash_dims_only_marker_and_preserves_green_ok_suffix() {
+        let line = paint_tool_status("◆ Bash  cargo test ok".into(), " ok", rgb(OK));
+
+        assert_eq!(line.spans.len(), 4);
+        assert_eq!(line.spans[0].content.as_ref(), "◆");
+        assert_eq!(line.spans[0].style.fg, Some(rgb(DIM)));
+        assert_eq!(line.spans[1].content.as_ref(), " Bash");
+        assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
+        assert_eq!(line.spans[2].content.as_ref(), "  cargo test");
+        assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
+        assert_eq!(line.spans[3].content.as_ref(), " ok");
+        assert_eq!(line.spans[3].style.fg, Some(rgb(OK)));
+    }
+
+    #[test]
+    fn failed_tool_keeps_label_readable_and_red_suffix() {
+        let line = paint_tool_status("◆ Read  secret.rs failed".into(), " failed", rgb(FAILED));
+
+        assert_eq!(line.spans.len(), 3);
+        assert_eq!(line.spans[0].content.as_ref(), "◆ Read");
         assert_eq!(line.spans[0].style.fg, Some(rgb(FG)));
+        assert_eq!(line.spans[1].content.as_ref(), "  secret.rs");
+        assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
+        assert_eq!(line.spans[2].content.as_ref(), " failed");
+        assert_eq!(line.spans[2].style.fg, Some(rgb(FAILED)));
     }
 
     #[test]
@@ -4234,12 +4443,17 @@ mod tests {
     }
 
     #[test]
-    fn scrollback_selected_entry_is_visually_highlighted() {
+    fn scrollback_selection_highlights_tool_header_but_not_expanded_body() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "tool-body-line".into(),
         });
         v.draw().expect("initial draw");
 
@@ -4251,7 +4465,14 @@ mod tests {
         assert!(
             (0..buffer.area().width)
                 .any(|x| buffer[(x, row)].modifier.contains(Modifier::REVERSED)),
-            "selected tool must be highlighted\n{}",
+            "selected tool header must be highlighted\n{}",
+            v.test_backend()
+        );
+        let body_row = find_row(&v, "tool-body-line").expect("expanded tool body");
+        assert!(
+            (0..buffer.area().width)
+                .all(|x| !buffer[(x, body_row)].modifier.contains(Modifier::REVERSED)),
+            "selected tool body must remain readable\n{}",
             v.test_backend()
         );
     }

@@ -2,7 +2,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use nanobuild_tools::workspace_display_path;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
@@ -178,7 +179,7 @@ pub(crate) fn render_entry_painted_with_cwd(
         } => {
             if *collapsed {
                 wrap_plain(
-                    &tool_line(name, summary, *status, true),
+                    &tool_line(name, summary, *status, true, width),
                     width,
                     SpanStyle::default(),
                     LineStyle::ToolHeader(*status),
@@ -390,25 +391,111 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
     }
 }
 
-fn tool_line(name: &str, summary: &str, status: ToolStatus, collapsed: bool) -> String {
-    let summary = if collapsed && name == "read_file" {
+fn tool_line(
+    name: &str,
+    summary: &str,
+    status: ToolStatus,
+    collapsed: bool,
+    width: usize,
+) -> String {
+    let mut summary = if collapsed && name == "read_file" {
         collapsed_read_summary(summary)
     } else {
         summary.to_string()
     };
     let label = tool_label(name);
-    let body = if summary.is_empty() {
-        format!("◆ {label}")
-    } else {
-        format!("◆ {label}  {summary}")
-    };
     let suffix = match status {
         ToolStatus::Running => " running",
-        ToolStatus::Ok if matches!(name, "read_file" | "list_dir" | "grep") => "",
+        ToolStatus::Ok
+            if matches!(
+                name,
+                "read_file" | "read_file_group" | "list_dir" | "list_dir_group" | "grep"
+            ) =>
+        {
+            ""
+        }
         ToolStatus::Ok => " ok",
         ToolStatus::Failed => " failed",
     };
+    let prefix = format!("◆ {label}");
+    if name == "grep" && !summary.is_empty() {
+        let summary_budget = width.saturating_sub(
+            display_cols(&prefix)
+                .saturating_add(2)
+                .saturating_add(display_cols(suffix)),
+        );
+        summary = compact_search_summary(&summary, summary_budget);
+    }
+    let body = if summary.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}  {summary}")
+    };
     format!("{body}{suffix}")
+}
+
+fn compact_search_summary(summary: &str, max_cols: usize) -> String {
+    if display_cols(summary) <= max_cols {
+        return summary.to_string();
+    }
+    let (body, result_suffix) = split_match_suffix(summary);
+    let result_width = display_cols(result_suffix);
+    if let Some((pattern, location)) = body.rsplit_once(" in ") {
+        let separator = " in ";
+        let fixed = display_cols(separator).saturating_add(result_width);
+        if fixed >= max_cols {
+            return truncate_middle(summary, max_cols);
+        }
+        let content_budget = max_cols - fixed;
+        let pattern_min = display_cols(pattern)
+            .min(12)
+            .min(content_budget.saturating_sub(1));
+        let location_width = display_cols(location);
+        let (pattern_budget, location_budget) =
+            if location_width <= content_budget.saturating_sub(pattern_min) {
+                (content_budget - location_width, location_width)
+            } else {
+                (pattern_min, content_budget.saturating_sub(pattern_min))
+            };
+        return format!(
+            "{}{separator}{}{}",
+            truncate_middle(pattern, pattern_budget),
+            truncate_middle(location, location_budget),
+            result_suffix
+        );
+    }
+
+    if result_width >= max_cols {
+        truncate_middle(summary, max_cols)
+    } else {
+        format!(
+            "{}{}",
+            truncate_middle(body, max_cols - result_width),
+            result_suffix
+        )
+    }
+}
+
+fn split_match_suffix(summary: &str) -> (&str, &str) {
+    let Some(index) = summary.rfind(" (") else {
+        return (summary, "");
+    };
+    let suffix = &summary[index..];
+    let count = suffix
+        .strip_prefix(" (")
+        .and_then(|suffix| suffix.strip_suffix(')'))
+        .and_then(|suffix| suffix.strip_suffix(" matches"))
+        .or_else(|| {
+            suffix
+                .strip_prefix(" (")
+                .and_then(|suffix| suffix.strip_suffix(')'))
+                .and_then(|suffix| suffix.strip_suffix(" match"))
+        });
+    if count.is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())) {
+        (&summary[..index], suffix)
+    } else {
+        (summary, "")
+    }
 }
 
 fn collapsed_read_summary(summary: &str) -> String {
@@ -430,7 +517,9 @@ fn collapsed_read_summary(summary: &str) -> String {
 pub(crate) fn tool_label(name: &str) -> &str {
     match name {
         "read_file" => "Read",
+        "read_file_group" => "Read",
         "list_dir" => "List",
+        "list_dir_group" => "List",
         "grep" => "Search",
         "write_file" => "Write",
         "search_replace" => "Edit",
@@ -452,7 +541,7 @@ fn painted_tool(
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
     let mut lines = wrap_plain(
-        &tool_line(name, summary, status, false),
+        &tool_line(name, summary, status, false, width),
         width,
         SpanStyle::default(),
         LineStyle::ToolHeader(status),
@@ -485,36 +574,74 @@ fn painted_tool(
     } else {
         TOOL_OUTPUT_VISIBLE_LINES
     };
-    let hidden = output_rows.len().saturating_sub(visible_lines);
-    if hidden > 0 {
-        output_rows.drain(..hidden);
-    }
-    if output_truncated || hidden > 0 {
-        lines.push(painted_line(
-            vec![PaintedSpan {
-                text: "  … earlier output hidden".to_string(),
+    let mut hidden_marker_offset = None;
+    let hidden = if matches!(name, "list_dir" | "read_file_group" | "list_dir_group") {
+        0
+    } else {
+        let hidden = output_rows.len().saturating_sub(visible_lines);
+        if hidden > 0 {
+            let first = visible_lines / 2;
+            let last = visible_lines.saturating_sub(first);
+            let tail = output_rows.split_off(output_rows.len().saturating_sub(last));
+            output_rows.truncate(first);
+            output_rows.extend(tail);
+            hidden_marker_offset = output_rows.get(first).and_then(|row| {
+                row.spans
+                    .iter()
+                    .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
+                    .min()
+            });
+        }
+        hidden
+    };
+    let mut painted_rows = output_rows
+        .into_iter()
+        .map(|row| {
+            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+            let mut spans = vec![PaintedSpan {
+                text: TOOL_OUTPUT_PREFIX.to_string(),
                 style: dim_style(),
-                source_range: Some(output_base_offset..output_base_offset),
-            }],
-            LineStyle::ToolOutput,
-        ));
+                source_range: None,
+            }];
+            spans.extend(row.spans.into_iter().map(PaintedSpan::from));
+            let mut line = painted_line(spans, LineStyle::ToolOutput);
+            line.selectable = Some(SelectableLine {
+                text,
+                display_start: display_cols(TOOL_OUTPUT_PREFIX),
+                joiner: row.joiner,
+            });
+            line
+        })
+        .collect::<Vec<_>>();
+    if hidden > 0 {
+        let marker_index = visible_lines / 2;
+        let marker_offset = hidden_marker_offset.unwrap_or(output_base_offset);
+        painted_rows.insert(
+            marker_index.min(painted_rows.len()),
+            painted_line(
+                vec![PaintedSpan {
+                    text: format!("  … +{hidden} lines"),
+                    style: dim_style(),
+                    source_range: Some(marker_offset..marker_offset),
+                }],
+                LineStyle::ToolOutput,
+            ),
+        );
     }
-    lines.extend(output_rows.into_iter().map(|row| {
-        let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
-        let mut spans = vec![PaintedSpan {
-            text: TOOL_OUTPUT_PREFIX.to_string(),
-            style: dim_style(),
-            source_range: None,
-        }];
-        spans.extend(row.spans.into_iter().map(PaintedSpan::from));
-        let mut line = painted_line(spans, LineStyle::ToolOutput);
-        line.selectable = Some(SelectableLine {
-            text,
-            display_start: display_cols(TOOL_OUTPUT_PREFIX),
-            joiner: row.joiner,
-        });
-        line
-    }));
+    if output_truncated {
+        painted_rows.insert(
+            0,
+            painted_line(
+                vec![PaintedSpan {
+                    text: "  … output truncated".to_string(),
+                    style: dim_style(),
+                    source_range: Some(output_base_offset..output_base_offset),
+                }],
+                LineStyle::ToolOutput,
+            ),
+        );
+    }
+    lines.extend(painted_rows);
     lines
 }
 
@@ -640,8 +767,8 @@ fn truncate_middle(s: &str, max_cols: usize) -> String {
 
 fn take_prefix_cols(s: &str, cols: usize) -> &str {
     let mut w = 0;
-    for (i, c) in s.char_indices() {
-        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+    for (i, grapheme) in s.grapheme_indices(true) {
+        let cw = UnicodeWidthStr::width(grapheme);
         if w + cw > cols {
             return &s[..i];
         }
@@ -653,8 +780,8 @@ fn take_prefix_cols(s: &str, cols: usize) -> &str {
 fn take_suffix_cols(s: &str, cols: usize) -> &str {
     let mut w = 0;
     let mut start = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+    for (i, grapheme) in s.grapheme_indices(true).rev() {
+        let cw = UnicodeWidthStr::width(grapheme);
         if w + cw > cols {
             break;
         }
@@ -706,6 +833,18 @@ mod tests {
     }
 
     #[test]
+    fn middle_truncation_preserves_extended_graphemes() {
+        let family = "👨‍👩‍👧‍👦";
+        let truncated = truncate_middle(&format!("abcdef{family}"), 6);
+
+        assert!(
+            truncated.ends_with(family),
+            "split emoji cluster: {truncated:?}"
+        );
+        assert!(display_cols(&truncated) <= 6, "{truncated:?}");
+    }
+
+    #[test]
     fn footer_queued_and_modes() {
         assert_eq!(render_footer("grok-4", false, false, 0), "grok-4 · default");
         assert_eq!(
@@ -729,7 +868,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
-                summary: ".".into(),
+                summary: ". (2 entries)".into(),
                 preview: "a.rs\nb.rs".into(),
                 preview_truncated: false,
             },
@@ -738,11 +877,11 @@ mod tests {
         );
         let lines = render_transcript(&t, 80);
         assert!(lines.iter().any(|l| l.contains("你是谁？")));
-        assert!(lines.iter().any(|line| line == "◆ List  ."));
+        assert!(lines.iter().any(|line| line == "◆ List  . (2 entries)"));
     }
 
     #[test]
-    fn running_tool_shows_only_the_recent_output_tail() {
+    fn long_command_output_keeps_head_and_tail_with_hidden_line_count() {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolStarted {
@@ -768,11 +907,13 @@ mod tests {
 
         let lines = render_transcript(&t, 80);
         assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
-        assert!(lines
-            .iter()
-            .any(|line| line.contains("earlier output hidden")));
+        assert!(lines.iter().any(|line| line.trim() == "… +4 lines"));
+        assert!(lines.iter().any(|line| line.contains("line-0")));
+        assert!(lines.iter().any(|line| line.contains("line-3")));
+        assert!(!lines.iter().any(|line| line.contains("line-4")));
+        assert!(!lines.iter().any(|line| line.contains("line-7")));
+        assert!(lines.iter().any(|line| line.contains("line-8")));
         assert!(lines.iter().any(|line| line.contains("line-11")));
-        assert!(!lines.iter().any(|line| line.contains("line-0")));
     }
 
     #[test]
@@ -805,7 +946,53 @@ mod tests {
     }
 
     #[test]
-    fn list_shows_at_most_eight_recent_entries() {
+    fn long_search_title_stays_on_one_line_and_preserves_location_and_matches() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "grep".into(),
+                summary: r#""fn span_style|fn code_style|fn link_style|SpanRole::" in crates/nanobuild/src/tui/markdown.rs"#.into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "grep".into(),
+                ok: true,
+                summary: "19 matches".into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+
+        let lines = render_transcript(&t, 80);
+
+        assert_eq!(lines.len(), 1, "search title wrapped: {lines:?}");
+        assert!(
+            lines[0].contains('…'),
+            "pattern was not compacted: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("crates/nanobuild/src/tui/markdown.rs"),
+            "location disappeared: {lines:?}"
+        );
+        assert!(
+            lines[0].ends_with("(19 matches)"),
+            "count disappeared: {lines:?}"
+        );
+        assert!(
+            display_cols(&lines[0]) <= 80,
+            "title exceeded width: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_list_shows_every_entry_without_hidden_output_marker() {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolStarted {
@@ -821,7 +1008,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
-                summary: ".".into(),
+                summary: ". (12 entries)".into(),
                 preview: (0..12)
                     .map(|i| format!("dir-{i}/\n"))
                     .collect::<Vec<_>>()
@@ -835,12 +1022,14 @@ mod tests {
         let id = t.interactive_ids()[0];
         t.set_collapsed(id, false);
         let lines = render_transcript(&t, 80);
-        assert_eq!(lines[0], "◆ List  .");
+        assert_eq!(lines[0], "◆ List  . (12 entries)");
+        assert!(lines.iter().any(|line| line.contains("dir-0/")));
         assert!(lines.iter().any(|line| line.contains("dir-11/")));
-        assert!(!lines.iter().any(|line| line.contains("dir-0/")));
+        assert!(!lines.iter().any(|line| line.contains("… +")));
+        assert!(!lines.iter().any(|line| line.contains("output truncated")));
         assert_eq!(
             lines.iter().filter(|line| line.starts_with("  │ ")).count(),
-            8
+            12
         );
     }
 
