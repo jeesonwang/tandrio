@@ -527,6 +527,14 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
                     r#"{"path":"created.txt","content":"secret"}"#,
                 )],
             ),
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c2",
+                    "write_file",
+                    r#"{"path":"second.txt","content":"still allowed"}"#,
+                )],
+            ),
             completed_text("done"),
         ],
         wrapped,
@@ -626,6 +634,81 @@ async fn permission_a_grants_path_and_allows() {
         tool: "write_file".into(),
         path: dest.to_string_lossy().into_owned(),
     }));
+}
+
+#[tokio::test]
+async fn permission_w_enables_bypass_and_allows_current_call() {
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let wrapped = Arc::new(NotifyOnRequest {
+        inner: permission.clone(),
+        hit: hit.clone(),
+    });
+    let (handle, cwd) = spawn_scripted(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"created.txt","content":"secret"}"#,
+                )],
+            ),
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c2",
+                    "write_file",
+                    r#"{"path":"second.txt","content":"still allowed"}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        wrapped,
+    )
+    .await;
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let ui = tokio::spawn(run_session_loop(
+        handle,
+        events,
+        permission.clone(),
+        asks_rx,
+        input_rx,
+        Some("write it".into()),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        test_wiring(),
+    ));
+
+    timeout(Duration::from_secs(2), hit.notified())
+        .await
+        .expect("permission request should start");
+    input_tx.send(InputEvent::Line("w".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !cwd.join("created.txt").exists() || !cwd.join("second.txt").exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("always-approved write should finish before exit");
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(cwd.join("created.txt").exists());
+    assert!(cwd.join("second.txt").exists());
+    assert!(permission.bypass());
+    assert!(
+        timeout(Duration::from_millis(50), hit.notified())
+            .await
+            .is_err(),
+        "later protected calls must not request permission after always allow"
+    );
 }
 
 #[tokio::test]

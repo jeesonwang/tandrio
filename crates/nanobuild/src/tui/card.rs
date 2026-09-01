@@ -21,24 +21,30 @@ pub(crate) struct PermissionChoice {
     pub short_label: &'static str,
 }
 
-pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 3] = [
+pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
     PermissionChoice {
         key: 'y',
         submit: "y",
-        label: "Allow once",
-        short_label: "Once",
+        label: "Allow",
+        short_label: "Allow",
     },
     PermissionChoice {
         key: 'a',
         submit: "a",
-        label: "This session",
+        label: "Allow for this session",
         short_label: "Session",
+    },
+    PermissionChoice {
+        key: 'w',
+        submit: "w",
+        label: "Always allow",
+        short_label: "Always",
     },
     PermissionChoice {
         key: 'n',
         submit: "n",
-        label: "Deny",
-        short_label: "Deny",
+        label: "Cancel",
+        short_label: "Cancel",
     },
 ];
 
@@ -266,6 +272,7 @@ pub(crate) fn layout_permission_card(
     body_lines: usize,
     option_count: u16,
     body_scroll: usize,
+    selected: usize,
 ) -> CardLayout {
     if area.width == 0 || area.height == 0 {
         let empty = Rect::new(area.x, area.y, area.width, 0);
@@ -345,11 +352,17 @@ pub(crate) fn layout_permission_card(
     let scroll = body_scroll.min(max_scroll);
     let end = scroll.saturating_add(vis).min(body_lines);
     let visible_body = scroll..end;
+    let option_start = selected
+        .min(option_count.saturating_sub(1) as usize)
+        .saturating_add(1)
+        .saturating_sub(options_h as usize)
+        .min(option_count.saturating_sub(options_h) as usize);
     let row_hits = (0..options_h as usize)
-        .map(|idx| {
+        .map(|row| {
+            let idx = option_start.saturating_add(row);
             (
                 idx,
-                Rect::new(area.x, footer.y.saturating_add(idx as u16), area.width, 1),
+                Rect::new(area.x, footer.y.saturating_add(row as u16), area.width, 1),
             )
         })
         .collect();
@@ -527,7 +540,7 @@ pub(crate) fn layout_card(
 
 fn preferred_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.clamp(1, 3);
+        let foot = req.permission_footer_lines.max(1);
         1u16.saturating_add(2)
             .saturating_add(req.permission_body_lines.min(MAX_BODY_ROWS) as u16)
             .saturating_add(foot)
@@ -540,9 +553,9 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
 
 fn useful_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.clamp(1, 3);
+        let foot = req.permission_footer_lines.max(1);
         let body = u16::from(req.permission_body_lines > 0);
-        1u16.saturating_add(body).saturating_add(foot)
+        body.saturating_add(foot)
     } else if req.slash_rows > 0 {
         3
     } else {
@@ -1076,10 +1089,14 @@ pub(crate) fn render_permission_card(
     if layout.footer.height > 0 && layout.footer.width > 0 {
         let width = layout.footer.width as usize;
         let rows: Vec<Line> = (0..layout.footer.height as usize)
-            .map(|idx| permission_option_line(idx, selected == idx, hovered == Some(idx), width))
+            .map(|row| {
+                let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
+                permission_option_line(idx, selected == idx, hovered == Some(idx), width)
+            })
             .collect();
         let row_bgs: Vec<Color> = (0..rows.len())
-            .map(|idx| {
+            .map(|row| {
+                let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
                 if selected == idx {
                     rgb(SLASH_SEL)
                 } else if hovered == Some(idx) {
@@ -1185,21 +1202,21 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(wide_text.contains("1 "));
-        assert!(wide_text.contains("Allow once"));
+        assert!(wide_text.contains("Allow"));
         assert!(wide_text.contains('●'));
 
         let mid = permission_option_line(1, false, false, 16);
         let mid_text: String = mid.spans.iter().map(|span| span.content.as_ref()).collect();
-        assert!(mid_text.contains("Session") || mid_text.contains("This session"));
+        assert!(mid_text.contains("Session") || mid_text.contains("Allow for this session"));
         assert!(UnicodeWidthStr::width(mid_text.trim_end()) <= 16);
 
-        let narrow = permission_option_line(2, false, false, 10);
+        let narrow = permission_option_line(3, false, false, 10);
         let narrow_text: String = narrow
             .spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(narrow_text.contains("Deny") || narrow_text.contains('3'));
+        assert!(narrow_text.contains("Cancel") || narrow_text.contains('4'));
         assert!(UnicodeWidthStr::width(narrow_text.trim_end()) <= 10);
     }
 
@@ -1211,21 +1228,22 @@ mod tests {
 
     #[test]
     fn permission_layout_keeps_options_and_click_hits() {
-        let layout = layout_permission_card(area(80, 12), 2, 1, PERMISSION_CHOICES.len() as u16, 0);
+        let layout =
+            layout_permission_card(area(80, 12), 2, 1, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(layout.header.height, 2);
         assert_eq!(layout.body.height, 1);
-        assert_eq!(layout.footer.height, 3);
-        assert_eq!(layout.row_hits.len(), 3);
+        assert_eq!(layout.footer.height, 4);
+        assert_eq!(layout.row_hits.len(), 4);
         assert_eq!(layout.row_hits[0].0, 0);
         assert_eq!(layout.row_hits[0].1.y, layout.footer.y);
-        assert_eq!(layout.row_hits[2].1.y, layout.footer.y + 2);
+        assert_eq!(layout.row_hits[3].1.y, layout.footer.y + 3);
         assert!(layout.footer.y > layout.body.y);
 
-        let tiny = layout_permission_card(area(20, 6), 2, 8, PERMISSION_CHOICES.len() as u16, 0);
+        let tiny = layout_permission_card(area(20, 6), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(tiny.header.height, 2);
-        assert_eq!(tiny.body.height, 1);
-        assert_eq!(tiny.footer.height, 3);
-        assert_eq!(tiny.row_hits.len(), 3);
+        assert_eq!(tiny.body.height, 0);
+        assert_eq!(tiny.footer.height, 4);
+        assert_eq!(tiny.row_hits.len(), 4);
     }
 
     #[test]
@@ -1357,10 +1375,10 @@ mod tests {
         assert_eq!(screen.footer.height, 0);
         assert_eq!(screen.cue.height, 0);
         assert_eq!(screen.toast.height, 0);
-        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0);
+        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(card.header.height, 2);
-        assert_eq!(card.body.height, 1);
-        assert_eq!(card.footer.height, 3);
+        assert_eq!(card.body.height, 0);
+        assert_eq!(card.footer.height, 4);
 
         let mut slash = req(20, 6);
         slash.slash_rows = 8;
@@ -1394,13 +1412,13 @@ mod tests {
         assert_eq!(screen.transcript.height, 0);
         assert_eq!(screen.header.height, 0);
         assert_eq!(screen.status.height, 0);
-        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0);
+        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(card.header.height, 2);
         assert!(
             card.body.height >= 1,
             "tool + one summary stay visible at 20x8"
         );
-        assert_eq!(card.footer.height, 3);
+        assert_eq!(card.footer.height, 4);
     }
 
     #[test]

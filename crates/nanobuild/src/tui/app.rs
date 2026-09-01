@@ -826,6 +826,7 @@ impl TuiView {
                 card_body_lines.len(),
                 PERMISSION_CHOICES.len() as u16,
                 body_scroll,
+                card_selected.unwrap_or(0),
             );
             if let Some(state) = self.permission.as_mut() {
                 let vis = layout.body.height as usize;
@@ -2207,6 +2208,8 @@ mod tests {
         v.set_permission_ask(Some(("bash", "echo")));
         assert!(matches!(v.handle_crossterm(key('a')), Some(InputEvent::Line(s)) if s == "a"));
         v.set_permission_ask(Some(("bash", "echo")));
+        assert!(matches!(v.handle_crossterm(key('w')), Some(InputEvent::Line(s)) if s == "w"));
+        v.set_permission_ask(Some(("bash", "echo")));
         assert!(matches!(v.handle_crossterm(key('n')), Some(InputEvent::Line(s)) if s == "n"));
         v.set_permission_ask(Some(("bash", "echo")));
         assert!(v.handle_crossterm(key('h')).is_none());
@@ -2220,9 +2223,10 @@ mod tests {
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
         assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
-        assert!(buffer_has(&v, "Allow once"));
-        assert!(buffer_has(&v, "This session"));
-        assert!(buffer_has(&v, "Deny"));
+        assert!(buffer_has(&v, "1 (●) Allow"));
+        assert!(buffer_has(&v, "Allow for this session"));
+        assert!(buffer_has(&v, "Always allow"));
+        assert!(buffer_has(&v, "Cancel"));
         assert!(
             (0..v.test_backend().buffer().area().height).any(|y| buffer_row(&v, y).contains('┃')),
             "permission card uses a left accent bar\n{}",
@@ -2239,15 +2243,17 @@ mod tests {
         assert!(v.handle_crossterm(key('j')).is_none());
         assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(2));
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(3));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert_eq!(
             v.permission.as_ref().map(|state| state.selected),
-            Some(2),
+            Some(3),
             "selection clamps at the last option"
         );
         assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
-        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(2));
         assert!(v.handle_crossterm(key('k')).is_none());
-        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
         assert!(matches!(
             v.handle_crossterm(key('2')),
             Some(InputEvent::Line(s)) if s == "a"
@@ -2260,7 +2266,32 @@ mod tests {
         ));
         v.set_permission_ask(Some(("bash", "echo")));
         assert!(v.handle_crossterm(key('0')).is_none());
-        assert!(v.handle_crossterm(key('4')).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key('4')),
+            Some(InputEvent::Line(s)) if s == "n"
+        ));
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(v.handle_crossterm(key('5')).is_none());
+    }
+
+    #[test]
+    fn tiny_permission_card_keeps_keyboard_selection_visible() {
+        let mut v = TuiView::headless_for_test(20, 3);
+        v.set_permission_ask(Some(("bash", "echo")));
+        for _ in 0..3 {
+            assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        }
+
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "4 (●) Cancel"),
+            "selected action must remain visible\n{}",
+            v.test_backend()
+        );
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(s)) if s == "n"
+        ));
     }
 
     #[test]
@@ -2268,8 +2299,8 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
-        let session_y = find_row(&v, "This session").expect("session option");
-        let deny_y = find_row(&v, "Deny").expect("deny option");
+        let session_y = find_row(&v, "Allow for this session").expect("session option");
+        let cancel_y = find_row(&v, "Cancel").expect("cancel option");
 
         assert!(v.handle_crossterm(mouse_move(4, session_y)).is_none());
         assert_eq!(
@@ -2278,15 +2309,15 @@ mod tests {
         );
         let _ = v.draw();
         let hover_x = buffer_row(&v, session_y)
-            .find("This session")
+            .find("Allow for this session")
             .expect("session column") as u16;
         assert_eq!(
             v.test_backend().buffer()[(hover_x, session_y)].bg,
             rgb(super::super::PERMISSION_HOVER)
         );
 
-        assert!(v.handle_crossterm(mouse_down(4, deny_y)).is_none());
-        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(2));
+        assert!(v.handle_crossterm(mouse_down(4, cancel_y)).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(3));
         assert!(v.handle_crossterm(mouse_down(4, session_y)).is_none());
         assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
         assert!(matches!(
@@ -3942,7 +3973,7 @@ mod tests {
         let _ = v.draw();
         assert!(buffer_has(&v, "Permission required"));
         assert!(buffer_has(&v, "Bash"));
-        assert!(buffer_has(&v, "Allow once"));
+        assert!(buffer_has(&v, "Allow"));
         let body = v.card_layout.as_ref().expect("permission card").body;
         let in_card_body = |v: &TuiView, needle: &str| {
             (body.y..body.y.saturating_add(body.height)).any(|y| buffer_row(v, y).contains(needle))
@@ -3956,7 +3987,7 @@ mod tests {
         let _ = v.draw();
         let body = v.card_layout.as_ref().expect("permission card").body;
         assert!(
-            buffer_has(&v, "Allow once"),
+            buffer_has(&v, "Always allow"),
             "footer must stay while the body scrolls\n{}",
             v.test_backend()
         );
@@ -4219,14 +4250,14 @@ mod tests {
             perm.test_backend()
         );
         assert!(buffer_has(&perm, "Bash"));
-        assert!(buffer_has(&perm, "cargo test"));
         assert!(
-            buffer_has(&perm, "Allow once")
-                || buffer_has(&perm, "Once")
-                || buffer_has(&perm, "1 ("),
+            buffer_has(&perm, "Allow") || buffer_has(&perm, "1 ("),
             "tiny permission actions\n{}",
             perm.test_backend()
         );
+        assert!(buffer_has(&perm, "Session"));
+        assert!(buffer_has(&perm, "Always"));
+        assert!(buffer_has(&perm, "Cancel"));
         assert!(
             !(0..perm.test_backend().buffer().area().height)
                 .any(|y| buffer_row(&perm, y).starts_with('┌')),
@@ -4276,10 +4307,7 @@ mod tests {
         let _ = mid.draw();
         assert!(buffer_has(&mid, "Permission"));
         assert!(
-            buffer_has(&mid, "Bash")
-                || buffer_has(&mid, "Allow once")
-                || buffer_has(&mid, "Once")
-                || buffer_has(&mid, "1 (")
+            buffer_has(&mid, "Bash") || buffer_has(&mid, "1 (●) Allow") || buffer_has(&mid, "1 (")
         );
         assert!(
             (0..mid.test_backend().buffer().area().height)
@@ -4300,7 +4328,7 @@ mod tests {
         });
         let _ = wide.draw_at(now);
         assert!(buffer_has(&wide, "Permission required"));
-        assert!(buffer_has(&wide, "Allow once"));
+        assert!(buffer_has(&wide, "Always allow"));
         assert!(buffer_has(&wide, "Waiting for approval") || buffer_has(&wide, "Responding"));
         assert!(
             !buffer_has(&wide, NEW_OUTPUT_CUE),

@@ -1336,6 +1336,11 @@ async fn handle_line(
                 }
                 PermissionDecision::Allow
             }
+            "w" | "W" => {
+                permission.set_bypass(true);
+                view.set_permission_mode(permission.bypass(), permission.accept_edits());
+                PermissionDecision::Allow
+            }
             "n" | "N" => PermissionDecision::Deny,
             _ => return None,
         };
