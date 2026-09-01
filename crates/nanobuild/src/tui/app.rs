@@ -26,13 +26,17 @@ use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::card::{
-    allocate_screen, layout_card, layout_permission_card, permission_digit_index, permission_title,
-    render_card, render_permission_card, slash_row, wrap_card_lines, CardLayout, LayoutMode,
-    LayoutRequest, PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    allocate_screen, layout_card, layout_permission_card, permission_digit_index,
+    permission_option_line, permission_title, render_card, render_permission_card, slash_row,
+    wrap_card_lines, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
+    PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
-use super::text_selection::{TextPoint, TextSelection};
+use super::text_selection::{
+    point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
+    TextPoint, TextSelection,
+};
 use super::turn_status::TurnStatus;
 #[cfg(test)]
 use super::TranscriptEntry;
@@ -40,7 +44,7 @@ use super::{
     render_footer, render_header, shorten_cwd, slash_matches, tool_label, EntryId, Focus, InputBox,
     LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
     TranscriptModel, BG_RESET, BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING,
-    USER_BG,
+    SELECT_BG, USER_BG,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
@@ -49,6 +53,7 @@ use crate::session_ui::{InputEvent, PromptQueueView, SessionPickerEntry, UiOpera
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
 const NEW_OUTPUT_CUE: &str = "↓ New output · End to follow";
+type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
     Crossterm(Terminal<CrosstermBackend<Stdout>>),
@@ -77,6 +82,14 @@ struct TextSelectionState {
     selection: TextSelection,
     dragging: bool,
     generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PermissionTextSelectionState {
+    selection: TextSelection,
+    dragging: bool,
+    area: Rect,
+    lines: Vec<Option<SelectableLine>>,
 }
 
 impl SessionPickerState {
@@ -177,6 +190,7 @@ pub struct TuiView {
     confirmation_area: Rect,
     card_layout: Option<CardLayout>,
     last_permission_click: Option<(Instant, usize)>,
+    permission_press: Option<usize>,
     toast: Option<Toast>,
     replace_pending: bool,
     clipboard: Arc<dyn Clipboard>,
@@ -184,6 +198,7 @@ pub struct TuiView {
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
     text_selection: Option<TextSelectionState>,
+    permission_text_selection: Option<PermissionTextSelectionState>,
     #[cfg(test)]
     draw_count: usize,
 }
@@ -270,6 +285,7 @@ impl TuiView {
             confirmation_area: Rect::default(),
             card_layout: None,
             last_permission_click: None,
+            permission_press: None,
             toast: None,
             replace_pending: false,
             clipboard: Arc::new(SystemClipboard::new()),
@@ -277,6 +293,7 @@ impl TuiView {
             copy_rx,
             copy_in_flight: 0,
             text_selection: None,
+            permission_text_selection: None,
             #[cfg(test)]
             draw_count: 0,
         }
@@ -303,6 +320,7 @@ impl TuiView {
         }
         self.dirty = true;
         match event {
+            Event::Key(key) if self.copy_permission_selection_if_requested(&key) => None,
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
                 KeyCode::Char('c' | 'C') => Some(InputEvent::CtrlC),
                 KeyCode::Char('d' | 'D') => Some(InputEvent::Eof),
@@ -312,6 +330,7 @@ impl TuiView {
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;
+                self.permission_text_selection = None;
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
@@ -478,27 +497,42 @@ impl TuiView {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.text_selection = None;
+                self.permission_text_selection = None;
                 self.begin_text_selection(mouse.column, mouse.row);
                 self.handle_click(mouse.column, mouse.row)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.permission.is_some() {
+                    self.permission_press = None;
+                    self.last_permission_click = None;
+                }
                 self.update_text_selection(mouse.column, mouse.row);
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                let dragged = self
+                    .permission_text_selection
+                    .as_ref()
+                    .is_some_and(|state| state.dragging);
                 self.finish_text_selection(mouse.column, mouse.row);
-                None
+                if dragged {
+                    self.permission_press = None;
+                    self.last_permission_click = None;
+                    None
+                } else {
+                    self.handle_permission_release(Position::new(mouse.column, mouse.row))
+                }
             }
             _ => None,
         }
     }
 
     fn begin_text_selection(&mut self, column: u16, row: u16) {
-        if self.permission.is_some()
-            || self.confirmation.is_some()
-            || self.session_picker.is_some()
-            || self.slash_card_open()
-        {
+        if self.permission.is_some() {
+            self.begin_permission_text_selection(column, row);
+            return;
+        }
+        if self.confirmation.is_some() || self.session_picker.is_some() || self.slash_card_open() {
             return;
         }
         self.sync_scrollback();
@@ -516,6 +550,10 @@ impl TuiView {
     }
 
     fn update_text_selection(&mut self, column: u16, row: u16) {
+        if self.permission_text_selection.is_some() {
+            self.update_permission_text_selection(column, row);
+            return;
+        }
         self.sync_scrollback();
         let Some(anchor) = self.text_selection.map(|state| state.selection.anchor) else {
             return;
@@ -531,6 +569,12 @@ impl TuiView {
 
     fn finish_text_selection(&mut self, column: u16, row: u16) {
         self.update_text_selection(column, row);
+        if let Some(state) = self.permission_text_selection.as_ref() {
+            if !state.dragging {
+                self.permission_text_selection = None;
+            }
+            return;
+        }
         let Some(state) = self.text_selection else {
             return;
         };
@@ -547,6 +591,143 @@ impl TuiView {
             return;
         }
         self.spawn_copy(CopyKind::Selection, text);
+    }
+
+    fn begin_permission_text_selection(&mut self, column: u16, row: u16) {
+        let Some((area, lines)) = self.permission_selectable_lines() else {
+            return;
+        };
+        if !area.contains(Position::new(column, row)) {
+            return;
+        }
+        let Some(point) = permission_text_point_at(&area, &lines, column, row, false, None) else {
+            return;
+        };
+        self.permission_text_selection = Some(PermissionTextSelectionState {
+            selection: TextSelection {
+                anchor: point,
+                head: point,
+            },
+            dragging: false,
+            area,
+            lines,
+        });
+    }
+
+    fn copy_permission_selection_if_requested(&mut self, key: &KeyEvent) -> bool {
+        if !is_copy_chord(key) {
+            return false;
+        }
+        self.copy_permission_selection()
+    }
+
+    fn copy_permission_selection(&mut self) -> bool {
+        let Some(state) = self.permission_text_selection.as_ref() else {
+            return false;
+        };
+        if !state.dragging {
+            return false;
+        }
+        let selection = state.selection;
+        let lines = state.lines.clone();
+        let Some(text) = selected_text(selection, |line| {
+            lines.get(line).and_then(|line| line.clone())
+        }) else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        self.spawn_copy(CopyKind::Selection, text);
+        true
+    }
+
+    fn update_permission_text_selection(&mut self, column: u16, row: u16) {
+        let Some(state) = self.permission_text_selection.as_ref() else {
+            return;
+        };
+        let Some(point) = permission_text_point_at(
+            &state.area,
+            &state.lines,
+            column,
+            row,
+            false,
+            Some(state.selection.anchor),
+        ) else {
+            return;
+        };
+        if let Some(state) = self.permission_text_selection.as_mut() {
+            state.selection.head = point;
+            state.dragging = !state.selection.is_empty();
+            if state.dragging {
+                self.permission_press = None;
+                self.last_permission_click = None;
+            }
+        }
+    }
+
+    fn permission_selectable_lines(&self) -> Option<(Rect, Vec<Option<SelectableLine>>)> {
+        let state = self.permission.as_ref()?;
+        let layout = self.card_layout.as_ref()?;
+        if layout.outer.width == 0 || layout.outer.height == 0 {
+            return None;
+        }
+        let area = layout.outer;
+        let mut lines = vec![None; area.height as usize];
+        let mut insert = |rect: Rect, row: usize, text: String| {
+            let y = rect.y.saturating_add(row as u16);
+            let Some(index) = y.checked_sub(area.y).map(usize::from) else {
+                return;
+            };
+            if index >= lines.len() {
+                return;
+            }
+            lines[index] = Some(SelectableLine {
+                text: text.trim_end().to_string(),
+                display_start: rect.x.saturating_sub(area.x) as usize,
+                joiner: SelectionJoiner::Newline,
+            });
+        };
+
+        if layout.header.height > 0 {
+            insert(
+                layout.header,
+                0,
+                truncate_cols(permission_title(area.width), layout.header.width as usize),
+            );
+        }
+        if layout.header.height > 1 {
+            insert(
+                layout.header,
+                1,
+                truncate_cols(tool_label(&state.tool_name), layout.header.width as usize),
+            );
+        }
+
+        let body_lines = wrap_card_lines(&state.summary, layout.body.width as usize);
+        for row in 0..layout.body.height as usize {
+            let text = body_lines
+                .get(layout.visible_body.start.saturating_add(row))
+                .cloned()
+                .unwrap_or_default();
+            insert(layout.body, row, text);
+        }
+
+        for (row, (idx, _)) in layout.row_hits.iter().enumerate() {
+            let line = permission_option_line(
+                *idx,
+                state.selected == *idx,
+                state.hovered == Some(*idx),
+                layout.footer.width as usize,
+            );
+            let text = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            insert(layout.footer, row, text);
+        }
+        Some((area, lines))
     }
 
     fn text_point_at(
@@ -603,9 +784,11 @@ impl TuiView {
     }
 
     fn move_permission_selection(&mut self, delta: i32) {
+        self.permission_text_selection = None;
         if let Some(state) = self.permission.as_mut() {
             state.move_selection(delta);
             self.last_permission_click = None;
+            self.permission_press = None;
         }
     }
 
@@ -618,6 +801,7 @@ impl TuiView {
         let state = self.permission.as_mut()?;
         state.select(idx);
         self.last_permission_click = None;
+        self.permission_press = None;
         Some(InputEvent::Line(state.submit_key().into()))
     }
 
@@ -649,12 +833,30 @@ impl TuiView {
                 .map(|(idx, _)| *idx)
         });
         let Some(idx) = idx else {
+            self.permission_press = None;
             self.last_permission_click = None;
             return None;
         };
         let state = self.permission.as_mut()?;
         state.select(idx);
         state.hovered = Some(idx);
+        self.permission_press = Some(idx);
+        None
+    }
+
+    fn handle_permission_release(&mut self, pos: Position) -> Option<InputEvent> {
+        let pressed = self.permission_press.take()?;
+        let idx = self.card_layout.as_ref().and_then(|layout| {
+            layout
+                .row_hits
+                .iter()
+                .find(|(_, rect)| rect.contains(pos))
+                .map(|(idx, _)| *idx)
+        })?;
+        if idx != pressed {
+            self.last_permission_click = None;
+            return None;
+        }
         let now = Instant::now();
         let is_double = self
             .last_permission_click
@@ -664,6 +866,7 @@ impl TuiView {
             });
         if is_double {
             self.last_permission_click = None;
+            let state = self.permission.as_ref()?;
             return Some(InputEvent::Line(state.submit_key().into()));
         }
         self.last_permission_click = Some((now, idx));
@@ -671,6 +874,9 @@ impl TuiView {
     }
 
     fn scroll_permission(&mut self, delta: i32) {
+        self.permission_text_selection = None;
+        self.permission_press = None;
+        self.last_permission_click = None;
         let Some(state) = self.permission.as_mut() else {
             return;
         };
@@ -683,6 +889,13 @@ impl TuiView {
         let inner = self.width.saturating_sub(2) as usize;
         let body_len = wrap_card_lines(&state.summary, inner).len();
         state.scroll_by(delta, visible, body_len);
+    }
+
+    fn clear_permission_state(&mut self) {
+        self.permission = None;
+        self.permission_text_selection = None;
+        self.permission_press = None;
+        self.last_permission_click = None;
     }
 
     pub fn draw(&mut self) -> io::Result<()> {
@@ -794,6 +1007,7 @@ impl TuiView {
             Vec::new()
         };
         let selection_highlights = self.selection_highlights(offset, page as usize);
+        let permission_selection_highlights = self.permission_selection_highlights();
 
         let mut card_layout = None;
         let mut card_title = String::new();
@@ -1027,6 +1241,9 @@ impl TuiView {
                     );
                 }
             }
+            if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
+                render_text_selection(f, *area, highlights);
+            }
         })?;
         #[cfg(test)]
         {
@@ -1070,20 +1287,23 @@ impl TuiView {
 
     fn visible_transcript_lines(&self, offset: usize, height: usize) -> Vec<Line<'static>> {
         let width = self.width.max(1) as usize;
+        let mut highlighted = false;
         self.scrollback
             .visible_painted(offset, height)
             .into_iter()
             .enumerate()
             .map(|(row, line)| {
                 let rendered = paint_entry_line(line.clone(), width, self.animation_tick);
-                let selected = self.focus == Focus::Scrollback
+                let selected = !highlighted
+                    && self.focus == Focus::Scrollback
                     && self.selection.is_some_and(|selected| {
                         self.scrollback
                             .line_hit(offset.saturating_add(row))
                             .is_some_and(|hit| hit.id == selected && hit.interactive_header)
                     });
                 if selected {
-                    rendered.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+                    highlighted = true;
+                    highlight_selected_line(rendered, width)
                 } else {
                     rendered
                 }
@@ -1106,6 +1326,22 @@ impl TuiView {
                     .map(|cells| (row, cells))
             })
             .collect()
+    }
+
+    fn permission_selection_highlights(&self) -> Option<(Rect, SelectionHighlights)> {
+        let state = self
+            .permission_text_selection
+            .as_ref()
+            .filter(|state| state.dragging)?;
+        let highlights = state
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(row, line)| {
+                selected_cell_range(state.selection, row, line.as_ref()?).map(|cells| (row, cells))
+            })
+            .collect();
+        Some((state.area, highlights))
     }
 
     fn rebuild_hits(&mut self, offset: usize, height: usize) {
@@ -1573,8 +1809,9 @@ impl SessionView for TuiView {
         if matches!(
             event,
             SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
-        ) && self.permission.take().is_some()
+        ) && self.permission.is_some()
         {
+            self.clear_permission_state();
             self.transcript.permission_resolved(false);
         }
         self.turn_status.apply_event(event, now);
@@ -1594,6 +1831,7 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        self.clear_permission_state();
         match ask {
             Some((name, summary)) => {
                 self.transcript.set_permission_ask(name, summary);
@@ -1604,8 +1842,6 @@ impl SessionView for TuiView {
                     .set_permission_waiting(true, Instant::now());
             }
             None => {
-                self.permission = None;
-                self.last_permission_click = None;
                 self.turn_status
                     .set_permission_waiting(false, Instant::now());
             }
@@ -1621,8 +1857,7 @@ impl SessionView for TuiView {
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
         self.note_new_output();
-        self.permission = None;
-        self.last_permission_click = None;
+        self.clear_permission_state();
         self.turn_status
             .set_permission_waiting(false, Instant::now());
         self.dirty = true;
@@ -1806,6 +2041,13 @@ fn layout_input(buffer: &str, cursor: usize, inner_width: usize, max_rows: usize
     }
 }
 
+fn is_copy_chord(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
+}
+
 fn permission_key(key: KeyEvent) -> Option<InputEvent> {
     match key.code {
         KeyCode::Char(ch) => PERMISSION_CHOICES
@@ -1826,6 +2068,14 @@ fn confirmation_key(key: KeyEvent) -> Option<InputEvent> {
 
 fn rgb(c: (u8, u8, u8)) -> Color {
     Color::Rgb(c.0, c.1, c.2)
+}
+
+fn highlight_selected_line(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let used = line.width();
+    if used < width {
+        line.push_span(Span::raw(" ".repeat(width - used)));
+    }
+    line.patch_style(Style::default().bg(rgb(SELECT_BG)))
 }
 
 fn reset_bg() -> Color {
@@ -1929,6 +2179,55 @@ fn render_text_selection(
                 .insert(Modifier::REVERSED);
         }
     }
+}
+
+fn permission_text_point_at(
+    area: &Rect,
+    lines: &[Option<SelectableLine>],
+    column: u16,
+    row: u16,
+    exact: bool,
+    anchor: Option<TextPoint>,
+) -> Option<TextPoint> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let position = Position::new(column, row);
+    if exact && !area.contains(position) {
+        return None;
+    }
+    let local_row = row
+        .clamp(area.y, area.bottom().saturating_sub(1))
+        .saturating_sub(area.y) as usize;
+    let local_column = column
+        .clamp(area.x, area.right().saturating_sub(1))
+        .saturating_sub(area.x) as usize;
+    if exact {
+        return point_for_column(
+            lines.get(local_row)?.as_ref()?,
+            local_row,
+            local_column,
+            true,
+        );
+    }
+
+    let prefer_later = anchor.is_some_and(|anchor| local_row >= anchor.line);
+    let row = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.as_ref().is_some_and(|line| !line.text.is_empty()))
+        .min_by_key(|(line, _)| {
+            (
+                line.abs_diff(local_row),
+                if prefer_later {
+                    usize::MAX.saturating_sub(*line)
+                } else {
+                    *line
+                },
+            )
+        })?
+        .0;
+    point_for_column(lines.get(row)?.as_ref()?, row, local_column, false)
 }
 
 fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
@@ -2317,13 +2616,241 @@ mod tests {
         );
 
         assert!(v.handle_crossterm(mouse_down(4, cancel_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(4, cancel_y)).is_none());
         assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(3));
         assert!(v.handle_crossterm(mouse_down(4, session_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(4, session_y)).is_none());
         assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+        assert!(v.handle_crossterm(mouse_down(4, session_y)).is_none());
         assert!(matches!(
-            v.handle_crossterm(mouse_down(4, session_y)),
+            v.handle_crossterm(mouse_up(4, session_y)),
             Some(InputEvent::Line(s)) if s == "a"
         ));
+    }
+
+    async fn wait_clipboard(v: &mut TuiView, clipboard: &MemoryClipboard, n: usize) {
+        for _ in 0..20 {
+            v.tick(Instant::now());
+            if clipboard.texts().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn select_permission_body(v: &mut TuiView, start: u16, end: u16, row: u16) {
+        assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+    }
+
+    #[tokio::test]
+    async fn mouse_drag_keeps_permission_selection_until_copy_key() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.set_permission_ask(Some(("bash", "echo alpha beta gamma")));
+        v.draw().expect("initial draw");
+
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let row = body.y;
+        assert!(buffer_row(&v, row).contains("echo alpha beta gamma"));
+        let start = body.x + UnicodeWidthStr::width("echo ") as u16;
+        let end = start + "alpha beta".len() as u16 - 1;
+
+        assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+        assert!(v.permission_text_selection.is_some());
+        assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+        assert!(
+            v.permission_text_selection
+                .as_ref()
+                .is_some_and(|state| state.dragging),
+            "permission drag must create an active text selection"
+        );
+        v.draw().expect("selection draw");
+        for col in start..=end {
+            assert!(
+                v.test_backend().buffer()[(col, row)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "selected permission cell {col} must be highlighted\n{}",
+                v.test_backend()
+            );
+        }
+
+        assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+        assert!(
+            v.permission_text_selection
+                .as_ref()
+                .is_some_and(|state| state.dragging),
+            "mouse-up must keep the card selection for Cmd/Ctrl+C"
+        );
+        v.tick(Instant::now());
+        assert!(
+            clipboard.texts().is_empty(),
+            "selecting must not auto-copy: {:?}",
+            clipboard.texts()
+        );
+        assert!(
+            !buffer_has(&v, "Copied selection"),
+            "selecting must not toast a copy\n{}",
+            v.test_backend()
+        );
+        v.draw().expect("kept selection");
+        for col in start..=end {
+            assert!(
+                v.test_backend().buffer()[(col, row)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "kept permission cell {col} must stay highlighted\n{}",
+                v.test_backend()
+            );
+        }
+
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .is_none());
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), vec!["alpha beta".to_string()]);
+        assert!(buffer_has(&v, "Copied selection"));
+        assert!(
+            v.permission_text_selection.is_some(),
+            "copy must leave the selection in place"
+        );
+
+        v.draw().expect("option draw");
+        let card = v.card_layout.as_ref().expect("permission card");
+        let option_row = card
+            .row_hits
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .expect("session option")
+            .1
+            .y;
+        let option_start = card.footer.x + UnicodeWidthStr::width("2 (○) ") as u16;
+        let option_end = option_start + UnicodeWidthStr::width("Allow for this session") as u16 - 1;
+        select_permission_body(&mut v, option_start, option_end, option_row);
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::SUPER))
+            .is_none());
+        wait_clipboard(&mut v, &clipboard, 2).await;
+        assert_eq!(
+            clipboard.texts(),
+            vec![
+                "alpha beta".to_string(),
+                "Allow for this session".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn permission_selection_starts_from_row_padding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo alpha")));
+        v.draw().expect("initial draw");
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let padding = body.right().saturating_sub(1);
+        let start = body.x;
+        assert!(
+            padding > start + UnicodeWidthStr::width("echo alpha") as u16,
+            "test needs empty cells after the summary"
+        );
+
+        assert!(v.handle_crossterm(mouse_down(padding, body.y)).is_none());
+        assert!(
+            v.permission_text_selection.is_some(),
+            "mousedown on row padding must start a card selection"
+        );
+        assert!(v.handle_crossterm(mouse_drag(start, body.y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(start, body.y)).is_none());
+        assert!(
+            v.permission_text_selection
+                .as_ref()
+                .is_some_and(|state| state.dragging && !state.selection.is_empty()),
+            "dragging from padding onto the summary must keep the selection"
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_drag_after_click_does_not_submit_as_double_click() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        v.draw().expect("initial draw");
+        let row = find_row(&v, "Allow for this session").expect("session option");
+        let start = v.card_layout.as_ref().expect("permission card").footer.x + 2;
+
+        assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(start, row)).is_none());
+        assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(start + 8, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(start + 8, row)).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+    }
+
+    #[test]
+    fn permission_drag_from_option_padding_does_not_submit_as_double_click() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        v.draw().expect("initial draw");
+        let card = v.card_layout.as_ref().expect("permission card");
+        let row = card
+            .row_hits
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .expect("session option")
+            .1
+            .y;
+        let padding = card.footer.right().saturating_sub(1);
+
+        assert!(v.handle_crossterm(mouse_down(padding, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(padding, row)).is_none());
+        assert!(v.handle_crossterm(mouse_down(padding, row)).is_none());
+        assert!(v
+            .handle_crossterm(mouse_drag(padding.saturating_sub(1), row))
+            .is_none());
+        assert!(v
+            .handle_crossterm(mouse_up(padding.saturating_sub(1), row))
+            .is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+    }
+
+    #[test]
+    fn moving_permission_option_clears_active_card_text_selection() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo alpha beta")));
+        v.draw().expect("initial draw");
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let start = body.x + UnicodeWidthStr::width("echo ") as u16;
+
+        assert!(v.handle_crossterm(mouse_down(start, body.y)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(start + 4, body.y)).is_none());
+        assert!(v.permission_text_selection.is_some());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.permission_text_selection.is_none());
+    }
+
+    #[test]
+    fn turn_end_clears_active_permission_text_selection() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo alpha beta")));
+        v.draw().expect("initial draw");
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let start = body.x + UnicodeWidthStr::width("echo ") as u16;
+
+        assert!(v.handle_crossterm(mouse_down(start, body.y)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(start + 4, body.y)).is_none());
+        assert!(v.permission_text_selection.is_some());
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p1".into(),
+            outcome: nanobuild_shell::TurnOutcome::Completed {
+                final_text: String::new(),
+            },
+        });
+        assert!(v.permission.is_none());
+        assert!(v.permission_text_selection.is_none());
+        assert!(v.permission_press.is_none());
+        assert!(v.last_permission_click.is_none());
     }
 
     #[test]
@@ -4005,6 +4532,55 @@ mod tests {
     }
 
     #[test]
+    fn bash_two_line_summary_stays_visible_on_wheel() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "查看当前 git 状态\n$ git status")));
+        let _ = v.draw();
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let in_card_body = |v: &TuiView, body: Rect, needle: &str| {
+            (body.y..body.y.saturating_add(body.height))
+                .any(|y| visual_buffer_row(v, y).contains(needle))
+        };
+        assert!(
+            in_card_body(&v, body, "查看当前 git 状态"),
+            "description must stay in the card body\n{}",
+            v.test_backend()
+        );
+        assert!(
+            in_card_body(&v, body, "$ git status"),
+            "command must stay in the card body\n{}",
+            v.test_backend()
+        );
+        assert_eq!(body.height, 2, "two-line bash summary needs two body rows");
+
+        assert!(v
+            .handle_crossterm(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 4,
+                row: body.y,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .is_none());
+        let _ = v.draw();
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        assert!(
+            in_card_body(&v, body, "查看当前 git 状态"),
+            "wheel must not hide the description\n{}",
+            v.test_backend()
+        );
+        assert!(
+            in_card_body(&v, body, "$ git status"),
+            "wheel must not hide the command\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            v.permission.as_ref().map(|state| state.body_scroll),
+            Some(0),
+            "short summaries must not body-scroll"
+        );
+    }
+
+    #[test]
     fn slash_card_click_selects_without_executing() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('/'));
@@ -4491,16 +5067,65 @@ mod tests {
         let row = find_row(&v, "Bash").expect("selected tool row");
         let buffer = v.test_backend().buffer();
         assert!(
+            (0..buffer.area().width).any(|x| buffer[(x, row)].bg == rgb(SELECT_BG)),
+            "selected tool header must use the dim selection bar\n{}",
+            v.test_backend()
+        );
+        assert!(
             (0..buffer.area().width)
-                .any(|x| buffer[(x, row)].modifier.contains(Modifier::REVERSED)),
-            "selected tool header must be highlighted\n{}",
+                .all(|x| !buffer[(x, row)].modifier.contains(Modifier::REVERSED)),
+            "selected header must not invert to white\n{}",
             v.test_backend()
         );
         let body_row = find_row(&v, "tool-body-line").expect("expanded tool body");
         assert!(
-            (0..buffer.area().width)
-                .all(|x| !buffer[(x, body_row)].modifier.contains(Modifier::REVERSED)),
+            (0..buffer.area().width).all(|x| buffer[(x, body_row)].bg != rgb(SELECT_BG)
+                && !buffer[(x, body_row)].modifier.contains(Modifier::REVERSED)),
             "selected tool body must remain readable\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn scrollback_selection_highlights_first_header_not_bash_command() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "暂存所有更改并提交\n$ git add -A && git commit -m \"feat: x\"".into(),
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "commit-body-line".into(),
+        });
+        v.draw().expect("initial draw");
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("scrollback draw");
+
+        let header_row = find_visual_row(&v, "暂存所有更改并提交").expect("description header");
+        let command_row = find_row(&v, "git add").expect("bash command");
+        let body_row = find_row(&v, "commit-body-line").expect("stdout");
+        let buffer = v.test_backend().buffer();
+        assert!(
+            (0..buffer.area().width).any(|x| buffer[(x, header_row)].bg == rgb(SELECT_BG)),
+            "first header line must be highlighted\n{}",
+            v.test_backend()
+        );
+        for (label, row) in [("command", command_row), ("stdout", body_row)] {
+            assert!(
+                (0..buffer.area().width).all(|x| buffer[(x, row)].bg != rgb(SELECT_BG)
+                    && !buffer[(x, row)].modifier.contains(Modifier::REVERSED)),
+                "{label} must stay dim and unselected\n{}",
+                v.test_backend()
+            );
+        }
+        assert!(
+            (0..buffer.area().width).all(|x| !buffer[(x, header_row)]
+                .modifier
+                .contains(Modifier::REVERSED)),
+            "header highlight must not reverse to white\n{}",
             v.test_backend()
         );
     }

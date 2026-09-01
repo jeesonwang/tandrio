@@ -178,8 +178,9 @@ pub(crate) fn render_entry_painted_with_cwd(
             ..
         } => {
             if *collapsed {
+                let (header, _) = split_tool_header(name, summary);
                 wrap_plain(
-                    &tool_line(name, summary, *status, true, width),
+                    &tool_line(name, header, *status, true, width),
                     width,
                     SpanStyle::default(),
                     LineStyle::ToolHeader(*status),
@@ -530,6 +531,18 @@ pub(crate) fn tool_label(name: &str) -> &str {
     }
 }
 
+fn split_tool_header<'a>(name: &str, summary: &'a str) -> (&'a str, Option<&'a str>) {
+    if name != "bash" {
+        return (summary, None);
+    }
+    match summary.split_once("\n$ ") {
+        Some((title, command)) if !title.is_empty() && !command.is_empty() => {
+            (title.lines().next().unwrap_or(title), Some(command))
+        }
+        _ => (summary, None),
+    }
+}
+
 fn painted_tool(
     name: &str,
     summary: &str,
@@ -540,14 +553,18 @@ fn painted_tool(
     context: RenderContext<'_>,
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
+    let (header, command) = split_tool_header(name, summary);
     let mut lines = wrap_plain(
-        &tool_line(name, summary, status, false, width),
+        &tool_line(name, header, status, false, width),
         width,
         SpanStyle::default(),
         LineStyle::ToolHeader(status),
         None,
         false,
     );
+    if let Some(command) = command {
+        lines.extend(prefixed_output_lines(&format!("$ {command}"), width, None));
+    }
     if output.is_empty() {
         return lines;
     }
@@ -643,6 +660,37 @@ fn painted_tool(
     }
     lines.extend(painted_rows);
     lines
+}
+
+fn prefixed_output_lines(text: &str, width: usize, source_base: Option<u64>) -> Vec<PaintedLine> {
+    let output_width = width
+        .saturating_sub(display_cols(TOOL_OUTPUT_PREFIX))
+        .max(1);
+    let source_range = source_base.map(|base| base..base + text.len() as u64);
+    let span = MdSpan {
+        text: text.to_string(),
+        style: dim_style(),
+        source_range,
+    };
+    wrap_spans_with_joiners(&[span], output_width)
+        .into_iter()
+        .map(|row| {
+            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+            let mut spans = vec![PaintedSpan {
+                text: TOOL_OUTPUT_PREFIX.to_string(),
+                style: dim_style(),
+                source_range: None,
+            }];
+            spans.extend(row.spans.into_iter().map(PaintedSpan::from));
+            let mut line = painted_line(spans, LineStyle::ToolOutput);
+            line.selectable = Some(SelectableLine {
+                text,
+                display_start: display_cols(TOOL_OUTPUT_PREFIX),
+                joiner: row.joiner,
+            });
+            line
+        })
+        .collect()
 }
 
 fn display_search_output(output: &str, cwd: &Path) -> String {
@@ -1187,6 +1235,125 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
         assert!(!lines.iter().any(|line| line.contains("line-0")));
+    }
+
+    #[test]
+    fn bash_description_stays_on_header_and_command_goes_to_dim_output() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "查看最近提交，了解提交风格\n$ git log --oneline -3".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "638bdc2 feat: add always allow\n".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "查看最近提交，了解提交风格\n$ git log --oneline -3".into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let header = painted
+            .iter()
+            .find(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .expect("tool header");
+        let header_text = painted_text(header);
+        assert!(
+            header_text.contains("查看最近提交，了解提交风格"),
+            "description missing from header: {header_text:?}"
+        );
+        assert!(
+            !header_text.contains("git log"),
+            "command leaked into header: {header_text:?}"
+        );
+        assert!(
+            header_text.ends_with(" ok"),
+            "status should stay on the header: {header_text:?}"
+        );
+        assert_eq!(
+            painted
+                .iter()
+                .filter(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+                .count(),
+            1,
+            "header should be a single line: {painted:?}"
+        );
+
+        let command = painted
+            .iter()
+            .find(|line| {
+                line.style == LineStyle::ToolOutput && painted_text(line).contains("git log")
+            })
+            .expect("command in expanded output");
+        let command_text = painted_text(command);
+        assert!(
+            command_text.starts_with("  │ "),
+            "command should use the dim output prefix: {command_text:?}"
+        );
+        assert!(
+            command_text.contains("$ git log --oneline -3"),
+            "command missing $ prompt: {command_text:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .any(|line| line.style == LineStyle::ToolOutput
+                    && painted_text(line).contains("638bdc2")),
+            "stdout should remain in dim output"
+        );
+    }
+
+    #[test]
+    fn collapsed_bash_hides_command_and_keeps_description_header() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "暂存所有更改并提交\n$ git add -A && git commit -m \"feat: x\"".into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "暂存所有更改并提交\n$ git add -A && git commit -m \"feat: x\"".into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let id = match &t.entries()[0] {
+            TranscriptEntry::Tool { id, .. } => *id,
+            other => panic!("{other:?}"),
+        };
+        t.set_collapsed(id, true);
+        let lines = render_entry(&t.entries()[0], 80);
+        assert_eq!(lines, ["◆ Bash  暂存所有更改并提交 ok"]);
+        assert!(!lines.iter().any(|line| line.contains("git add")));
     }
 
     #[test]

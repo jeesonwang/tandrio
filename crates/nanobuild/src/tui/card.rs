@@ -548,8 +548,11 @@ pub(crate) fn layout_card(
 fn preferred_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
         let foot = req.permission_footer_lines.max(1);
+        let body = req.permission_body_lines.min(MAX_BODY_ROWS) as u16;
+        let gap = u16::from(body > 0);
         1u16.saturating_add(2)
-            .saturating_add(req.permission_body_lines.min(MAX_BODY_ROWS) as u16)
+            .saturating_add(body)
+            .saturating_add(gap)
             .saturating_add(foot)
     } else if req.slash_rows > 0 {
         2u16.saturating_add(req.slash_rows.min(MAX_BODY_ROWS) as u16)
@@ -1256,6 +1259,28 @@ mod tests {
         assert_eq!(tiny.footer.height, 4);
         assert_eq!(tiny.row_hits.len(), 4);
         assert_eq!(tiny.footer.y, tiny.body.bottom());
+    }
+
+    #[test]
+    fn permission_overlay_fits_two_body_lines_and_option_gap() {
+        let mut r = req(80, 24);
+        r.permission = true;
+        r.permission_body_lines = 2;
+        r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        let screen = allocate_screen(r);
+        let layout =
+            layout_permission_card(screen.card, 2, 2, PERMISSION_CHOICES.len() as u16, 0, 0);
+        assert_eq!(
+            layout.body.height, 2,
+            "two-line summaries must not be squeezed to one row; card height={}",
+            screen.card.height
+        );
+        assert_eq!(layout.footer.height, 4);
+        assert_eq!(
+            layout.footer.y,
+            layout.body.bottom() + 1,
+            "gap before choices must stay when both body lines are visible"
+        );
     }
 
     #[test]

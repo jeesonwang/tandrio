@@ -31,6 +31,9 @@ pub const FAILED: (u8, u8, u8) = (0xF8, 0x51, 0x49);
 /// Slash selection bar `#3A2F55`.
 pub const SLASH_SEL: (u8, u8, u8) = (0x3A, 0x2F, 0x55);
 
+/// Scrollback selection bar `#242424` — lifted from the terminal bg, not reverse video.
+pub const SELECT_BG: (u8, u8, u8) = (0x24, 0x24, 0x24);
+
 /// Hovered permission option `#2A2438`.
 pub const PERMISSION_HOVER: (u8, u8, u8) = (0x2A, 0x24, 0x38);
 

@@ -459,7 +459,11 @@ fn display_entries(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
             end += 1;
         }
         if end - index == 1 {
-            display.push(single_display_entry(index, &entries[index]));
+            if name == "read_file" && !tool_collapsed(&entries[index]) {
+                display.push(grouped_display_entry(index, &entries[index..end], name));
+            } else {
+                display.push(single_display_entry(index, &entries[index]));
+            }
             index = end;
             continue;
         }
@@ -486,15 +490,7 @@ fn grouped_display_entry<'a>(
 ) -> DisplayEntry<'a> {
     let id = members[0].id();
     let member_ids = members.iter().map(TranscriptEntry::id).collect::<Vec<_>>();
-    let collapsed = members.iter().all(|entry| {
-        matches!(
-            entry,
-            TranscriptEntry::Tool {
-                collapsed: true,
-                ..
-            }
-        )
-    });
+    let collapsed = members.iter().all(tool_collapsed);
     let mut summaries = String::new();
     let mut member_output_ranges = Vec::with_capacity(members.len());
     for member in members {
@@ -512,11 +508,7 @@ fn grouped_display_entry<'a>(
             end: summaries.len() as u64,
         });
     }
-    let unit = match name {
-        "read_file" => "files",
-        "list_dir" => "directories",
-        _ => unreachable!("only groupable tools reach grouped_display_entry"),
-    };
+    let unit = group_unit(name, members.len());
     DisplayEntry {
         entry_index,
         member_ids,
@@ -536,6 +528,26 @@ fn grouped_display_entry<'a>(
             collapsed,
             status: ToolStatus::Ok,
         }),
+    }
+}
+
+fn tool_collapsed(entry: &TranscriptEntry) -> bool {
+    matches!(
+        entry,
+        TranscriptEntry::Tool {
+            collapsed: true,
+            ..
+        }
+    )
+}
+
+fn group_unit(name: &str, count: usize) -> &'static str {
+    match (name, count) {
+        ("read_file", 1) => "file",
+        ("read_file", _) => "files",
+        ("list_dir", 1) => "directory",
+        ("list_dir", _) => "directories",
+        _ => unreachable!("only groupable tools reach group_unit"),
     }
 }
 
@@ -801,6 +813,41 @@ mod tests {
                 "  │ src/app.rs",
                 "  │ src/render.rs",
                 "  │ src/theme.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn expanded_single_read_lists_path_like_a_group() {
+        let mut model = TranscriptModel::default();
+        finish_tool(
+            &mut model,
+            "c1",
+            "read_file",
+            "src/tui/render.rs (1-1000 of 1422)",
+        );
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let collapsed = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(collapsed, ["◆ Read  render.rs (1-1000 of 1422)"]);
+
+        model.set_collapsed(id, false);
+        cache.sync(&model, 80);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "◆ Read  1 file",
+                "  │ src/tui/render.rs (1-1000 of 1422)",
             ]
         );
     }
