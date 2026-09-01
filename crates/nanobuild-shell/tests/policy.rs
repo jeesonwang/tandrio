@@ -530,11 +530,18 @@ fn host_with_policy_survives_provider_scope_overwrite() {
 
 #[tokio::test]
 async fn approved_ask_allows_exact_read_but_not_unapproved_children() {
-    let policy = PermissionPolicy::compile(&[PermissionRule {
-        action: RuleAction::Ask,
-        tool: RuleTool::Read,
-        pattern: Some("**/*.txt".into()),
-    }])
+    let policy = PermissionPolicy::compile(&[
+        PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/sibling.txt".into()),
+        },
+        PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("**/*.txt".into()),
+        },
+    ])
     .unwrap();
     let session = SessionPolicy {
         policy,
@@ -543,12 +550,7 @@ async fn approved_ask_allows_exact_read_but_not_unapproved_children() {
         bash_enforcement: nanobuild_tools::BashEnforcement::Unrestricted,
         sandbox_available: false,
     };
-    let permission = Arc::new(ScriptedPermission::new([
-        PermissionDecision::Allow,
-        PermissionDecision::Deny,
-        PermissionDecision::Deny,
-        PermissionDecision::Deny,
-    ]));
+    let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
     let (h, chat, cwd) = spawn_policy_session(
         vec![
             completed_with_calls(

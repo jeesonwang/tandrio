@@ -309,17 +309,14 @@ async fn denied_write_does_not_snapshot() {
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let (sampler, _) = scripted_handle(vec![
-        completed_with_calls(
-            "",
-            vec![tool_call(
-                "c1",
-                "write_file",
-                r#"{"path":"secret.txt","content":"nope"}"#,
-            )],
-        ),
-        completed_text("denied"),
-    ]);
+    let (sampler, _) = scripted_handle(vec![completed_with_calls(
+        "",
+        vec![tool_call(
+            "c1",
+            "write_file",
+            r#"{"path":"secret.txt","content":"nope"}"#,
+        )],
+    )]);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
         AgentDefinition::builtin(),
@@ -329,12 +326,7 @@ async fn denied_write_does_not_snapshot() {
         test_wiring(),
     );
     let outcome = prompt_and_wait(&handle, "p1", "write").await;
-    assert_eq!(
-        outcome,
-        TurnOutcome::Completed {
-            final_text: "denied".into()
-        }
-    );
+    assert_eq!(outcome, TurnOutcome::Cancelled);
     let loaded = load_points(&rewind_points_path(&session_path(&cwd)))
         .await
         .unwrap();

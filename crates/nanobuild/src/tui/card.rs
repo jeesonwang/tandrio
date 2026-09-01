@@ -292,43 +292,50 @@ pub(crate) fn layout_permission_card(
         .min(area.height)
         .max(u16::from(option_count > 0));
     let mut body_h = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let mut gap_h = u16::from(body_lines > 0 && option_count > 0);
 
-    let fits = |pad_top: u16, header_h: u16, body_h: u16, options_h: u16| {
+    let fits = |pad_top: u16, header_h: u16, body_h: u16, gap_h: u16, options_h: u16| {
         pad_top
             .saturating_add(header_h)
             .saturating_add(body_h)
+            .saturating_add(gap_h)
             .saturating_add(options_h)
             <= area.height
     };
 
-    while !fits(pad_top, header_h, body_h, options_h) && body_h > 1 {
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 1 {
         body_h -= 1;
     }
-    if !fits(pad_top, header_h, body_h, options_h) && pad_top > 0 {
+    if !fits(pad_top, header_h, body_h, gap_h, options_h) && pad_top > 0 {
         pad_top = 0;
     }
-    while !fits(pad_top, header_h, body_h, options_h) && body_h > 0 {
+    if !fits(pad_top, header_h, body_h, gap_h, options_h) && gap_h > 0 {
+        gap_h = 0;
+    }
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 0 {
         body_h -= 1;
     }
-    while !fits(pad_top, header_h, body_h, options_h) && header_h > 1 {
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && header_h > 1 {
         header_h -= 1;
     }
-    while !fits(pad_top, header_h, body_h, options_h) && header_h > 0 {
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && header_h > 0 {
         header_h -= 1;
     }
-    while !fits(pad_top, header_h, body_h, options_h) && options_h > 1 {
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && options_h > 1 {
         options_h -= 1;
     }
-    if !fits(pad_top, header_h, body_h, options_h) {
+    if !fits(pad_top, header_h, body_h, gap_h, options_h) {
         pad_top = 0;
         header_h = 0;
         body_h = 0;
+        gap_h = 0;
         options_h = area.height;
     }
 
     let used = pad_top
         .saturating_add(header_h)
         .saturating_add(body_h)
+        .saturating_add(gap_h)
         .saturating_add(options_h);
     let extra = area.height.saturating_sub(used);
     let max_body = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
@@ -1229,21 +1236,26 @@ mod tests {
     #[test]
     fn permission_layout_keeps_options_and_click_hits() {
         let layout =
-            layout_permission_card(area(80, 12), 2, 1, PERMISSION_CHOICES.len() as u16, 0, 0);
+            layout_permission_card(area(80, 12), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(layout.header.height, 2);
-        assert_eq!(layout.body.height, 1);
+        assert_eq!(layout.body.height, 4);
         assert_eq!(layout.footer.height, 4);
         assert_eq!(layout.row_hits.len(), 4);
         assert_eq!(layout.row_hits[0].0, 0);
         assert_eq!(layout.row_hits[0].1.y, layout.footer.y);
         assert_eq!(layout.row_hits[3].1.y, layout.footer.y + 3);
-        assert!(layout.footer.y > layout.body.y);
+        assert_eq!(
+            layout.footer.y,
+            layout.body.bottom() + 1,
+            "normal permission cards keep one blank row before the choices"
+        );
 
         let tiny = layout_permission_card(area(20, 6), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(tiny.header.height, 2);
         assert_eq!(tiny.body.height, 0);
         assert_eq!(tiny.footer.height, 4);
         assert_eq!(tiny.row_hits.len(), 4);
+        assert_eq!(tiny.footer.y, tiny.body.bottom());
     }
 
     #[test]

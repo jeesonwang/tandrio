@@ -719,7 +719,11 @@ fn format_timestamp(now: DateTime<Local>) -> String {
 }
 
 fn tool_result_failed(content: &str) -> bool {
-    content == "interrupted" || content.contains("permission denied")
+    content == "interrupted"
+        || content == "cancelled"
+        || content.contains("permission denied")
+        || content.contains("User rejected the execution")
+        || content.contains("earlier permission rejection")
 }
 
 fn readonly_tool(name: &str) -> bool {
@@ -1171,6 +1175,32 @@ mod tests {
                 status: ToolStatus::Ok,
                 ..
             } if call_id == "c1" && output == "ok files"
+        ));
+    }
+
+    #[test]
+    fn user_rejected_tool_result_replays_as_failed() {
+        let items = vec![
+            ConversationItem::assistant(
+                "checking",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"git status"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "User rejected the execution for tool `bash`"),
+        ];
+        let mut t = TranscriptModel::default();
+        t.replace_items(&items);
+        assert!(matches!(
+            t.entries()
+                .iter()
+                .find(|e| matches!(e, TranscriptEntry::Tool { .. })),
+            Some(TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                ..
+            })
         ));
     }
 

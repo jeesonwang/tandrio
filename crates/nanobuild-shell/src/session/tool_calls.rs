@@ -30,6 +30,7 @@ fn tool_result_preview<'a>(name: &str, content: &'a str) -> (&'a str, bool) {
     (&content[start..], true)
 }
 
+#[derive(Debug)]
 pub(crate) enum ToolBatch {
     Continue,
     Stop(TurnOutcome),
@@ -59,6 +60,7 @@ enum Preflight {
     Ready(String),
     Run(Box<PreparedCall>),
     Cancelled,
+    Rejected { tool_name: String },
 }
 
 struct Slot {
@@ -153,6 +155,19 @@ pub(crate) async fn execute_tool_calls(
                 }
                 return persist_slots(slots, ctx, true).await;
             }
+            Preflight::Rejected { tool_name } => {
+                slots.push(Slot::ready(
+                    call.id.clone(),
+                    user_rejected_message(&tool_name),
+                ));
+                for rest in &calls[index + 1..] {
+                    slots.push(Slot::ready(
+                        rest.id.clone(),
+                        skipped_after_rejection_message(&rest.name),
+                    ));
+                }
+                return join_slots(slots, ctx, cancel, true).await;
+            }
             Preflight::Run(prepared) => {
                 let mutating = !matches!(prepared.lock_key, MutationLockKey::None);
                 let ctx_task = ctx.clone();
@@ -163,7 +178,15 @@ pub(crate) async fn execute_tool_calls(
         }
     }
 
-    join_slots(slots, ctx, cancel).await
+    join_slots(slots, ctx, cancel, false).await
+}
+
+fn user_rejected_message(tool_name: &str) -> String {
+    format!("User rejected the execution for tool `{tool_name}`")
+}
+
+fn skipped_after_rejection_message(tool_name: &str) -> String {
+    format!("Tool execution cancelled due to earlier permission rejection for tool `{tool_name}`")
 }
 
 async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToken) -> Preflight {
@@ -227,7 +250,9 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
             summary,
             evaluated,
         })),
-        PermissionDecision::Deny => Preflight::Ready("permission denied".into()),
+        PermissionDecision::Deny => Preflight::Rejected {
+            tool_name: call.name.clone(),
+        },
         PermissionDecision::Cancelled => Preflight::Cancelled,
     }
 }
@@ -332,7 +357,12 @@ async fn execute_prepared(
     }
 }
 
-async fn join_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancel: &CancellationToken) -> ToolBatch {
+async fn join_slots(
+    mut slots: Vec<Slot>,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    stop: bool,
+) -> ToolBatch {
     while let Some(i) = slots.iter().position(|slot| slot.handle.is_some()) {
         let mut handle = slots[i].handle.take().expect("position is Some");
         tokio::select! {
@@ -351,7 +381,7 @@ async fn join_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancel: &CancellationTo
             }
         }
     }
-    persist_slots(slots, ctx, cancel.is_cancelled()).await
+    persist_slots(slots, ctx, stop || cancel.is_cancelled()).await
 }
 
 async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> ToolBatch {
@@ -548,8 +578,8 @@ mod tests {
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
 
-    use super::{execute_tool_calls, tool_result_preview, TOOL_RESULT_PREVIEW_BYTES};
-    use crate::session::{session_event_channel, TurnCtx};
+    use super::{execute_tool_calls, tool_result_preview, ToolBatch, TOOL_RESULT_PREVIEW_BYTES};
+    use crate::session::{session_event_channel, TurnCtx, TurnOutcome};
 
     #[test]
     fn final_tool_preview_keeps_a_bounded_utf8_tail() {
@@ -648,11 +678,18 @@ mod tests {
     }
 
     fn ask_txt_policy() -> SessionPolicy {
-        let policy = PermissionPolicy::compile(&[PermissionRule {
-            action: RuleAction::Ask,
-            tool: RuleTool::Read,
-            pattern: Some("**/*.txt".into()),
-        }])
+        let policy = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/sibling.txt".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Read,
+                pattern: Some("**/*.txt".into()),
+            },
+        ])
         .unwrap();
         SessionPolicy {
             policy,
@@ -728,6 +765,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_deny_stops_batch_and_skips_remaining() {
+        let dir = tempfile::tempdir().unwrap();
+        let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Deny]));
+        let (ctx, chat) =
+            turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+        let batch = execute_tool_calls(
+            vec![
+                tool_call("c1", "write_file", r#"{"path":"a.txt","content":"secret"}"#),
+                tool_call("c2", "write_file", r#"{"path":"b.txt","content":"also"}"#),
+                tool_call("c3", "bash", r#"{"command":"true"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)),
+            "user deny must end the turn: {batch:?}"
+        );
+        assert_eq!(
+            permission.seen.lock().unwrap().len(),
+            1,
+            "remaining tools must not prompt after a user deny"
+        );
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(
+            results,
+            [
+                "User rejected the execution for tool `write_file`",
+                "Tool execution cancelled due to earlier permission rejection for tool `write_file`",
+                "Tool execution cancelled due to earlier permission rejection for tool `bash`",
+            ]
+        );
+        assert!(!dir.path().join("a.txt").exists());
+        assert!(!dir.path().join("b.txt").exists());
+    }
+
+    #[tokio::test]
     async fn approved_ask_allows_exact_read_but_not_unapproved_children() {
         let dir = tempfile::tempdir().unwrap();
         let docs = dir.path().join("docs");
@@ -735,12 +810,7 @@ mod tests {
         std::fs::write(docs.join("secret.txt"), "alpha-classified-42").unwrap();
         std::fs::write(docs.join("sibling.txt"), "beta-neighbor-99").unwrap();
         std::fs::write(docs.join("public.rs"), "pub fn ok() {}").unwrap();
-        let permission = Arc::new(ScriptedPermission::new([
-            PermissionDecision::Allow,
-            PermissionDecision::Deny,
-            PermissionDecision::Deny,
-            PermissionDecision::Deny,
-        ]));
+        let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
         let (ctx, chat) = turn_ctx(
             dir.path().to_path_buf(),
             permission.clone(),

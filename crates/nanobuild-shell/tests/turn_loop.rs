@@ -395,9 +395,9 @@ async fn illegal_json_arguments_do_not_panic_and_continue() {
 }
 
 #[tokio::test]
-async fn deny_does_not_execute_but_loop_continues() {
+async fn user_deny_ends_turn_without_second_sample() {
     let perm = Arc::new(ScriptedPermission::new([PermissionDecision::Deny]));
-    let (h, _, cwd) = spawn_session_with(
+    let (h, probe, cwd) = spawn_session_with(
         vec![
             completed_with_calls(
                 "",
@@ -407,20 +407,20 @@ async fn deny_does_not_execute_but_loop_continues() {
                     r#"{"path":"tmp/x","content":"secret"}"#,
                 )],
             ),
-            completed_text("refused"),
+            completed_text("should-not-run"),
         ],
         perm.clone(),
     )
     .await;
     let _ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "write").await;
-    assert_eq!(
-        outcome,
-        TurnOutcome::Completed {
-            final_text: "refused".into()
-        }
-    );
+    assert_eq!(outcome, TurnOutcome::Cancelled);
     assert!(!cwd.join("tmp/x").exists());
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "user deny must not sample again"
+    );
     let seen = perm.seen.lock().expect("seen");
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, "write_file");
@@ -654,12 +654,7 @@ async fn accept_edits_skips_write_but_asks_bash() {
     .await;
     let _ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "write then bash").await;
-    assert_eq!(
-        outcome,
-        TurnOutcome::Completed {
-            final_text: "done".into()
-        }
-    );
+    assert_eq!(outcome, TurnOutcome::Cancelled);
     assert!(cwd.join("tmp/x").exists(), "write_file should execute");
     assert_eq!(
         perm.seen.lock().expect("seen").as_slice(),
