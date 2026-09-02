@@ -17,7 +17,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
 - `/compact`; token-budgeted auto-compaction before the window fills, plus one compact-and-resample recovery on prompt overflow
-- `/rewind [N]` asks for confirmation, then discards conversation history from a stable prompt index while leaving workspace files unchanged
+- `/rewind` opens a turn picker (latest selected); `/rewind [N]` confirms that prompt index; workspace files stay unchanged
 - `--resume` resumes the latest JSONL session for the current working directory
 - macOS / Linux (Windows is not a first-class target)
 
@@ -67,7 +67,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). Rewind confirmation uses `y` or `n`. The header shows used / window tokens once usage arrives.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/resume`, `/clear`, `/compact`, `/rewind`, `/exit`). Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. The header shows used / window tokens once usage arrives.
 
 ## Configuration
 
@@ -135,7 +135,7 @@ Token usage: only a **Complete** provider usage report establishes an authoritat
 
 Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
 
-`/rewind [N]` targets `User.prompt_index` (starting at 1), not “the Nth remaining user”. It asks for `y/n` confirmation, then truncates only the conversation history and leaves workspace files unchanged. A target removed by `/compact` is refused. Incomplete rewind transactions are recovered from a journal.
+`/rewind` opens a picker of remaining user prompts and defaults to the latest. `/rewind [N]` skips the picker and confirms that `User.prompt_index` (starting at 1), not “the Nth remaining user”. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. A missing or compacted target is refused before confirmation. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
 
 ## Repository layout
 

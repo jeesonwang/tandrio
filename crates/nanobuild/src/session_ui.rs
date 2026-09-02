@@ -40,6 +40,8 @@ impl TerminalEvents for TuiView {
 pub enum InputEvent {
     Line(String),
     ResumeSession(PathBuf),
+    RewindConfirm { target: u64 },
+    RewindCancel,
     CtrlC,
     Eof,
     Error(String),
@@ -50,6 +52,78 @@ pub struct SessionPickerEntry {
     pub path: PathBuf,
     pub title: String,
     pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewindPick {
+    pub prompt_index: u64,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewindOverlay {
+    Picker {
+        points: Vec<RewindPick>,
+        selected: usize,
+    },
+    Confirm {
+        target: u64,
+        preview: String,
+        selected: usize,
+    },
+}
+
+impl RewindOverlay {
+    pub fn picker(points: Vec<RewindPick>) -> Option<Self> {
+        if points.is_empty() {
+            return None;
+        }
+        let selected = points.len() - 1;
+        Some(Self::Picker { points, selected })
+    }
+
+    pub fn confirm(target: u64, preview: impl Into<String>) -> Self {
+        Self::Confirm {
+            target,
+            preview: preview.into(),
+            selected: 0,
+        }
+    }
+}
+
+const REWIND_PREVIEW_MAX_CHARS: usize = 60;
+
+pub fn rewind_preview(content: &str) -> String {
+    let first = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first.is_empty() {
+        return "(no preview)".into();
+    }
+    if first.chars().count() > REWIND_PREVIEW_MAX_CHARS {
+        let truncated: String = first
+            .chars()
+            .take(REWIND_PREVIEW_MAX_CHARS.saturating_sub(1))
+            .collect();
+        format!("{truncated}\u{2026}")
+    } else {
+        first.to_string()
+    }
+}
+
+pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => Some(RewindPick {
+                prompt_index: user.prompt_index?,
+                preview: rewind_preview(&user.content),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -413,7 +487,7 @@ fn reject_rewind_message(rewind_running: bool) -> &'static str {
 
 #[derive(Clone, Copy)]
 struct PendingRewind {
-    target: Option<u64>,
+    target: u64,
 }
 
 pub struct SessionUiOptions {
@@ -971,11 +1045,10 @@ fn show_help(view: &mut dyn SessionView, session_id: &str) {
 }
 
 fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
-    if !report.message.is_empty() {
-        view.system(&report.message, SystemKind::Info);
-    }
-    if let Some(target) = report.target {
-        view.system(&format!("rewind target: {target}"), SystemKind::Info);
+    if report.message == "rewound" {
+        view.toast("rewound", Duration::from_secs(2));
+    } else if !report.message.is_empty() {
+        view.system(&report.message, SystemKind::Error);
     }
     if !report.restored.is_empty() {
         view.system("restored:", SystemKind::Info);
@@ -1042,11 +1115,20 @@ fn session_preview_title(path: &Path) -> Option<String> {
         let ConversationItem::User(user) = item else {
             continue;
         };
-        let normalized = user.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized = user
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if normalized.is_empty() {
             continue;
         }
-        return Some(normalized.chars().take(SESSION_PREVIEW_TITLE_CHARS).collect());
+        return Some(
+            normalized
+                .chars()
+                .take(SESSION_PREVIEW_TITLE_CHARS)
+                .collect(),
+        );
     }
     None
 }
@@ -1113,7 +1195,7 @@ fn apply_replaced_session_to_view(
 ) {
     view.set_queue(queue);
     view.set_permission_ask(None);
-    view.set_confirmation(None);
+    view.set_rewind_overlay(None);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);
@@ -1188,6 +1270,24 @@ async fn dispatch_input(
             )
             .await
         }
+        InputEvent::RewindConfirm { target } => {
+            *pending_rewind = None;
+            view.set_rewind_overlay(None);
+            if session_busy(queue, compact_rx, rewind_rx) {
+                view.system(
+                    reject_rewind_message(rewind_rx.is_some()),
+                    SystemKind::Error,
+                );
+                return None;
+            }
+            start_rewind(handle, Some(target), rewind_rx);
+            None
+        }
+        InputEvent::RewindCancel => {
+            *pending_rewind = None;
+            view.set_rewind_overlay(None);
+            None
+        }
         InputEvent::ResumeSession(path) => {
             view.set_session_picker(None);
             if replace_phase.is_some() {
@@ -1216,8 +1316,7 @@ async fn dispatch_input(
         }
         InputEvent::CtrlC => {
             if pending_rewind.take().is_some() {
-                view.set_confirmation(None);
-                view.system("rewind cancelled", SystemKind::Info);
+                view.set_rewind_overlay(None);
                 return None;
             }
             if rewind_rx.is_some() {
@@ -1313,13 +1412,12 @@ async fn handle_line(
         match line.trim() {
             "y" | "Y" => {
                 *pending_rewind = None;
-                view.set_confirmation(None);
-                start_rewind(handle, target, rewind_rx);
+                view.set_rewind_overlay(None);
+                start_rewind(handle, Some(target), rewind_rx);
             }
             "n" | "N" => {
                 *pending_rewind = None;
-                view.set_confirmation(None);
-                view.system("rewind cancelled", SystemKind::Info);
+                view.set_rewind_overlay(None);
             }
             _ => {}
         }
@@ -1426,17 +1524,33 @@ async fn handle_line(
                     }
                 },
             };
-            *pending_rewind = Some(PendingRewind { target });
-            let summary = match target {
-                Some(target) => format!(
-                    "rewind will discard conversation history from prompt {target}; workspace files will not change"
-                ),
+            let items = handle.items().await.unwrap_or_default();
+            let picks = rewind_picks_from_items(&items);
+            if picks.is_empty() {
+                view.system("no rewind points recorded yet", SystemKind::Error);
+                return None;
+            }
+            match target {
                 None => {
-                    "rewind will discard conversation history from the latest prompt; workspace files will not change".into()
+                    let last = picks.last().expect("non-empty rewind picks").prompt_index;
+                    *pending_rewind = Some(PendingRewind { target: last });
+                    view.set_rewind_overlay(RewindOverlay::picker(picks));
                 }
-            };
-            view.system(&summary, SystemKind::Info);
-            view.set_confirmation(Some("confirm rewind?"));
+                Some(target) => {
+                    let Some(pick) = picks.iter().find(|pick| pick.prompt_index == target) else {
+                        view.system(
+                            "rewind target is not present in the remaining conversation; it may have been compacted",
+                            SystemKind::Error,
+                        );
+                        return None;
+                    };
+                    *pending_rewind = Some(PendingRewind { target });
+                    view.set_rewind_overlay(Some(RewindOverlay::confirm(
+                        target,
+                        pick.preview.clone(),
+                    )));
+                }
+            }
         }
         ParsedInput::Slash(SlashCommand::Clear) => {
             request_session_replace(
@@ -1700,6 +1814,35 @@ mod tests {
 
         let (_tx, rx) = oneshot::channel();
         assert!(session_busy(&queue, &Some(rx), &idle_rewind));
+    }
+
+    #[test]
+    fn rewind_picks_use_indexed_user_previews_and_skip_unindexed() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("ignored"),
+            ConversationItem::indexed_user("first turn", 1),
+            ConversationItem::indexed_user("  \nlatest turn\nmore", 2),
+        ];
+        assert_eq!(
+            rewind_picks_from_items(&items),
+            vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "latest turn".into(),
+                },
+            ]
+        );
+        assert_eq!(rewind_preview(""), "(no preview)");
+        assert_eq!(rewind_preview("   \n  "), "(no preview)");
+        let long = "x".repeat(80);
+        let preview = rewind_preview(&long);
+        assert!(preview.ends_with('\u{2026}'));
+        assert_eq!(preview.chars().count(), 60);
     }
 
     #[test]

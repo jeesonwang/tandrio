@@ -845,10 +845,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             lines,
-            [
-                "◆ Read  1 file",
-                "  │ src/tui/render.rs (1-1000 of 1422)",
-            ]
+            ["◆ Read  1 file", "  │ src/tui/render.rs (1-1000 of 1422)",]
         );
     }
 

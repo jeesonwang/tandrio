@@ -96,11 +96,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                (
-                    "/help",
-                    "Browse commands and keyboard shortcuts",
-                    "/help"
-                ),
+                ("/help", "Browse commands and keyboard shortcuts", "/help"),
                 (
                     "/always-approve",
                     "Enable always-approve mode (skip all permission prompts)",

@@ -48,7 +48,9 @@ use super::{
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
-use crate::session_ui::{InputEvent, PromptQueueView, SessionPickerEntry, UiOperation};
+use crate::session_ui::{
+    InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
@@ -167,7 +169,7 @@ pub struct TuiView {
     queued: usize,
     permission: Option<PermissionCardState>,
     session_picker: Option<SessionPickerState>,
-    confirmation: Option<String>,
+    rewind: Option<RewindOverlay>,
     follow: bool,
     scroll: usize,
     focus: Focus,
@@ -262,7 +264,7 @@ impl TuiView {
             queued: 0,
             permission: None,
             session_picker: None,
-            confirmation: None,
+            rewind: None,
             follow: true,
             scroll: 0,
             focus: Focus::Input,
@@ -336,7 +338,7 @@ impl TuiView {
             }
             Event::Paste(_)
                 if self.permission.is_some()
-                    || self.confirmation.is_some()
+                    || self.rewind.is_some()
                     || self.session_picker.is_some() =>
             {
                 None
@@ -353,15 +355,18 @@ impl TuiView {
     }
 
     fn slash_card_open(&self) -> bool {
-        self.permission.is_none() && self.session_picker.is_none() && self.input.overlay_open()
+        self.permission.is_none()
+            && self.session_picker.is_none()
+            && self.rewind.is_none()
+            && self.input.overlay_open()
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         if self.permission.is_some() {
             return self.handle_permission_key(key);
         }
-        if self.confirmation.is_some() {
-            return self.handle_confirmation_key(key);
+        if self.rewind.is_some() {
+            return self.handle_rewind_key(key);
         }
         if self.session_picker.is_some() {
             return self.handle_session_picker_key(key);
@@ -374,7 +379,7 @@ impl TuiView {
 
     fn handle_permission_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
-            KeyCode::PageUp | KeyCode::PageDown if self.confirmation.is_some() => None,
+            KeyCode::PageUp | KeyCode::PageDown if self.rewind.is_some() => None,
             KeyCode::PageUp => {
                 self.scroll_permission(-(self.permission_page() as i32));
                 None
@@ -402,10 +407,86 @@ impl TuiView {
         }
     }
 
-    fn handle_confirmation_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+    fn handle_rewind_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::PageUp | KeyCode::PageDown => None,
-            _ => confirmation_key(key),
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                self.move_rewind_selection(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                self.move_rewind_selection(1);
+                None
+            }
+            KeyCode::Esc => {
+                self.rewind = None;
+                Some(InputEvent::RewindCancel)
+            }
+            KeyCode::Enter => self.activate_rewind(),
+            KeyCode::Char('y' | 'Y') => self.confirm_rewind_yes(),
+            KeyCode::Char('n' | 'N') => self.confirm_rewind_no(),
+            _ => None,
+        }
+    }
+
+    fn move_rewind_selection(&mut self, delta: i32) {
+        match self.rewind.as_mut() {
+            Some(RewindOverlay::Picker { points, selected }) => {
+                if points.is_empty() {
+                    return;
+                }
+                let last = points.len().saturating_sub(1) as i32;
+                let next = (*selected as i32).saturating_add(delta).clamp(0, last);
+                *selected = next as usize;
+            }
+            Some(RewindOverlay::Confirm { selected, .. }) => {
+                let next = (*selected as i32).saturating_add(delta).clamp(0, 1);
+                *selected = next as usize;
+            }
+            None => {}
+        }
+    }
+
+    fn activate_rewind(&mut self) -> Option<InputEvent> {
+        match self.rewind.as_ref() {
+            Some(RewindOverlay::Picker { points, selected }) => {
+                let pick = points.get(*selected)?;
+                self.rewind = Some(RewindOverlay::confirm(
+                    pick.prompt_index,
+                    pick.preview.clone(),
+                ));
+                None
+            }
+            Some(RewindOverlay::Confirm { selected, .. }) if *selected == 1 => {
+                self.rewind = None;
+                Some(InputEvent::RewindCancel)
+            }
+            Some(RewindOverlay::Confirm { target, .. }) => {
+                let target = *target;
+                self.rewind = None;
+                Some(InputEvent::RewindConfirm { target })
+            }
+            None => None,
+        }
+    }
+
+    fn confirm_rewind_yes(&mut self) -> Option<InputEvent> {
+        match self.rewind.as_ref() {
+            Some(RewindOverlay::Confirm { target, .. }) => {
+                let target = *target;
+                self.rewind = None;
+                Some(InputEvent::RewindConfirm { target })
+            }
+            _ => None,
+        }
+    }
+
+    fn confirm_rewind_no(&mut self) -> Option<InputEvent> {
+        if matches!(self.rewind, Some(RewindOverlay::Confirm { .. })) {
+            self.rewind = None;
+            Some(InputEvent::RewindCancel)
+        } else {
+            None
         }
     }
 
@@ -532,7 +613,7 @@ impl TuiView {
             self.begin_permission_text_selection(column, row);
             return;
         }
-        if self.confirmation.is_some() || self.session_picker.is_some() || self.slash_card_open() {
+        if self.rewind.is_some() || self.session_picker.is_some() || self.slash_card_open() {
             return;
         }
         self.sync_scrollback();
@@ -758,11 +839,12 @@ impl TuiView {
     }
 
     fn handle_wheel(&mut self, dir: i32) {
-        if self.permission.is_some() && self.confirmation.is_none() {
+        if self.permission.is_some() {
             self.scroll_permission(dir.saturating_mul(3));
             return;
         }
-        if self.confirmation.is_some() {
+        if self.rewind.is_some() {
+            self.move_rewind_selection(dir);
             return;
         }
         if self.slash_card_open() {
@@ -932,6 +1014,11 @@ impl TuiView {
             .as_ref()
             .map(|state| state.entries.len())
             .unwrap_or(0);
+        let rewind_rows = match &self.rewind {
+            Some(RewindOverlay::Picker { points, .. }) => points.len(),
+            Some(RewindOverlay::Confirm { .. }) => 2,
+            None => 0,
+        };
         let permission_footer_lines = if self.permission.is_some() {
             PERMISSION_CHOICES.len() as u16
         } else {
@@ -952,8 +1039,8 @@ impl TuiView {
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
-            slash_rows: picker_rows.max(slash_entries.len()),
-            confirmation: self.confirmation.is_some(),
+            slash_rows: picker_rows.max(slash_entries.len()).max(rewind_rows),
+            confirmation: false,
             cue: self.new_output,
             toast: self.toast.is_some(),
             status: status_line.is_some(),
@@ -981,6 +1068,7 @@ impl TuiView {
             && self.new_output
             && self.permission.is_none()
             && self.session_picker.is_none()
+            && self.rewind.is_none()
             && !slash_open)
             .then(|| {
                 Line::from(Span::styled(
@@ -1086,6 +1174,28 @@ impl TuiView {
                 scroll,
             ));
             card_selected = Some(selected);
+        } else if let Some(overlay) = self.rewind.as_ref().filter(|_| screen.card.height > 0) {
+            let selected = match overlay {
+                RewindOverlay::Picker { selected, .. }
+                | RewindOverlay::Confirm { selected, .. } => *selected,
+            };
+            card_title = rewind_card_title(overlay, inner_w);
+            card_body_lines = rewind_card_rows(overlay, inner_w);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = Some(selected);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -1114,14 +1224,10 @@ impl TuiView {
             card_selected = Some(selected);
         }
 
-        let overlay: Vec<Line<'static>> = self
-            .overlay_lines(width)
-            .into_iter()
-            .take(screen.confirmation.height as usize)
-            .collect();
+        let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.focus == Focus::Input
             && self.permission.is_none()
-            && self.confirmation.is_none()
+            && self.rewind.is_none()
             && self.session_picker.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
@@ -1383,6 +1489,20 @@ impl TuiView {
                         state.selected = idx.min(state.entries.len().saturating_sub(1));
                         self.dirty = true;
                     }
+                } else if let Some(overlay) = self.rewind.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        match overlay {
+                            RewindOverlay::Picker { points, selected } => {
+                                *selected = idx.min(points.len().saturating_sub(1));
+                            }
+                            RewindOverlay::Confirm { selected, .. } => {
+                                *selected = idx.min(1);
+                            }
+                        }
+                        self.dirty = true;
+                    }
                 } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
@@ -1397,7 +1517,7 @@ impl TuiView {
         if self.permission.is_some() || self.session_picker.is_some() || self.slash_card_open() {
             return None;
         }
-        if self.confirmation.is_some() || self.confirmation_area.contains(pos) {
+        if self.rewind.is_some() || self.confirmation_area.contains(pos) {
             return None;
         }
         if let Some(&(id, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
@@ -1415,8 +1535,7 @@ impl TuiView {
     }
 
     fn tool_animation_active(&self) -> bool {
-        if self.permission.is_some() || self.confirmation.is_some() || self.session_picker.is_some()
-        {
+        if self.permission.is_some() || self.rewind.is_some() || self.session_picker.is_some() {
             return false;
         }
         let page = self.page.max(1) as usize;
@@ -1772,22 +1891,6 @@ impl TuiView {
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
     }
-
-    fn overlay_lines(&self, width: usize) -> Vec<Line<'static>> {
-        let Some(label) = &self.confirmation else {
-            return Vec::new();
-        };
-        vec![
-            Line::from(Span::styled(
-                truncate_cols(label, width),
-                Style::default().fg(rgb(FG)),
-            )),
-            Line::from(Span::styled(
-                truncate_cols("y confirm   n cancel", width),
-                Style::default().fg(rgb(DIM)),
-            )),
-        ]
-    }
 }
 
 impl SessionView for TuiView {
@@ -1849,8 +1952,8 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
-    fn set_confirmation(&mut self, confirmation: Option<&str>) {
-        self.confirmation = confirmation.map(str::to_string);
+    fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
+        self.rewind = overlay;
         self.dirty = true;
     }
 
@@ -2058,12 +2161,42 @@ fn permission_key(key: KeyEvent) -> Option<InputEvent> {
     }
 }
 
-fn confirmation_key(key: KeyEvent) -> Option<InputEvent> {
-    match key.code {
-        KeyCode::Char('y' | 'Y') => Some(InputEvent::Line("y".into())),
-        KeyCode::Char('n' | 'N') => Some(InputEvent::Line("n".into())),
-        _ => None,
+fn rewind_card_title(overlay: &RewindOverlay, width: usize) -> String {
+    match overlay {
+        RewindOverlay::Picker { .. } => "Rewind to which turn?".into(),
+        RewindOverlay::Confirm { preview, .. } => rewind_confirm_title(preview, width),
     }
+}
+
+fn rewind_card_rows(overlay: &RewindOverlay, inner_width: usize) -> Vec<Line<'static>> {
+    match overlay {
+        RewindOverlay::Picker { points, selected } => points
+            .iter()
+            .enumerate()
+            .map(|(i, pick)| slash_row(&pick.preview, "", i == *selected, inner_width, false))
+            .collect(),
+        RewindOverlay::Confirm { selected, .. } => vec![
+            slash_row("y  Yes", "", *selected == 0, inner_width, false),
+            slash_row("n  No", "", *selected == 1, inner_width, false),
+        ],
+    }
+}
+
+fn rewind_confirm_title(preview: &str, width: usize) -> String {
+    let prefix = "Rewind conversation to \u{201C}";
+    let suffix = "\u{201D}?";
+    let chrome = prefix.chars().count() + suffix.chars().count();
+    let max_preview = width.saturating_sub(chrome.saturating_add(1));
+    let preview_text = if preview.chars().count() > max_preview {
+        let truncated: String = preview
+            .chars()
+            .take(max_preview.saturating_sub(1))
+            .collect();
+        format!("{truncated}\u{2026}")
+    } else {
+        preview.to_string()
+    };
+    format!("{prefix}{preview_text}{suffix}")
 }
 
 fn rgb(c: (u8, u8, u8)) -> Color {
@@ -2376,6 +2509,7 @@ fn install_panic_hook() {
 mod tests {
     use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
     use super::*;
+    use crate::session_ui::RewindPick;
     use crate::tui::{can_start_interactive_tui, fmt_tokens};
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -2854,14 +2988,20 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_accepts_only_yes_or_no() {
+    fn rewind_confirm_accepts_only_yes_or_no() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_confirmation(Some("confirm rewind?"));
-        assert!(matches!(v.handle_crossterm(key('y')), Some(InputEvent::Line(s)) if s == "y"));
-        v.set_confirmation(Some("confirm rewind?"));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::RewindConfirm { target: 2 })
+        ));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
         assert!(v.handle_crossterm(key('a')).is_none());
-        v.set_confirmation(Some("confirm rewind?"));
-        assert!(matches!(v.handle_crossterm(key('n')), Some(InputEvent::Line(s)) if s == "n"));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        assert!(matches!(
+            v.handle_crossterm(key('n')),
+            Some(InputEvent::RewindCancel)
+        ));
     }
 
     #[test]
@@ -4692,14 +4832,13 @@ mod tests {
         v.permission_resolved(true);
         v.clear_input();
 
-        v.set_confirmation(Some("confirm rewind?"));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(1, "latest turn")));
         let scroll = v.scroll;
         assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
         assert!(v.follow);
         assert_eq!(v.scroll, scroll);
         assert!(v.handle_crossterm(key('a')).is_none());
-        assert!(v.handle_crossterm(key_enter()).is_none());
-        v.set_confirmation(None);
+        v.set_rewind_overlay(None);
 
         v.handle_crossterm(key('/'));
         let _ = v.draw();
@@ -4713,48 +4852,27 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_overlay_survives_card_refactor() {
+    fn rewind_confirm_card_uses_preview_and_yes_no_rows() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_confirmation(Some("confirm rewind?"));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
         let _ = v.draw();
-        assert!(buffer_has(&v, "confirm rewind?"));
-        assert!(buffer_has(&v, "y confirm"));
-        assert!(buffer_has(&v, "n cancel"));
-        assert_eq!(v.overlay_lines(80).len(), 2);
-        assert!(v.overlay_lines(80).iter().all(|line| {
-            !line.spans.iter().any(|span| {
-                span.content.contains("Allow once") || span.content.contains("Commands")
-            })
-        }));
+        assert!(buffer_has(&v, "Rewind conversation to"));
+        assert!(buffer_has(&v, "latest turn"));
+        assert!(buffer_has(&v, "y  Yes"));
+        assert!(buffer_has(&v, "n  No"));
+        assert!(!buffer_has(&v, "confirm rewind?"));
+        assert!(!buffer_has(&v, "rewind will discard"));
         assert!(matches!(
             v.handle_crossterm(key('y')),
-            Some(InputEvent::Line(s)) if s == "y"
+            Some(InputEvent::RewindConfirm { target: 2 })
         ));
-        v.set_confirmation(Some("confirm rewind?"));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
         assert!(v.handle_crossterm(key('a')).is_none());
-        assert!(v.handle_crossterm(key_enter()).is_none());
-
-        let long = (0..16)
-            .map(|i| format!("perm-body-{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        v.set_permission_ask(Some(("bash", &long)));
-        let _ = v.draw();
-        let card_y = find_row(&v, "Permission required").expect("permission card");
-        let conf_y = find_row(&v, "confirm rewind?").expect("confirmation");
-        assert!(
-            card_y < conf_y,
-            "confirmation must draw below the card\n{}",
-            v.test_backend()
-        );
-        let before = v.permission.as_ref().map(|state| state.body_scroll);
-        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
-        assert_eq!(
-            v.permission.as_ref().map(|state| state.body_scroll),
-            before,
-            "confirmation PageUp must not scroll the permission card"
-        );
-        assert!(v.follow);
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::RewindConfirm { target: 2 })
+        ));
+        assert!(v.rewind.is_none());
     }
 
     #[test]
@@ -5686,6 +5804,76 @@ mod tests {
     }
 
     #[test]
+    fn rewind_picker_defaults_to_latest_and_enter_opens_confirm() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rewind_overlay(RewindOverlay::picker(vec![
+            RewindPick {
+                prompt_index: 1,
+                preview: "first turn".into(),
+            },
+            RewindPick {
+                prompt_index: 2,
+                preview: "latest turn".into(),
+            },
+        ]));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Rewind to which turn?"));
+        assert!(buffer_has(&v, "first turn"));
+        assert!(buffer_has(&v, "latest turn"));
+        assert!(
+            buffer_has(&v, "› latest turn"),
+            "latest turn should be selected by default\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key('y')).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Rewind conversation to"));
+        assert!(buffer_has(&v, "latest turn"));
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::RewindConfirm { target: 2 })
+        ));
+    }
+
+    #[test]
+    fn rewind_picker_up_then_enter_confirms_earlier_turn() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rewind_overlay(RewindOverlay::picker(vec![
+            RewindPick {
+                prompt_index: 1,
+                preview: "first turn".into(),
+            },
+            RewindPick {
+                prompt_index: 2,
+                preview: "latest turn".into(),
+            },
+        ]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "first turn"));
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::RewindConfirm { target: 1 })
+        ));
+    }
+
+    #[test]
+    fn rewind_picker_esc_cancels_without_confirming() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rewind_overlay(RewindOverlay::picker(vec![RewindPick {
+            prompt_index: 1,
+            preview: "only turn".into(),
+        }]));
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::RewindCancel)
+        ));
+        assert!(v.rewind.is_none());
+    }
+
+    #[test]
     fn rewind_confirmation_and_status_are_both_visible_and_y_only_confirms_rewind() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.begin_turn();
@@ -5703,12 +5891,12 @@ mod tests {
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert!(v.selection.is_some());
-        v.set_confirmation(Some("confirm rewind?"));
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(1, "latest turn")));
         let now = Instant::now();
         let _ = v.draw_at(now);
-        assert!(buffer_has(&v, "confirm rewind?"));
-        assert!(buffer_has(&v, "y confirm"));
-        let conf_y = find_row(&v, "confirm rewind?").expect("confirmation row");
+        assert!(buffer_has(&v, "Rewind conversation to"));
+        assert!(buffer_has(&v, "y  Yes"));
+        let conf_y = find_row(&v, "Rewind conversation to").expect("confirmation row");
         let status_y = find_row(&v, "Running")
             .or_else(|| find_row(&v, "Waiting for response"))
             .expect("status row beside confirmation");
@@ -5720,10 +5908,10 @@ mod tests {
         );
         assert!(matches!(
             v.handle_crossterm(key('y')),
-            Some(InputEvent::Line(s)) if s == "y"
+            Some(InputEvent::RewindConfirm { target: 1 })
         ));
         assert!(v.input_is_empty());
-        assert!(v.confirmation.is_some());
+        assert!(v.rewind.is_none());
     }
 
     #[tokio::test]

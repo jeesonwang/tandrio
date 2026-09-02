@@ -5,7 +5,9 @@ pub enum SlashCommand {
     AcceptEdits,
     Clear,
     Compact,
-    Rewind { target: Option<String> },
+    Rewind {
+        target: Option<String>,
+    },
     Resume,
     InvalidUsage {
         command: &'static str,

@@ -9,7 +9,8 @@ use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
     run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
-    PromptQueueView, SessionFactory, SessionPickerEntry, TerminalEvents, UiOperation,
+    PromptQueueView, RewindOverlay, SessionFactory, SessionPickerEntry, TerminalEvents,
+    UiOperation,
 };
 use crate::tui::{NullView, SessionView, SystemKind};
 use nanobuild_agent::AgentDefinition;
@@ -21,7 +22,9 @@ use nanobuild_shell::{
     SessionEvent, SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope, ToolCall};
+use nanobuild_types::{
+    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
@@ -126,8 +129,8 @@ impl SessionView for RecordingView {
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
         self.inner.set_permission_ask(ask);
     }
-    fn set_confirmation(&mut self, confirmation: Option<&str>) {
-        self.inner.set_confirmation(confirmation);
+    fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
+        self.inner.set_rewind_overlay(overlay);
     }
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
@@ -1391,7 +1394,8 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("rewind is already running".into()));
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to
+                        .send(Ok(vec![ConversationItem::indexed_user("latest prompt", 1)]));
                 }
                 SessionCommand::Shutdown => break,
             }
@@ -1656,9 +1660,7 @@ async fn busy_resume_waits_for_cancel_ack_before_factory() {
     let (ui, input_tx) = spawn_ui_with_factory(handle, factory, Some("hi".into()), None).await;
 
     sleep(Duration::from_millis(50)).await;
-    input_tx
-        .send(InputEvent::ResumeSession(path_b))
-        .unwrap();
+    input_tx.send(InputEvent::ResumeSession(path_b)).unwrap();
     sleep(Duration::from_millis(80)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -1695,9 +1697,7 @@ async fn queued_prompt_resume_enters_cancelling_not_creating() {
     sleep(Duration::from_millis(50)).await;
     input_tx.send(InputEvent::Line("two".into())).unwrap();
     sleep(Duration::from_millis(50)).await;
-    input_tx
-        .send(InputEvent::ResumeSession(path_b))
-        .unwrap();
+    input_tx.send(InputEvent::ResumeSession(path_b)).unwrap();
     sleep(Duration::from_millis(80)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -1743,9 +1743,7 @@ async fn resume_waits_for_rewind_without_cancel() {
         .await
     });
     confirm_rewind(&input_tx, &latch).await;
-    input_tx
-        .send(InputEvent::ResumeSession(path_b))
-        .unwrap();
+    input_tx.send(InputEvent::ResumeSession(path_b)).unwrap();
     sleep(Duration::from_millis(80)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);

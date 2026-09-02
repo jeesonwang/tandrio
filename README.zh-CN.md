@@ -17,7 +17,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
 - `/compact`；按 token 预算在窗口耗尽前自动压缩，prompt 超限时再压缩一次并重新采样
-- `/rewind [N]` 先请求确认，再按稳定 prompt index 丢弃会话历史；工作区文件保持不变
+- `/rewind` 打开 turn picker（默认最近一轮），`/rewind [N]` 直接确认该 prompt index；工作区文件保持不变
 - `--resume` 按当前工作目录续上最近一份 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
 
@@ -67,7 +67,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）；rewind 确认使用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/resume`、`/clear`、`/compact`、`/rewind`、`/exit`）。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
 
 ## 配置
 
@@ -135,7 +135,7 @@ Token usage：只有 **Complete** 的 provider 用量才建立权威上下文基
 
 Provider opaque state（Messages thinking signature、Responses 原始 output item）按原始词法字节持久化，且只对同一 provider scope（backend + provider id + model）回放。同 backend 换 provider 或 model 不会回放外来 reasoning。
 
-`/rewind [N]` 定位 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。它会先请求 `y/n` 确认，再只截断会话历史，工作区文件保持不变；被 `/compact` 丢掉的 target 明确拒绝。未完成的 rewind 事务从 journal 恢复。
+`/rewind` 列出剩余 user prompt，默认选最近一轮。`/rewind [N]` 跳过 picker，直接确认该 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。确认是卡片（`y` / `n` / Esc），不写入 transcript。缺失或已被 compact 的 target 在确认前拒绝。成功以 toast `rewound` 提示，只截断会话历史，工作区文件不变。未完成的 rewind 事务从 journal 恢复。
 
 ## 仓库目录
 
