@@ -407,15 +407,7 @@ fn tool_line(
     let label = tool_label(name);
     let suffix = match status {
         ToolStatus::Running => " running",
-        ToolStatus::Ok
-            if matches!(
-                name,
-                "read_file" | "read_file_group" | "list_dir" | "list_dir_group" | "grep"
-            ) =>
-        {
-            ""
-        }
-        ToolStatus::Ok => " ok",
+        ToolStatus::Ok => "",
         ToolStatus::Failed => " failed",
     };
     let prefix = format!("◆ {label}");
@@ -543,6 +535,19 @@ fn split_tool_header<'a>(name: &str, summary: &'a str) -> (&'a str, Option<&'a s
     }
 }
 
+/// Drop the trailing `exit: 0` that bash prompt_text appends on success.
+/// Success is implied by the header; keep nonzero / signal outcomes visible.
+fn bash_display_output(output: &str) -> &str {
+    let body = output.strip_suffix('\n').unwrap_or(output);
+    let Some((rest, last)) = body.rsplit_once('\n') else {
+        return if body == "exit: 0" { "" } else { output };
+    };
+    if last != "exit: 0" {
+        return output;
+    }
+    rest.strip_suffix('\n').unwrap_or(rest)
+}
+
 fn painted_tool(
     name: &str,
     summary: &str,
@@ -565,21 +570,22 @@ fn painted_tool(
     if let Some(command) = command {
         lines.extend(prefixed_output_lines(&format!("$ {command}"), width, None));
     }
-    if output.is_empty() {
+
+    let display_output = match name {
+        "grep" => cwd.map_or_else(
+            || output.to_string(),
+            |cwd| display_search_output(output, cwd),
+        ),
+        "bash" => bash_display_output(output).to_string(),
+        _ => output.to_string(),
+    };
+    if display_output.is_empty() {
         return lines;
     }
 
     let output_width = width
         .saturating_sub(display_cols(TOOL_OUTPUT_PREFIX))
         .max(1);
-    let display_output = if name == "grep" {
-        cwd.map_or_else(
-            || output.to_string(),
-            |cwd| display_search_output(output, cwd),
-        )
-    } else {
-        output.to_string()
-    };
     let output_span = MdSpan {
         text: display_output.clone(),
         style: dim_style(),
@@ -1286,8 +1292,8 @@ mod tests {
             "command leaked into header: {header_text:?}"
         );
         assert!(
-            header_text.ends_with(" ok"),
-            "status should stay on the header: {header_text:?}"
+            header_text.contains("Bash") && !header_text.contains(" ok"),
+            "successful bash should not show an ok suffix: {header_text:?}"
         );
         assert_eq!(
             painted
@@ -1323,6 +1329,100 @@ mod tests {
     }
 
     #[test]
+    fn bash_display_output_strips_only_trailing_success_exit() {
+        assert_eq!(bash_display_output("exit: 0"), "");
+        assert_eq!(bash_display_output("exit: 0\n"), "");
+        assert_eq!(bash_display_output("a.rs\nb.rs\n\nexit: 0"), "a.rs\nb.rs");
+        assert_eq!(bash_display_output("hello\nexit: 0"), "hello");
+        assert_eq!(bash_display_output("exit: 1"), "exit: 1");
+        assert_eq!(bash_display_output("boom\nexit: 2"), "boom\nexit: 2");
+        assert_eq!(
+            bash_display_output("printed exit: 0\nexit: 0"),
+            "printed exit: 0"
+        );
+        assert_eq!(
+            bash_display_output("exit: 0 still running"),
+            "exit: 0 still running"
+        );
+    }
+
+    fn bash_entry(summary: &str, preview: &str, ok: bool) -> TranscriptModel {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: summary.into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok,
+                summary: summary.into(),
+                preview: preview.into(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t
+    }
+
+    #[test]
+    fn expanded_bash_hides_successful_exit_line() {
+        let t = bash_entry("list files\n$ ls", "a.rs\nb.rs\n\nexit: 0", true);
+        let lines = render_entry(&t.entries()[0], 80);
+        assert!(
+            lines.iter().any(|line| line.contains("a.rs")),
+            "stdout missing: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("exit: 0")),
+            "success exit should not appear in expanded output: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_bash_with_only_exit_zero_has_no_output_body() {
+        let t = bash_entry("noop\n$ true", "exit: 0", true);
+        let lines = render_entry(&t.entries()[0], 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Bash") && !line.contains(" ok")),
+            "header missing: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("$ true")),
+            "command missing: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("exit:")),
+            "success-only exit should leave no output body: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_bash_keeps_nonzero_exit_line() {
+        let t = bash_entry("fail\n$ false", "exit: 1", false);
+        let lines = render_entry(&t.entries()[0], 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Bash") && line.ends_with(" failed")),
+            "failed bash should keep the failed suffix: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("exit: 1")),
+            "nonzero exit should stay visible: {lines:?}"
+        );
+    }
+
+    #[test]
     fn collapsed_bash_hides_command_and_keeps_description_header() {
         let mut t = TranscriptModel::default();
         t.apply_event(
@@ -1352,7 +1452,7 @@ mod tests {
         };
         t.set_collapsed(id, true);
         let lines = render_entry(&t.entries()[0], 80);
-        assert_eq!(lines, ["◆ Bash  暂存所有更改并提交 ok"]);
+        assert_eq!(lines, ["◆ Bash  暂存所有更改并提交"]);
         assert!(!lines.iter().any(|line| line.contains("git add")));
     }
 

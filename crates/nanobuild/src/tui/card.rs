@@ -234,8 +234,8 @@ pub(crate) fn permission_option_line(
         rgb(USER_BG)
     };
     let marker = if selected { "●" } else { "○" };
-    let num = format!("{} ", index + 1);
     let mark = format!("({marker}) ");
+    let num = format!("{}. ", index + 1);
     let prefix_cols = UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
     let label_budget = inner_width.saturating_sub(prefix_cols);
     let label = if UnicodeWidthStr::width(choice.label) <= label_budget {
@@ -260,8 +260,8 @@ pub(crate) fn permission_option_line(
         label_style = label_style.add_modifier(Modifier::BOLD);
     }
     Line::from(vec![
-        Span::styled(num, num_style),
         Span::styled(mark, marker_style),
+        Span::styled(num, num_style),
         Span::styled(format!("{label}{pad}"), label_style),
     ])
 }
@@ -421,6 +421,57 @@ pub(crate) fn slash_row(
         }
     }
     Line::from(spans)
+}
+
+pub(crate) fn selection_row(
+    label: &str,
+    detail: &str,
+    selected: bool,
+    inner_width: usize,
+    show_detail: bool,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let marker = if selected { "(●) " } else { "(○) " };
+    let marker = truncate_width(marker, inner_width);
+    let marker_width = UnicodeWidthStr::width(marker.as_str());
+    let label = truncate_width(label, inner_width.saturating_sub(marker_width));
+    let mut spans = vec![
+        Span::styled(
+            marker,
+            if selected {
+                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(rgb(DIM))
+            },
+        ),
+        Span::styled(label.clone(), Style::default().fg(rgb(BRANCH))),
+    ];
+    if show_detail && !detail.is_empty() {
+        let used = marker_width.saturating_add(UnicodeWidthStr::width(label.as_str()));
+        let budget = inner_width.saturating_sub(used.saturating_add(1));
+        if budget > 0 {
+            let detail = truncate_width(detail, budget);
+            if !detail.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {detail}"),
+                    Style::default().fg(rgb(DIM)),
+                ));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+pub(crate) fn plain_selection_row(label: &str, inner_width: usize) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    Line::from(Span::styled(
+        truncate_width(label, inner_width),
+        Style::default().fg(rgb(BRANCH)),
+    ))
 }
 
 pub(crate) fn layout_card(
@@ -1204,6 +1255,25 @@ mod tests {
     }
 
     #[test]
+    fn permission_option_lines_put_selection_marker_before_number() {
+        let selected = permission_option_line(0, true, false, 40);
+        let selected_text: String = selected
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(selected_text.starts_with("(●) 1. Allow"));
+
+        let unselected = permission_option_line(1, false, false, 40);
+        let unselected_text: String = unselected
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(unselected_text.starts_with("(○) 2. Allow for this session"));
+    }
+
+    #[test]
     fn permission_option_lines_compact_when_narrow() {
         let wide = permission_option_line(0, true, false, 40);
         let wide_text: String = wide
@@ -1211,7 +1281,7 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(wide_text.contains("1 "));
+        assert!(wide_text.contains("1. "));
         assert!(wide_text.contains("Allow"));
         assert!(wide_text.contains('●'));
 

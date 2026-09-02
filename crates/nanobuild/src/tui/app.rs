@@ -27,9 +27,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, permission_digit_index,
-    permission_option_line, permission_title, render_card, render_permission_card, slash_row,
-    wrap_card_lines, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
-    PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    permission_option_line, permission_title, plain_selection_row, render_card,
+    render_permission_card, selection_row, slash_row, wrap_card_lines, CardLayout, LayoutMode,
+    LayoutRequest, PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
@@ -1150,7 +1150,7 @@ impl TuiView {
                 .iter()
                 .enumerate()
                 .map(|(i, entry)| {
-                    slash_row(
+                    selection_row(
                         &entry.title,
                         &entry.detail,
                         i == selected,
@@ -2170,14 +2170,13 @@ fn rewind_card_title(overlay: &RewindOverlay, width: usize) -> String {
 
 fn rewind_card_rows(overlay: &RewindOverlay, inner_width: usize) -> Vec<Line<'static>> {
     match overlay {
-        RewindOverlay::Picker { points, selected } => points
+        RewindOverlay::Picker { points, .. } => points
             .iter()
-            .enumerate()
-            .map(|(i, pick)| slash_row(&pick.preview, "", i == *selected, inner_width, false))
+            .map(|pick| plain_selection_row(&pick.preview, inner_width))
             .collect(),
         RewindOverlay::Confirm { selected, .. } => vec![
-            slash_row("y  Yes", "", *selected == 0, inner_width, false),
-            slash_row("n  No", "", *selected == 1, inner_width, false),
+            selection_row("Yes", "", *selected == 0, inner_width, false),
+            selection_row("No", "", *selected == 1, inner_width, false),
         ],
     }
 }
@@ -2656,7 +2655,7 @@ mod tests {
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
         assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
-        assert!(buffer_has(&v, "1 (●) Allow"));
+        assert!(buffer_has(&v, "(●) 1. Allow"));
         assert!(buffer_has(&v, "Allow for this session"));
         assert!(buffer_has(&v, "Always allow"));
         assert!(buffer_has(&v, "Cancel"));
@@ -2717,7 +2716,7 @@ mod tests {
 
         let _ = v.draw();
         assert!(
-            buffer_has(&v, "4 (●) Cancel"),
+            buffer_has(&v, "(●) 4. Cancel"),
             "selected action must remain visible\n{}",
             v.test_backend()
         );
@@ -2861,7 +2860,7 @@ mod tests {
             .expect("session option")
             .1
             .y;
-        let option_start = card.footer.x + UnicodeWidthStr::width("2 (○) ") as u16;
+        let option_start = card.footer.x + UnicodeWidthStr::width("(○) 2. ") as u16;
         let option_end = option_start + UnicodeWidthStr::width("Allow for this session") as u16 - 1;
         select_permission_body(&mut v, option_start, option_end, option_row);
         assert!(v
@@ -4114,18 +4113,16 @@ mod tests {
     }
 
     #[test]
-    fn successful_bash_dims_only_marker_and_preserves_green_ok_suffix() {
-        let line = paint_tool_status("◆ Bash  cargo test ok".into(), " ok", rgb(OK));
+    fn successful_bash_dims_only_marker_and_omits_ok_suffix() {
+        let line = paint_tool_status("◆ Bash  cargo test".into(), " ok", rgb(OK));
 
-        assert_eq!(line.spans.len(), 4);
+        assert_eq!(line.spans.len(), 3);
         assert_eq!(line.spans[0].content.as_ref(), "◆");
         assert_eq!(line.spans[0].style.fg, Some(rgb(DIM)));
         assert_eq!(line.spans[1].content.as_ref(), " Bash");
         assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
         assert_eq!(line.spans[2].content.as_ref(), "  cargo test");
         assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
-        assert_eq!(line.spans[3].content.as_ref(), " ok");
-        assert_eq!(line.spans[3].style.fg, Some(rgb(OK)));
     }
 
     #[test]
@@ -4785,8 +4782,8 @@ mod tests {
         assert_eq!(v.page, before_page);
         assert_eq!(v.scroll, before_scroll);
         assert!(buffer_has(&v, "Resume session"));
-        assert!(buffer_has(&v, "First conversation"));
-        assert!(buffer_has(&v, "Second conversation"));
+        assert!(buffer_has(&v, "(●) First conversation"));
+        assert!(buffer_has(&v, "(○) Second conversation"));
 
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert!(matches!(
@@ -4858,8 +4855,10 @@ mod tests {
         let _ = v.draw();
         assert!(buffer_has(&v, "Rewind conversation to"));
         assert!(buffer_has(&v, "latest turn"));
-        assert!(buffer_has(&v, "y  Yes"));
-        assert!(buffer_has(&v, "n  No"));
+        assert!(buffer_has(&v, "(●) Yes"));
+        assert!(buffer_has(&v, "(○) No"));
+        assert!(!buffer_has(&v, "1. Yes"));
+        assert!(!buffer_has(&v, "2. No"));
         assert!(!buffer_has(&v, "confirm rewind?"));
         assert!(!buffer_has(&v, "rewind will discard"));
         assert!(matches!(
@@ -4945,7 +4944,7 @@ mod tests {
         );
         assert!(buffer_has(&perm, "Bash"));
         assert!(
-            buffer_has(&perm, "Allow") || buffer_has(&perm, "1 ("),
+            buffer_has(&perm, "Allow") || buffer_has(&perm, "(●) 1."),
             "tiny permission actions\n{}",
             perm.test_backend()
         );
@@ -5001,7 +5000,7 @@ mod tests {
         let _ = mid.draw();
         assert!(buffer_has(&mid, "Permission"));
         assert!(
-            buffer_has(&mid, "Bash") || buffer_has(&mid, "1 (●) Allow") || buffer_has(&mid, "1 (")
+            buffer_has(&mid, "Bash") || buffer_has(&mid, "(●) 1. Allow") || buffer_has(&mid, "(●)")
         );
         assert!(
             (0..mid.test_backend().buffer().area().height)
@@ -5821,9 +5820,18 @@ mod tests {
         assert!(buffer_has(&v, "first turn"));
         assert!(buffer_has(&v, "latest turn"));
         assert!(
-            buffer_has(&v, "› latest turn"),
-            "latest turn should be selected by default\n{}",
+            !(0..v.test_backend().buffer().area().height).any(|y| {
+                let row = buffer_row(&v, y);
+                row.contains("(●)") || row.contains("(○)")
+            }),
+            "rewind targets should not use radio markers\n{}",
             v.test_backend()
+        );
+        let latest_y = find_row(&v, "latest turn").expect("latest rewind target");
+        assert_eq!(
+            v.test_backend().buffer()[(2, latest_y)].bg,
+            rgb(super::super::SLASH_SEL),
+            "latest turn should still be selected by background"
         );
         assert!(v.handle_crossterm(key('y')).is_none());
         assert!(v.handle_crossterm(key_enter()).is_none());
@@ -5834,6 +5842,25 @@ mod tests {
             v.handle_crossterm(key('y')),
             Some(InputEvent::RewindConfirm { target: 2 })
         ));
+    }
+
+    #[test]
+    fn rewind_picker_does_not_split_graphemes_when_narrow() {
+        let overlay = RewindOverlay::picker(vec![RewindPick {
+            prompt_index: 1,
+            preview: "a👨‍👩‍👧‍👦z".into(),
+        }])
+        .expect("rewind picker");
+
+        let rows = rewind_card_rows(&overlay, 3);
+        let text: String = rows[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert_eq!(text, "a👨‍👩‍👧‍👦");
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 3);
     }
 
     #[test]
@@ -5895,7 +5922,7 @@ mod tests {
         let now = Instant::now();
         let _ = v.draw_at(now);
         assert!(buffer_has(&v, "Rewind conversation to"));
-        assert!(buffer_has(&v, "y  Yes"));
+        assert!(buffer_has(&v, "(●) Yes"));
         let conf_y = find_row(&v, "Rewind conversation to").expect("confirmation row");
         let status_y = find_row(&v, "Running")
             .or_else(|| find_row(&v, "Waiting for response"))
@@ -6140,7 +6167,9 @@ mod tests {
             mid.test_backend()
         );
         assert!(
-            buffer_has(&mid, "Allow once") || buffer_has(&mid, "Once") || buffer_has(&mid, "1 ("),
+            buffer_has(&mid, "Allow once")
+                || buffer_has(&mid, "Once")
+                || buffer_has(&mid, "(●) 1."),
             "40x10 must keep permission actions\n{}",
             mid.test_backend()
         );
@@ -6176,7 +6205,7 @@ mod tests {
         assert!(
             buffer_has(&tiny, "Allow once")
                 || buffer_has(&tiny, "Once")
-                || buffer_has(&tiny, "1 ("),
+                || buffer_has(&tiny, "(●) 1."),
             "20x6 permission keeps action rows\n{}",
             tiny.test_backend()
         );
