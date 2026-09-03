@@ -10,6 +10,29 @@ pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);
 /// Timestamp / Thought / System `#6A6A6A`.
 pub const DIM: (u8, u8, u8) = (0x6A, 0x6A, 0x6A);
 
+/// Secondary body text used for expanded tool output.
+pub const TOOL_OUTPUT: (u8, u8, u8) = (0xB8, 0xB8, 0xB8);
+
+/// Paths inside expanded tool commands and output.
+pub const TOOL_PATH: (u8, u8, u8) = (0xA7, 0xD7, 0xA0);
+
+/// Diff file metadata (`diff --git`, `---`, `+++`).
+pub const DIFF_META: (u8, u8, u8) = (0xA5, 0xB4, 0xFC);
+
+/// Diff hunk headers (`@@`).
+pub const DIFF_HUNK: (u8, u8, u8) = (0x67, 0xE8, 0xF9);
+
+/// Added and deleted diff lines.
+pub const DIFF_INSERT: (u8, u8, u8) = (0x7E, 0xE7, 0x87);
+pub const DIFF_DELETE: (u8, u8, u8) = (0xF8, 0x51, 0x49);
+
+/// Very light insert/delete washes; content only, not the rail.
+pub const DIFF_INSERT_BG: (u8, u8, u8) = (0x10, 0x2A, 0x18);
+pub const DIFF_DELETE_BG: (u8, u8, u8) = (0x2A, 0x12, 0x14);
+
+/// Search line numbers and match counts.
+pub const TOOL_NUMBER: (u8, u8, u8) = (0x7D, 0xD3, 0xFC);
+
 /// Git branch `#C4B5FD`.
 pub const BRANCH: (u8, u8, u8) = (0xC4, 0xB5, 0xFD);
 

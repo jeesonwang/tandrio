@@ -9,13 +9,14 @@ use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    ContentRegion, MdSpan, SpanStyle, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel,
-    WrappedRow, TIMESTAMP_COLS,
+    ContentRegion, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
+    TranscriptModel, WrappedRow, TIMESTAMP_COLS,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
 const SEARCH_OUTPUT_VISIBLE_LINES: usize = 16;
-const TOOL_OUTPUT_PREFIX: &str = "  │ ";
+const TOOL_TITLE_INDENT: u8 = 1;
+const TOOL_BODY_INDENT: u8 = 3;
 
 #[derive(Clone, Copy)]
 struct RenderContext<'a> {
@@ -50,6 +51,42 @@ pub enum LineStyle {
     System(SystemKind),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ToolFrame {
+    #[default]
+    None,
+    Rail {
+        status: ToolStatus,
+        indent: u8,
+    },
+}
+
+impl ToolFrame {
+    fn rail(status: ToolStatus, indent: u8) -> Self {
+        Self::Rail { status, indent }
+    }
+
+    pub(crate) fn cols(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Rail { indent, .. } => 1 + indent as usize,
+        }
+    }
+
+    pub(crate) fn prefix(self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Rail { indent, .. } => format!("│{}", " ".repeat(indent as usize)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolLineBg {
+    DiffInsert,
+    DiffDelete,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PaintedLine {
     pub spans: Vec<PaintedSpan>,
@@ -57,6 +94,18 @@ pub(crate) struct PaintedLine {
     pub style: LineStyle,
     pub anchor: AnchorPoint,
     pub selectable: Option<SelectableLine>,
+    pub frame: ToolFrame,
+    pub background: Option<ToolLineBg>,
+}
+
+impl PaintedLine {
+    pub(crate) fn visual_text(&self) -> String {
+        let mut text = self.frame.prefix();
+        for span in &self.spans {
+            text.push_str(&span.text);
+        }
+        text
+    }
 }
 
 pub fn fmt_tokens(n: u64) -> String {
@@ -225,11 +274,11 @@ pub(crate) fn render_entry_painted_with_cwd(
 }
 
 fn flatten_painted(line: PaintedLine) -> String {
-    let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
-    match line.timestamp {
-        Some(ts) => format!("{text}{ts}"),
-        None => text,
+    let mut text = line.visual_text();
+    if let Some(ts) = line.timestamp {
+        text.push_str(&ts);
     }
+    text
 }
 
 fn dim_style() -> SpanStyle {
@@ -346,6 +395,8 @@ fn painted_line(spans: Vec<PaintedSpan>, style: LineStyle) -> PaintedLine {
         style,
         anchor,
         selectable: None,
+        frame: ToolFrame::None,
+        background: None,
     }
 }
 
@@ -380,10 +431,16 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
         };
     }
     match style {
-        LineStyle::ToolOutput => AnchorPoint::Content {
-            region: ContentRegion::ToolOutput,
-            source_offset: 0,
-        },
+        LineStyle::ToolOutput => {
+            if spans.iter().any(|span| !span.text.is_empty()) {
+                AnchorPoint::Content {
+                    region: ContentRegion::ToolOutput,
+                    source_offset: 0,
+                }
+            } else {
+                AnchorPoint::Header
+            }
+        }
         LineStyle::User | LineStyle::Heading => AnchorPoint::Content {
             region: ContentRegion::Body,
             source_offset: 0,
@@ -559,16 +616,21 @@ fn painted_tool(
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
     let (header, command) = split_tool_header(name, summary);
+    let title_width = width
+        .saturating_sub(ToolFrame::rail(status, TOOL_TITLE_INDENT).cols())
+        .max(1);
     let mut lines = wrap_plain(
-        &tool_line(name, header, status, false, width),
-        width,
+        &tool_line(name, header, status, false, title_width),
+        title_width,
         SpanStyle::default(),
         LineStyle::ToolHeader(status),
         None,
         false,
     );
+    apply_frame_to_lines(&mut lines, status, TOOL_TITLE_INDENT);
+    let has_command = command.is_some();
     if let Some(command) = command {
-        lines.extend(prefixed_output_lines(&format!("$ {command}"), width, None));
+        lines.extend(prefixed_command_lines(command, width, status));
     }
 
     let display_output = match name {
@@ -582,16 +644,16 @@ fn painted_tool(
     if display_output.is_empty() {
         return lines;
     }
+    if has_command {
+        let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
+        spacer.frame = ToolFrame::rail(status, 0);
+        lines.push(spacer);
+    }
 
-    let output_width = width
-        .saturating_sub(display_cols(TOOL_OUTPUT_PREFIX))
-        .max(1);
-    let output_span = MdSpan {
-        text: display_output.clone(),
-        style: dim_style(),
-        source_range: Some(output_base_offset..output_base_offset + display_output.len() as u64),
-    };
-    let mut output_rows = wrap_spans_with_joiners(&[output_span], output_width);
+    let body_frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
+    let output_width = width.saturating_sub(body_frame.cols()).max(1);
+    let output_spans = tool_output_spans(name, &display_output, output_base_offset);
+    let mut output_rows = wrap_spans_with_joiners(&output_spans, output_width);
     let visible_lines = if name == "grep" {
         SEARCH_OUTPUT_VISIBLE_LINES
     } else {
@@ -619,48 +681,27 @@ fn painted_tool(
     };
     let mut painted_rows = output_rows
         .into_iter()
-        .map(|row| {
-            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
-            let mut spans = vec![PaintedSpan {
-                text: TOOL_OUTPUT_PREFIX.to_string(),
-                style: dim_style(),
-                source_range: None,
-            }];
-            spans.extend(row.spans.into_iter().map(PaintedSpan::from));
-            let mut line = painted_line(spans, LineStyle::ToolOutput);
-            line.selectable = Some(SelectableLine {
-                text,
-                display_start: display_cols(TOOL_OUTPUT_PREFIX),
-                joiner: row.joiner,
-            });
-            line
-        })
+        .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true))
         .collect::<Vec<_>>();
     if hidden > 0 {
         let marker_index = visible_lines / 2;
         let marker_offset = hidden_marker_offset.unwrap_or(output_base_offset);
         painted_rows.insert(
             marker_index.min(painted_rows.len()),
-            painted_line(
-                vec![PaintedSpan {
-                    text: format!("  … +{hidden} lines"),
-                    style: dim_style(),
-                    source_range: Some(marker_offset..marker_offset),
-                }],
-                LineStyle::ToolOutput,
+            framed_tool_marker(
+                format!("… +{hidden} lines"),
+                status,
+                Some(marker_offset..marker_offset),
             ),
         );
     }
     if output_truncated {
         painted_rows.insert(
             0,
-            painted_line(
-                vec![PaintedSpan {
-                    text: "  … output truncated".to_string(),
-                    style: dim_style(),
-                    source_range: Some(output_base_offset..output_base_offset),
-                }],
-                LineStyle::ToolOutput,
+            framed_tool_marker(
+                "… output truncated".to_string(),
+                status,
+                Some(output_base_offset..output_base_offset),
             ),
         );
     }
@@ -668,35 +709,271 @@ fn painted_tool(
     lines
 }
 
-fn prefixed_output_lines(text: &str, width: usize, source_base: Option<u64>) -> Vec<PaintedLine> {
+fn apply_frame_to_lines(lines: &mut [PaintedLine], status: ToolStatus, indent: u8) {
+    let frame = ToolFrame::rail(status, indent);
+    for line in lines {
+        line.frame = frame;
+        if let Some(selectable) = line.selectable.as_mut() {
+            selectable.display_start = frame.cols();
+        }
+    }
+}
+
+fn framed_tool_body_line(
+    spans: Vec<MdSpan>,
+    joiner: SelectionJoiner,
+    status: ToolStatus,
+    selectable: bool,
+) -> PaintedLine {
+    let background = background_for_spans(&spans);
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let painted_spans = spans.into_iter().map(PaintedSpan::from).collect();
+    let mut line = painted_line(painted_spans, LineStyle::ToolOutput);
+    line.frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
+    line.background = background;
+    if selectable {
+        line.selectable = Some(SelectableLine {
+            text,
+            display_start: line.frame.cols(),
+            joiner,
+        });
+    }
+    line
+}
+
+fn framed_tool_marker(
+    text: String,
+    status: ToolStatus,
+    source_range: Option<Range<u64>>,
+) -> PaintedLine {
+    let mut line = painted_line(
+        vec![PaintedSpan {
+            text,
+            style: dim_style(),
+            source_range,
+        }],
+        LineStyle::ToolOutput,
+    );
+    line.frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
+    line
+}
+
+fn background_for_spans(spans: &[MdSpan]) -> Option<ToolLineBg> {
+    if spans
+        .iter()
+        .any(|span| span.style.role == SpanRole::ToolDiffInsert)
+    {
+        Some(ToolLineBg::DiffInsert)
+    } else if spans
+        .iter()
+        .any(|span| span.style.role == SpanRole::ToolDiffDelete)
+    {
+        Some(ToolLineBg::DiffDelete)
+    } else {
+        None
+    }
+}
+
+fn prefixed_command_lines(command: &str, width: usize, status: ToolStatus) -> Vec<PaintedLine> {
     let output_width = width
-        .saturating_sub(display_cols(TOOL_OUTPUT_PREFIX))
+        .saturating_sub(ToolFrame::rail(status, TOOL_BODY_INDENT).cols())
         .max(1);
-    let source_range = source_base.map(|base| base..base + text.len() as u64);
-    let span = MdSpan {
-        text: text.to_string(),
-        style: dim_style(),
-        source_range,
-    };
-    wrap_spans_with_joiners(&[span], output_width)
-        .into_iter()
-        .map(|row| {
-            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
-            let mut spans = vec![PaintedSpan {
-                text: TOOL_OUTPUT_PREFIX.to_string(),
-                style: dim_style(),
+    let mut command_spans = Vec::new();
+    command_spans.push(MdSpan {
+        text: "$ ".to_string(),
+        style: SpanStyle {
+            role: SpanRole::ToolPrompt,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    });
+    command_spans.extend(
+        command
+            .split_inclusive(char::is_whitespace)
+            .map(|part| MdSpan {
+                text: part.to_string(),
+                style: SpanStyle {
+                    role: if looks_like_tool_path(part.trim()) {
+                        SpanRole::ToolPath
+                    } else {
+                        SpanRole::Plain
+                    },
+                    ..SpanStyle::default()
+                },
                 source_range: None,
-            }];
-            spans.extend(row.spans.into_iter().map(PaintedSpan::from));
-            let mut line = painted_line(spans, LineStyle::ToolOutput);
-            line.selectable = Some(SelectableLine {
-                text,
-                display_start: display_cols(TOOL_OUTPUT_PREFIX),
-                joiner: row.joiner,
-            });
-            line
-        })
+            }),
+    );
+    wrap_spans_with_joiners(&command_spans, output_width)
+        .into_iter()
+        .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true))
         .collect()
+}
+
+fn strip_quotes(token: &str) -> &str {
+    let token = token.trim();
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if first == last && (first == b'"' || first == b'\'') {
+            return &token[1..token.len() - 1];
+        }
+    }
+    token
+}
+
+fn looks_like_tool_path(token: &str) -> bool {
+    let token = strip_quotes(token);
+    if token.is_empty() || token.starts_with("--") || token.contains('=') {
+        return false;
+    }
+    token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with('/')
+        || token.starts_with("~/")
+        || token == "~"
+        || token.contains('/')
+}
+
+fn looks_like_filename(token: &str) -> bool {
+    let token = strip_quotes(token);
+    if token.is_empty() || token.starts_with('-') || token.contains('/') {
+        return false;
+    }
+    Path::new(token)
+        .extension()
+        .is_some_and(|ext| !ext.is_empty())
+}
+
+fn looks_like_search_path(token: &str) -> bool {
+    looks_like_tool_path(token) || looks_like_filename(token)
+}
+
+fn md_span(text: &str, role: SpanRole, start: u64) -> MdSpan {
+    MdSpan {
+        text: text.to_string(),
+        style: SpanStyle {
+            role,
+            ..SpanStyle::default()
+        },
+        source_range: Some(start..start + text.len() as u64),
+    }
+}
+
+fn tool_output_spans(name: &str, output: &str, output_base_offset: u64) -> Vec<MdSpan> {
+    let mut offset = 0u64;
+    let mut diff_active = false;
+    let mut spans = Vec::new();
+    for part in output.split_inclusive('\n') {
+        let newline = part.ends_with('\n');
+        let line = part.strip_suffix('\n').unwrap_or(part);
+        let start = output_base_offset + offset;
+        spans.extend(classify_output_line(name, line, start, &mut diff_active));
+        if newline {
+            let at = start + line.len() as u64;
+            spans.push(MdSpan {
+                text: "\n".to_string(),
+                style: SpanStyle::default(),
+                source_range: Some(at..at + 1),
+            });
+        }
+        offset += part.len() as u64;
+    }
+    spans
+}
+
+fn classify_output_line(name: &str, line: &str, start: u64, diff_active: &mut bool) -> Vec<MdSpan> {
+    if name == "bash" {
+        if let Some(role) = classify_diff_line(line, diff_active) {
+            return vec![md_span(line, role, start)];
+        }
+        return vec![md_span(line, SpanRole::Plain, start)];
+    }
+    match name {
+        "grep" => highlight_search_line(line, start),
+        "read_file" | "read_file_group" | "list_dir" | "list_dir_group" => {
+            highlight_path_line(line, start)
+        }
+        _ => vec![md_span(line, SpanRole::Plain, start)],
+    }
+}
+
+fn classify_diff_line(line: &str, diff_active: &mut bool) -> Option<SpanRole> {
+    if line.starts_with("diff --git ") {
+        *diff_active = true;
+        return Some(SpanRole::ToolDiffMeta);
+    }
+    if !*diff_active {
+        return None;
+    }
+    if line.starts_with("index ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+    {
+        Some(SpanRole::ToolDiffMeta)
+    } else if line.starts_with("@@ ") {
+        Some(SpanRole::ToolDiffHunk)
+    } else if line.starts_with('+') {
+        Some(SpanRole::ToolDiffInsert)
+    } else if line.starts_with('-') {
+        Some(SpanRole::ToolDiffDelete)
+    } else {
+        None
+    }
+}
+
+fn highlight_search_line(line: &str, start: u64) -> Vec<MdSpan> {
+    let Some((path, rest)) = line.split_once(':') else {
+        if looks_like_search_path(line) {
+            return vec![md_span(line, SpanRole::ToolPath, start)];
+        }
+        return vec![md_span(line, SpanRole::Plain, start)];
+    };
+    if !looks_like_search_path(path) {
+        return vec![md_span(line, SpanRole::Plain, start)];
+    }
+    let mut spans = vec![md_span(path, SpanRole::ToolPath, start)];
+    let colon_at = start + path.len() as u64;
+    spans.push(md_span(":", SpanRole::Plain, colon_at));
+    let rest_at = colon_at + 1;
+    if let Some((number, text)) = rest.split_once(':') {
+        if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
+            spans.push(md_span(number, SpanRole::ToolNumber, rest_at));
+            let second = rest_at + number.len() as u64;
+            spans.push(md_span(":", SpanRole::Plain, second));
+            spans.push(md_span(text, SpanRole::Plain, second + 1));
+            return spans;
+        }
+    }
+    if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        spans.push(md_span(rest, SpanRole::ToolNumber, rest_at));
+        return spans;
+    }
+    spans.push(md_span(rest, SpanRole::Plain, rest_at));
+    spans
+}
+
+fn highlight_path_line(line: &str, start: u64) -> Vec<MdSpan> {
+    if let Some((path, suffix)) = line.rsplit_once(" (") {
+        if looks_like_search_path(path) || looks_like_tool_path(path) {
+            let suffix = format!(" ({suffix}");
+            return vec![
+                md_span(path, SpanRole::ToolPath, start),
+                md_span(&suffix, SpanRole::Plain, start + path.len() as u64),
+            ];
+        }
+    }
+    if looks_like_search_path(line) || looks_like_tool_path(line) || line.ends_with('/') {
+        vec![md_span(line, SpanRole::ToolPath, start)]
+    } else {
+        vec![md_span(line, SpanRole::Plain, start)]
+    }
 }
 
 fn display_search_output(output: &str, cwd: &Path) -> String {
@@ -961,7 +1238,9 @@ mod tests {
 
         let lines = render_transcript(&t, 80);
         assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
-        assert!(lines.iter().any(|line| line.trim() == "… +4 lines"));
+        assert!(lines
+            .iter()
+            .any(|line| line.trim_start_matches('│').trim() == "… +4 lines"));
         assert!(lines.iter().any(|line| line.contains("line-0")));
         assert!(lines.iter().any(|line| line.contains("line-3")));
         assert!(!lines.iter().any(|line| line.contains("line-4")));
@@ -1076,13 +1355,13 @@ mod tests {
         let id = t.interactive_ids()[0];
         t.set_collapsed(id, false);
         let lines = render_transcript(&t, 80);
-        assert_eq!(lines[0], "◆ List  . (12 entries)");
+        assert_eq!(lines[0], "│ ◆ List  . (12 entries)");
         assert!(lines.iter().any(|line| line.contains("dir-0/")));
         assert!(lines.iter().any(|line| line.contains("dir-11/")));
         assert!(!lines.iter().any(|line| line.contains("… +")));
         assert!(!lines.iter().any(|line| line.contains("output truncated")));
         assert_eq!(
-            lines.iter().filter(|line| line.starts_with("  │ ")).count(),
+            lines.iter().filter(|line| line.starts_with("│   ")).count(),
             12
         );
     }
@@ -1310,10 +1589,10 @@ mod tests {
                 line.style == LineStyle::ToolOutput && painted_text(line).contains("git log")
             })
             .expect("command in expanded output");
-        let command_text = painted_text(command);
+        let command_text = command.visual_text();
         assert!(
-            command_text.starts_with("  │ "),
-            "command should use the dim output prefix: {command_text:?}"
+            command_text.starts_with("│   "),
+            "command should stay inside the tool frame: {command_text:?}"
         );
         assert!(
             command_text.contains("$ git log --oneline -3"),
@@ -1370,6 +1649,421 @@ mod tests {
             std::time::Instant::now(),
         );
         t
+    }
+
+    #[test]
+    fn expanded_bash_uses_a_continuous_tool_frame() {
+        let t = bash_entry(
+            "查看变更\n$ git diff crates/nanobuild/src/tui/card.rs",
+            "diff --git a/card.rs b/card.rs\n+added\n-removed",
+            true,
+        );
+
+        let expanded = render_entry(&t.entries()[0], 80);
+        assert!(
+            expanded
+                .iter()
+                .all(|line| line == "│" || line.starts_with("│ ")),
+            "every expanded tool row belongs to its frame: {expanded:?}"
+        );
+        assert!(
+            expanded.iter().any(|line| line == "│"),
+            "the command/output boundary keeps a framed blank row: {expanded:?}"
+        );
+        assert!(
+            render_entry_painted(&t.entries()[0], 80)
+                .iter()
+                .all(|line| line.frame != ToolFrame::None),
+            "every expanded tool row carries frame metadata"
+        );
+
+        let mut collapsed = t;
+        let id = collapsed.interactive_ids()[0];
+        collapsed.set_collapsed(id, true);
+        assert!(
+            render_entry(&collapsed.entries()[0], 80)
+                .iter()
+                .all(|line| !line.starts_with("│ ")),
+            "collapsed summaries must stay compact"
+        );
+    }
+
+    #[test]
+    fn bash_command_separates_prompt_path_and_body() {
+        let t = bash_entry(
+            "检查渲染\n$ cargo test -p nanobuild crates/nanobuild/src/tui/render.rs",
+            "finished output",
+            true,
+        );
+        let painted = render_entry_painted(&t.entries()[0], 100);
+        let command = painted
+            .iter()
+            .find(|line| painted_text(line).contains("cargo test"))
+            .expect("command line");
+        assert!(command
+            .spans
+            .iter()
+            .any(|span| span.style.role == SpanRole::ToolPrompt && span.text == "$ "));
+        assert!(command.spans.iter().any(|span| {
+            span.style.role == SpanRole::ToolPath
+                && span.text.contains("crates/nanobuild/src/tui/render.rs")
+        }));
+        let plain_command: String = command
+            .spans
+            .iter()
+            .filter(|span| span.style.role == SpanRole::Plain)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert!(plain_command.contains("cargo test -p nanobuild"));
+
+        let output = painted
+            .iter()
+            .find(|line| painted_text(line).contains("finished output"))
+            .expect("stdout line");
+        assert!(
+            output
+                .spans
+                .iter()
+                .any(|span| { span.text.contains("finished output") && !span.style.dim }),
+            "stdout should use the secondary body color, not dim text: {output:?}"
+        );
+    }
+
+    #[test]
+    fn diff_output_classifies_metadata_hunks_and_changes() {
+        let t = bash_entry(
+            "查看差异\n$ git diff",
+            "diff --git a/card.rs b/card.rs\n--- a/card.rs\n+++ b/card.rs\n@@ -1 +1 @@\n-old\n+new\n context",
+            true,
+        );
+        let painted = render_entry_painted(&t.entries()[0], 100);
+        let role_for = |needle: &str| {
+            painted
+                .iter()
+                .find(|line| painted_text(line).contains(needle))
+                .and_then(|line| {
+                    line.spans
+                        .iter()
+                        .find(|span| span.text.contains(needle))
+                        .map(|span| span.style.role)
+                })
+                .expect("styled diff line")
+        };
+
+        assert_eq!(role_for("diff --git"), SpanRole::ToolDiffMeta);
+        assert_eq!(role_for("--- a/"), SpanRole::ToolDiffMeta);
+        assert_eq!(role_for("+++ b/"), SpanRole::ToolDiffMeta);
+        assert_eq!(role_for("@@ -1"), SpanRole::ToolDiffHunk);
+        assert_eq!(role_for("-old"), SpanRole::ToolDiffDelete);
+        assert_eq!(role_for("+new"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for(" context"), SpanRole::Plain);
+        assert!(
+            painted
+                .iter()
+                .any(|line| { painted_text(line).contains("+new") && line.background.is_some() }),
+            "insert rows should request a semantic background: {painted:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .any(|line| { painted_text(line).contains("-old") && line.background.is_some() }),
+            "delete rows should request a semantic background: {painted:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .filter(|line| {
+                    let text = painted_text(line);
+                    text.contains("diff --git")
+                        || text.contains("@@ -1")
+                        || text.contains(" context")
+                })
+                .all(|line| line.background.is_none()),
+            "only insert/delete rows request a semantic background"
+        );
+    }
+
+    #[test]
+    fn diff_coloring_is_gated_by_tool_profile_and_diff_header() {
+        let tool = |name: &str, preview: &str| {
+            let mut model = TranscriptModel::default();
+            model.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    summary: "query".into(),
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            model.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    ok: true,
+                    summary: "query".into(),
+                    preview: preview.into(),
+                    preview_truncated: false,
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            let id = model.interactive_ids()[0];
+            model.set_collapsed(id, false);
+            model
+        };
+
+        let role_for = |model: &TranscriptModel, needle: &str| {
+            render_entry_painted(&model.entries()[0], 100)
+                .into_iter()
+                .find(|line| painted_text(line).contains(needle))
+                .and_then(|line| {
+                    line.spans
+                        .into_iter()
+                        .find(|span| span.text.contains(needle))
+                        .map(|span| span.style.role)
+                })
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+
+        let read = tool("read_file", "- item\n---\n+ plus");
+        assert_eq!(role_for(&read, "- item"), SpanRole::Plain);
+        assert_eq!(role_for(&read, "---"), SpanRole::Plain);
+        assert_eq!(role_for(&read, "+ plus"), SpanRole::Plain);
+
+        let bash_log = bash_entry("run tests\n$ cargo test", "---\n- item\n+ plus", true);
+        assert_eq!(role_for(&bash_log, "---"), SpanRole::Plain);
+        assert_eq!(role_for(&bash_log, "- item"), SpanRole::Plain);
+        assert_eq!(role_for(&bash_log, "+ plus"), SpanRole::Plain);
+
+        let unknown = tool("custom_tool", "+added\n-removed");
+        assert_eq!(role_for(&unknown, "+added"), SpanRole::Plain);
+        assert_eq!(role_for(&unknown, "-removed"), SpanRole::Plain);
+    }
+
+    #[test]
+    fn expanded_wrapped_title_keeps_a_rail_on_every_row() {
+        let t = bash_entry(
+            &format!("{} 摘要", "很长的工具描述".repeat(12)),
+            "out",
+            true,
+        );
+        let painted = render_entry_painted(&t.entries()[0], 36);
+        let title: Vec<_> = painted
+            .iter()
+            .filter(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .map(PaintedLine::visual_text)
+            .collect();
+        assert!(
+            title.len() > 1,
+            "expected the expanded title to wrap: {title:?}"
+        );
+        assert!(
+            title.iter().all(|line| line.starts_with('│')),
+            "wrapped title rows must keep the rail: {title:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_search_title_compacts_within_the_rail_width() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "grep".into(),
+                summary: r#""fn span_style|fn code_style|fn link_style|SpanRole::" in crates/nanobuild/src/tui/markdown.rs"#.into(),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "grep".into(),
+                ok: true,
+                summary: "19 matches".into(),
+                preview: String::new(),
+                preview_truncated: false,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+
+        let lines = render_entry(&t.entries()[0], 80);
+        let header = lines
+            .iter()
+            .find(|line| line.contains("Search"))
+            .expect("search header");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Search") || line.contains("matches)"))
+                .count(),
+            1,
+            "expanded search title wrapped: {lines:?}"
+        );
+        assert!(
+            header.contains('…'),
+            "pattern was not compacted: {header:?}"
+        );
+        assert!(
+            header.contains("crates/nanobuild/src/tui/markdown.rs"),
+            "location disappeared: {header:?}"
+        );
+        assert!(
+            header.ends_with("(19 matches)"),
+            "count disappeared: {header:?}"
+        );
+        assert!(
+            display_cols(header) <= 80,
+            "title exceeded width: {header:?}"
+        );
+    }
+
+    #[test]
+    fn tool_frame_spacer_is_not_a_content_anchor() {
+        let t = bash_entry("查看差异\n$ git diff", "hello", true);
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let spacer = painted
+            .iter()
+            .find(|line| painted_text(line).trim_end_matches('│').trim().is_empty())
+            .expect("command/output spacer");
+        assert!(
+            matches!(spacer.anchor, AnchorPoint::Header),
+            "decorative rail must not steal output offset 0: {:?}",
+            spacer.anchor
+        );
+    }
+
+    #[test]
+    fn command_paths_ignore_flags_and_accept_quoted_forms() {
+        let t = bash_entry(
+            "检查渲染\n$ cargo test --path=foo/bar ./crates/nanobuild \"~/work/file.rs\"",
+            "done",
+            true,
+        );
+        let command = render_entry_painted(&t.entries()[0], 120)
+            .into_iter()
+            .find(|line| painted_text(line).contains("cargo test"))
+            .expect("command line");
+        let path_text: String = command
+            .spans
+            .iter()
+            .filter(|span| span.style.role == SpanRole::ToolPath)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert!(
+            path_text.contains("./crates/nanobuild"),
+            "relative path missing: {command:?}"
+        );
+        assert!(
+            path_text.contains("~/work/file.rs"),
+            "quoted home path missing: {command:?}"
+        );
+        assert!(
+            command.spans.iter().any(|span| {
+                span.text.contains("--path=foo/bar") && span.style.role != SpanRole::ToolPath
+            }),
+            "flag values must not be treated as paths: {command:?}"
+        );
+    }
+
+    #[test]
+    fn tool_profiles_highlight_stable_path_structures() {
+        let tool = |name: &str, preview: &str| {
+            let mut model = TranscriptModel::default();
+            model.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    summary: "query".into(),
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            model.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    ok: true,
+                    summary: "query".into(),
+                    preview: preview.into(),
+                    preview_truncated: false,
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            let id = model.interactive_ids()[0];
+            model.set_collapsed(id, false);
+            model
+        };
+
+        for (name, preview) in [
+            ("grep", "crates/nanobuild/src/tui/render.rs:42:needle"),
+            (
+                "read_file",
+                "crates/nanobuild/src/tui/render.rs (1-20 of 900)",
+            ),
+            ("list_dir", "crates/nanobuild/src/tui/"),
+        ] {
+            let model = tool(name, preview);
+            assert!(render_entry_painted(&model.entries()[0], 100)
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.style.role == SpanRole::ToolPath));
+        }
+
+        let grep = tool("grep", "foo.rs:12:needle");
+        let grep_line = render_entry_painted(&grep.entries()[0], 100)
+            .into_iter()
+            .find(|line| painted_text(line).contains("needle"))
+            .expect("grep hit");
+        assert!(
+            grep_line.spans.iter().any(|span| {
+                span.style.role == SpanRole::ToolPath && span.text.contains("foo.rs")
+            }),
+            "relative search paths should highlight: {grep_line:?}"
+        );
+        assert!(
+            grep_line
+                .spans
+                .iter()
+                .any(|span| span.style.role == SpanRole::ToolNumber && span.text.contains("12")),
+            "search line numbers should highlight: {grep_line:?}"
+        );
+        assert!(
+            grep_line
+                .spans
+                .iter()
+                .any(|span| span.text.contains("needle") && span.style.role == SpanRole::Plain),
+            "match text should stay body-colored: {grep_line:?}"
+        );
+
+        let read = tool(
+            "read_file",
+            "crates/nanobuild/src/tui/render.rs (1-20 of 900)",
+        );
+        let read_line = render_entry_painted(&read.entries()[0], 100)
+            .into_iter()
+            .find(|line| painted_text(line).contains("render.rs"))
+            .expect("read path");
+        assert!(
+            read_line.spans.iter().any(|span| {
+                span.style.role == SpanRole::ToolPath
+                    && span.text.contains("render.rs")
+                    && !span.text.contains("1-20")
+            }),
+            "read range counts must not inherit the path color: {read_line:?}"
+        );
+
+        let generic = tool("custom_tool", "plain result");
+        assert!(render_entry_painted(&generic.entries()[0], 100)
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.text.contains("plain result"))
+            .all(|span| span.style.role == SpanRole::Plain));
     }
 
     #[test]
@@ -1482,8 +2176,17 @@ mod tests {
             .iter()
             .find(|line| line.style == LineStyle::ToolOutput)
             .expect("tool output line");
-        assert_eq!(output.spans[0].text, "  │ ");
-        assert_eq!(output.spans[0].source_range, None);
+        assert_eq!(
+            output.frame,
+            ToolFrame::Rail {
+                status: ToolStatus::Running,
+                indent: TOOL_BODY_INDENT
+            }
+        );
+        assert!(output
+            .spans
+            .iter()
+            .all(|span| span.source_range.is_some() || span.text.trim().is_empty()));
         let body = output
             .spans
             .iter()

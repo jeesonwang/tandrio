@@ -6,8 +6,8 @@ use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
 };
 use super::{
-    render_entry_painted_with_cwd, EntryId, LineStyle, PaintedLine, ToolStatus, TranscriptEntry,
-    TranscriptModel,
+    render_entry_painted_with_cwd, EntryId, LineStyle, PaintedLine, ToolFrame, ToolStatus,
+    TranscriptEntry, TranscriptModel,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,8 @@ impl Default for ScrollbackCache {
                 style: LineStyle::Plain,
                 anchor: AnchorPoint::Header,
                 selectable: None,
+                frame: ToolFrame::None,
+                background: None,
             },
             last_index: HashMap::new(),
             total_lines: 0,
@@ -808,7 +810,7 @@ mod tests {
     }
 
     fn flatten(line: &PaintedLine) -> String {
-        line.spans.iter().map(|s| s.text.as_str()).collect()
+        line.visual_text()
     }
 
     fn finish_tool_with_status(
@@ -882,10 +884,10 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "◆ Read  3 files",
-                "  │ src/app.rs",
-                "  │ src/render.rs",
-                "  │ src/theme.rs",
+                "│ ◆ Read  3 files",
+                "│   src/app.rs",
+                "│   src/render.rs",
+                "│   src/theme.rs",
                 "",
             ]
         );
@@ -920,8 +922,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "◆ Read  1 file",
-                "  │ src/tui/render.rs (1-1000 of 1422)",
+                "│ ◆ Read  1 file",
+                "│   src/tui/render.rs (1-1000 of 1422)",
                 "",
             ]
         );
@@ -1484,6 +1486,73 @@ mod tests {
             cache.anchor_at(resolved).unwrap().point,
             AnchorPoint::Header
         );
+    }
+
+    #[test]
+    fn tool_frame_preserves_output_anchors() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "查看差异\n$ git diff".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "HEAD-MARKER\nSECOND-LINE\n".into(),
+            },
+            now(),
+            tick(),
+        );
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let painted = cache.visible_painted(0, cache.total_lines());
+        let spacer = painted
+            .iter()
+            .position(|line| {
+                line.style == LineStyle::ToolOutput
+                    && flatten(line).trim_end_matches('│').trim().is_empty()
+            })
+            .expect("framed blank row");
+        assert!(
+            matches!(cache.anchor_at(spacer).unwrap().point, AnchorPoint::Header),
+            "chrome must not be an output content anchor: {:?}",
+            cache.anchor_at(spacer)
+        );
+
+        let second = painted
+            .iter()
+            .position(|line| flatten(line).contains("SECOND-LINE"))
+            .expect("second output line");
+        let anchor = cache.anchor_at(second).unwrap();
+        assert!(
+            matches!(
+                anchor.point,
+                AnchorPoint::Content {
+                    region: ContentRegion::ToolOutput,
+                    source_offset,
+                } if source_offset > 0
+            ),
+            "output anchors should keep their source offsets: {:?}",
+            anchor.point
+        );
+        assert_eq!(cache.resolve(&model, &anchor), second);
+
+        let header = painted
+            .iter()
+            .position(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .expect("tool header");
+        assert!(cache
+            .line_hit(header)
+            .is_some_and(|hit| hit.interactive_header));
+        assert!(!cache
+            .line_hit(second)
+            .is_some_and(|hit| hit.interactive_header));
     }
 
     #[test]

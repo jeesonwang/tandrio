@@ -7,6 +7,13 @@ pub enum SpanRole {
     InlineCode,
     CodeBlock,
     Link,
+    ToolPrompt,
+    ToolPath,
+    ToolDiffMeta,
+    ToolDiffHunk,
+    ToolDiffInsert,
+    ToolDiffDelete,
+    ToolNumber,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

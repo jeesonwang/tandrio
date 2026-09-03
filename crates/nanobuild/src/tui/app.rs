@@ -42,9 +42,10 @@ use super::turn_status::TurnStatus;
 use super::TranscriptEntry;
 use super::{
     render_footer, render_header, shorten_cwd, slash_matches, tool_label, EntryId, Focus, InputBox,
-    LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolStatus,
-    TranscriptModel, BG_RESET, BRANCH, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING,
-    SELECT_BG, USER_BG,
+    LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolFrame,
+    ToolLineBg, ToolStatus, TranscriptModel, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
+    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
@@ -2248,7 +2249,7 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
         LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
         LineStyle::Heading => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
         LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
-        LineStyle::ToolOutput => Style::default().fg(rgb(DIM)),
+        LineStyle::ToolOutput => Style::default().fg(rgb(TOOL_OUTPUT)),
         LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(DIM)),
         LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
         LineStyle::Plain => Style::default().fg(rgb(FG)),
@@ -2256,6 +2257,27 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
     match span.role {
         SpanRole::InlineCode | SpanRole::CodeBlock => {
             style = style.fg(rgb(BRANCH));
+        }
+        SpanRole::ToolPath => {
+            style = style.fg(rgb(TOOL_PATH));
+        }
+        SpanRole::ToolPrompt => {
+            style = style.fg(rgb(DIM));
+        }
+        SpanRole::ToolDiffMeta => {
+            style = style.fg(rgb(DIFF_META));
+        }
+        SpanRole::ToolDiffHunk => {
+            style = style.fg(rgb(DIFF_HUNK));
+        }
+        SpanRole::ToolDiffInsert => {
+            style = style.fg(rgb(DIFF_INSERT));
+        }
+        SpanRole::ToolDiffDelete => {
+            style = style.fg(rgb(DIFF_DELETE));
+        }
+        SpanRole::ToolNumber => {
+            style = style.fg(rgb(TOOL_NUMBER));
         }
         SpanRole::Link | SpanRole::Plain => {}
     }
@@ -2275,8 +2297,10 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
 }
 
 fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Line<'static> {
-    match line.style {
-        LineStyle::User => paint_user_line(line, width),
+    let frame = line.frame;
+    let background = line.background;
+    let mut painted = match line.style {
+        LineStyle::User => return paint_user_line(line, width),
         LineStyle::ToolHeader(status) => {
             let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
             match status {
@@ -2296,7 +2320,65 @@ fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Lin
             }
             Line::from(spans)
         }
+    };
+    painted.spans = apply_tool_frame(painted.spans, frame, animation_tick);
+    painted.spans = apply_line_background(painted.spans, background, frame, width);
+    painted
+}
+
+fn apply_tool_frame(
+    spans: Vec<Span<'static>>,
+    frame: ToolFrame,
+    animation_tick: u64,
+) -> Vec<Span<'static>> {
+    let ToolFrame::Rail { status, indent } = frame else {
+        return spans;
+    };
+    let color = match status {
+        ToolStatus::Running => running_wave_color(animation_tick),
+        ToolStatus::Failed => rgb(FAILED),
+        ToolStatus::Ok => rgb(BRANCH),
+    };
+    let mut out = Vec::with_capacity(spans.len() + 2);
+    out.push(Span::styled("│".to_string(), Style::default().fg(color)));
+    if indent > 0 {
+        out.push(Span::raw(" ".repeat(indent as usize)));
     }
+    out.extend(spans);
+    out
+}
+
+fn apply_line_background(
+    mut spans: Vec<Span<'static>>,
+    background: Option<ToolLineBg>,
+    frame: ToolFrame,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let Some(background) = background else {
+        return spans;
+    };
+    let color = rgb(match background {
+        ToolLineBg::DiffInsert => DIFF_INSERT_BG,
+        ToolLineBg::DiffDelete => DIFF_DELETE_BG,
+    });
+    let skip_rail = !matches!(frame, ToolFrame::None);
+    for (index, span) in spans.iter_mut().enumerate() {
+        if skip_rail && index == 0 {
+            continue;
+        }
+        span.style = span.style.bg(color);
+    }
+    let used = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum::<usize>();
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(color),
+        ));
+    }
+    spans
 }
 
 fn render_text_selection(
@@ -4146,6 +4228,261 @@ mod tests {
         assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
         assert_eq!(line.spans[2].content.as_ref(), " failed");
         assert_eq!(line.spans[2].style.fg, Some(rgb(FAILED)));
+    }
+
+    fn expand_first_tool(v: &mut TuiView) {
+        let id = v.transcript.interactive_ids()[0];
+        v.transcript.set_collapsed(id, false);
+    }
+
+    fn tool_rail_colors(v: &TuiView) -> Vec<(u16, Color)> {
+        let buf = v.test_backend().buffer();
+        let start = find_row(v, "Bash").expect("tool header");
+        let mut colors = Vec::new();
+        for y in start..buf.area().height {
+            let row = buffer_row(v, y);
+            if !row.contains('│') {
+                if !colors.is_empty() && row.trim().is_empty() {
+                    break;
+                }
+                continue;
+            }
+            let x = (0..buf.area().width)
+                .find(|&x| buf[(x, y)].symbol() == "│")
+                .expect("rail column");
+            colors.push((y, buf[(x, y)].fg));
+        }
+        colors
+    }
+
+    #[test]
+    fn tool_frame_status_colors() {
+        let mut failed = TuiView::headless_for_test(80, 24);
+        failed.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "失败\n$ false".into(),
+        });
+        failed.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: false,
+            summary: "失败\n$ false".into(),
+            preview: "boom\n".into(),
+            preview_truncated: false,
+        });
+        expand_first_tool(&mut failed);
+        failed.draw().expect("draw failed tool");
+        let failed_rails = tool_rail_colors(&failed);
+        assert!(
+            failed_rails.len() >= 3,
+            "expected title, command, and output rails\n{}",
+            failed.test_backend()
+        );
+        assert!(
+            failed_rails.iter().all(|(_, color)| *color == rgb(FAILED)),
+            "failed rails should stay red through the frame: {failed_rails:?}"
+        );
+
+        let mut ok = TuiView::headless_for_test(80, 24);
+        ok.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "成功\n$ true".into(),
+        });
+        ok.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "成功\n$ true".into(),
+            preview: "done\n".into(),
+            preview_truncated: false,
+        });
+        expand_first_tool(&mut ok);
+        ok.draw().expect("draw ok tool");
+        let header = buffer_row(&ok, find_row(&ok, "Bash").expect("ok header"));
+        assert!(
+            !header.contains(" ok"),
+            "successful tools must not show a green ok: {header:?}"
+        );
+        let ok_rails = tool_rail_colors(&ok);
+        assert!(
+            ok_rails.iter().all(|(_, color)| *color == rgb(BRANCH)),
+            "completed rails should use the branch purple: {ok_rails:?}"
+        );
+
+        let mut running = TuiView::headless_for_test(80, 24);
+        running.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "运行\n$ cargo test".into(),
+        });
+        running.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: "compiling\n".into(),
+        });
+        running.tick(Instant::now());
+        let running_rails = tool_rail_colors(&running);
+        assert!(
+            running_rails.len() >= 3,
+            "running frame should include title, command, and output\n{}",
+            running.test_backend()
+        );
+        let expected = running_rails[0].1;
+        assert_ne!(
+            expected,
+            rgb(BRANCH),
+            "running rails should animate, not stay purple"
+        );
+        assert!(
+            running_rails.iter().all(|(_, color)| *color == expected),
+            "running rails should share the wave color: {running_rails:?}"
+        );
+    }
+
+    #[test]
+    fn diff_change_rows_paint_semantic_backgrounds() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "查看差异\n$ git diff".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "查看差异\n$ git diff".into(),
+            preview: "diff --git a/card.rs b/card.rs\n--- a/card.rs\n+++ b/card.rs\n@@ -1 +1 @@\n-old\n+new\n context\n".into(),
+            preview_truncated: false,
+        });
+        v.draw().expect("draw diff");
+        let buf = v.test_backend().buffer();
+        let insert_y = find_row(&v, "+new").expect("insert row");
+        let delete_y = find_row(&v, "-old").expect("delete row");
+        let meta_y = find_row(&v, "diff --git").expect("meta row");
+        let hunk_y = find_row(&v, "@@ -1").expect("hunk row");
+        let context_y = find_row(&v, " context").expect("context row");
+
+        let rail_x = (0..buf.area().width)
+            .find(|&x| buf[(x, insert_y)].symbol() == "│")
+            .expect("insert rail");
+        let insert_x = (0..buf.area().width)
+            .find(|&x| buf[(x, insert_y)].symbol() == "+")
+            .expect("insert plus");
+        assert_eq!(buf[(insert_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
+        assert_ne!(buf[(rail_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
+        let delete_x = (0..buf.area().width)
+            .find(|&x| buf[(x, delete_y)].symbol() == "-")
+            .expect("delete minus");
+        assert_eq!(buf[(delete_x, delete_y)].bg, rgb(DIFF_DELETE_BG));
+        let meta_x = (0..buf.area().width)
+            .find(|&x| buf[(x, meta_y)].symbol() == "d")
+            .expect("diff meta");
+        assert_eq!(buf[(meta_x, meta_y)].bg, Color::Reset);
+        let hunk_x = (0..buf.area().width)
+            .find(|&x| buf[(x, hunk_y)].symbol() == "@")
+            .expect("hunk mark");
+        assert_ne!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_META));
+        assert_eq!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_HUNK));
+        let context_x = (0..buf.area().width)
+            .find(|&x| buf[(x, context_y)].symbol() == "c")
+            .expect("context text");
+        assert_ne!(buf[(context_x, context_y)].bg, rgb(DIFF_INSERT_BG));
+        assert_ne!(buf[(context_x, context_y)].bg, rgb(DIFF_DELETE_BG));
+    }
+
+    #[tokio::test]
+    async fn tool_frame_chrome_is_not_selectable() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "检查\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "检查\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
+            preview: "diff --git a/card.rs b/card.rs\n".into(),
+            preview_truncated: false,
+        });
+        v.draw().expect("draw tool");
+
+        let row = find_row(&v, "$ git diff").expect("command row");
+        let origin = v.transcript_area.y;
+        let offset = row.saturating_sub(origin) as usize;
+        assert_eq!(
+            v.scrollback.text_point(offset, 0, true),
+            None,
+            "the rail column must not be a selectable text point"
+        );
+        let buf = v.test_backend().buffer();
+        let start = (0..buf.area().width)
+            .find(|&x| buf[(x, row)].symbol() == "$")
+            .expect("prompt");
+        let end = (0..buf.area().width)
+            .rev()
+            .find(|&x| buf[(x, row)].symbol() != " ")
+            .expect("command end");
+        assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        let copied = clipboard.texts();
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        assert!(
+            copied[0].contains("$ git diff crates/nanobuild/src/tui/card.rs"),
+            "{copied:?}"
+        );
+        assert!(
+            !copied[0].contains('│'),
+            "copied text must omit the rail: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn tool_frame_selection_and_narrow_layout_regression() {
+        let mut v = TuiView::headless_for_test(28, 18);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "查看 card.rs 的更改\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "查看 card.rs 的更改\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
+            preview: "diff --git a/card.rs b/card.rs\n+added line\n".into(),
+            preview_truncated: false,
+        });
+        v.draw().expect("draw narrow tool");
+        assert_no_horizontal_overflow(&v);
+        let header = find_row(&v, "Bash").expect("header");
+        assert!(
+            buffer_row(&v, header).contains('│'),
+            "narrow titles must keep a rail column\n{}",
+            v.test_backend()
+        );
+        let origin = v.transcript_area.y;
+        assert_eq!(
+            v.scrollback
+                .line_hit(header.saturating_sub(origin) as usize)
+                .map(|hit| hit.interactive_header),
+            Some(true)
+        );
+        let body = find_row(&v, "+added").expect("output");
+        assert_eq!(
+            v.scrollback
+                .line_hit(body.saturating_sub(origin) as usize)
+                .map(|hit| hit.interactive_header),
+            Some(false)
+        );
     }
 
     #[test]
