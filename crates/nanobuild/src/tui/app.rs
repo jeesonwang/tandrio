@@ -55,7 +55,8 @@ use crate::session_ui::{
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
-const NEW_OUTPUT_CUE: &str = "↓ New output · End to follow";
+const NEW_MESSAGES_CUE: &str = "↓ New messages";
+const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
@@ -192,6 +193,7 @@ pub struct TuiView {
     transcript_area: Rect,
     input_area: Rect,
     confirmation_area: Rect,
+    cue_area: Rect,
     card_layout: Option<CardLayout>,
     last_permission_click: Option<(Instant, usize)>,
     permission_press: Option<usize>,
@@ -288,6 +290,7 @@ impl TuiView {
             transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
             input_area: Rect::default(),
             confirmation_area: Rect::default(),
+            cue_area: Rect::default(),
             card_layout: None,
             last_permission_click: None,
             permission_press: None,
@@ -617,6 +620,9 @@ impl TuiView {
             return;
         }
         if self.rewind.is_some() || self.session_picker.is_some() || self.slash_card_open() {
+            return;
+        }
+        if self.cue_area.height > 0 && self.cue_area.contains(Position::new(column, row)) {
             return;
         }
         self.sync_scrollback();
@@ -1036,6 +1042,8 @@ impl TuiView {
         let cursor = self.input.cursor().min(buffer.len());
         let estimated = layout_input(&buffer, cursor, self.width.saturating_sub(2) as usize, 6);
         let status_line = self.turn_status.line(now, width, self.used_tokens);
+        let cue_active = !self.follow
+            && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0 || self.new_output);
         let screen = allocate_screen(LayoutRequest {
             width: self.width.max(1),
             height: self.height,
@@ -1044,7 +1052,7 @@ impl TuiView {
             permission_footer_lines,
             slash_rows: picker_rows.max(slash_entries.len()).max(rewind_rows),
             confirmation: false,
-            cue: self.new_output,
+            cue: cue_active,
             toast: self.toast.is_some(),
             status: status_line.is_some(),
             input_content_rows: estimated.lines.len() as u16,
@@ -1068,18 +1076,19 @@ impl TuiView {
                 Style::default().fg(rgb(DIM)),
             ))
         });
-        let cue_line = (screen.cue.height > 0
-            && self.new_output
+        let cue_visible = screen.cue.height > 0
+            && cue_active
             && self.permission.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
-            && !slash_open)
-            .then(|| {
-                Line::from(Span::styled(
-                    truncate_cols(NEW_OUTPUT_CUE, width),
-                    Style::default().fg(rgb(RUNNING)),
-                ))
-            });
+            && !slash_open;
+        let cue_line = cue_visible.then(|| {
+            centered_label_line(
+                follow_cue_label(self.new_output),
+                width,
+                Style::default().fg(rgb(RUNNING)),
+            )
+        });
         let max_input_rows = screen.input.height.saturating_sub(2).clamp(1, 6) as usize;
         let input_inner = if screen.input.height >= 2 {
             self.width.saturating_sub(2) as usize
@@ -1098,11 +1107,14 @@ impl TuiView {
         } else {
             scroll.min(max_off)
         };
-        let transcript_lines = if page > 0 {
+        let mut transcript_lines = if page > 0 {
             self.visible_transcript_lines(offset, page as usize)
         } else {
             Vec::new()
         };
+        while transcript_lines.len() < page as usize {
+            transcript_lines.push(pad_line_to_width(Line::default(), width));
+        }
         let selection_highlights = self.selection_highlights(offset, page as usize);
         let permission_selection_highlights = self.permission_selection_highlights();
 
@@ -1367,6 +1379,11 @@ impl TuiView {
         self.last_total = total;
         self.transcript_area = screen.transcript;
         self.confirmation_area = screen.confirmation;
+        self.cue_area = if cue_visible {
+            screen.cue
+        } else {
+            Rect::default()
+        };
         self.card_layout = card_layout;
         self.rebuild_hits(offset, page as usize);
         if page > 0 && self.scroll >= follow_off {
@@ -1525,6 +1542,11 @@ impl TuiView {
             return None;
         }
         if self.rewind.is_some() || self.confirmation_area.contains(pos) {
+            return None;
+        }
+        if self.cue_area.height > 0 && self.cue_area.contains(pos) {
+            self.return_to_bottom();
+            self.dirty = true;
             return None;
         }
         if self.input_area.contains(pos) {
@@ -2323,7 +2345,37 @@ fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Lin
     };
     painted.spans = apply_tool_frame(painted.spans, frame, animation_tick);
     painted.spans = apply_line_background(painted.spans, background, frame, width);
-    painted
+    pad_line_to_width(painted, width)
+}
+
+fn pad_line_to_width(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let used = line.width();
+    if used < width {
+        line.push_span(Span::raw(" ".repeat(width - used)));
+    }
+    line
+}
+
+fn follow_cue_label(new_output: bool) -> &'static str {
+    if new_output {
+        NEW_MESSAGES_CUE
+    } else {
+        JUMP_TO_BOTTOM_CUE
+    }
+}
+
+fn centered_label_line(label: &str, width: usize, style: Style) -> Line<'static> {
+    let text = truncate_cols(label, width);
+    let used = UnicodeWidthStr::width(text.as_str());
+    let left = width.saturating_sub(used) / 2;
+    let mut line = Line::default();
+    if left > 0 {
+        line.push_span(Span::raw(" ".repeat(left)));
+    }
+    if !text.is_empty() {
+        line.push_span(Span::styled(text, style));
+    }
+    pad_line_to_width(line, width)
 }
 
 fn apply_tool_frame(
@@ -2601,7 +2653,7 @@ mod tests {
     use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
     use super::*;
     use crate::session_ui::RewindPick;
-    use crate::tui::{can_start_interactive_tui, fmt_tokens};
+    use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -4342,6 +4394,107 @@ mod tests {
     }
 
     #[test]
+    fn tool_output_line_fills_row_so_collapse_cannot_leave_glyphs() {
+        let line = PaintedLine {
+            spans: vec![crate::tui::PaintedSpan {
+                text: "hello".into(),
+                style: SpanStyle::default(),
+                source_range: None,
+            }],
+            timestamp: None,
+            style: LineStyle::ToolOutput,
+            anchor: AnchorPoint::Header,
+            selectable: None,
+            frame: ToolFrame::None,
+            background: None,
+        };
+        let painted = paint_entry_line(line, 80, 0);
+        assert_eq!(
+            painted.width(),
+            80,
+            "short tool rows must pad to the terminal width so a later collapse cannot leave stale glyphs"
+        );
+    }
+
+    #[test]
+    fn collapsing_expanded_bash_does_not_leave_orphaned_markdown_extensions() {
+        let preview = "\
+On branch nanobuild-mvp
+Untracked files:
+	docs/superpowers/plans/2026-09-03-tool-frame-rendering.md
+	docs/superpowers/specs/2026-09-03-tool-frame-rendering-design.md
+";
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("提交当前更改的代码");
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "我来先查看当前仓库的 git 状态，了解有哪些更改需要提交。".into(),
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "查看当前 git 状态，了解有哪些更改\n$ git status".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "查看当前 git 状态，了解有哪些更改\n$ git status".into(),
+            preview: preview.into(),
+            preview_truncated: false,
+        });
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c2".into(),
+            name: "bash".into(),
+            summary: "查看修改的文件统计\n$ git diff --stat".into(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c2".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "查看修改的文件统计\n$ git diff --stat".into(),
+            preview: " crates/nanobuild/src/tui/render.rs | 12 +++++++++++-\n".into(),
+            preview_truncated: false,
+        });
+        v.draw().expect("draw expanded");
+        assert!(
+            buffer_has(&v, "tool-frame-rendering.md")
+                || (0..v.test_backend().buffer().area().height)
+                    .any(|y| buffer_row(&v, y).contains(".md")),
+            "expanded git status should show the markdown paths\n{}",
+            v.test_backend()
+        );
+
+        let ids = v.transcript.interactive_ids();
+        for id in ids {
+            v.transcript.set_collapsed(id, true);
+        }
+        v.draw().expect("draw collapsed");
+
+        for y in 0..v.test_backend().buffer().area().height {
+            let row = buffer_row(&v, y);
+            let trimmed = row.trim();
+            assert_ne!(
+                trimmed,
+                ".md",
+                "collapsed view left a dangling .md on row {y}\n{}",
+                v.test_backend()
+            );
+            if trimmed.ends_with(".md") {
+                assert!(
+                    trimmed.contains("Bash") || trimmed.contains('/'),
+                    "collapsed view left a path fragment on row {y}: {trimmed:?}\n{}",
+                    v.test_backend()
+                );
+            }
+        }
+        assert!(
+            !buffer_has(&v, "Untracked files"),
+            "collapsed bash must hide git status output\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
     fn diff_change_rows_paint_semantic_backgrounds() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::ToolStarted {
@@ -4723,6 +4876,31 @@ mod tests {
         (0..v.test_backend().buffer().area().height).find(|&y| buffer_row(v, y).contains(needle))
     }
 
+    fn assert_cue_centered(v: &TuiView, label: &str) {
+        let y = find_row(v, label).unwrap_or_else(|| {
+            panic!("missing cue {label:?}\n{}", v.test_backend());
+        });
+        let buffer = v.test_backend().buffer();
+        let width = buffer.area().width as usize;
+        let mut start = None;
+        let mut col = 0u16;
+        while col < buffer.area().width {
+            if buffer[(col, y)].symbol() != " " {
+                start = Some(col as usize);
+                break;
+            }
+            col = col.saturating_add(1);
+        }
+        let start = start.expect("cue row should contain the label");
+        let expected = width.saturating_sub(UnicodeWidthStr::width(label)) / 2;
+        assert_eq!(
+            start,
+            expected,
+            "cue {label:?} should be centered on row {y}\n{}",
+            v.test_backend()
+        );
+    }
+
     fn find_visual_row(v: &TuiView, needle: &str) -> Option<u16> {
         (0..v.test_backend().buffer().area().height)
             .find(|&y| visual_buffer_row(v, y).contains(needle))
@@ -4788,17 +4966,28 @@ mod tests {
         assert!(!v.follow);
         let thought = v.transcript.interactive_ids()[0];
         let rev = v.transcript.content_revision();
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+            "leaving the bottom without new output still offers jump\n{}",
+            v.test_backend()
+        );
+        assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+        assert_cue_centered(&v, JUMP_TO_BOTTOM_CUE);
 
         let _ = v.terminal.resize(Rect::new(0, 0, 60, 20));
         assert!(v.handle_crossterm(Event::Resize(60, 20)).is_none());
         let _ = v.draw();
         assert!(!v.new_output, "resize must not set the new-output cue");
-        assert!(!buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+        assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
         assert_eq!(v.transcript.content_revision(), rev);
 
         v.transcript.toggle_collapsed(thought);
         let _ = v.draw();
         assert!(!v.new_output, "fold must not set the new-output cue");
+        assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+        assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
         assert_eq!(v.transcript.content_revision(), rev);
 
         v.apply_event(&SessionEvent::TextDelta {
@@ -4807,10 +4996,12 @@ mod tests {
         let _ = v.draw();
         assert!(v.new_output);
         assert!(
-            buffer_has(&v, NEW_OUTPUT_CUE),
-            "assistant delta while off-bottom must show cue\n{}",
+            buffer_has(&v, NEW_MESSAGES_CUE),
+            "assistant delta while off-bottom must show new-messages cue\n{}",
             v.test_backend()
         );
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+        assert_cue_centered(&v, NEW_MESSAGES_CUE);
 
         v.apply_event(&SessionEvent::ReasoningDelta {
             text: "more thought".into(),
@@ -4827,7 +5018,8 @@ mod tests {
         });
         let _ = v.draw();
         assert!(v.new_output);
-        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(buffer_has(&v, NEW_MESSAGES_CUE));
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
     }
 
     #[test]
@@ -4848,13 +5040,15 @@ mod tests {
         assert_eq!(v.input.cursor(), cursor_before);
         assert!(!v.follow, "Input End must not jump the transcript");
         assert!(v.new_output, "Input End must not clear the cue");
+        assert!(buffer_has(&v, NEW_MESSAGES_CUE));
 
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.handle_crossterm(key_code(KeyCode::End));
         let _ = v.draw();
         assert!(v.follow);
         assert!(!v.new_output);
-        assert!(!buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
 
         v.handle_crossterm(key_code(KeyCode::PageUp));
         v.apply_event(&SessionEvent::TextDelta {
@@ -4890,6 +5084,54 @@ mod tests {
     }
 
     #[test]
+    fn clicking_follow_cue_returns_to_bottom() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        let _ = v.draw();
+        assert!(!v.follow);
+        let jump_y = find_row(&v, JUMP_TO_BOTTOM_CUE).expect("jump cue");
+        v.handle_crossterm(mouse_down(0, jump_y));
+        let _ = v.draw();
+        assert!(v.follow, "clicking the cue row must follow the bottom");
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+        assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "fresh".into(),
+        });
+        let _ = v.draw();
+        assert!(v.new_output);
+        let msg_y = find_row(&v, NEW_MESSAGES_CUE).expect("new-messages cue");
+        v.handle_crossterm(mouse_down(v.width.saturating_sub(1), msg_y));
+        let _ = v.draw();
+        assert!(v.follow);
+        assert!(!v.new_output);
+        assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+    }
+
+    #[test]
+    fn scroll_up_with_short_content_does_not_show_jump_cue() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("short prompt");
+        let _ = v.draw();
+        assert!(v.follow);
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        let _ = v.draw();
+        assert!(v.follow, "page up on short content must not leave bottom");
+        assert!(
+            !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+            "short content must not display jump cue\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
     fn cue_status_and_toast_coexist_at_normal_height() {
         let mut v = TuiView::headless_for_test(80, 24);
         fill_users(&mut v, 40);
@@ -4902,7 +5144,7 @@ mod tests {
         });
         v.toast("clipboard ping", Duration::from_secs(2));
         let _ = v.draw_at(now);
-        let cue_y = find_row(&v, NEW_OUTPUT_CUE).expect("cue row");
+        let cue_y = find_row(&v, NEW_MESSAGES_CUE).expect("cue row");
         let toast_y = find_row(&v, "clipboard ping").expect("toast row");
         let status_y = find_row(&v, "Responding")
             .or_else(|| find_row(&v, "Waiting for response"))
@@ -5237,13 +5479,13 @@ mod tests {
         });
         let _ = v.draw();
         assert!(v.new_output);
-        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(buffer_has(&v, NEW_MESSAGES_CUE));
 
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
         assert!(v.new_output, "card must keep cue state");
         assert!(
-            !buffer_has(&v, NEW_OUTPUT_CUE),
+            !buffer_has(&v, NEW_MESSAGES_CUE) && !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
             "cue row is hidden while a card is open\n{}",
             v.test_backend()
         );
@@ -5252,7 +5494,7 @@ mod tests {
         let _ = v.draw();
         assert!(v.new_output);
         assert!(
-            buffer_has(&v, NEW_OUTPUT_CUE),
+            buffer_has(&v, NEW_MESSAGES_CUE),
             "cue returns after the card closes\n{}",
             v.test_backend()
         );
@@ -5281,7 +5523,7 @@ mod tests {
             v.new_output,
             "denying the permission audit entry must record its status change"
         );
-        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(buffer_has(&v, NEW_MESSAGES_CUE));
     }
 
     #[test]
@@ -5309,7 +5551,8 @@ mod tests {
             "permission tiny mode hides the input box\n{}",
             perm.test_backend()
         );
-        assert!(!buffer_has(&perm, NEW_OUTPUT_CUE));
+        assert!(!buffer_has(&perm, NEW_MESSAGES_CUE));
+        assert!(!buffer_has(&perm, JUMP_TO_BOTTOM_CUE));
 
         let mut slash = TuiView::headless_for_test(20, 6);
         slash.handle_crossterm(key('/'));
@@ -5376,7 +5619,7 @@ mod tests {
         assert!(buffer_has(&wide, "Always allow"));
         assert!(buffer_has(&wide, "Waiting for approval") || buffer_has(&wide, "Responding"));
         assert!(
-            !buffer_has(&wide, NEW_OUTPUT_CUE),
+            !buffer_has(&wide, NEW_MESSAGES_CUE) && !buffer_has(&wide, JUMP_TO_BOTTOM_CUE),
             "cue stays hidden while the card is open"
         );
         assert!(
@@ -6115,7 +6358,7 @@ mod tests {
         });
         let _ = v.draw_at(now);
         assert!(v.new_output);
-        assert!(buffer_has(&v, NEW_OUTPUT_CUE));
+        assert!(buffer_has(&v, NEW_MESSAGES_CUE));
         assert!(
             buffer_has(&v, "Responding") || buffer_has(&v, "Waiting for response"),
             "running turn must keep a status row\n{}",
@@ -6126,7 +6369,7 @@ mod tests {
         let _ = v.draw_at(now);
         assert!(v.new_output, "card must keep cue state");
         assert!(
-            !buffer_has(&v, NEW_OUTPUT_CUE),
+            !buffer_has(&v, NEW_MESSAGES_CUE) && !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
             "cue is hidden while a permission card is open\n{}",
             v.test_backend()
         );
@@ -6135,7 +6378,7 @@ mod tests {
         v.permission_resolved(true);
         let _ = v.draw_at(now);
         assert!(v.new_output);
-        let cue_y = find_row(&v, NEW_OUTPUT_CUE).expect("cue returns after permission closes");
+        let cue_y = find_row(&v, NEW_MESSAGES_CUE).expect("cue returns after permission closes");
         let status_y = find_row(&v, "Responding")
             .or_else(|| find_row(&v, "Waiting for response"))
             .expect("status returns after permission closes");
@@ -6150,7 +6393,7 @@ mod tests {
         let _ = v.draw_at(now);
         assert!(v.new_output, "slash card must keep cue state");
         assert!(
-            !buffer_has(&v, NEW_OUTPUT_CUE),
+            !buffer_has(&v, NEW_MESSAGES_CUE) && !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
             "cue is hidden while a slash card is open\n{}",
             v.test_backend()
         );
@@ -6158,7 +6401,7 @@ mod tests {
         v.input.dismiss_slash();
         v.clear_input();
         let _ = v.draw_at(now);
-        let cue_y = find_row(&v, NEW_OUTPUT_CUE).expect("cue returns after slash closes");
+        let cue_y = find_row(&v, NEW_MESSAGES_CUE).expect("cue returns after slash closes");
         let status_y = find_row(&v, "Responding")
             .or_else(|| find_row(&v, "Waiting for response"))
             .expect("status remains after slash closes");

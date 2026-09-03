@@ -78,12 +78,13 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
             }
             let g_width = UnicodeWidthStr::width(grapheme);
             if g_width == 0 {
-                line.push(span_idx, start, end, 0, false);
+                line.push(span_idx, start, end, 0, false, false);
                 continue;
             }
             let is_space = grapheme == " ";
+            let is_punct = grapheme == "/" || grapheme == "-";
             if line.width + g_width <= width {
-                line.push(span_idx, start, end, g_width, is_space);
+                line.push(span_idx, start, end, g_width, is_space, is_punct);
                 continue;
             }
             if is_space {
@@ -105,6 +106,15 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                     });
                     joiner = SelectionJoiner::Space;
                 }
+            } else if line.break_at_last_punct() {
+                let prefix = line.take_broken_prefix(spans);
+                if !prefix.is_empty() {
+                    rows.push(WrappedRow {
+                        spans: prefix,
+                        joiner,
+                    });
+                    joiner = SelectionJoiner::Empty;
+                }
             } else if !line.is_empty() {
                 rows.push(WrappedRow {
                     spans: line.flush(spans),
@@ -113,7 +123,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                 joiner = SelectionJoiner::Empty;
             }
             if line.width + g_width <= width {
-                line.push(span_idx, start, end, g_width, false);
+                line.push(span_idx, start, end, g_width, false, is_punct);
             } else {
                 if !line.is_empty() {
                     rows.push(WrappedRow {
@@ -122,7 +132,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                     });
                     joiner = SelectionJoiner::Empty;
                 }
-                line.push(span_idx, start, end, g_width, false);
+                line.push(span_idx, start, end, g_width, false, is_punct);
                 if line.width > width {
                     rows.push(WrappedRow {
                         spans: line.flush(spans),
@@ -140,6 +150,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
             joiner,
         });
     }
+    rebalance_orphan_extensions(&mut rows, width);
     rows
 }
 
@@ -159,11 +170,19 @@ struct SpaceMark {
     space_width: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PunctMark {
+    piece_idx: usize,
+    end: usize,
+    width_after: usize,
+}
+
 #[derive(Default)]
 struct LineBuf {
     pieces: Vec<Piece>,
     width: usize,
     last_space: Option<SpaceMark>,
+    last_punct: Option<PunctMark>,
     broken: Option<Vec<Piece>>,
 }
 
@@ -172,7 +191,15 @@ impl LineBuf {
         self.pieces.is_empty()
     }
 
-    fn push(&mut self, span_idx: usize, start: usize, end: usize, g_width: usize, is_space: bool) {
+    fn push(
+        &mut self,
+        span_idx: usize,
+        start: usize,
+        end: usize,
+        g_width: usize,
+        is_space: bool,
+        is_punct: bool,
+    ) {
         if let Some(last) = self.pieces.last_mut() {
             if last.span_idx == span_idx && last.end == start {
                 last.end = end;
@@ -197,6 +224,12 @@ impl LineBuf {
                 end,
                 width_before: self.width,
                 space_width: g_width,
+            });
+        } else if is_punct {
+            self.last_punct = Some(PunctMark {
+                piece_idx: self.pieces.len() - 1,
+                end,
+                width_after: self.width + g_width,
             });
         }
         self.width += g_width;
@@ -230,6 +263,44 @@ impl LineBuf {
             .width
             .saturating_sub(space.width_before + space.space_width);
         self.last_space = None;
+        self.last_punct = None;
+        true
+    }
+
+    fn break_at_last_punct(&mut self) -> bool {
+        let Some(punct) = self.last_punct.take() else {
+            return false;
+        };
+        if punct.width_after == 0 || punct.piece_idx >= self.pieces.len() {
+            return false;
+        }
+        let piece = self.pieces[punct.piece_idx];
+        if punct.end <= piece.start || punct.end > piece.end {
+            return false;
+        }
+        let mut left = self.pieces[..punct.piece_idx].to_vec();
+        left.push(Piece {
+            span_idx: piece.span_idx,
+            start: piece.start,
+            end: punct.end,
+        });
+        let mut right = Vec::new();
+        if punct.end < piece.end {
+            right.push(Piece {
+                span_idx: piece.span_idx,
+                start: punct.end,
+                end: piece.end,
+            });
+        }
+        right.extend_from_slice(&self.pieces[punct.piece_idx + 1..]);
+        if left.is_empty() {
+            return false;
+        }
+        self.broken = Some(left);
+        self.pieces = right;
+        self.width = self.width.saturating_sub(punct.width_after);
+        self.last_space = None;
+        self.last_punct = None;
         true
     }
 
@@ -242,6 +313,7 @@ impl LineBuf {
         let pieces = std::mem::take(&mut self.pieces);
         self.width = 0;
         self.last_space = None;
+        self.last_punct = None;
         self.broken = None;
         pieces_to_spans(pieces, spans)
     }
@@ -270,6 +342,88 @@ fn slice_range(
     range
         .as_ref()
         .map(|range| range.start + start as u64..range.start + end as u64)
+}
+
+fn row_text(row: &WrappedRow) -> String {
+    row.spans.iter().map(|span| span.text.as_str()).collect()
+}
+
+fn is_orphan_extension(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('.') else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 8 && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn rebalance_orphan_extensions(rows: &mut [WrappedRow], width: usize) {
+    for i in 1..rows.len() {
+        if rows[i].joiner != SelectionJoiner::Empty || !is_orphan_extension(&row_text(&rows[i])) {
+            continue;
+        }
+        let prev_width = UnicodeWidthStr::width(row_text(&rows[i - 1]).as_str());
+        let cur_width = UnicodeWidthStr::width(row_text(&rows[i]).as_str());
+        let steal = 3
+            .min(prev_width.saturating_sub(1))
+            .min(width.saturating_sub(cur_width));
+        if steal == 0 {
+            continue;
+        }
+        let stolen = take_suffix_cols(&mut rows[i - 1], steal);
+        if stolen.is_empty() {
+            continue;
+        }
+        let mut spans = stolen;
+        spans.append(&mut rows[i].spans);
+        rows[i].spans = spans;
+    }
+}
+
+fn take_suffix_cols(row: &mut WrappedRow, cols: usize) -> Vec<MdSpan> {
+    let mut stolen = Vec::new();
+    let mut remaining = cols;
+    while remaining > 0 && !row.spans.is_empty() {
+        let mut span = row.spans.pop().expect("non-empty spans");
+        let graphemes: Vec<(usize, &str)> = span.text.grapheme_indices(true).collect();
+        let mut cut_at = None;
+        for (index, grapheme) in graphemes.iter().rev() {
+            let width = UnicodeWidthStr::width(*grapheme);
+            if width == 0 {
+                if cut_at.is_some() {
+                    cut_at = Some(*index);
+                }
+                continue;
+            }
+            if width > remaining {
+                break;
+            }
+            remaining -= width;
+            cut_at = Some(*index);
+            if remaining == 0 {
+                break;
+            }
+        }
+        let Some(cut_at) = cut_at else {
+            row.spans.push(span);
+            break;
+        };
+        if cut_at == 0 {
+            stolen.push(span);
+            continue;
+        }
+        stolen.push(MdSpan {
+            text: span.text[cut_at..].to_string(),
+            style: span.style,
+            source_range: slice_range(&span.source_range, cut_at, span.text.len()),
+        });
+        span.text.truncate(cut_at);
+        if let Some(range) = span.source_range.as_mut() {
+            range.end = range.start + cut_at as u64;
+        }
+        row.spans.push(span);
+        break;
+    }
+    stolen.reverse();
+    stolen
 }
 
 #[cfg(test)]
@@ -376,5 +530,62 @@ mod tests {
         assert_eq!(rows[1][0].text, "world");
         assert!(rows[1][0].style.bold);
         assert_eq!(rows[1][0].source_range, Some(8..13));
+    }
+
+    #[test]
+    fn wrap_breaks_paths_at_separators_instead_of_orphaning_extensions() {
+        let plans = "docs/superpowers/plans/2026-09-03-tool-frame-rendering.md";
+        let specs = "docs/superpowers/specs/2026-09-03-tool-frame-rendering-design.md";
+        for path in [plans, specs] {
+            for width in 8..=path.chars().count() {
+                let lines = wrap_display(path, width);
+                for line in &lines {
+                    assert_ne!(
+                        line.trim(),
+                        ".md",
+                        "width {width} left a dangling extension for {path}: {lines:?}"
+                    );
+                }
+                let joined: String = lines.concat();
+                assert_eq!(
+                    joined, path,
+                    "wrap must not drop path characters: {lines:?}"
+                );
+            }
+        }
+
+        let rows = wrap_display(
+            "docs/superpowers/plans/2026-09-03-tool-frame-rendering.md",
+            24,
+        );
+        assert!(
+            rows.iter().any(|row| row.ends_with('/')),
+            "path wrap should prefer '/' over a mid-token split: {rows:?}"
+        );
+        assert!(
+            rows.last().is_some_and(|row| row.ends_with(".md")),
+            "basename plus extension should stay together: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn orphan_extension_rebalancing_preserves_explicit_newlines() {
+        assert_eq!(wrap_display("hello\n.md", 80), vec!["hello", ".md"]);
+    }
+
+    #[test]
+    fn orphan_extension_rebalancing_preserves_wrapped_spaces() {
+        assert_eq!(wrap_display("foo .md", 4), vec!["foo", ".md"]);
+    }
+
+    #[test]
+    fn orphan_extension_rebalancing_respects_wide_grapheme_budget() {
+        let rows = wrap_display("你你.md", 4);
+        assert_eq!(rows.concat(), "你你.md");
+        assert!(
+            rows.iter()
+                .all(|row| UnicodeWidthStr::width(row.as_str()) <= 4),
+            "wrapped rows must stay within the requested display width: {rows:?}"
+        );
     }
 }

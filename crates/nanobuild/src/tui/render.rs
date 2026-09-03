@@ -861,13 +861,13 @@ fn md_span(text: &str, role: SpanRole, start: u64) -> MdSpan {
 
 fn tool_output_spans(name: &str, output: &str, output_base_offset: u64) -> Vec<MdSpan> {
     let mut offset = 0u64;
-    let mut diff_active = false;
+    let mut diff_state = DiffState::Inactive;
     let mut spans = Vec::new();
     for part in output.split_inclusive('\n') {
         let newline = part.ends_with('\n');
         let line = part.strip_suffix('\n').unwrap_or(part);
         let start = output_base_offset + offset;
-        spans.extend(classify_output_line(name, line, start, &mut diff_active));
+        spans.extend(classify_output_line(name, line, start, &mut diff_state));
         if newline {
             let at = start + line.len() as u64;
             spans.push(MdSpan {
@@ -881,9 +881,14 @@ fn tool_output_spans(name: &str, output: &str, output_base_offset: u64) -> Vec<M
     spans
 }
 
-fn classify_output_line(name: &str, line: &str, start: u64, diff_active: &mut bool) -> Vec<MdSpan> {
+fn classify_output_line(
+    name: &str,
+    line: &str,
+    start: u64,
+    diff_state: &mut DiffState,
+) -> Vec<MdSpan> {
     if name == "bash" {
-        if let Some(role) = classify_diff_line(line, diff_active) {
+        if let Some(role) = classify_diff_line(line, diff_state) {
             return vec![md_span(line, role, start)];
         }
         return vec![md_span(line, SpanRole::Plain, start)];
@@ -897,15 +902,105 @@ fn classify_output_line(name: &str, line: &str, start: u64, diff_active: &mut bo
     }
 }
 
-fn classify_diff_line(line: &str, diff_active: &mut bool) -> Option<SpanRole> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiffState {
+    #[default]
+    Inactive,
+    Header,
+    Hunk {
+        old_remaining: usize,
+        new_remaining: usize,
+    },
+}
+
+fn classify_diff_line(line: &str, diff_state: &mut DiffState) -> Option<SpanRole> {
     if line.starts_with("diff --git ") {
-        *diff_active = true;
+        *diff_state = DiffState::Header;
         return Some(SpanRole::ToolDiffMeta);
     }
-    if !*diff_active {
-        return None;
+
+    match *diff_state {
+        DiffState::Inactive => None,
+        DiffState::Header => classify_diff_header_line(line, diff_state),
+        DiffState::Hunk { .. } => classify_diff_hunk_line(line, diff_state),
     }
-    if line.starts_with("index ")
+}
+
+fn classify_diff_header_line(line: &str, diff_state: &mut DiffState) -> Option<SpanRole> {
+    if is_diff_metadata(line) {
+        return Some(SpanRole::ToolDiffMeta);
+    }
+    if let Some((old_remaining, new_remaining)) = unified_hunk_counts(line) {
+        *diff_state = DiffState::Hunk {
+            old_remaining,
+            new_remaining,
+        };
+        return Some(SpanRole::ToolDiffHunk);
+    }
+    if is_diff_no_newline_marker(line) {
+        return Some(SpanRole::Plain);
+    }
+    if line.starts_with("Binary files ") || line == "GIT binary patch" {
+        *diff_state = DiffState::Inactive;
+        return Some(SpanRole::ToolDiffMeta);
+    }
+    *diff_state = DiffState::Inactive;
+    None
+}
+
+fn classify_diff_hunk_line(line: &str, diff_state: &mut DiffState) -> Option<SpanRole> {
+    if let Some((old_remaining, new_remaining)) = unified_hunk_counts(line) {
+        *diff_state = DiffState::Hunk {
+            old_remaining,
+            new_remaining,
+        };
+        return Some(SpanRole::ToolDiffHunk);
+    }
+
+    let DiffState::Hunk {
+        mut old_remaining,
+        mut new_remaining,
+    } = *diff_state
+    else {
+        return None;
+    };
+
+    let role = if line.starts_with(' ') || line.is_empty() {
+        old_remaining = old_remaining.saturating_sub(1);
+        new_remaining = new_remaining.saturating_sub(1);
+        SpanRole::Plain
+    } else if line.starts_with('+') {
+        new_remaining = new_remaining.saturating_sub(1);
+        SpanRole::ToolDiffInsert
+    } else if line.starts_with('-') {
+        old_remaining = old_remaining.saturating_sub(1);
+        SpanRole::ToolDiffDelete
+    } else if is_diff_no_newline_marker(line) {
+        SpanRole::Plain
+    } else if is_diff_metadata(line) {
+        *diff_state = DiffState::Header;
+        return Some(SpanRole::ToolDiffMeta);
+    } else {
+        *diff_state = DiffState::Inactive;
+        return None;
+    };
+    *diff_state = if old_remaining == 0 && new_remaining == 0 {
+        DiffState::Header
+    } else {
+        DiffState::Hunk {
+            old_remaining,
+            new_remaining,
+        }
+    };
+    Some(role)
+}
+
+fn is_diff_no_newline_marker(line: &str) -> bool {
+    line.starts_with('\\')
+}
+
+fn is_diff_metadata(line: &str) -> bool {
+    line.starts_with("index ")
         || line.starts_with("--- ")
         || line.starts_with("+++ ")
         || line.starts_with("new file mode ")
@@ -913,50 +1008,79 @@ fn classify_diff_line(line: &str, diff_active: &mut bool) -> Option<SpanRole> {
         || line.starts_with("old mode ")
         || line.starts_with("new mode ")
         || line.starts_with("similarity index ")
+        || line.starts_with("dissimilarity index ")
         || line.starts_with("rename from ")
         || line.starts_with("rename to ")
-    {
-        Some(SpanRole::ToolDiffMeta)
-    } else if line.starts_with("@@ ") {
-        Some(SpanRole::ToolDiffHunk)
-    } else if line.starts_with('+') {
-        Some(SpanRole::ToolDiffInsert)
-    } else if line.starts_with('-') {
-        Some(SpanRole::ToolDiffDelete)
-    } else {
-        None
+        || line.starts_with("copy from ")
+        || line.starts_with("copy to ")
+}
+
+fn unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
     }
+    let old_count = unified_range_count(parts.next()?, '-');
+    let new_count = unified_range_count(parts.next()?, '+');
+    if parts.next()? != "@@" {
+        return None;
+    }
+    Some((old_count?, new_count?))
+}
+
+fn unified_range_count(range: &str, prefix: char) -> Option<usize> {
+    let range = range.strip_prefix(prefix)?;
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    start.parse::<usize>().ok()?;
+    count.parse().ok()
 }
 
 fn highlight_search_line(line: &str, start: u64) -> Vec<MdSpan> {
-    let Some((path, rest)) = line.split_once(':') else {
-        if looks_like_search_path(line) {
-            return vec![md_span(line, SpanRole::ToolPath, start)];
-        }
-        return vec![md_span(line, SpanRole::Plain, start)];
-    };
-    if !looks_like_search_path(path) {
-        return vec![md_span(line, SpanRole::Plain, start)];
-    }
-    let mut spans = vec![md_span(path, SpanRole::ToolPath, start)];
-    let colon_at = start + path.len() as u64;
-    spans.push(md_span(":", SpanRole::Plain, colon_at));
-    let rest_at = colon_at + 1;
-    if let Some((number, text)) = rest.split_once(':') {
-        if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
-            spans.push(md_span(number, SpanRole::ToolNumber, rest_at));
-            let second = rest_at + number.len() as u64;
-            spans.push(md_span(":", SpanRole::Plain, second));
-            spans.push(md_span(text, SpanRole::Plain, second + 1));
+    if let Some((path, rest)) = line.split_once(':') {
+        if looks_like_search_path(path) {
+            let mut spans = vec![md_span(path, SpanRole::ToolPath, start)];
+            let colon_at = start + path.len() as u64;
+            spans.push(md_span(":", SpanRole::Plain, colon_at));
+            let rest_at = colon_at + 1;
+            if let Some((number, text)) = rest.split_once(':') {
+                if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
+                    spans.push(md_span(number, SpanRole::ToolNumber, rest_at));
+                    let second = rest_at + number.len() as u64;
+                    spans.push(md_span(":", SpanRole::Plain, second));
+                    spans.push(md_span(text, SpanRole::Plain, second + 1));
+                    return spans;
+                }
+            }
+            if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
+                spans.push(md_span(rest, SpanRole::ToolNumber, rest_at));
+                return spans;
+            }
+            spans.push(md_span(rest, SpanRole::Plain, rest_at));
             return spans;
         }
     }
-    if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
-        spans.push(md_span(rest, SpanRole::ToolNumber, rest_at));
-        return spans;
+    if looks_like_search_path(line) {
+        return vec![md_span(line, SpanRole::ToolPath, start)];
     }
-    spans.push(md_span(rest, SpanRole::Plain, rest_at));
-    spans
+    let digit_count = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count > 0 {
+        let delimiter = line.get(digit_count..digit_count + 1);
+        if delimiter == Some(":") || delimiter == Some("-") {
+            let remainder = &line[digit_count + 1..];
+            if !(delimiter == Some("-") && looks_like_search_path(remainder)) {
+                return vec![
+                    md_span(&line[..digit_count], SpanRole::ToolNumber, start),
+                    md_span(
+                        delimiter.expect("checked delimiter"),
+                        SpanRole::Plain,
+                        start + digit_count as u64,
+                    ),
+                    md_span(remainder, SpanRole::Plain, start + digit_count as u64 + 1),
+                ];
+            }
+        }
+    }
+    vec![md_span(line, SpanRole::Plain, start)]
 }
 
 fn highlight_path_line(line: &str, start: u64) -> Vec<MdSpan> {
@@ -1784,6 +1908,144 @@ mod tests {
     }
 
     #[test]
+    fn diff_output_stops_classifying_after_the_hunk_is_complete() {
+        let spans = tool_output_spans(
+            "bash",
+            "diff --git a/card.rs b/card.rs\n--- a/card.rs\n+++ b/card.rs\n@@ -1 +1 @@\n-old\n+new\n+ordinary log",
+            0,
+        );
+        let ordinary = spans
+            .iter()
+            .find(|span| span.text == "+ordinary log")
+            .expect("ordinary output after diff");
+
+        assert_eq!(ordinary.style.role, SpanRole::Plain);
+    }
+
+    #[test]
+    fn diff_output_classifies_later_hunks_in_the_same_file() {
+        let spans = tool_output_spans(
+            "bash",
+            "\
+diff --git a/card.rs b/card.rs
+--- a/card.rs
++++ b/card.rs
+@@ -1,2 +1,2 @@
+ context
+-old1
++new1
+@@ -20,2 +20,2 @@
+ later
+-old2
++new2
+",
+            0,
+        );
+        let role_for = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.text.contains(needle))
+                .map(|span| span.style.role)
+                .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
+        };
+
+        assert_eq!(role_for("@@ -1,2"), SpanRole::ToolDiffHunk);
+        assert_eq!(role_for("-old1"), SpanRole::ToolDiffDelete);
+        assert_eq!(role_for("+new1"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for("@@ -20,2"), SpanRole::ToolDiffHunk);
+        assert_eq!(role_for("-old2"), SpanRole::ToolDiffDelete);
+        assert_eq!(role_for("+new2"), SpanRole::ToolDiffInsert);
+    }
+
+    #[test]
+    fn diff_output_treats_blank_context_lines_as_hunk_context() {
+        let spans = tool_output_spans(
+            "bash",
+            "\
+diff --git a/card.rs b/card.rs
+--- a/card.rs
++++ b/card.rs
+@@ -1,3 +1,3 @@
+-old
+
++new
+ more
+",
+            0,
+        );
+        let role_for = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.text.contains(needle))
+                .map(|span| span.style.role)
+                .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
+        };
+
+        assert_eq!(role_for("-old"), SpanRole::ToolDiffDelete);
+        assert_eq!(role_for("+new"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for(" more"), SpanRole::Plain);
+    }
+
+    #[test]
+    fn diff_output_keeps_later_hunk_after_localized_no_newline_marker() {
+        let spans = tool_output_spans(
+            "bash",
+            "\
+diff --git a/card.rs b/card.rs
+--- a/card.rs
++++ b/card.rs
+@@ -1 +1 @@
+-old
++new
+\\ 文件尾没有换行符
+@@ -20,2 +20,2 @@
+ later
+-old2
++new2
+",
+            0,
+        );
+        let role_for = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.text.contains(needle))
+                .map(|span| span.style.role)
+                .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
+        };
+
+        assert_eq!(role_for("\\ 文件尾没有换行符"), SpanRole::Plain);
+        assert_eq!(role_for("@@ -20,2"), SpanRole::ToolDiffHunk);
+        assert_eq!(role_for("-old2"), SpanRole::ToolDiffDelete);
+        assert_eq!(role_for("+new2"), SpanRole::ToolDiffInsert);
+    }
+
+    #[test]
+    fn diff_output_classifies_comment_deletions_and_increment_insertions_in_hunk() {
+        let spans = tool_output_spans(
+            "bash",
+            "\
+diff --git a/script.sql b/script.sql
+--- a/script.sql
++++ b/script.sql
+@@ -1,2 +1,2 @@
+--- old comment
++++ count;
+",
+            0,
+        );
+        let role_for = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.text.contains(needle))
+                .map(|span| span.style.role)
+                .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
+        };
+
+        assert_eq!(role_for("--- old comment"), SpanRole::ToolDiffDelete);
+        assert_eq!(role_for("+++ count;"), SpanRole::ToolDiffInsert);
+    }
+
+    #[test]
     fn diff_coloring_is_gated_by_tool_profile_and_diff_header() {
         let tool = |name: &str, preview: &str| {
             let mut model = TranscriptModel::default();
@@ -1920,6 +2182,26 @@ mod tests {
             display_cols(header) <= 80,
             "title exceeded width: {header:?}"
         );
+    }
+
+    #[test]
+    fn expanded_markdown_paths_keep_extension_with_basename() {
+        let t = bash_entry(
+            "查看 git 状态\n$ git status",
+            "docs/superpowers/plans/2026-09-03-tool-frame-rendering.md\n\
+             docs/superpowers/specs/2026-09-03-tool-frame-rendering-design.md\n",
+            true,
+        );
+        for width in 20..=80 {
+            let lines = render_entry(&t.entries()[0], width);
+            for line in &lines {
+                let content = line.trim().trim_start_matches('│').trim();
+                assert_ne!(
+                    content, ".md",
+                    "width {width} orphaned a markdown extension: {lines:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2064,6 +2346,74 @@ mod tests {
             .flat_map(|line| &line.spans)
             .filter(|span| span.text.contains("plain result"))
             .all(|span| span.style.role == SpanRole::Plain));
+    }
+
+    #[test]
+    fn grep_date_prefixed_paths_keep_path_and_line_number() {
+        let spans = tool_output_spans(
+            "grep",
+            "2026-09-03-terminal-output-rendering-design.md:12:needle",
+            0,
+        );
+        assert!(
+            spans.iter().any(|span| {
+                span.style.role == SpanRole::ToolPath
+                    && span.text == "2026-09-03-terminal-output-rendering-design.md"
+            }),
+            "date-prefixed search paths should keep the path role: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text == "12" && span.style.role == SpanRole::ToolNumber),
+            "the real line number should stay a number: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text == "needle" && span.style.role == SpanRole::Plain),
+            "match text should stay body-colored: {spans:?}"
+        );
+
+        let heading = tool_output_spans(
+            "grep",
+            "2026-09-03-terminal-output-rendering-design.md\n12:needle",
+            0,
+        );
+        assert!(
+            heading.iter().any(|span| {
+                span.text == "2026-09-03-terminal-output-rendering-design.md"
+                    && span.style.role == SpanRole::ToolPath
+            }),
+            "heading-mode date-prefixed files should stay paths: {heading:?}"
+        );
+        assert!(
+            heading
+                .iter()
+                .any(|span| span.text == "12" && span.style.role == SpanRole::ToolNumber),
+            "heading-mode line numbers should still highlight: {heading:?}"
+        );
+    }
+
+    #[test]
+    fn grep_heading_output_styles_match_and_context_line_numbers() {
+        let spans = tool_output_spans(
+            "grep",
+            "Found 1 matching lines\nfoo.rs\n12:needle\n13-context",
+            0,
+        );
+
+        assert!(spans
+            .iter()
+            .any(|span| span.text == "foo.rs" && span.style.role == SpanRole::ToolPath));
+        for number in ["12", "13"] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| { span.text == number && span.style.role == SpanRole::ToolNumber }),
+                "grep line number {number} should use the semantic number role: {spans:?}"
+            );
+        }
     }
 
     #[test]
