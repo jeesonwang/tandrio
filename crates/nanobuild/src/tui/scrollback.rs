@@ -49,6 +49,7 @@ struct CachedEntry {
     entry_index: usize,
     start_line: usize,
     lines: Vec<CachedLine>,
+    gap_after: usize,
     snapshot: TranscriptEntry,
 }
 
@@ -57,6 +58,7 @@ struct DisplayEntry<'a> {
     member_ids: Vec<EntryId>,
     member_output_ranges: Vec<MemberOutputRange>,
     snapshot: Cow<'a, TranscriptEntry>,
+    gap_after: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -72,17 +74,40 @@ pub(crate) struct LineHit {
     pub interactive_header: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct ScrollbackCache {
     width: usize,
     cwd: Option<PathBuf>,
     entries: Vec<CachedEntry>,
+    gap_line: PaintedLine,
     last_index: HashMap<EntryId, usize>,
     total_lines: usize,
     generation: u64,
     render_revision: Option<u64>,
     #[cfg(test)]
     display_builds: usize,
+}
+
+impl Default for ScrollbackCache {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            cwd: None,
+            entries: Vec::new(),
+            gap_line: PaintedLine {
+                spans: Vec::new(),
+                timestamp: None,
+                style: LineStyle::Plain,
+                anchor: AnchorPoint::Header,
+                selectable: None,
+            },
+            last_index: HashMap::new(),
+            total_lines: 0,
+            generation: 0,
+            render_revision: None,
+            #[cfg(test)]
+            display_builds: 0,
+        }
+    }
 }
 
 impl ScrollbackCache {
@@ -128,16 +153,13 @@ impl ScrollbackCache {
                 cached.id == entry.snapshot.id()
                     && cached.member_ids == entry.member_ids
                     && cached.snapshot == *entry.snapshot.as_ref()
+                    && cached.gap_after == entry.gap_after
             })
             .count();
         let changed = width_changed || common != cached_len || common != entries.len();
         self.entries.truncate(common);
 
-        let mut start_line = self
-            .entries
-            .last()
-            .map(|entry| entry.start_line + entry.lines.len())
-            .unwrap_or(0);
+        let mut start_line = self.entries.last().map(cached_entry_end).unwrap_or(0);
         for cached in &self.entries {
             for (offset, id) in cached.member_ids.iter().copied().enumerate() {
                 self.last_index
@@ -157,9 +179,10 @@ impl ScrollbackCache {
                 entry_index: entry.entry_index,
                 start_line,
                 lines,
+                gap_after: entry.gap_after,
                 snapshot: entry.snapshot.as_ref().clone(),
             });
-            start_line += len;
+            start_line += len + entry.gap_after;
         }
         self.total_lines = start_line;
         self.render_revision = Some(model.render_revision());
@@ -181,18 +204,38 @@ impl ScrollbackCache {
         self.total_lines
     }
 
+    pub(crate) fn follow_offset(&self, height: usize) -> usize {
+        let max_offset = self.total_lines.saturating_sub(height);
+        let last_content = self.entries.iter().rev().find_map(|entry| {
+            entry
+                .lines
+                .len()
+                .checked_sub(1)
+                .map(|line| entry.start_line + line)
+        });
+        last_content.map_or(0, |line| max_offset.min(line))
+    }
+
     pub(crate) fn visible_painted(&self, offset: usize, height: usize) -> Vec<&PaintedLine> {
         if height == 0 || offset >= self.total_lines {
             return Vec::new();
         }
         let first = self
             .entries
-            .partition_point(|entry| entry.start_line + entry.lines.len() <= offset);
+            .partition_point(|entry| cached_entry_end(entry) <= offset);
         let mut out = Vec::with_capacity(height);
         for entry in self.entries.iter().skip(first) {
             let start = offset.saturating_sub(entry.start_line);
-            for line in entry.lines.iter().skip(start) {
-                out.push(&line.painted);
+            if start < entry.lines.len() {
+                for line in entry.lines.iter().skip(start) {
+                    out.push(&line.painted);
+                    if out.len() == height {
+                        return out;
+                    }
+                }
+            }
+            if entry.gap_after > 0 && start <= entry.lines.len() {
+                out.push(&self.gap_line);
                 if out.len() == height {
                     return out;
                 }
@@ -202,10 +245,11 @@ impl ScrollbackCache {
     }
 
     pub(crate) fn anchor_at(&self, offset: usize) -> Option<ScrollAnchor> {
-        let (_, line) = self.line_at(offset)?;
+        let (entry, relative) = self.entry_at(offset)?;
+        let line = entry.lines.get(relative);
         Some(ScrollAnchor {
-            entry_id: line.anchor_entry_id,
-            point: line.painted.anchor,
+            entry_id: line.map_or(entry.id, |line| line.anchor_entry_id),
+            point: line.map_or(AnchorPoint::Header, |line| line.painted.anchor),
         })
     }
 
@@ -427,15 +471,19 @@ impl ScrollbackCache {
     }
 
     fn line_at(&self, offset: usize) -> Option<(&CachedEntry, &CachedLine)> {
+        let (entry, relative) = self.entry_at(offset)?;
+        entry.lines.get(relative).map(|line| (entry, line))
+    }
+
+    fn entry_at(&self, offset: usize) -> Option<(&CachedEntry, usize)> {
         if offset >= self.total_lines {
             return None;
         }
         let idx = self
             .entries
-            .partition_point(|entry| entry.start_line + entry.lines.len() <= offset);
+            .partition_point(|entry| cached_entry_end(entry) <= offset);
         let entry = self.entries.get(idx)?;
-        let line = entry.lines.get(offset - entry.start_line)?;
-        Some((entry, line))
+        Some((entry, offset - entry.start_line))
     }
 
     fn selectable_line(&self, offset: usize) -> Option<&SelectableLine> {
@@ -471,6 +519,12 @@ fn display_entries(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
         display.push(grouped_display_entry(index, &entries[index..end], name));
         index = end;
     }
+    for index in 0..display.len() {
+        let gap_after = display.get(index + 1).map_or(1, |next| {
+            usize::from(!collapsed_activity(&display[index]) || !collapsed_activity(next))
+        });
+        display[index].gap_after = gap_after;
+    }
     display
 }
 
@@ -480,6 +534,7 @@ fn single_display_entry<'a>(entry_index: usize, entry: &'a TranscriptEntry) -> D
         member_ids: vec![entry.id()],
         member_output_ranges: Vec::new(),
         snapshot: Cow::Borrowed(entry),
+        gap_after: 0,
     }
 }
 
@@ -528,7 +583,25 @@ fn grouped_display_entry<'a>(
             collapsed,
             status: ToolStatus::Ok,
         }),
+        gap_after: 0,
     }
+}
+
+fn collapsed_activity(entry: &DisplayEntry<'_>) -> bool {
+    matches!(
+        entry.snapshot.as_ref(),
+        TranscriptEntry::Thought {
+            collapsed: true,
+            ..
+        } | TranscriptEntry::Tool {
+            collapsed: true,
+            ..
+        }
+    )
+}
+
+fn cached_entry_end(entry: &CachedEntry) -> usize {
+    entry.start_line + entry.lines.len() + entry.gap_after
 }
 
 fn tool_collapsed(entry: &TranscriptEntry) -> bool {
@@ -679,7 +752,7 @@ fn nearest_surviving(entries: &[TranscriptEntry], lost_index: usize) -> Option<E
 mod tests {
     use std::time::Instant;
 
-    use nanobuild_shell::SessionEvent;
+    use nanobuild_shell::{SessionEvent, TurnOutcome};
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -787,7 +860,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["◆ Read  3 files"]);
+        assert_eq!(lines, ["◆ Read  3 files", ""]);
     }
 
     #[test]
@@ -813,6 +886,7 @@ mod tests {
                 "  │ src/app.rs",
                 "  │ src/render.rs",
                 "  │ src/theme.rs",
+                "",
             ]
         );
     }
@@ -834,7 +908,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(collapsed, ["◆ Read  render.rs (1-1000 of 1422)"]);
+        assert_eq!(collapsed, ["◆ Read  render.rs (1-1000 of 1422)", ""]);
 
         model.set_collapsed(id, false);
         cache.sync(&model, 80);
@@ -845,7 +919,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             lines,
-            ["◆ Read  1 file", "  │ src/tui/render.rs (1-1000 of 1422)",]
+            [
+                "◆ Read  1 file",
+                "  │ src/tui/render.rs (1-1000 of 1422)",
+                "",
+            ]
         );
     }
 
@@ -870,7 +948,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines.len(), 13, "header plus all members: {lines:?}");
+        assert_eq!(lines.len(), 14, "header, members, and tail gap: {lines:?}");
         assert!(lines.iter().any(|line| line.contains("file-0.rs")));
         assert!(lines.iter().any(|line| line.contains("file-11.rs")));
         assert!(!lines.iter().any(|line| line.contains("… +")));
@@ -897,7 +975,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines.len(), 13, "header plus all members: {lines:?}");
+        assert_eq!(lines.len(), 14, "header, members, and tail gap: {lines:?}");
         assert!(lines.iter().any(|line| line.contains("dir-0")));
         assert!(lines.iter().any(|line| line.contains("dir-11")));
         assert!(!lines.iter().any(|line| line.contains("… +")));
@@ -919,7 +997,96 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["◆ Read  2 files", "◆ List  2 directories"]);
+        assert_eq!(lines, ["◆ Read  2 files", "◆ List  2 directories", ""]);
+    }
+
+    #[test]
+    fn semantic_gaps_separate_dialogue_and_turn_marker_while_packing_collapsed_activity() {
+        let mut model = TranscriptModel::default();
+        model.begin_turn(tick());
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "first reply".into(),
+            },
+            now(),
+            tick(),
+        );
+        finish_tool(&mut model, "r1", "read_file", "src/app.rs");
+        model.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "checking the next step".into(),
+            },
+            now(),
+            tick(),
+        );
+        finish_tool(&mut model, "l1", "list_dir", "src");
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "second reply".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: String::new(),
+                },
+            },
+            now(),
+            tick(),
+        );
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(|line| flatten(line).trim_end().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 10, "semantic gaps missing: {lines:?}");
+        assert_eq!(lines[0], "first reply");
+        assert_eq!(lines[1], "");
+        assert!(lines[2].starts_with("◆ Read"), "{lines:?}");
+        assert!(lines[3].starts_with("◆ Thought"), "{lines:?}");
+        assert!(lines[4].starts_with("◆ List"), "{lines:?}");
+        assert_eq!(lines[5], "");
+        assert_eq!(lines[6], "second reply");
+        assert_eq!(lines[7], "");
+        assert!(lines[8].starts_with("Worked "), "{lines:?}");
+        assert_eq!(lines[9], "");
+    }
+
+    #[test]
+    fn semantic_gap_is_not_hittable_selectable_or_a_new_anchor() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "reply".into(),
+            },
+            now(),
+            tick(),
+        );
+        finish_tool(&mut model, "r1", "read_file", "src/app.rs");
+        let assistant_id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+
+        cache.sync(&model, 80);
+
+        assert_eq!(flatten(cache.visible_painted(1, 1)[0]).trim(), "");
+        assert!(cache.line_hit(1).is_none(), "gap must not be clickable");
+        assert_eq!(
+            cache.text_point(1, 0, true),
+            None,
+            "gap must not select text"
+        );
+        assert_eq!(
+            cache.anchor_at(1).map(|anchor| anchor.entry_id),
+            Some(assistant_id),
+            "a gap belongs to the preceding block for scroll anchoring"
+        );
     }
 
     #[test]
@@ -945,6 +1112,7 @@ mod tests {
                 "◆ Read  2 files",
                 "◆ Read  secret.rs failed",
                 "◆ Read  2 files",
+                "",
             ]
         );
     }
@@ -990,7 +1158,7 @@ mod tests {
         let mut model = TranscriptModel::default();
         model.echo_user("hello\n\nworld", now());
         cache.sync(&model, 20);
-        let last = cache.total_lines().saturating_sub(1);
+        let last = cache.total_lines().saturating_sub(2);
         let selection = TextSelection {
             anchor: cache.text_point(0, 0, true).expect("first character"),
             head: cache.text_point(last, 4, true).expect("last character"),
@@ -1025,15 +1193,27 @@ mod tests {
         );
         let mut cache = ScrollbackCache::new();
         cache.sync(&model, 80);
+        let tool_start = cache
+            .entry_span(model.entries()[1].id())
+            .expect("tool cache entry")
+            .0;
 
-        assert_eq!(cache.text_point(1, 0, true), None, "tool header is chrome");
         assert_eq!(
-            cache.text_point(2, 0, true),
+            cache.text_point(tool_start, 0, true),
+            None,
+            "tool header is chrome"
+        );
+        assert_eq!(
+            cache.text_point(tool_start + 1, 0, true),
             None,
             "tool tree prefix is chrome"
         );
-        let start = cache.text_point(2, 4, true).expect("tool output body");
-        let end = cache.text_point(2, 14, true).expect("tool output end");
+        let start = cache
+            .text_point(tool_start + 1, 4, true)
+            .expect("tool output body");
+        let end = cache
+            .text_point(tool_start + 1, 14, true)
+            .expect("tool output end");
         assert_eq!(
             cache
                 .selected_text(TextSelection {
@@ -1560,7 +1740,15 @@ mod tests {
                 if !flatten(line).trim().is_empty() {
                     return None;
                 }
-                Some((offset, cache.anchor_at(offset)?))
+                let anchor = cache.anchor_at(offset)?;
+                matches!(
+                    anchor.point,
+                    AnchorPoint::Content {
+                        region: ContentRegion::Body,
+                        ..
+                    }
+                )
+                .then_some((offset, anchor))
             })
             .collect();
         assert!(
@@ -1653,9 +1841,13 @@ mod tests {
         }
         let mut cache = ScrollbackCache::new();
         cache.sync(&model, 40);
-        let window = cache.visible_painted(5, 3);
+        let start = cache
+            .entry_span(model.entries()[5].id())
+            .expect("row-5 cache entry")
+            .0;
+        let window = cache.visible_painted(start, 3);
         assert_eq!(window.len(), 3);
         assert!(flatten(window[0]).contains("row-5"));
-        assert!(flatten(window[2]).contains("row-7"));
+        assert!(flatten(window[2]).contains("row-6"));
     }
 }

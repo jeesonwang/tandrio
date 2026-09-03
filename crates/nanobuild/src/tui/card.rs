@@ -465,13 +465,36 @@ pub(crate) fn selection_row(
 }
 
 pub(crate) fn plain_selection_row(label: &str, inner_width: usize) -> Line<'static> {
+    plain_selection_row_with_detail(label, "", inner_width, false)
+}
+
+pub(crate) fn plain_selection_row_with_detail(
+    label: &str,
+    detail: &str,
+    inner_width: usize,
+    show_detail: bool,
+) -> Line<'static> {
     if inner_width == 0 {
         return Line::default();
     }
-    Line::from(Span::styled(
-        truncate_width(label, inner_width),
+    let label = truncate_width(label, inner_width);
+    let mut spans = vec![Span::styled(
+        label.clone(),
         Style::default().fg(rgb(BRANCH)),
-    ))
+    )];
+    if show_detail && !detail.is_empty() {
+        let budget = inner_width.saturating_sub(UnicodeWidthStr::width(label.as_str()));
+        if budget > 1 {
+            let detail = truncate_width(detail, budget.saturating_sub(1));
+            if !detail.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {detail}"),
+                    Style::default().fg(rgb(DIM)),
+                ));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 pub(crate) fn layout_card(
@@ -904,11 +927,6 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
         let grow = extra.min(desired_input.saturating_sub(input));
         input = input.saturating_add(grow);
         extra = extra.saturating_sub(grow);
-    }
-    // Blank row above the status line, only from leftover height.
-    if extra > 0 && status == 1 {
-        status = 2;
-        extra -= 1;
     }
     trans = trans.saturating_add(extra);
 
@@ -1529,11 +1547,11 @@ mod tests {
     }
 
     #[test]
-    fn status_gains_a_blank_row_when_there_is_room() {
+    fn status_uses_single_row_when_scrollback_owns_spacing() {
         let mut r = req(80, 24);
         r.status = true;
         let screen = allocate_screen(r);
-        assert_eq!(screen.status.height, 2);
+        assert_eq!(screen.status.height, 1);
         assert!(screen.transcript.height >= 1);
 
         let mut tight = req(80, 7);
@@ -1554,7 +1572,7 @@ mod tests {
         assert_eq!(screen.mode, LayoutMode::Normal);
         assert_eq!(screen.cue.height, 1);
         assert_eq!(screen.toast.height, 1);
-        assert_eq!(screen.status.height, 2);
+        assert_eq!(screen.status.height, 1);
 
         let mut tight = req(80, 7);
         tight.cue = true;
@@ -1577,7 +1595,7 @@ mod tests {
         r.status = true;
         let screen = allocate_screen(r);
         assert_eq!(screen.cue.height, 1);
-        assert_eq!(screen.status.height, 2);
+        assert_eq!(screen.status.height, 1);
         assert!(screen.card.height >= 5);
         assert!(screen.card.y >= screen.transcript.y);
         assert!(screen.card.bottom() <= screen.transcript.bottom());

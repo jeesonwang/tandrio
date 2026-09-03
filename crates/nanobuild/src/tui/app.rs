@@ -27,9 +27,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, permission_digit_index,
-    permission_option_line, permission_title, plain_selection_row, render_card,
-    render_permission_card, selection_row, slash_row, wrap_card_lines, CardLayout, LayoutMode,
-    LayoutRequest, PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    permission_option_line, permission_title, plain_selection_row, plain_selection_row_with_detail,
+    render_card, render_permission_card, selection_row, slash_row, wrap_card_lines, CardLayout,
+    LayoutMode, LayoutRequest, PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
@@ -189,6 +189,7 @@ pub struct TuiView {
     header_hits: Vec<(EntryId, Rect)>,
     body_hits: Vec<(EntryId, Rect)>,
     transcript_area: Rect,
+    input_area: Rect,
     confirmation_area: Rect,
     card_layout: Option<CardLayout>,
     last_permission_click: Option<(Instant, usize)>,
@@ -284,6 +285,7 @@ impl TuiView {
             header_hits: Vec::new(),
             body_hits: Vec::new(),
             transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
+            input_area: Rect::default(),
             confirmation_area: Rect::default(),
             card_layout: None,
             last_permission_click: None,
@@ -1046,6 +1048,7 @@ impl TuiView {
             status: status_line.is_some(),
             input_content_rows: estimated.lines.len() as u16,
         });
+        self.input_area = screen.input;
         let header = render_header(
             self.branch.as_deref(),
             &self.cwd_disp,
@@ -1088,7 +1091,12 @@ impl TuiView {
         let page = screen.transcript.height;
         let total = self.scrollback.total_lines();
         let max_off = total.saturating_sub(page as usize);
-        let offset = if follow { max_off } else { scroll.min(max_off) };
+        let follow_off = self.scrollback.follow_offset(page as usize);
+        let offset = if follow {
+            follow_off
+        } else {
+            scroll.min(max_off)
+        };
         let transcript_lines = if page > 0 {
             self.visible_transcript_lines(offset, page as usize)
         } else {
@@ -1148,12 +1156,10 @@ impl TuiView {
             card_body_lines = state
                 .entries
                 .iter()
-                .enumerate()
-                .map(|(i, entry)| {
-                    selection_row(
+                .map(|entry| {
+                    plain_selection_row_with_detail(
                         &entry.title,
                         &entry.detail,
-                        i == selected,
                         inner_w,
                         show_detail,
                     )
@@ -1362,7 +1368,7 @@ impl TuiView {
         self.confirmation_area = screen.confirmation;
         self.card_layout = card_layout;
         self.rebuild_hits(offset, page as usize);
-        if page > 0 && self.scroll >= self.last_total.saturating_sub(page as usize) {
+        if page > 0 && self.scroll >= follow_off {
             self.follow = true;
             self.new_output = false;
             self.anchor = None;
@@ -1520,6 +1526,10 @@ impl TuiView {
         if self.rewind.is_some() || self.confirmation_area.contains(pos) {
             return None;
         }
+        if self.input_area.contains(pos) {
+            self.focus = Focus::Input;
+            return None;
+        }
         if let Some(&(id, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
             self.focus = Focus::Scrollback;
             self.selection = Some(id);
@@ -1540,7 +1550,7 @@ impl TuiView {
         }
         let page = self.page.max(1) as usize;
         let visible_start = if self.follow {
-            self.scrollback.total_lines().saturating_sub(page)
+            self.scrollback.follow_offset(page)
         } else {
             self.scroll
         };
@@ -1751,7 +1761,7 @@ impl TuiView {
         self.focus = Focus::Scrollback;
         let page = self.page.max(1) as usize;
         let start = if self.follow {
-            self.scrollback.total_lines().saturating_sub(page)
+            self.scrollback.follow_offset(page)
         } else {
             self.scroll
         };
@@ -4782,8 +4792,13 @@ mod tests {
         assert_eq!(v.page, before_page);
         assert_eq!(v.scroll, before_scroll);
         assert!(buffer_has(&v, "Resume session"));
-        assert!(buffer_has(&v, "(●) First conversation"));
-        assert!(buffer_has(&v, "(○) Second conversation"));
+        assert!(buffer_has(&v, "First conversation first"));
+        assert!(buffer_has(&v, "Second conversation second"));
+        assert!(
+            !buffer_has(&v, "(●)") && !buffer_has(&v, "(○)"),
+            "resume rows use the highlight instead of radio markers\n{}",
+            v.test_backend()
+        );
 
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert!(matches!(
@@ -5142,6 +5157,22 @@ mod tests {
         assert_eq!(v.focus, Focus::Input);
         assert_eq!(v.input.buffer(), "hello");
         assert_eq!(v.input.cursor(), cursor);
+    }
+
+    #[test]
+    fn clicking_input_box_restores_input_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(Event::Paste("draft".into()));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        v.draw().expect("scrollback draw");
+
+        let input_y = (1..v.test_backend().buffer().area().height)
+            .find(|&y| buffer_row(&v, y).starts_with('┌'))
+            .expect("input top border");
+        assert!(v.handle_crossterm(mouse_down(1, input_y)).is_none());
+
+        assert_eq!(v.focus, Focus::Input);
     }
 
     #[test]
