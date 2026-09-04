@@ -654,6 +654,16 @@ fn render_tool_member(entry: &TranscriptEntry) -> Option<RenderToolMember<'_>> {
     }
 }
 
+fn logical_line_has_command_prompt(line: &ToolLogicalLine) -> bool {
+    line.spans
+        .iter()
+        .any(|span| span.style.role == SpanRole::ToolPrompt && span.text == "$ ")
+}
+
+fn logical_line_is_framed_blank(line: &ToolLogicalLine) -> bool {
+    !line.auxiliary && line.spans.iter().all(|span| span.text.is_empty())
+}
+
 fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
     if line.spans.iter().all(|span| span.text.is_empty()) {
         return vec![WrappedRow {
@@ -703,10 +713,6 @@ fn painted_tool(
         false,
     );
     apply_frame_to_lines(&mut lines, status, TOOL_TITLE_INDENT);
-    let has_command = command.is_some();
-    if let Some(command) = command {
-        lines.extend(prefixed_command_lines(command, width, status));
-    }
 
     let body_frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
     let output_width = width.saturating_sub(body_frame.cols()).max(1);
@@ -722,23 +728,51 @@ fn painted_tool(
         width: output_width,
         cwd,
     });
+    let owns_command = logical.iter().any(logical_line_has_command_prompt);
+    if let Some(command) = command {
+        if !owns_command {
+            lines.extend(prefixed_command_lines(command, width, status));
+        }
+    }
     if logical.is_empty() {
         return lines;
     }
-    if has_command {
+
+    let mut prelude = Vec::new();
+    let mut aux_rows = Vec::new();
+    let mut body_rows = Vec::new();
+    let mut in_prelude = true;
+    for line in &logical {
+        if line.auxiliary {
+            aux_rows.extend(wrap_logical_line(line, output_width));
+        } else if in_prelude
+            && (logical_line_has_command_prompt(line) || logical_line_is_framed_blank(line))
+        {
+            prelude.push(line);
+        } else {
+            in_prelude = false;
+            body_rows.extend(wrap_logical_line(line, output_width));
+        }
+    }
+    let prelude_has_blank = prelude
+        .iter()
+        .any(|line| logical_line_is_framed_blank(line));
+    if command.is_some() && !owns_command && !prelude_has_blank && !body_rows.is_empty() {
         let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
         spacer.frame = ToolFrame::rail(status, 0);
         lines.push(spacer);
     }
-
-    let mut aux_rows = Vec::new();
-    let mut body_rows = Vec::new();
-    for line in &logical {
-        let wrapped = wrap_logical_line(line, output_width);
-        if line.auxiliary {
-            aux_rows.extend(wrapped);
+    for line in prelude {
+        if logical_line_is_framed_blank(line) {
+            let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
+            spacer.frame = ToolFrame::rail(status, 0);
+            lines.push(spacer);
         } else {
-            body_rows.extend(wrapped);
+            lines.extend(
+                wrap_logical_line(line, output_width)
+                    .into_iter()
+                    .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true)),
+            );
         }
     }
     let visible_lines = if name == "grep" {
@@ -949,13 +983,12 @@ fn md_span(text: &str, role: SpanRole, start: u64) -> MdSpan {
 
 pub(crate) fn tool_output_spans(name: &str, output: &str, output_base_offset: u64) -> Vec<MdSpan> {
     let mut offset = 0u64;
-    let mut diff_state = DiffState::Inactive;
     let mut spans = Vec::new();
     for part in output.split_inclusive('\n') {
         let newline = part.ends_with('\n');
         let line = part.strip_suffix('\n').unwrap_or(part);
         let start = output_base_offset + offset;
-        spans.extend(classify_output_line(name, line, start, &mut diff_state));
+        spans.extend(classify_output_line(name, line, start));
         if newline {
             let at = start + line.len() as u64;
             spans.push(MdSpan {
@@ -969,18 +1002,7 @@ pub(crate) fn tool_output_spans(name: &str, output: &str, output_base_offset: u6
     spans
 }
 
-fn classify_output_line(
-    name: &str,
-    line: &str,
-    start: u64,
-    diff_state: &mut DiffState,
-) -> Vec<MdSpan> {
-    if name == "bash" {
-        if let Some(role) = classify_diff_line(line, diff_state) {
-            return vec![md_span(line, role, start)];
-        }
-        return vec![md_span(line, SpanRole::Plain, start)];
-    }
+fn classify_output_line(name: &str, line: &str, start: u64) -> Vec<MdSpan> {
     match name {
         "grep" => highlight_search_line(line, start),
         "read_file" | "read_file_group" | "list_dir" | "list_dir_group" => {
@@ -988,139 +1010,6 @@ fn classify_output_line(
         }
         _ => vec![md_span(line, SpanRole::Plain, start)],
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DiffState {
-    #[default]
-    Inactive,
-    Header,
-    Hunk {
-        old_remaining: usize,
-        new_remaining: usize,
-    },
-}
-
-fn classify_diff_line(line: &str, diff_state: &mut DiffState) -> Option<SpanRole> {
-    if line.starts_with("diff --git ") {
-        *diff_state = DiffState::Header;
-        return Some(SpanRole::ToolDiffMeta);
-    }
-
-    match *diff_state {
-        DiffState::Inactive => None,
-        DiffState::Header => classify_diff_header_line(line, diff_state),
-        DiffState::Hunk { .. } => classify_diff_hunk_line(line, diff_state),
-    }
-}
-
-fn classify_diff_header_line(line: &str, diff_state: &mut DiffState) -> Option<SpanRole> {
-    if is_diff_metadata(line) {
-        return Some(SpanRole::ToolDiffMeta);
-    }
-    if let Some((old_remaining, new_remaining)) = unified_hunk_counts(line) {
-        *diff_state = DiffState::Hunk {
-            old_remaining,
-            new_remaining,
-        };
-        return Some(SpanRole::ToolDiffHunk);
-    }
-    if is_diff_no_newline_marker(line) {
-        return Some(SpanRole::Plain);
-    }
-    if line.starts_with("Binary files ") || line == "GIT binary patch" {
-        *diff_state = DiffState::Inactive;
-        return Some(SpanRole::ToolDiffMeta);
-    }
-    *diff_state = DiffState::Inactive;
-    None
-}
-
-fn classify_diff_hunk_line(line: &str, diff_state: &mut DiffState) -> Option<SpanRole> {
-    if let Some((old_remaining, new_remaining)) = unified_hunk_counts(line) {
-        *diff_state = DiffState::Hunk {
-            old_remaining,
-            new_remaining,
-        };
-        return Some(SpanRole::ToolDiffHunk);
-    }
-
-    let DiffState::Hunk {
-        mut old_remaining,
-        mut new_remaining,
-    } = *diff_state
-    else {
-        return None;
-    };
-
-    let role = if line.starts_with(' ') || line.is_empty() {
-        old_remaining = old_remaining.saturating_sub(1);
-        new_remaining = new_remaining.saturating_sub(1);
-        SpanRole::Plain
-    } else if line.starts_with('+') {
-        new_remaining = new_remaining.saturating_sub(1);
-        SpanRole::ToolDiffInsert
-    } else if line.starts_with('-') {
-        old_remaining = old_remaining.saturating_sub(1);
-        SpanRole::ToolDiffDelete
-    } else if is_diff_no_newline_marker(line) {
-        SpanRole::Plain
-    } else if is_diff_metadata(line) {
-        *diff_state = DiffState::Header;
-        return Some(SpanRole::ToolDiffMeta);
-    } else {
-        *diff_state = DiffState::Inactive;
-        return None;
-    };
-    *diff_state = if old_remaining == 0 && new_remaining == 0 {
-        DiffState::Header
-    } else {
-        DiffState::Hunk {
-            old_remaining,
-            new_remaining,
-        }
-    };
-    Some(role)
-}
-
-fn is_diff_no_newline_marker(line: &str) -> bool {
-    line.starts_with('\\')
-}
-
-fn is_diff_metadata(line: &str) -> bool {
-    line.starts_with("index ")
-        || line.starts_with("--- ")
-        || line.starts_with("+++ ")
-        || line.starts_with("new file mode ")
-        || line.starts_with("deleted file mode ")
-        || line.starts_with("old mode ")
-        || line.starts_with("new mode ")
-        || line.starts_with("similarity index ")
-        || line.starts_with("dissimilarity index ")
-        || line.starts_with("rename from ")
-        || line.starts_with("rename to ")
-        || line.starts_with("copy from ")
-        || line.starts_with("copy to ")
-}
-
-fn unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
-    let mut parts = line.split_whitespace();
-    if parts.next()? != "@@" {
-        return None;
-    }
-    let old_count = unified_range_count(parts.next()?, '-');
-    let new_count = unified_range_count(parts.next()?, '+');
-    if parts.next()? != "@@" {
-        return None;
-    }
-    Some((old_count?, new_count?))
-}
-
-fn unified_range_count(range: &str, prefix: char) -> Option<usize> {
-    let range = range.strip_prefix(prefix)?;
-    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-    start.parse::<usize>().ok()?;
-    count.parse().ok()
 }
 
 fn highlight_search_line(line: &str, start: u64) -> Vec<MdSpan> {
@@ -1982,24 +1871,22 @@ mod tests {
                 .expect("styled diff line")
         };
 
-        assert_eq!(role_for("diff --git"), SpanRole::ToolDiffMeta);
-        assert_eq!(role_for("--- a/"), SpanRole::ToolDiffMeta);
-        assert_eq!(role_for("+++ b/"), SpanRole::ToolDiffMeta);
-        assert_eq!(role_for("@@ -1"), SpanRole::ToolDiffHunk);
-        assert_eq!(role_for("-old"), SpanRole::ToolDiffDelete);
-        assert_eq!(role_for("+new"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for("diff --git"), SpanRole::Plain);
+        assert_eq!(role_for("--- a/"), SpanRole::Plain);
+        assert_eq!(role_for("+++ b/"), SpanRole::Plain);
+        assert_eq!(role_for("@@ -1"), SpanRole::Plain);
+        assert_eq!(role_for("-old"), SpanRole::Plain);
+        assert_eq!(role_for("+new"), SpanRole::Plain);
         assert_eq!(role_for(" context"), SpanRole::Plain);
         assert!(
             painted
                 .iter()
-                .any(|line| { painted_text(line).contains("+new") && line.background.is_some() }),
-            "insert rows should request a semantic background: {painted:?}"
-        );
-        assert!(
-            painted
-                .iter()
-                .any(|line| { painted_text(line).contains("-old") && line.background.is_some() }),
-            "delete rows should request a semantic background: {painted:?}"
+                .filter(|line| {
+                    let text = painted_text(line);
+                    text.contains("+new") || text.contains("-old")
+                })
+                .all(|line| line.background.is_none()),
+            "bash diffs must not request insert/delete backgrounds: {painted:?}"
         );
         assert!(
             painted
@@ -2011,7 +1898,7 @@ mod tests {
                         || text.contains(" context")
                 })
                 .all(|line| line.background.is_none()),
-            "only insert/delete rows request a semantic background"
+            "plain bash diff rows stay uncolored"
         );
     }
 
@@ -2057,12 +1944,12 @@ diff --git a/card.rs b/card.rs
                 .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
         };
 
-        assert_eq!(role_for("@@ -1,2"), SpanRole::ToolDiffHunk);
-        assert_eq!(role_for("-old1"), SpanRole::ToolDiffDelete);
-        assert_eq!(role_for("+new1"), SpanRole::ToolDiffInsert);
-        assert_eq!(role_for("@@ -20,2"), SpanRole::ToolDiffHunk);
-        assert_eq!(role_for("-old2"), SpanRole::ToolDiffDelete);
-        assert_eq!(role_for("+new2"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for("@@ -1,2"), SpanRole::Plain);
+        assert_eq!(role_for("-old1"), SpanRole::Plain);
+        assert_eq!(role_for("+new1"), SpanRole::Plain);
+        assert_eq!(role_for("@@ -20,2"), SpanRole::Plain);
+        assert_eq!(role_for("-old2"), SpanRole::Plain);
+        assert_eq!(role_for("+new2"), SpanRole::Plain);
     }
 
     #[test]
@@ -2089,8 +1976,8 @@ diff --git a/card.rs b/card.rs
                 .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
         };
 
-        assert_eq!(role_for("-old"), SpanRole::ToolDiffDelete);
-        assert_eq!(role_for("+new"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for("-old"), SpanRole::Plain);
+        assert_eq!(role_for("+new"), SpanRole::Plain);
         assert_eq!(role_for(" more"), SpanRole::Plain);
     }
 
@@ -2122,9 +2009,9 @@ diff --git a/card.rs b/card.rs
         };
 
         assert_eq!(role_for("\\ 文件尾没有换行符"), SpanRole::Plain);
-        assert_eq!(role_for("@@ -20,2"), SpanRole::ToolDiffHunk);
-        assert_eq!(role_for("-old2"), SpanRole::ToolDiffDelete);
-        assert_eq!(role_for("+new2"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for("@@ -20,2"), SpanRole::Plain);
+        assert_eq!(role_for("-old2"), SpanRole::Plain);
+        assert_eq!(role_for("+new2"), SpanRole::Plain);
     }
 
     #[test]
@@ -2149,8 +2036,8 @@ diff --git a/script.sql b/script.sql
                 .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
         };
 
-        assert_eq!(role_for("--- old comment"), SpanRole::ToolDiffDelete);
-        assert_eq!(role_for("+++ count;"), SpanRole::ToolDiffInsert);
+        assert_eq!(role_for("--- old comment"), SpanRole::Plain);
+        assert_eq!(role_for("+++ count;"), SpanRole::Plain);
     }
 
     #[test]

@@ -16,7 +16,9 @@ pub enum SpanRole {
     Link,
     ToolPrompt,
     ToolPath,
+    #[allow(dead_code)]
     ToolDiffMeta,
+    #[allow(dead_code)]
     ToolDiffHunk,
     ToolDiffInsert,
     ToolDiffDelete,

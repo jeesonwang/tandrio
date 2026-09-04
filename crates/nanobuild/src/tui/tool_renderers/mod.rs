@@ -1,3 +1,5 @@
+mod execute;
+
 use super::render::{prepare_tool_display_output, tool_output_spans};
 use super::text_selection::SelectionJoiner;
 use super::tool_display::{RenderToolContext, ToolLogicalLine, ToolProfile};
@@ -5,8 +7,8 @@ use super::{MdSpan, SpanStyle};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     match ToolProfile::for_name(ctx.name) {
-        ToolProfile::Execute
-        | ToolProfile::Edit
+        ToolProfile::Execute => execute::render(ctx),
+        ToolProfile::Edit
         | ToolProfile::Read
         | ToolProfile::Search
         | ToolProfile::List
