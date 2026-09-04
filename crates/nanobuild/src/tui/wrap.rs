@@ -46,14 +46,33 @@ pub(crate) struct WrappedRow {
     pub joiner: SelectionJoiner,
 }
 
+pub(crate) struct WrapOptions {
+    pub width: usize,
+    pub hanging_indent: usize,
+}
+
 pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<WrappedRow> {
+    wrap_spans_with_options(
+        spans,
+        WrapOptions {
+            width,
+            hanging_indent: 0,
+        },
+    )
+}
+
+pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) -> Vec<WrappedRow> {
+    let width = options.width;
     if width == 0 {
         return Vec::new();
     }
+    let hanging = options.hanging_indent.min(width.saturating_sub(1));
+    let cont_width = width.saturating_sub(hanging).max(1);
 
     let mut rows: Vec<WrappedRow> = Vec::new();
     let mut line = LineBuf::default();
     let mut joiner = SelectionJoiner::Boundary;
+    let mut limit = width;
 
     for (span_idx, span) in spans.iter().enumerate() {
         for (start, grapheme) in span.text.grapheme_indices(true) {
@@ -74,6 +93,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                     rows.push(WrappedRow { spans: row, joiner });
                 }
                 joiner = SelectionJoiner::Newline;
+                limit = width;
                 continue;
             }
             let g_width = UnicodeWidthStr::width(grapheme);
@@ -83,7 +103,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
             }
             let is_space = grapheme == " ";
             let is_punct = grapheme == "/" || grapheme == "-";
-            if line.width + g_width <= width {
+            if line.width + g_width <= limit {
                 line.push(span_idx, start, end, g_width, is_space, is_punct);
                 continue;
             }
@@ -94,6 +114,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                         joiner,
                     });
                     joiner = SelectionJoiner::Space;
+                    limit = cont_width;
                 }
                 continue;
             }
@@ -105,6 +126,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                         joiner,
                     });
                     joiner = SelectionJoiner::Space;
+                    limit = cont_width;
                 }
             } else if line.break_at_last_punct() {
                 let prefix = line.take_broken_prefix(spans);
@@ -114,6 +136,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                         joiner,
                     });
                     joiner = SelectionJoiner::Empty;
+                    limit = cont_width;
                 }
             } else if !line.is_empty() {
                 rows.push(WrappedRow {
@@ -121,8 +144,9 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                     joiner,
                 });
                 joiner = SelectionJoiner::Empty;
+                limit = cont_width;
             }
-            if line.width + g_width <= width {
+            if line.width + g_width <= limit {
                 line.push(span_idx, start, end, g_width, false, is_punct);
             } else {
                 if !line.is_empty() {
@@ -131,14 +155,16 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
                         joiner,
                     });
                     joiner = SelectionJoiner::Empty;
+                    limit = cont_width;
                 }
                 line.push(span_idx, start, end, g_width, false, is_punct);
-                if line.width > width {
+                if line.width > limit {
                     rows.push(WrappedRow {
                         spans: line.flush(spans),
                         joiner,
                     });
                     joiner = SelectionJoiner::Empty;
+                    limit = cont_width;
                 }
             }
         }
@@ -150,7 +176,8 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
             joiner,
         });
     }
-    rebalance_orphan_extensions(&mut rows, width);
+    rebalance_orphan_extensions(&mut rows, width, hanging);
+    apply_hanging_indent(&mut rows, hanging);
     rows
 }
 
@@ -355,16 +382,45 @@ fn is_orphan_extension(text: &str) -> bool {
     !rest.is_empty() && rest.len() <= 8 && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-fn rebalance_orphan_extensions(rows: &mut [WrappedRow], width: usize) {
+fn is_continuation_row(joiner: SelectionJoiner) -> bool {
+    matches!(joiner, SelectionJoiner::Space | SelectionJoiner::Empty)
+}
+
+fn apply_hanging_indent(rows: &mut [WrappedRow], hanging: usize) {
+    if hanging == 0 {
+        return;
+    }
+    let pad = " ".repeat(hanging);
+    for row in rows {
+        if !is_continuation_row(row.joiner) {
+            continue;
+        }
+        row.spans.insert(
+            0,
+            MdSpan {
+                text: pad.clone(),
+                style: SpanStyle::default(),
+                source_range: None,
+            },
+        );
+    }
+}
+
+fn rebalance_orphan_extensions(rows: &mut [WrappedRow], width: usize, hanging: usize) {
     for i in 1..rows.len() {
         if rows[i].joiner != SelectionJoiner::Empty || !is_orphan_extension(&row_text(&rows[i])) {
             continue;
         }
+        let row_budget = if is_continuation_row(rows[i].joiner) {
+            width.saturating_sub(hanging).max(1)
+        } else {
+            width
+        };
         let prev_width = UnicodeWidthStr::width(row_text(&rows[i - 1]).as_str());
         let cur_width = UnicodeWidthStr::width(row_text(&rows[i]).as_str());
         let steal = 3
             .min(prev_width.saturating_sub(1))
-            .min(width.saturating_sub(cur_width));
+            .min(row_budget.saturating_sub(cur_width));
         if steal == 0 {
             continue;
         }
@@ -586,6 +642,30 @@ mod tests {
             rows.iter()
                 .all(|row| UnicodeWidthStr::width(row.as_str()) <= 4),
             "wrapped rows must stay within the requested display width: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn hanging_indent_applies_to_continuation_rows_only() {
+        let spans = vec![MdSpan {
+            text: "hello world".into(),
+            style: SpanStyle::default(),
+            source_range: Some(0..11),
+        }];
+        let rows = wrap_spans_with_options(
+            &spans,
+            WrapOptions {
+                width: 5,
+                hanging_indent: 2,
+            },
+        );
+        let first: String = rows[0].spans.iter().map(|s| s.text.as_str()).collect();
+        let second: String = rows[1].spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(first, "hello");
+        assert!(second.starts_with("  "), "{second:?}");
+        assert!(
+            second.contains("wo") || second.contains("wor"),
+            "{second:?}"
         );
     }
 }

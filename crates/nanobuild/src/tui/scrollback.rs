@@ -6,10 +6,12 @@ use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
 };
 use super::{
-    render_entry_painted_with_cwd, EntryId, LineStyle, PaintedLine, ToolFrame, ToolStatus,
+    render_entry_painted_with_members, EntryId, LineStyle, PaintedLine, ToolFrame, ToolStatus,
     TranscriptEntry, TranscriptModel,
 };
 use nanobuild_tools::ToolDisplayData;
+
+const RENDERER_STYLE_GENERATION: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -53,6 +55,7 @@ struct CachedEntry {
     gap_after: usize,
     snapshot: TranscriptEntry,
     member_keys: Vec<MemberCacheKey>,
+    style_generation: u64,
 }
 
 struct DisplayEntry<'a> {
@@ -62,6 +65,37 @@ struct DisplayEntry<'a> {
     snapshot: Cow<'a, TranscriptEntry>,
     members: Vec<&'a TranscriptEntry>,
     gap_after: usize,
+}
+
+#[cfg(test)]
+impl DisplayEntry<'_> {
+    fn snapshot_name(&self) -> &str {
+        match self.snapshot.as_ref() {
+            TranscriptEntry::Tool { name, .. } => name,
+            _ => "",
+        }
+    }
+
+    fn member_names(&self) -> Vec<&str> {
+        self.members
+            .iter()
+            .map(|member| match member {
+                TranscriptEntry::Tool { name, .. } => name.as_str(),
+                _ => "",
+            })
+            .collect()
+    }
+
+    fn members_are_original_tools(&self) -> bool {
+        !self.members.is_empty()
+            && self.members.iter().all(|member| {
+                matches!(
+                    member,
+                    TranscriptEntry::Tool { name, .. }
+                        if !matches!(name.as_str(), "read_file_group" | "list_dir_group")
+                ) && !std::ptr::eq(*member, self.snapshot.as_ref())
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +127,7 @@ pub(crate) struct ScrollbackCache {
     total_lines: usize,
     generation: u64,
     render_revision: Option<u64>,
+    style_generation: u64,
     #[cfg(test)]
     display_builds: usize,
 }
@@ -116,6 +151,7 @@ impl Default for ScrollbackCache {
             total_lines: 0,
             generation: 0,
             render_revision: None,
+            style_generation: RENDERER_STYLE_GENERATION,
             #[cfg(test)]
             display_builds: 0,
         }
@@ -140,7 +176,8 @@ impl ScrollbackCache {
     ) {
         let width = width.max(1);
         let cwd_changed = self.cwd.as_deref() != cwd;
-        let width_changed = self.width != width || cwd_changed;
+        let style_changed = self.style_generation != RENDERER_STYLE_GENERATION;
+        let width_changed = self.width != width || cwd_changed || style_changed;
         if !width_changed && self.render_revision == Some(model.render_revision()) {
             return;
         }
@@ -155,6 +192,7 @@ impl ScrollbackCache {
             self.entries.clear();
             self.width = width;
             self.cwd = cwd.map(Path::to_path_buf);
+            self.style_generation = RENDERER_STYLE_GENERATION;
         }
 
         let common = self
@@ -167,6 +205,7 @@ impl ScrollbackCache {
                     && cached.snapshot == *entry.snapshot.as_ref()
                     && cached.member_keys == member_cache_keys(entry)
                     && cached.gap_after == entry.gap_after
+                    && cached.style_generation == RENDERER_STYLE_GENERATION
             })
             .count();
         let changed = width_changed || common != cached_len || common != entries.len();
@@ -195,6 +234,7 @@ impl ScrollbackCache {
                 gap_after: entry.gap_after,
                 snapshot: entry.snapshot.as_ref().clone(),
                 member_keys: member_cache_keys(entry),
+                style_generation: RENDERER_STYLE_GENERATION,
             });
             start_line += len + entry.gap_after;
         }
@@ -682,7 +722,26 @@ fn completed_groupable_tool(entry: &TranscriptEntry) -> Option<&str> {
 
 fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> Vec<CachedLine> {
     let snapshot = entry.snapshot.as_ref();
-    render_entry_painted_with_cwd(snapshot, width, cwd)
+    let owned_members: Vec<TranscriptEntry> = if entry.members.len() == 1
+        && entry
+            .members
+            .first()
+            .is_some_and(|member| std::ptr::eq(*member, snapshot))
+    {
+        Vec::new()
+    } else {
+        entry
+            .members
+            .iter()
+            .map(|member| (*member).clone())
+            .collect()
+    };
+    let members = if owned_members.is_empty() {
+        std::slice::from_ref(snapshot)
+    } else {
+        owned_members.as_slice()
+    };
+    render_entry_painted_with_members(snapshot, members, width, cwd)
         .into_iter()
         .map(|mut painted| {
             let (anchor_entry_id, source_base) = match painted.anchor {
@@ -891,6 +950,50 @@ mod tests {
 
     fn finish_tool(model: &mut TranscriptModel, call_id: &str, name: &str, summary: &str) {
         finish_tool_with_status(model, call_id, name, summary, true);
+    }
+
+    fn tool_entry(name: &str, summary: &str, output: &str) -> TranscriptEntry {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: name.into(),
+                name: name.into(),
+                summary: summary.into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: name.into(),
+                name: name.into(),
+                ok: true,
+                summary: summary.into(),
+                preview: output.into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        model.entries()[0].clone()
+    }
+
+    fn display_entries_for_test(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
+        display_entries(entries)
+    }
+
+    #[test]
+    fn grouped_read_display_entry_keeps_member_tools() {
+        let first = tool_entry("read_file", "a.rs", "1|one");
+        let second = tool_entry("read_file", "b.rs", "1|two");
+        let grouped = [first.clone(), second.clone()];
+        let entries = display_entries_for_test(&grouped);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].snapshot_name(), "read_file_group");
+        assert_eq!(entries[0].member_names(), ["read_file", "read_file"]);
+        assert!(entries[0].members_are_original_tools());
     }
 
     #[test]
@@ -1308,6 +1411,94 @@ mod tests {
         assert!(
             cache.generation() > generation,
             "folding changes visual line mapping without changing transcript content"
+        );
+    }
+
+    #[test]
+    fn cached_tool_rows_follow_width_and_render_revision() {
+        use nanobuild_tools::{ExecuteDisplay, ToolDisplayData};
+
+        let output = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "run\n$ echo".into(),
+                display: Some(ToolDisplayData::Execute(ExecuteDisplay {
+                    command: "echo".into(),
+                    task_id: None,
+                })),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "run\n$ echo".into(),
+                preview: output.into(),
+                preview_truncated: false,
+                display: Some(ToolDisplayData::Execute(ExecuteDisplay {
+                    command: "echo".into(),
+                    task_id: None,
+                })),
+            },
+            now(),
+            tick(),
+        );
+
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let wide_height = cache.total_lines();
+        let wide_generation = cache.generation();
+        let first_revision = model.render_revision();
+
+        cache.sync(&model, 24);
+        let narrow_height = cache.total_lines();
+        assert_ne!(
+            wide_height, narrow_height,
+            "cached height must change with width"
+        );
+        assert!(
+            cache.generation() > wide_generation,
+            "width change must rebuild cached rows"
+        );
+
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "run\n$ echo".into(),
+                preview: output.into(),
+                preview_truncated: false,
+                display: Some(ToolDisplayData::Execute(ExecuteDisplay {
+                    command: "echo replaced-display".into(),
+                    task_id: Some("task-9".into()),
+                })),
+            },
+            now(),
+            tick(),
+        );
+        assert_ne!(
+            model.render_revision(),
+            first_revision,
+            "replacing display data must bump render_revision"
+        );
+
+        let before_rebuild = cache.generation();
+        let before_builds = cache.display_builds();
+        cache.sync(&model, 24);
+        assert!(
+            cache.generation() > before_rebuild,
+            "display replacement must not return stale cached rows"
+        );
+        assert!(
+            cache.display_builds() > before_builds,
+            "render_revision change must rebuild the painted cache"
         );
     }
 

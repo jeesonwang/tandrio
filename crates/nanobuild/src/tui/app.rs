@@ -45,10 +45,13 @@ use super::{
     LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolFrame,
     ToolLineBg, ToolStatus, TranscriptModel, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
     DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
+    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG,
 };
 #[cfg(test)]
-use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, WRITING};
+use super::{
+    turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, TOOL_OUTPUT,
+    WRITING,
+};
 use crate::session_ui::{
     InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
 };
@@ -2271,7 +2274,7 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
         LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
         LineStyle::Heading => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
         LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
-        LineStyle::ToolOutput => Style::default().fg(rgb(TOOL_OUTPUT)),
+        LineStyle::ToolOutput => Style::default().fg(rgb(FG)),
         LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(DIM)),
         LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
         LineStyle::Plain => Style::default().fg(rgb(FG)),
@@ -4270,6 +4273,26 @@ mod tests {
         assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
         assert_eq!(line.spans[2].content.as_ref(), "  tool.rs");
         assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
+    }
+
+    #[test]
+    fn bash_body_plain_span_maps_to_primary_fg() {
+        let body = compose_style(LineStyle::ToolOutput, &SpanStyle::default());
+        assert_eq!(
+            body.fg,
+            Some(rgb(FG)),
+            "bash/generic body Plain spans use primary FG, not TOOL_OUTPUT gray"
+        );
+        assert_ne!(body.fg, Some(rgb(TOOL_OUTPUT)));
+
+        let prompt = compose_style(
+            LineStyle::ToolOutput,
+            &SpanStyle {
+                role: SpanRole::ToolPrompt,
+                ..SpanStyle::default()
+            },
+        );
+        assert_eq!(prompt.fg, Some(rgb(DIM)), "$ prompt stays ToolPrompt / DIM");
     }
 
     #[test]

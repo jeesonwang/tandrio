@@ -1,0 +1,46 @@
+use super::render::{prepare_tool_display_output, tool_output_spans};
+use super::text_selection::SelectionJoiner;
+use super::tool_display::{RenderToolContext, ToolLogicalLine, ToolProfile};
+use super::{MdSpan, SpanStyle};
+
+pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
+    match ToolProfile::for_name(ctx.name) {
+        ToolProfile::Execute
+        | ToolProfile::Edit
+        | ToolProfile::Read
+        | ToolProfile::Search
+        | ToolProfile::List
+        | ToolProfile::Task
+        | ToolProfile::Generic => render_generic(ctx),
+    }
+}
+
+fn render_generic(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
+    let mut lines = Vec::new();
+    if ctx.output_truncated {
+        lines.push(ToolLogicalLine {
+            spans: vec![MdSpan {
+                text: "… output truncated".into(),
+                style: SpanStyle {
+                    dim: true,
+                    ..SpanStyle::default()
+                },
+                source_range: Some(ctx.output_base_offset..ctx.output_base_offset),
+            }],
+            joiner: SelectionJoiner::Boundary,
+            auxiliary: true,
+            hanging_indent: 0,
+        });
+    }
+    let display_output = prepare_tool_display_output(ctx.name, ctx.output, ctx.cwd);
+    if display_output.is_empty() {
+        return lines;
+    }
+    lines.push(ToolLogicalLine {
+        spans: tool_output_spans(ctx.name, &display_output, ctx.output_base_offset),
+        joiner: SelectionJoiner::Boundary,
+        auxiliary: false,
+        hanging_indent: 0,
+    });
+    lines
+}

@@ -1,12 +1,15 @@
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
-use nanobuild_tools::workspace_display_path;
+use nanobuild_tools::{workspace_display_path, ToolDisplayData};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
+use super::tool_display::{render_tool_body, RenderToolContext, RenderToolMember, ToolLogicalLine};
+use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
     ContentRegion, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
@@ -196,7 +199,16 @@ pub(crate) fn render_entry_painted_with_cwd(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    let mut lines = match entry {
+    render_entry_painted_with_members(entry, std::slice::from_ref(entry), width, cwd)
+}
+
+pub(crate) fn render_entry_painted_with_members(
+    snapshot: &TranscriptEntry,
+    members: &[TranscriptEntry],
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    let mut lines = match snapshot {
         TranscriptEntry::User { text, time, .. } => painted_timed(
             text,
             time.as_deref(),
@@ -224,6 +236,7 @@ pub(crate) fn render_entry_painted_with_cwd(
             output_truncated,
             collapsed,
             status,
+            display,
             ..
         } => {
             if *collapsed {
@@ -244,6 +257,8 @@ pub(crate) fn render_entry_painted_with_cwd(
                     *output_base_offset,
                     *output_truncated,
                     *status,
+                    display.as_ref(),
+                    members,
                     RenderContext { width, cwd },
                 )
             }
@@ -594,7 +609,7 @@ fn split_tool_header<'a>(name: &str, summary: &'a str) -> (&'a str, Option<&'a s
 
 /// Drop the trailing `exit: 0` that bash prompt_text appends on success.
 /// Success is implied by the header; keep nonzero / signal outcomes visible.
-fn bash_display_output(output: &str) -> &str {
+pub(crate) fn bash_display_output(output: &str) -> &str {
     let body = output.strip_suffix('\n').unwrap_or(output);
     let Some((rest, last)) = body.rsplit_once('\n') else {
         return if body == "exit: 0" { "" } else { output };
@@ -605,6 +620,64 @@ fn bash_display_output(output: &str) -> &str {
     rest.strip_suffix('\n').unwrap_or(rest)
 }
 
+pub(crate) fn prepare_tool_display_output<'a>(
+    name: &str,
+    output: &'a str,
+    cwd: Option<&Path>,
+) -> Cow<'a, str> {
+    match name {
+        "grep" => cwd.map_or(Cow::Borrowed(output), |cwd| {
+            Cow::Owned(display_search_output(output, cwd))
+        }),
+        "bash" => Cow::Borrowed(bash_display_output(output)),
+        _ => Cow::Borrowed(output),
+    }
+}
+
+fn render_tool_member(entry: &TranscriptEntry) -> Option<RenderToolMember<'_>> {
+    match entry {
+        TranscriptEntry::Tool {
+            name,
+            display,
+            output,
+            output_base_offset,
+            output_truncated,
+            ..
+        } => Some(RenderToolMember {
+            name,
+            display: display.as_ref(),
+            output,
+            output_base_offset: *output_base_offset,
+            output_truncated: *output_truncated,
+        }),
+        _ => None,
+    }
+}
+
+fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
+    if line.spans.iter().all(|span| span.text.is_empty()) {
+        return vec![WrappedRow {
+            spans: line.spans.clone(),
+            joiner: line.joiner,
+        }];
+    }
+    let wrapped = wrap_spans_with_options(
+        &line.spans,
+        WrapOptions {
+            width,
+            hanging_indent: line.hanging_indent,
+        },
+    );
+    if wrapped.is_empty() {
+        vec![WrappedRow {
+            spans: line.spans.clone(),
+            joiner: line.joiner,
+        }]
+    } else {
+        wrapped
+    }
+}
+
 fn painted_tool(
     name: &str,
     summary: &str,
@@ -612,6 +685,8 @@ fn painted_tool(
     output_base_offset: u64,
     output_truncated: bool,
     status: ToolStatus,
+    display: Option<&ToolDisplayData>,
+    members: &[TranscriptEntry],
     context: RenderContext<'_>,
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
@@ -633,15 +708,21 @@ fn painted_tool(
         lines.extend(prefixed_command_lines(command, width, status));
     }
 
-    let display_output = match name {
-        "grep" => cwd.map_or_else(
-            || output.to_string(),
-            |cwd| display_search_output(output, cwd),
-        ),
-        "bash" => bash_display_output(output).to_string(),
-        _ => output.to_string(),
-    };
-    if display_output.is_empty() {
+    let body_frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
+    let output_width = width.saturating_sub(body_frame.cols()).max(1);
+    let member_views: Vec<RenderToolMember<'_>> =
+        members.iter().filter_map(render_tool_member).collect();
+    let logical = render_tool_body(RenderToolContext {
+        name,
+        display,
+        members: &member_views,
+        output,
+        output_base_offset,
+        output_truncated,
+        width: output_width,
+        cwd,
+    });
+    if logical.is_empty() {
         return lines;
     }
     if has_command {
@@ -650,10 +731,16 @@ fn painted_tool(
         lines.push(spacer);
     }
 
-    let body_frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
-    let output_width = width.saturating_sub(body_frame.cols()).max(1);
-    let output_spans = tool_output_spans(name, &display_output, output_base_offset);
-    let mut output_rows = wrap_spans_with_joiners(&output_spans, output_width);
+    let mut aux_rows = Vec::new();
+    let mut body_rows = Vec::new();
+    for line in &logical {
+        let wrapped = wrap_logical_line(line, output_width);
+        if line.auxiliary {
+            aux_rows.extend(wrapped);
+        } else {
+            body_rows.extend(wrapped);
+        }
+    }
     let visible_lines = if name == "grep" {
         SEARCH_OUTPUT_VISIBLE_LINES
     } else {
@@ -663,14 +750,14 @@ fn painted_tool(
     let hidden = if matches!(name, "list_dir" | "read_file_group" | "list_dir_group") {
         0
     } else {
-        let hidden = output_rows.len().saturating_sub(visible_lines);
+        let hidden = body_rows.len().saturating_sub(visible_lines);
         if hidden > 0 {
             let first = visible_lines / 2;
             let last = visible_lines.saturating_sub(first);
-            let tail = output_rows.split_off(output_rows.len().saturating_sub(last));
-            output_rows.truncate(first);
-            output_rows.extend(tail);
-            hidden_marker_offset = output_rows.get(first).and_then(|row| {
+            let tail = body_rows.split_off(body_rows.len().saturating_sub(last));
+            body_rows.truncate(first);
+            body_rows.extend(tail);
+            hidden_marker_offset = body_rows.get(first).and_then(|row| {
                 row.spans
                     .iter()
                     .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
@@ -679,7 +766,7 @@ fn painted_tool(
         }
         hidden
     };
-    let mut painted_rows = output_rows
+    let mut painted_rows = body_rows
         .into_iter()
         .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true))
         .collect::<Vec<_>>();
@@ -695,17 +782,12 @@ fn painted_tool(
             ),
         );
     }
-    if output_truncated {
-        painted_rows.insert(
-            0,
-            framed_tool_marker(
-                "… output truncated".to_string(),
-                status,
-                Some(output_base_offset..output_base_offset),
-            ),
-        );
-    }
-    lines.extend(painted_rows);
+    let mut aux_painted = aux_rows
+        .into_iter()
+        .map(|row| framed_auxiliary_line(row.spans, status))
+        .collect::<Vec<_>>();
+    aux_painted.append(&mut painted_rows);
+    lines.extend(aux_painted);
     lines
 }
 
@@ -739,6 +821,12 @@ fn framed_tool_body_line(
         });
     }
     line
+}
+
+fn framed_auxiliary_line(spans: Vec<MdSpan>, status: ToolStatus) -> PaintedLine {
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let source_range = spans.iter().find_map(|span| span.source_range.clone());
+    framed_tool_marker(text, status, source_range)
 }
 
 fn framed_tool_marker(
@@ -859,7 +947,7 @@ fn md_span(text: &str, role: SpanRole, start: u64) -> MdSpan {
     }
 }
 
-fn tool_output_spans(name: &str, output: &str, output_base_offset: u64) -> Vec<MdSpan> {
+pub(crate) fn tool_output_spans(name: &str, output: &str, output_base_offset: u64) -> Vec<MdSpan> {
     let mut offset = 0u64;
     let mut diff_state = DiffState::Inactive;
     let mut spans = Vec::new();

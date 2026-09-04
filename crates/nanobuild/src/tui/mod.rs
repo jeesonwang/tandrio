@@ -9,6 +9,8 @@ mod scrollback;
 mod slash;
 mod text_selection;
 mod theme;
+mod tool_display;
+mod tool_renderers;
 mod transcript;
 mod turn_status;
 mod wrap;
