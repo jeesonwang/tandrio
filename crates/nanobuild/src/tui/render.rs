@@ -298,7 +298,7 @@ fn flatten_painted(line: PaintedLine) -> String {
 
 fn dim_style() -> SpanStyle {
     SpanStyle {
-        dim: true,
+        role: SpanRole::ToolAuxiliary,
         ..SpanStyle::default()
     }
 }
@@ -1911,6 +1911,13 @@ mod tests {
                 .all(|line| !line.starts_with("│ ")),
             "collapsed summaries must stay compact"
         );
+    }
+
+    #[test]
+    fn dim_style_uses_tool_auxiliary_without_ansi_dim() {
+        let style = dim_style();
+        assert_eq!(style.role, SpanRole::ToolAuxiliary);
+        assert!(!style.dim);
     }
 
     #[test]

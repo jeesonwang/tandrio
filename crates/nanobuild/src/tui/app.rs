@@ -42,15 +42,15 @@ use super::turn_status::TurnStatus;
 use super::TranscriptEntry;
 use super::{
     render_footer, render_header, shorten_cwd, slash_matches, tool_label, EntryId, Focus, InputBox,
-    LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, ToolFrame,
-    ToolLineBg, ToolStatus, TranscriptModel, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG,
+    LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind,
+    TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptModel, BG_RESET, BRANCH,
+    DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED,
+    FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG,
+    WRITING,
 };
 #[cfg(test)]
 use super::{
     turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, TOOL_OUTPUT,
-    WRITING,
 };
 use crate::session_ui::{
     InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
@@ -2286,7 +2286,7 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
         SpanRole::ToolPath => {
             style = style.fg(rgb(TOOL_PATH));
         }
-        SpanRole::ToolPrompt => {
+        SpanRole::ToolPrompt | SpanRole::ToolAuxiliary => {
             style = style.fg(rgb(DIM));
         }
         SpanRole::ToolDiffMeta => {
@@ -2301,10 +2301,25 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
         SpanRole::ToolDiffDelete => {
             style = style.fg(rgb(DIFF_DELETE));
         }
-        SpanRole::ToolNumber => {
+        SpanRole::ToolNumber | SpanRole::ToolMatch => {
             style = style.fg(rgb(TOOL_NUMBER));
         }
-        SpanRole::Link | SpanRole::Plain => {}
+        SpanRole::ToolCommand => {
+            style = style.fg(rgb(RUNNING));
+        }
+        SpanRole::ToolString => {
+            style = style.fg(rgb(WRITING));
+        }
+        SpanRole::ToolVariable => {
+            style = style.fg(rgb(BRANCH));
+        }
+        SpanRole::ToolArgument | SpanRole::ToolOperator | SpanRole::Link | SpanRole::Plain => {}
+    }
+    if let Some(fg) = span.fg {
+        style = style.fg(terminal_color(fg));
+    }
+    if let Some(bg) = span.bg {
+        style = style.bg(terminal_color(bg));
     }
     if span.bold {
         style = style.add_modifier(Modifier::BOLD);
@@ -2312,13 +2327,23 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
     if span.italic {
         style = style.add_modifier(Modifier::ITALIC);
     }
-    if span.dim {
-        style = style.fg(rgb(DIM));
-    }
-    if span.role == SpanRole::Link {
+    if span.underline || span.role == SpanRole::Link {
         style = style.add_modifier(Modifier::UNDERLINED);
     }
+    if span.reverse {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    if span.dim {
+        style = style.add_modifier(Modifier::DIM);
+    }
     style
+}
+
+fn terminal_color(color: TerminalColor) -> Color {
+    match color {
+        TerminalColor::Indexed(index) => Color::Indexed(index),
+        TerminalColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
 }
 
 fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Line<'static> {
@@ -4293,6 +4318,54 @@ mod tests {
             },
         );
         assert_eq!(prompt.fg, Some(rgb(DIM)), "$ prompt stays ToolPrompt / DIM");
+    }
+
+    #[test]
+    fn ansi_dim_does_not_repaint_foreground_as_theme_gray() {
+        let span = SpanStyle {
+            role: SpanRole::Plain,
+            fg: Some(TerminalColor::Indexed(1)),
+            dim: true,
+            ..SpanStyle::default()
+        };
+        let style = compose_style(LineStyle::ToolOutput, &span);
+        assert_eq!(style.fg, Some(Color::Indexed(1)));
+        assert_ne!(style.fg, Some(ratatui::style::Color::Rgb(0x6A, 0x6A, 0x6A)));
+        assert!(style.add_modifier.contains(ratatui::style::Modifier::DIM));
+    }
+
+    #[test]
+    fn rgb_foreground_background_and_modifiers_map() {
+        let span = SpanStyle {
+            role: SpanRole::Plain,
+            fg: Some(TerminalColor::Rgb(1, 2, 3)),
+            bg: Some(TerminalColor::Rgb(4, 5, 6)),
+            bold: true,
+            italic: true,
+            underline: true,
+            reverse: true,
+            ..SpanStyle::default()
+        };
+        let style = compose_style(LineStyle::ToolOutput, &span);
+        assert_eq!(style.fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(style.bg, Some(Color::Rgb(4, 5, 6)));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+        assert!(style.add_modifier.contains(Modifier::ITALIC));
+        assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(style.add_modifier.contains(Modifier::REVERSED));
+        assert!(!style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn tool_auxiliary_maps_to_theme_dim_without_span_dim() {
+        let span = SpanStyle {
+            role: SpanRole::ToolAuxiliary,
+            ..SpanStyle::default()
+        };
+        assert!(!span.dim);
+        let style = compose_style(LineStyle::ToolOutput, &span);
+        assert_eq!(style.fg, Some(rgb(DIM)));
+        assert!(!style.add_modifier.contains(Modifier::DIM));
     }
 
     #[test]

@@ -1,0 +1,484 @@
+use std::ops::Range;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use syntect::highlighting::{FontStyle, Highlighter, ThemeSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+
+use super::{MdSpan, SpanRole, SpanStyle, TerminalColor};
+
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+
+fn syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+fn theme_set() -> &'static ThemeSet {
+    THEME_SET.get_or_init(ThemeSet::load_defaults)
+}
+
+#[allow(dead_code)]
+pub fn highlight_bash(source: &str) -> Vec<MdSpan> {
+    let Some(syntax) = syntax_set().find_syntax_by_extension("sh") else {
+        return plain_fallback(source);
+    };
+    match highlight_with(syntax, source) {
+        Some(spans) => merge_adjacent(overlay_shell_words(spans, source)),
+        None => plain_fallback(source),
+    }
+}
+
+#[allow(dead_code)]
+pub fn highlight_file_line(path: impl AsRef<Path>, text: &str) -> Vec<MdSpan> {
+    let syntax = syntax_for_file(syntax_set(), path.as_ref());
+    highlight_with(syntax, text).unwrap_or_else(|| plain_fallback(text))
+}
+
+fn syntax_for_file<'a>(set: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference {
+    if let Ok(Some(syntax)) = set.find_syntax_for_file(path) {
+        return syntax;
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(|ext| set.find_syntax_by_extension(ext))
+        .unwrap_or_else(|| set.find_syntax_plain_text())
+}
+
+fn highlight_with(syntax: &SyntaxReference, text: &str) -> Option<Vec<MdSpan>> {
+    let syntax_set = syntax_set();
+    let themes = theme_set();
+    let theme = themes
+        .themes
+        .get("base16-ocean.dark")
+        .or_else(|| themes.themes.values().next())?;
+    let highlighter = Highlighter::new(theme);
+    let mut parse_state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        let ops = parse_state.parse_line(line, syntax_set).ok()?;
+        let mut pos = 0usize;
+        for (i, op) in ops {
+            if i > pos {
+                let chunk = &line[pos..i];
+                if !chunk.is_empty() {
+                    spans.push(span_for(chunk, offset + pos, &stack, &highlighter));
+                }
+                pos = i;
+            }
+            stack.apply(&op).ok()?;
+        }
+        if pos < line.len() {
+            let chunk = &line[pos..];
+            if !chunk.is_empty() {
+                spans.push(span_for(chunk, offset + pos, &stack, &highlighter));
+            }
+        }
+        offset += line.len();
+    }
+    Some(merge_adjacent(spans))
+}
+
+fn span_for(text: &str, start: usize, stack: &ScopeStack, highlighter: &Highlighter<'_>) -> MdSpan {
+    let role = role_from_stack(stack);
+    let syn = highlighter.style_for_stack(stack.as_slice());
+    let mut style = SpanStyle {
+        role,
+        ..SpanStyle::default()
+    };
+    if role == SpanRole::Plain {
+        style.fg = syntect_color(syn.foreground);
+    }
+    if syn.font_style.contains(FontStyle::BOLD) {
+        style.bold = true;
+    }
+    if syn.font_style.contains(FontStyle::ITALIC) {
+        style.italic = true;
+    }
+    if syn.font_style.contains(FontStyle::UNDERLINE) {
+        style.underline = true;
+    }
+    MdSpan {
+        text: text.to_string(),
+        style,
+        source_range: Some(start as u64..(start + text.len()) as u64),
+    }
+}
+
+fn role_from_stack(stack: &ScopeStack) -> SpanRole {
+    for scope in stack.as_slice().iter().rev() {
+        let name = scope.build_string();
+        if name.starts_with("variable") {
+            return SpanRole::ToolVariable;
+        }
+        if name.starts_with("string") {
+            return SpanRole::ToolString;
+        }
+        if name.starts_with("keyword.operator") {
+            return SpanRole::ToolOperator;
+        }
+    }
+    SpanRole::Plain
+}
+
+fn syntect_color(color: syntect::highlighting::Color) -> Option<TerminalColor> {
+    if color.a == 0 {
+        None
+    } else {
+        Some(TerminalColor::Rgb(color.r, color.g, color.b))
+    }
+}
+
+fn plain_fallback(text: &str) -> Vec<MdSpan> {
+    vec![MdSpan {
+        text: text.to_string(),
+        style: SpanStyle::default(),
+        source_range: Some(0..text.len() as u64),
+    }]
+}
+
+fn overlay_shell_words(mut spans: Vec<MdSpan>, source: &str) -> Vec<MdSpan> {
+    let mut command_pos = true;
+    let mut i = 0;
+    while i < source.len() {
+        let rest = &source[i..];
+        if rest.starts_with(|c: char| c.is_whitespace()) {
+            let n = rest
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(rest.len());
+            if rest[..n].contains('\n') {
+                command_pos = true;
+            }
+            i += n;
+            continue;
+        }
+        if let Some(len) = operator_len(rest) {
+            if is_command_separator(&rest[..len]) {
+                command_pos = true;
+            }
+            i += len;
+            continue;
+        }
+        let (end, quoted) = word_end(source, i);
+        let word = &source[i..end];
+        if end == i {
+            i += utf8_len(source.as_bytes()[i]);
+            continue;
+        }
+        if command_pos {
+            spans = apply_role(spans, i, end, SpanRole::ToolCommand);
+            command_pos = false;
+        } else if !quoted && word.starts_with('-') {
+            spans = apply_role(spans, i, end, SpanRole::ToolArgument);
+        } else if !quoted && looks_like_unquoted_path(word) {
+            spans = apply_role(spans, i, end, SpanRole::ToolPath);
+        }
+        i = end;
+    }
+    spans
+}
+
+fn looks_like_unquoted_path(word: &str) -> bool {
+    word.starts_with("~/")
+        || word.starts_with('/')
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || word.contains('/')
+}
+
+fn is_command_separator(op: &str) -> bool {
+    matches!(
+        op,
+        "&&" | "||" | "|" | "|&" | ";" | "&" | "(" | ")" | "{" | "}"
+    )
+}
+
+fn operator_len(s: &str) -> Option<usize> {
+    if s.starts_with("&&")
+        || s.starts_with("||")
+        || s.starts_with(">>")
+        || s.starts_with("<<")
+        || s.starts_with("|&")
+    {
+        Some(2)
+    } else if s.as_bytes().first().copied().is_some_and(is_ascii_operator) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn is_ascii_operator(c: u8) -> bool {
+    matches!(
+        c,
+        b'&' | b'|' | b';' | b'(' | b')' | b'{' | b'}' | b'<' | b'>'
+    )
+}
+
+fn word_end(source: &str, start: usize) -> (usize, bool) {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut had_quote = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() || is_ascii_operator(c) {
+            break;
+        }
+        match c {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1;
+                i += utf8_len(bytes[i]);
+            }
+            b'\'' => {
+                had_quote = true;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                had_quote = true;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += utf8_len(bytes[i]);
+                    }
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            _ => i += utf8_len(c),
+        }
+    }
+    (i, had_quote)
+}
+
+fn apply_role(spans: Vec<MdSpan>, start: usize, end: usize, role: SpanRole) -> Vec<MdSpan> {
+    if start >= end {
+        return spans;
+    }
+    let mut out = Vec::with_capacity(spans.len() + 2);
+    let mut cursor = 0usize;
+    for span in spans {
+        let span_start = cursor;
+        let span_end = cursor + span.text.len();
+        cursor = span_end;
+        if span_end <= start || span_start >= end {
+            out.push(span);
+            continue;
+        }
+        if matches!(
+            span.style.role,
+            SpanRole::ToolString | SpanRole::ToolVariable
+        ) {
+            out.push(span);
+            continue;
+        }
+        let local_start = start.max(span_start) - span_start;
+        let local_end = end.min(span_end) - span_start;
+        if local_start > 0 {
+            out.push(slice_span(&span, 0, local_start));
+        }
+        if local_end > local_start {
+            let mut mid = slice_span(&span, local_start, local_end);
+            mid.style.role = role;
+            mid.style.fg = None;
+            mid.style.bg = None;
+            out.push(mid);
+        }
+        if local_end < span.text.len() {
+            out.push(slice_span(&span, local_end, span.text.len()));
+        }
+    }
+    out
+}
+
+fn slice_span(span: &MdSpan, start: usize, end: usize) -> MdSpan {
+    let source_range = span.source_range.as_ref().map(|range| {
+        let from = range.start + start as u64;
+        from..from + (end - start) as u64
+    });
+    MdSpan {
+        text: span.text[start..end].to_string(),
+        style: span.style,
+        source_range,
+    }
+}
+
+fn merge_adjacent(spans: Vec<MdSpan>) -> Vec<MdSpan> {
+    let mut out: Vec<MdSpan> = Vec::new();
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.style == span.style && ranges_touch(&last.source_range, &span.source_range) {
+                last.text.push_str(&span.text);
+                if let (Some(left), Some(right)) = (last.source_range.as_mut(), span.source_range) {
+                    left.end = right.end;
+                }
+                continue;
+            }
+        }
+        out.push(span);
+    }
+    out
+}
+
+fn ranges_touch(left: &Option<Range<u64>>, right: &Option<Range<u64>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.end == right.start,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::tui::markdown::{MdSpan, SpanRole};
+
+    fn concat(spans: &[MdSpan]) -> String {
+        spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn role_text(spans: &[MdSpan], role: SpanRole) -> String {
+        spans
+            .iter()
+            .filter(|s| s.style.role == role)
+            .map(|s| s.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn bash_highlight_preserves_text_and_distinguishes_categories() {
+        let source = "cd /tmp && printf '%s' \"$HOME\" --verbose";
+        let spans = highlight_bash(source);
+        assert_eq!(
+            spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+            source
+        );
+        assert!(spans
+            .iter()
+            .any(|s| s.style.fg.is_some() || !matches!(s.style.role, SpanRole::Plain)));
+        assert!(spans.windows(2).any(|pair| pair[0].style != pair[1].style));
+    }
+
+    #[test]
+    fn bash_highlight_overlays_command_argument_path_and_keeps_quotes_and_vars() {
+        let source = "cd /tmp && printf '%s' \"$HOME\" --verbose";
+        let spans = highlight_bash(source);
+        assert_eq!(concat(&spans), source);
+        assert!(
+            role_text(&spans, SpanRole::ToolCommand).contains("cd"),
+            "command-position cd: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolCommand).contains("printf"),
+            "command-position printf after &&: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolPath).contains("/tmp"),
+            "unquoted path: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolArgument).contains("--verbose"),
+            "leading-dash argument: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolString).contains("%s"),
+            "quoted string remains string: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolVariable).contains("HOME"),
+            "variable expansion retains ToolVariable: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolOperator).contains("&&"),
+            "keyword/operator scope: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn bash_highlight_does_not_treat_quoted_path_as_tool_path() {
+        let source = "echo './foo' \"/tmp\"";
+        let spans = highlight_bash(source);
+        assert_eq!(concat(&spans), source);
+        assert!(
+            !role_text(&spans, SpanRole::ToolPath).contains("./foo"),
+            "quoted ./foo must stay a string: {spans:?}"
+        );
+        assert!(
+            !role_text(&spans, SpanRole::ToolPath).contains("/tmp"),
+            "quoted /tmp must stay a string: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolString).contains("./foo")
+                || role_text(&spans, SpanRole::ToolString).contains("/tmp"),
+            "quoted spans remain strings: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn highlight_file_line_preserves_text_and_highlights_rust() {
+        let source = "fn main() { let x = \"hi\"; }";
+        let spans = highlight_file_line(Path::new("app.rs"), source);
+        assert_eq!(concat(&spans), source);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.style.fg.is_some() || !matches!(s.style.role, SpanRole::Plain)),
+            "rust line should be highlighted: {spans:?}"
+        );
+        assert!(
+            role_text(&spans, SpanRole::ToolString).contains("hi"),
+            "string scope maps to ToolString: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn highlight_file_line_unknown_extension_preserves_text() {
+        let source = "hello world";
+        let spans = highlight_file_line(Path::new("file.unknownextxyz"), source);
+        assert_eq!(concat(&spans), source);
+        assert!(spans.iter().all(|s| s.source_range.is_some()));
+    }
+
+    #[test]
+    fn highlight_fallback_keeps_text_and_source_range() {
+        let source = "cd /tmp";
+        let spans = highlight_bash(source);
+        assert_eq!(concat(&spans), source);
+        let mut pos = 0u64;
+        for span in &spans {
+            let range = span.source_range.as_ref().expect("source range");
+            assert_eq!(range.start, pos);
+            assert_eq!((range.end - range.start) as usize, span.text.len());
+            pos = range.end;
+        }
+        assert_eq!(pos, source.len() as u64);
+    }
+}

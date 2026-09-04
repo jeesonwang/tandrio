@@ -24,6 +24,7 @@ nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }
 ratatui = { workspace = true }
 serde = { workspace = true }
+syntect = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -31,6 +32,7 @@ toml = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 uuid = { workspace = true }
+vte = { workspace = true }
 
 [dev-dependencies]
 clap = { workspace = true }

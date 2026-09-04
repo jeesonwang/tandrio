@@ -1,5 +1,12 @@
 use std::ops::Range;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalColor {
+    #[allow(dead_code)]
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpanRole {
     #[default]
@@ -14,13 +21,25 @@ pub enum SpanRole {
     ToolDiffInsert,
     ToolDiffDelete,
     ToolNumber,
+    ToolCommand,
+    ToolArgument,
+    ToolString,
+    ToolVariable,
+    ToolOperator,
+    #[allow(dead_code)]
+    ToolMatch,
+    ToolAuxiliary,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpanStyle {
     pub role: SpanRole,
+    pub fg: Option<TerminalColor>,
+    pub bg: Option<TerminalColor>,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
     pub dim: bool,
 }
 

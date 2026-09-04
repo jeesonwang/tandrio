@@ -7,6 +7,7 @@ mod markdown;
 mod render;
 mod scrollback;
 mod slash;
+mod syntax_highlight;
 mod text_selection;
 mod theme;
 mod tool_display;
