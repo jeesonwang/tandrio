@@ -2,8 +2,8 @@ use nanobuild_tools::{
     accesses_for, format_agents_md_discovery_reminder, grant_for, is_auto_allow, is_edit_tool,
     normalize_path, parse_agents_md_discovery_reminder, preview_summary, resolve_path,
     within_write_boundary, ApprovedAccessSet, PermissionDecision, PolicyEvaluation, PolicyVerdict,
-    ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess, ToolContext, ToolOutputDelta,
-    WritePathGuard,
+    ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
+    ToolOutputDelta, ToolRunResult, WritePathGuard,
 };
 use nanobuild_types::{ConversationItem, ToolCall, ToolResultItem};
 use tokio::sync::mpsc;
@@ -295,10 +295,12 @@ async fn execute_prepared(
     );
     let name = prepared.call.name.clone();
     let call_id = prepared.call.id.clone();
+    let started = nanobuild_tools::started_display(&name, &prepared.args);
     let _ = ctx.events.send(SessionEvent::ToolStarted {
         call_id: call_id.clone(),
         name: name.clone(),
         summary: prepared.summary,
+        display: started,
     });
     let (out_tx, mut out_rx) = mpsc::channel::<ToolOutputDelta>(TOOL_OUTPUT_CHANNEL_CAPACITY);
     let events = ctx.events.clone();
@@ -329,7 +331,7 @@ async fn execute_prepared(
         )
         .await;
     drop(out_tx);
-    match background_task_id(&prepared.call.name, &result.prompt_text, &ctx.bridge.tasks) {
+    match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
         Some(id) => {
             ctx.bridge.tasks.attach_pump(&id, pump);
         }
@@ -346,6 +348,7 @@ async fn execute_prepared(
         summary: result.summary.clone(),
         preview: preview.to_string(),
         preview_truncated,
+        display: result.display,
     });
     let mut discovered = Vec::new();
     for path in discovery_targets(&ctx, &prepared.call.name, &prepared.accesses) {
@@ -472,6 +475,17 @@ async fn persist_agents_md_reminder(
     ctx.chat
         .push_system_reminder(format_agents_md_discovery_reminder(discovered))
         .await
+}
+
+fn pump_task_id(name: &str, result: &ToolRunResult, tasks: &TaskRegistry) -> Option<String> {
+    if let Some(ToolDisplayData::Execute(display)) = &result.display {
+        if let Some(id) = display.task_id.as_deref() {
+            if tasks.snapshot(id).is_some() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    background_task_id(name, &result.prompt_text, tasks)
 }
 
 fn background_task_id(name: &str, prompt_text: &str, tasks: &TaskRegistry) -> Option<String> {

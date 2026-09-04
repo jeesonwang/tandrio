@@ -18,7 +18,9 @@ use nanobuild_shell::{
     AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring,
     TurnOutcome,
 };
-use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
+use nanobuild_tools::{
+    AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
+};
 use nanobuild_types::{
     ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
@@ -369,6 +371,7 @@ async fn one_tool_then_final_text() {
             summary,
             preview,
             preview_truncated: false,
+            ..
         } if call_id == "c1"
             && name == "read_file"
             && summary == "README (1-1 of 1)"
@@ -1310,5 +1313,81 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
         }
     }
     assert!(saw_later, "later chunk should stream as name=bash");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn structured_display_on_bash_tool_started() {
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "bash", r#"{"command":"printf hello"}"#)],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolStarted {
+            name,
+            display: Some(ToolDisplayData::Execute(display)),
+            ..
+        } if name == "bash" && display.command == "printf hello" && display.task_id.is_none()
+    )));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn structured_display_on_background_bash_tool_finished() {
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"sleep 30","background":true}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let events = recv_until_ended(&mut ev).await;
+    let chat = ChatStateHandle::load(h.session_path(), "sys".into())
+        .await
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    let prompt_text = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.as_str()),
+            _ => None,
+        })
+        .expect("tool result prompt_text");
+    let id = prompt_text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("task_id: "))
+        .map(str::trim)
+        .expect("task_id line still present in prompt_text");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolFinished {
+            display: Some(ToolDisplayData::Execute(display)),
+            ..
+        } if display.task_id.as_deref() == Some(id)
+    )));
     h.send(SessionCommand::Shutdown);
 }

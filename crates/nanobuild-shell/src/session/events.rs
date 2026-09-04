@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use nanobuild_tools::ToolDisplayData;
 use tokio::sync::mpsc;
 
 use super::TurnOutcome;
@@ -36,6 +37,7 @@ pub enum SessionEvent {
         call_id: String,
         name: String,
         summary: String,
+        display: Option<ToolDisplayData>,
     },
     ToolFinished {
         call_id: String,
@@ -44,6 +46,7 @@ pub enum SessionEvent {
         summary: String,
         preview: String,
         preview_truncated: bool,
+        display: Option<ToolDisplayData>,
     },
     ToolOutputDelta {
         call_id: String,

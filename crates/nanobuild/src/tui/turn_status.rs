@@ -145,6 +145,7 @@ impl TurnStatus {
                 call_id,
                 name,
                 summary,
+                ..
             } => {
                 self.writing_tool_names.clear();
                 self.start_running_tool(call_id, name, summary, now);

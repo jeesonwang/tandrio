@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use nanobuild_shell::{SessionEvent, TurnOutcome};
-use nanobuild_tools::tool_argument_summary;
+use nanobuild_tools::{tool_argument_summary, ToolDisplayData};
 use nanobuild_types::ConversationItem;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -63,6 +63,7 @@ pub enum TranscriptEntry {
         output_truncated: bool,
         collapsed: bool,
         status: ToolStatus,
+        display: Option<ToolDisplayData>,
     },
     Worked {
         id: EntryId,
@@ -207,9 +208,10 @@ impl TranscriptModel {
                 call_id,
                 name,
                 summary,
+                display,
             } => {
                 self.finish_thought(tick);
-                self.tool_started(call_id, name, summary);
+                self.tool_started(call_id, name, summary, display.clone());
             }
             SessionEvent::ToolFinished {
                 call_id,
@@ -218,8 +220,17 @@ impl TranscriptModel {
                 summary,
                 preview,
                 preview_truncated,
+                display,
             } => {
-                self.finish_running(call_id, name, *ok, summary, preview, *preview_truncated);
+                self.finish_running(
+                    call_id,
+                    name,
+                    *ok,
+                    summary,
+                    preview,
+                    *preview_truncated,
+                    display.clone(),
+                );
             }
             SessionEvent::ToolOutputDelta {
                 call_id,
@@ -268,6 +279,7 @@ impl TranscriptModel {
             output_truncated: false,
             collapsed: readonly_tool(name),
             status: ToolStatus::Running,
+            display: None,
         });
     }
 
@@ -377,6 +389,7 @@ impl TranscriptModel {
                             output_truncated,
                             collapsed: readonly_tool(&call.name),
                             status,
+                            display: None,
                         });
                     }
                 }
@@ -495,18 +508,26 @@ impl TranscriptModel {
         }
     }
 
-    fn tool_started(&mut self, call_id: &str, name: &str, summary: &str) {
+    fn tool_started(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        summary: &str,
+        display: Option<ToolDisplayData>,
+    ) {
         let mut merged = false;
         if let Some(TranscriptEntry::Tool {
             call_id: last_call_id,
             name: last_name,
             summary: last_summary,
+            display: last_display,
             ..
         }) = self.last_running_mut()
         {
             if last_name == name && last_call_id.is_none() {
                 *last_call_id = Some(call_id.to_string());
                 *last_summary = summary.to_string();
+                *last_display = display.clone();
                 merged = true;
             }
         }
@@ -525,6 +546,7 @@ impl TranscriptModel {
             output_truncated: false,
             collapsed: readonly_tool(name),
             status: ToolStatus::Running,
+            display,
         });
     }
 
@@ -597,6 +619,7 @@ impl TranscriptModel {
         final_summary: &str,
         preview: &str,
         preview_truncated: bool,
+        display: Option<ToolDisplayData>,
     ) {
         let mut found = false;
         if let Some(TranscriptEntry::Tool {
@@ -605,9 +628,13 @@ impl TranscriptModel {
             output_truncated,
             summary,
             status,
+            display: stored_display,
             ..
         }) = self.tool_mut(call_id, name)
         {
+            if display.is_some() {
+                *stored_display = display;
+            }
             if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
                 *summary = final_summary.to_string();
             } else if name == "grep" && !final_summary.is_empty() {
@@ -817,6 +844,7 @@ fn truncate_display(text: &str, max_cols: usize) -> String {
 mod tests {
     use super::*;
     use crate::tui::render::render_entry;
+    use nanobuild_tools::{ExecuteDisplay, ToolDisplayData};
     use nanobuild_types::{ApiBackend, ProviderScope, ReasoningItem};
 
     fn now() -> chrono::DateTime<chrono::Local> {
@@ -857,6 +885,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 summary: ".".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -881,6 +910,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -902,6 +932,7 @@ mod tests {
                 summary: "exit 0".into(),
                 preview: "final output".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -939,6 +970,7 @@ mod tests {
                     call_id: call_id.into(),
                     name: "list_dir".into(),
                     summary: summary.into(),
+                    display: None,
                 },
                 now(),
                 tick(),
@@ -956,6 +988,7 @@ mod tests {
                     summary: summary.into(),
                     preview: preview.into(),
                     preview_truncated: false,
+                    display: None,
                 },
                 now(),
                 tick(),
@@ -1071,6 +1104,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "write_file".into(),
                 summary: "a.rs (1 lines)".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1083,6 +1117,7 @@ mod tests {
                 summary: "1 lines".into(),
                 preview: "wrote a.rs".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1108,6 +1143,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "write_file".into(),
                 summary: "a.rs (1 lines)".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1120,6 +1156,7 @@ mod tests {
                 summary: "1 lines".into(),
                 preview: "wrote a.rs".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1372,6 +1409,7 @@ mod tests {
                 summary: "exit 0".into(),
                 preview: "ignored".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1637,6 +1675,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1682,6 +1721,7 @@ mod tests {
                     call_id: "live".into(),
                     name: name.into(),
                     summary: "summary".into(),
+                    display: None,
                 },
                 now(),
                 tick(),
@@ -1768,6 +1808,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "grep".into(),
                 summary: r#""fn rgb" in src/tui"#.into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1780,6 +1821,7 @@ mod tests {
                 summary: "3 matches".into(),
                 preview: String::new(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1801,6 +1843,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1853,6 +1896,7 @@ mod tests {
                 summary: "exit 0".into(),
                 preview: "final output".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1880,6 +1924,7 @@ mod tests {
                     call_id: call_id.into(),
                     name: "bash".into(),
                     summary: summary.into(),
+                    display: None,
                 },
                 now(),
                 tick(),
@@ -1896,6 +1941,7 @@ mod tests {
                 summary: "second".into(),
                 preview: "second body".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1908,6 +1954,7 @@ mod tests {
                 summary: "first".into(),
                 preview: "first body".into(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -2009,6 +2056,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -2047,6 +2095,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -2068,6 +2117,7 @@ mod tests {
                 summary: "exit 0".into(),
                 preview: "authoritative tail\n".into(),
                 preview_truncated: true,
+                display: None,
             },
             now(),
             tick(),
@@ -2083,5 +2133,110 @@ mod tests {
         };
         assert_eq!(output, "authoritative tail\n");
         assert!(truncated);
+    }
+
+    #[test]
+    fn tool_display_keeps_finished_execute_data() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "printf hello".into(),
+                display: Some(ToolDisplayData::Execute(ExecuteDisplay {
+                    command: "printf hello".into(),
+                    task_id: None,
+                })),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "exit 0".into(),
+                preview: "hello".into(),
+                preview_truncated: false,
+                display: Some(ToolDisplayData::Execute(ExecuteDisplay {
+                    command: "printf hello".into(),
+                    task_id: Some("task-1".into()),
+                })),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Execute(display)),
+                ..
+            } => {
+                assert_eq!(display.command, "printf hello");
+                assert_eq!(display.task_id.as_deref(), Some("task-1"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_display_keeps_started_when_finished_is_none() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "printf hello".into(),
+                display: Some(ToolDisplayData::Execute(ExecuteDisplay {
+                    command: "printf hello".into(),
+                    task_id: None,
+                })),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                summary: "exit 0".into(),
+                preview: "hello".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Execute(display)),
+                ..
+            } => {
+                assert_eq!(display.command, "printf hello");
+                assert!(display.task_id.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_display_replace_items_leaves_none() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"printf hello"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "hello\n"),
+        ]);
+        match &t.entries()[0] {
+            TranscriptEntry::Tool { display: None, .. } => {}
+            other => panic!("{other:?}"),
+        }
     }
 }

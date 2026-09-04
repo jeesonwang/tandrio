@@ -9,6 +9,7 @@ use super::{
     render_entry_painted_with_cwd, EntryId, LineStyle, PaintedLine, ToolFrame, ToolStatus,
     TranscriptEntry, TranscriptModel,
 };
+use nanobuild_tools::ToolDisplayData;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -51,6 +52,7 @@ struct CachedEntry {
     lines: Vec<CachedLine>,
     gap_after: usize,
     snapshot: TranscriptEntry,
+    member_keys: Vec<MemberCacheKey>,
 }
 
 struct DisplayEntry<'a> {
@@ -58,7 +60,15 @@ struct DisplayEntry<'a> {
     member_ids: Vec<EntryId>,
     member_output_ranges: Vec<MemberOutputRange>,
     snapshot: Cow<'a, TranscriptEntry>,
+    members: Vec<&'a TranscriptEntry>,
     gap_after: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemberCacheKey {
+    id: EntryId,
+    display: Option<ToolDisplayData>,
+    output: String,
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +165,7 @@ impl ScrollbackCache {
                 cached.id == entry.snapshot.id()
                     && cached.member_ids == entry.member_ids
                     && cached.snapshot == *entry.snapshot.as_ref()
+                    && cached.member_keys == member_cache_keys(entry)
                     && cached.gap_after == entry.gap_after
             })
             .count();
@@ -183,6 +194,7 @@ impl ScrollbackCache {
                 lines,
                 gap_after: entry.gap_after,
                 snapshot: entry.snapshot.as_ref().clone(),
+                member_keys: member_cache_keys(entry),
             });
             start_line += len + entry.gap_after;
         }
@@ -536,7 +548,36 @@ fn single_display_entry<'a>(entry_index: usize, entry: &'a TranscriptEntry) -> D
         member_ids: vec![entry.id()],
         member_output_ranges: Vec::new(),
         snapshot: Cow::Borrowed(entry),
+        members: vec![entry],
         gap_after: 0,
+    }
+}
+
+fn member_cache_keys(entry: &DisplayEntry<'_>) -> Vec<MemberCacheKey> {
+    entry
+        .members
+        .iter()
+        .map(|member| member_cache_key(member))
+        .collect()
+}
+
+fn member_cache_key(entry: &TranscriptEntry) -> MemberCacheKey {
+    match entry {
+        TranscriptEntry::Tool {
+            id,
+            display,
+            output,
+            ..
+        } => MemberCacheKey {
+            id: *id,
+            display: display.clone(),
+            output: output.clone(),
+        },
+        other => MemberCacheKey {
+            id: other.id(),
+            display: None,
+            output: String::new(),
+        },
     }
 }
 
@@ -584,7 +625,9 @@ fn grouped_display_entry<'a>(
             output_truncated: false,
             collapsed,
             status: ToolStatus::Ok,
+            display: None,
         }),
+        members: members.iter().collect(),
         gap_after: 0,
     }
 }
@@ -793,6 +836,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "ls".into(),
+                display: None,
             },
             now,
             tick,
@@ -825,6 +869,7 @@ mod tests {
                 call_id: call_id.into(),
                 name: name.into(),
                 summary: summary.into(),
+                display: None,
             },
             now(),
             tick(),
@@ -837,6 +882,7 @@ mod tests {
                 summary: summary.into(),
                 preview: String::new(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1180,6 +1226,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "ls".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1335,6 +1382,7 @@ mod tests {
                     call_id: call_id.into(),
                     name: "read_file".into(),
                     summary: summary.into(),
+                    display: None,
                 },
                 now(),
                 tick(),
@@ -1349,6 +1397,7 @@ mod tests {
                     summary: summary.into(),
                     preview: String::new(),
                     preview_truncated: false,
+                    display: None,
                 },
                 now(),
                 tick(),
@@ -1383,6 +1432,7 @@ mod tests {
                 summary: "src/a.rs".into(),
                 preview: String::new(),
                 preview_truncated: false,
+                display: None,
             },
             now(),
             tick(),
@@ -1496,6 +1546,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "查看差异\n$ git diff".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1563,6 +1614,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),
@@ -1654,6 +1706,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 summary: "build".into(),
+                display: None,
             },
             now(),
             tick(),

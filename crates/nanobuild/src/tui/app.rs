@@ -2681,6 +2681,7 @@ mod tests {
             call_id: call_id.into(),
             name: name.into(),
             summary: summary.into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: call_id.into(),
@@ -2689,6 +2690,7 @@ mod tests {
             summary: summary.into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
     }
 
@@ -3770,6 +3772,7 @@ mod tests {
             call_id: "c1".into(),
             name: "grep".into(),
             summary: r#""fn span_style|fn code_style|fn link_style|SpanRole::" in crates/nanobuild/src/tui/markdown.rs"#.into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -3778,6 +3781,7 @@ mod tests {
             summary: "19 matches".into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
 
         v.draw().expect("draw long search title");
@@ -3812,6 +3816,7 @@ mod tests {
             call_id: "c1".into(),
             name: "grep".into(),
             summary: r#""fn rgb" in src/tui"#.into(),
+            display: None,
         });
         let output = ["turn_status.rs", "card.rs", "app.rs"]
             .into_iter()
@@ -3951,6 +3956,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "cargo test".into(),
+            display: None,
         });
         v.tick(started);
         let (running_y, running) = row_above_input(&v);
@@ -4020,6 +4026,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "cargo test".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4028,6 +4035,7 @@ mod tests {
             summary: "exit 0".into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
         v.tick(started);
         let (_, status) = row_above_input(&v);
@@ -4043,11 +4051,13 @@ mod tests {
             call_id: "slow".into(),
             name: "bash".into(),
             summary: "slow command".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "fast".into(),
             name: "read_file".into(),
             summary: "fast file".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "fast".into(),
@@ -4056,6 +4066,7 @@ mod tests {
             summary: "done".into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
 
         let status = v
@@ -4076,6 +4087,7 @@ mod tests {
             summary: "done".into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
         let status = v.turn_status.line(now, 80, None).expect("waiting status");
         let text = status
@@ -4149,6 +4161,7 @@ mod tests {
             call_id: "late".into(),
             name: "bash".into(),
             summary: "late tool".into(),
+            display: None,
         });
 
         let status = v
@@ -4178,6 +4191,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "cargo test".into(),
+            display: None,
         });
         v.tick(started);
         assert!(v.needs_frame());
@@ -4195,6 +4209,7 @@ mod tests {
             summary: "exit 0".into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
         v.tick(started + TOOL_ANIMATION_INTERVAL * 2);
         assert!(v.needs_frame());
@@ -4223,6 +4238,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "cargo test".into(),
+            display: None,
         });
 
         let started = Instant::now();
@@ -4314,6 +4330,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "失败\n$ false".into(),
+            display: None,
         });
         failed.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4322,6 +4339,7 @@ mod tests {
             summary: "失败\n$ false".into(),
             preview: "boom\n".into(),
             preview_truncated: false,
+            display: None,
         });
         expand_first_tool(&mut failed);
         failed.draw().expect("draw failed tool");
@@ -4341,6 +4359,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "成功\n$ true".into(),
+            display: None,
         });
         ok.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4349,6 +4368,7 @@ mod tests {
             summary: "成功\n$ true".into(),
             preview: "done\n".into(),
             preview_truncated: false,
+            display: None,
         });
         expand_first_tool(&mut ok);
         ok.draw().expect("draw ok tool");
@@ -4368,6 +4388,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "运行\n$ cargo test".into(),
+            display: None,
         });
         running.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -4433,6 +4454,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "查看当前 git 状态，了解有哪些更改\n$ git status".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4441,11 +4463,13 @@ Untracked files:
             summary: "查看当前 git 状态，了解有哪些更改\n$ git status".into(),
             preview: preview.into(),
             preview_truncated: false,
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c2".into(),
             name: "bash".into(),
             summary: "查看修改的文件统计\n$ git diff --stat".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c2".into(),
@@ -4454,6 +4478,7 @@ Untracked files:
             summary: "查看修改的文件统计\n$ git diff --stat".into(),
             preview: " crates/nanobuild/src/tui/render.rs | 12 +++++++++++-\n".into(),
             preview_truncated: false,
+            display: None,
         });
         v.draw().expect("draw expanded");
         assert!(
@@ -4501,6 +4526,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "查看差异\n$ git diff".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4509,6 +4535,7 @@ Untracked files:
             summary: "查看差异\n$ git diff".into(),
             preview: "diff --git a/card.rs b/card.rs\n--- a/card.rs\n+++ b/card.rs\n@@ -1 +1 @@\n-old\n+new\n context\n".into(),
             preview_truncated: false,
+            display: None,
         });
         v.draw().expect("draw diff");
         let buf = v.test_backend().buffer();
@@ -4555,6 +4582,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "检查\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4563,6 +4591,7 @@ Untracked files:
             summary: "检查\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
             preview: "diff --git a/card.rs b/card.rs\n".into(),
             preview_truncated: false,
+            display: None,
         });
         v.draw().expect("draw tool");
 
@@ -4605,6 +4634,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "查看 card.rs 的更改\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
@@ -4613,6 +4643,7 @@ Untracked files:
             summary: "查看 card.rs 的更改\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
             preview: "diff --git a/card.rs b/card.rs\n+added line\n".into(),
             preview_truncated: false,
+            display: None,
         });
         v.draw().expect("draw narrow tool");
         assert_no_horizontal_overflow(&v);
@@ -4647,6 +4678,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "cargo test".into(),
+            display: None,
         });
         v.tick(now + TOOL_ANIMATION_INTERVAL);
         v.set_permission_ask(Some(("bash", "cargo test")));
@@ -5010,6 +5042,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -5653,6 +5686,7 @@ Untracked files:
             call_id: "top".into(),
             name: "bash".into(),
             summary: "top".into(),
+            display: None,
         });
         fill_users(&mut v, 40);
         v.apply_event(&SessionEvent::ReasoningDelta {
@@ -5709,6 +5743,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         let _ = v.draw();
         let ids = v.transcript.interactive_ids();
@@ -5781,6 +5816,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -5821,6 +5857,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "暂存所有更改并提交\n$ git add -A && git commit -m \"feat: x\"".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -5916,6 +5953,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         let _ = v.draw();
         let ids = v.transcript.interactive_ids();
@@ -5949,6 +5987,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -6051,6 +6090,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -6192,6 +6232,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         fill_users(&mut v, 80);
         let now = Instant::now();
@@ -6519,6 +6560,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "c1".into(),
@@ -6561,6 +6603,7 @@ Untracked files:
             call_id: "old".into(),
             name: "bash".into(),
             summary: "build".into(),
+            display: None,
         });
         v.apply_event(&SessionEvent::ToolOutputDelta {
             call_id: "old".into(),
@@ -6709,6 +6752,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             summary: "ls".into(),
+            display: None,
         });
         let _ = v.draw_at(compact_at);
         let tool = v
@@ -6725,6 +6769,7 @@ Untracked files:
             summary: "exit 0".into(),
             preview: String::new(),
             preview_truncated: false,
+            display: None,
         });
         assert!(v.transcript.entry(tool).is_some_and(|e| matches!(
             e,
