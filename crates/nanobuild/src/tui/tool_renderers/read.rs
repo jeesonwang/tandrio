@@ -36,9 +36,10 @@ fn render_members(members: &[RenderToolMember<'_>]) -> Option<Vec<ToolLogicalLin
 
 fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = vec![details_line(display)];
+    let rows = content_rows(display);
     let width = gutter_width(display);
     let hanging = width + 1;
-    for (index, text) in display.content.lines().enumerate() {
+    for (index, text) in rows.iter().enumerate() {
         lines.push(code_line(
             &display.path,
             display.start_line + index,
@@ -67,7 +68,7 @@ fn details_line(display: &ReadDisplay) -> ToolLogicalLine {
 }
 
 fn range_text(display: &ReadDisplay) -> String {
-    let count = display.content.lines().count();
+    let count = content_rows(display).len();
     if count == 0 {
         format!("(0 of {})", display.total_lines)
     } else {
@@ -76,6 +77,19 @@ fn range_text(display: &ReadDisplay) -> String {
             "({}-{} of {})",
             display.start_line, end, display.total_lines
         )
+    }
+}
+
+// `str::lines()` drops a trailing empty row left by `join("\n")`.
+fn content_rows(display: &ReadDisplay) -> Vec<&str> {
+    if display.content.is_empty() {
+        if display.start_line > 0 && display.total_lines > 0 {
+            vec![""]
+        } else {
+            Vec::new()
+        }
+    } else {
+        display.content.split('\n').collect()
     }
 }
 
@@ -119,7 +133,7 @@ fn marker_line(text: &str) -> ToolLogicalLine {
 }
 
 fn gutter_width(display: &ReadDisplay) -> usize {
-    let count = display.content.lines().count();
+    let count = content_rows(display).len();
     let last = if count == 0 {
         display.start_line
     } else {
@@ -266,6 +280,33 @@ mod tests {
         line.spans.iter().all(|span| span.text.is_empty())
     }
 
+    fn render_read(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
+        let data = ToolDisplayData::Read(display.clone());
+        render(RenderToolContext {
+            name: "read_file",
+            display: Some(&data),
+            members: &[],
+            output: "",
+            output_base_offset: 0,
+            output_truncated: false,
+            width: 80,
+            cwd: None,
+        })
+    }
+
+    fn line_text(line: &ToolLogicalLine) -> String {
+        line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    fn gutter_numbers(lines: &[ToolLogicalLine]) -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style.role == SpanRole::ToolNumber)
+            .map(|span| span.text.trim().to_string())
+            .collect()
+    }
+
     #[test]
     fn read_continuation_row_keeps_gutter_width_without_repeating_number() {
         let lines = render_read_at_width(&sample_read_display(), 12);
@@ -297,5 +338,57 @@ mod tests {
         assert!(lines
             .iter()
             .any(|line| line.auxiliary && line.spans.is_empty() || line_is_group_separator(line)));
+    }
+
+    #[test]
+    fn read_trailing_blank_line_keeps_last_empty_row_and_range_end() {
+        let display = ReadDisplay {
+            path: "file.rs".into(),
+            start_line: 1,
+            total_lines: 2,
+            content: "fn x() {}\n".into(),
+            truncated: false,
+        };
+        let lines = render_read(&display);
+        assert!(
+            line_text(&lines[0]).contains("(1-2 of 2)"),
+            "{}",
+            line_text(&lines[0])
+        );
+        assert_eq!(gutter_numbers(&lines), ["1", "2"]);
+        assert_eq!(line_text(&lines[2]).trim(), "2");
+    }
+
+    #[test]
+    fn read_single_empty_line_is_not_an_empty_slice() {
+        let blank = ReadDisplay {
+            path: "file.rs".into(),
+            start_line: 4,
+            total_lines: 10,
+            content: String::new(),
+            truncated: false,
+        };
+        let blank_lines = render_read(&blank);
+        assert!(
+            line_text(&blank_lines[0]).contains("(4-4 of 10)"),
+            "{}",
+            line_text(&blank_lines[0])
+        );
+        assert_eq!(gutter_numbers(&blank_lines), ["4"]);
+
+        let empty = ReadDisplay {
+            path: "file.rs".into(),
+            start_line: 0,
+            total_lines: 10,
+            content: String::new(),
+            truncated: false,
+        };
+        let empty_lines = render_read(&empty);
+        assert!(
+            line_text(&empty_lines[0]).contains("(0 of 10)"),
+            "{}",
+            line_text(&empty_lines[0])
+        );
+        assert!(gutter_numbers(&empty_lines).is_empty());
     }
 }
