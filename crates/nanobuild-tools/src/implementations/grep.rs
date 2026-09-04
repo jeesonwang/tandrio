@@ -12,6 +12,10 @@ use tokio::process::Command;
 use crate::paths::resolve_path;
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::{
+    clamp_display_text, SearchDisplay, SearchGroup, SearchLine, SearchLineKind, ToolDisplayData,
+    MAX_DISPLAY_BYTES,
+};
 
 const CONTENT_LINE_DEFAULT: usize = 200;
 const CONTENT_LINE_LIMIT: usize = 2_000;
@@ -376,7 +380,21 @@ impl Tool for GrepTool {
         } else {
             format!("{match_count} matches")
         };
-        ToolRunResult::new(true, prompt_text, summary)
+        let scope = args.path.as_deref().or(args.glob.as_deref()).unwrap_or(".");
+        ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Search(
+            SearchDisplay {
+                pattern: clamp_display_text(&args.pattern, MAX_DISPLAY_BYTES),
+                scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
+                groups: parse_search_groups(
+                    &stdout,
+                    head_limit,
+                    &args.pattern,
+                    args.case_insensitive,
+                    args.multiline,
+                ),
+                truncated,
+            },
+        ))
     }
 }
 
@@ -510,12 +528,7 @@ fn format_content_output(
     head_limit: usize,
     force_truncated: bool,
 ) -> (String, usize, bool) {
-    let mut lines: Vec<String> = stdout.lines().map(trim_line).collect();
-    let mut truncated = force_truncated;
-    if lines.len() > head_limit {
-        truncated = true;
-        lines.truncate(head_limit);
-    }
+    let (lines, truncated) = content_lines(stdout, head_limit, force_truncated);
     if lines.iter().all(|line| line.is_empty()) {
         return ("No matches found".into(), 0, false);
     }
@@ -524,6 +537,97 @@ fn format_content_output(
     let mut out = vec![format!("Found {at_least}{match_count} matching lines")];
     out.extend(lines);
     (out.join("\n"), match_count, truncated)
+}
+
+fn content_lines(stdout: &str, head_limit: usize, force_truncated: bool) -> (Vec<String>, bool) {
+    let mut lines: Vec<String> = stdout.lines().map(trim_line).collect();
+    let mut truncated = force_truncated;
+    if lines.len() > head_limit {
+        truncated = true;
+        lines.truncate(head_limit);
+    }
+    (lines, truncated)
+}
+
+fn parse_search_groups(
+    stdout: &str,
+    head_limit: usize,
+    pattern: &str,
+    case_insensitive: bool,
+    multiline: bool,
+) -> Vec<SearchGroup> {
+    let (lines, _) = content_lines(stdout, head_limit, false);
+    let mut groups = Vec::new();
+    let mut current: Option<SearchGroup> = None;
+    for line in lines {
+        if line.is_empty() || line == "--" {
+            continue;
+        }
+        if let Some(separator) = numbered_separator(&line) {
+            let group = current.get_or_insert_with(|| SearchGroup {
+                path: String::new(),
+                lines: Vec::new(),
+            });
+            let (line_number, text) = split_numbered_line(&line);
+            let kind = if separator == ':' {
+                SearchLineKind::Match
+            } else {
+                SearchLineKind::Context
+            };
+            let matched_ranges = if kind == SearchLineKind::Match {
+                match_ranges(pattern, &text, case_insensitive, multiline)
+            } else {
+                Vec::new()
+            };
+            group.lines.push(SearchLine {
+                line_number,
+                kind,
+                text,
+                matched_ranges,
+            });
+        } else {
+            if let Some(group) = current.take() {
+                if !group.path.is_empty() || !group.lines.is_empty() {
+                    groups.push(group);
+                }
+            }
+            current = Some(SearchGroup {
+                path: line,
+                lines: Vec::new(),
+            });
+        }
+    }
+    if let Some(group) = current {
+        if !group.path.is_empty() || !group.lines.is_empty() {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+fn split_numbered_line(line: &str) -> (usize, String) {
+    let trimmed = line.trim_start();
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let line_number = trimmed[..digits].parse().unwrap_or(0);
+    let text = trimmed.get(digits + 1..).unwrap_or("").to_string();
+    (line_number, text)
+}
+
+fn match_ranges(
+    pattern: &str,
+    text: &str,
+    case_insensitive: bool,
+    multiline: bool,
+) -> Vec<std::ops::Range<usize>> {
+    let mut builder = regex::RegexBuilder::new(pattern);
+    builder.case_insensitive(case_insensitive);
+    if multiline {
+        builder.dot_matches_new_line(true);
+    }
+    let Ok(re) = builder.build() else {
+        return Vec::new();
+    };
+    re.find_iter(text).map(|m| m.start()..m.end()).collect()
 }
 
 #[cfg(test)]

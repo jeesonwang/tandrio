@@ -857,7 +857,7 @@ mod tests {
     use std::time::Instant;
 
     use nanobuild_shell::{SessionEvent, TurnOutcome};
-    use nanobuild_tools::{ReadDisplay, ToolDisplayData};
+    use nanobuild_tools::{ListDisplay, ListRow, ReadDisplay, ToolDisplayData};
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -951,6 +951,43 @@ mod tests {
 
     fn finish_tool(model: &mut TranscriptModel, call_id: &str, name: &str, summary: &str) {
         finish_tool_with_status(model, call_id, name, summary, true);
+    }
+
+    fn finish_list_with_display(
+        model: &mut TranscriptModel,
+        call_id: &str,
+        root: &str,
+        rows: Vec<ListRow>,
+    ) {
+        let display = Some(ToolDisplayData::List(ListDisplay {
+            root: root.into(),
+            rows,
+            entry_count: 1,
+            truncated: false,
+        }));
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: call_id.into(),
+                name: "list_dir".into(),
+                summary: root.into(),
+                display: display.clone(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: "list_dir".into(),
+                ok: true,
+                summary: root.into(),
+                preview: root.into(),
+                preview_truncated: false,
+                display,
+            },
+            now(),
+            tick(),
+        );
     }
 
     fn finish_read_with_display(
@@ -1142,6 +1179,49 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("b.rs")));
         assert!(lines.iter().any(|line| line.contains("fn a")));
         assert!(lines.iter().any(|line| line.contains("fn b")));
+    }
+
+    #[test]
+    fn grouped_list_expanded_height_includes_each_member_display() {
+        let mut model = TranscriptModel::default();
+        finish_list_with_display(
+            &mut model,
+            "l1",
+            "src",
+            vec![ListRow::File {
+                path: "a.rs".into(),
+                depth: 1,
+            }],
+        );
+        finish_list_with_display(
+            &mut model,
+            "l2",
+            "tests",
+            vec![ListRow::File {
+                path: "b.rs".into(),
+                depth: 1,
+            }],
+        );
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let collapsed_height = cache.total_lines();
+
+        model.set_collapsed(id, false);
+        cache.sync(&model, 80);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert!(
+            cache.total_lines() > collapsed_height,
+            "expanded grouped lists must grow with member content: {lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("src")));
+        assert!(lines.iter().any(|line| line.contains("tests")));
+        assert!(lines.iter().any(|line| line.contains("a.rs")));
+        assert!(lines.iter().any(|line| line.contains("b.rs")));
     }
 
     #[test]

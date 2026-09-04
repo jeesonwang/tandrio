@@ -10,6 +10,7 @@ globset = { workspace = true }
 ignore = { workspace = true }
 libc = "0.2"
 nanobuild-types = { path = "../nanobuild-types" }
+regex = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

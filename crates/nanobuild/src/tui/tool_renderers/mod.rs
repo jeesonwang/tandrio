@@ -1,6 +1,8 @@
 mod edit;
 mod execute;
+mod list;
 mod read;
+mod search;
 
 use super::render::{prepare_tool_display_output, tool_output_spans};
 use super::text_selection::SelectionJoiner;
@@ -12,9 +14,9 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
         ToolProfile::Execute => execute::render(ctx),
         ToolProfile::Edit => edit::render(ctx),
         ToolProfile::Read => read::render(ctx),
-        ToolProfile::Search | ToolProfile::List | ToolProfile::Task | ToolProfile::Generic => {
-            render_generic(ctx)
-        }
+        ToolProfile::Search => search::render(ctx),
+        ToolProfile::List => list::render(ctx),
+        ToolProfile::Task | ToolProfile::Generic => render_generic(ctx),
     }
 }
 

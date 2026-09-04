@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::paths::{resolve_path, workspace_display_path};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::{clamp_display_text, ListDisplay, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
 const TOP_K_EXTENSIONS: usize = 3;
@@ -65,7 +66,7 @@ impl Tool for ListDirTool {
         let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
         let (mut tree, truncated) = build_tree(&root, ctx);
         let entry_count = tree.files.len().saturating_add(tree.subdirs.len());
-        let body = budget_expand(
+        let (body, rows) = budget_expand(
             &mut tree,
             DEFAULT_MAX_OUTPUT_CHARS,
             TOP_K_EXTENSIONS,
@@ -85,7 +86,14 @@ impl Tool for ListDirTool {
         } else {
             format!("{summary_path} ({entry_count} {noun})")
         };
-        ToolRunResult::new(true, prompt_text, summary)
+        ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::List(
+            ListDisplay {
+                root: clamp_display_text(&summary_path, MAX_DISPLAY_BYTES),
+                rows,
+                entry_count,
+                truncated,
+            },
+        ))
     }
 }
 
@@ -269,27 +277,36 @@ impl DirNode {
         (self.depth + 1) * 2 + s.len() + 1
     }
 
-    fn render_expanded(&self, top_k: usize) -> String {
+    fn render_expanded(&self, top_k: usize, mut rows: Option<&mut Vec<ListRow>>) -> String {
         let mut out = String::new();
         for name in self.all_subitems_sorted() {
             out.push_str(&self.subitem_line(name));
             out.push('\n');
+            if let Some(rows) = rows.as_deref_mut() {
+                rows.push(list_entry_row(name, self.depth + 1));
+            }
             if let Some(child) = self.children.get(name) {
-                out.push_str(&child.render_subtree(top_k));
+                out.push_str(&child.render_subtree(top_k, rows.as_deref_mut()));
             }
         }
         out
     }
 
-    fn render_subtree(&self, top_k: usize) -> String {
+    fn render_subtree(&self, top_k: usize, mut rows: Option<&mut Vec<ListRow>>) -> String {
         if self.is_expanded {
-            return self.render_expanded(top_k);
+            return self.render_expanded(top_k, rows);
         }
         let summary = self.summary_str(top_k);
         if summary.is_empty() {
             return String::new();
         }
         let indent = "  ".repeat(self.depth + 1);
+        if let Some(rows) = rows.as_mut() {
+            rows.push(ListRow::Summary {
+                depth: self.depth + 1,
+                text: summary.clone(),
+            });
+        }
         format!("{indent}{summary}\n")
     }
 }
@@ -361,7 +378,7 @@ fn budget_expand(
     top_k: usize,
     truncated: bool,
     truncation_notice: &str,
-) -> String {
+) -> (String, Vec<ListRow>) {
     let cutoff_msg = if truncated {
         format!(
             "\nNote: there are more than {MAX_GLOBAL_ITEMS} items in the directory, \
@@ -371,14 +388,17 @@ fn budget_expand(
         String::new()
     };
     if root.files.is_empty() && root.subdirs.is_empty() {
-        return cutoff_msg;
+        let mut out = String::new();
+        let mut rows = Vec::new();
+        push_notice(&mut out, &mut rows, &cutoff_msg);
+        return (out, rows);
     }
     root.is_expanded = true;
-    let root_expanded = root.render_expanded(top_k);
+    let root_expanded = root.render_expanded(top_k, None);
     if root_expanded.len() > max_chars {
-        let mut out = render_truncated_root(root, max_chars, top_k, truncation_notice);
-        out.push_str(&cutoff_msg);
-        return out;
+        let (mut out, mut rows) = render_truncated_root(root, max_chars, top_k, truncation_notice);
+        push_notice(&mut out, &mut rows, &cutoff_msg);
+        return (out, rows);
     }
     let mut remaining = max_chars - root_expanded.len();
     let mut queue: VecDeque<Vec<String>> = VecDeque::new();
@@ -390,7 +410,7 @@ fn budget_expand(
             continue;
         };
         node.is_expanded = true;
-        let expanded = node.render_expanded(top_k);
+        let expanded = node.render_expanded(top_k, None);
         let summary_cost = node.summary_char_cost(top_k);
         if expanded.len() > remaining + summary_cost {
             node.is_expanded = false;
@@ -405,9 +425,10 @@ fn budget_expand(
             queue.push_back(child_path);
         }
     }
-    let mut out = root.render_expanded(top_k);
-    out.push_str(&cutoff_msg);
-    out
+    let mut rows = Vec::new();
+    let mut out = root.render_expanded(top_k, Some(&mut rows));
+    push_notice(&mut out, &mut rows, &cutoff_msg);
+    (out, rows)
 }
 
 fn navigate_mut<'a>(root: &'a mut DirNode, path: &[String]) -> Option<&'a mut DirNode> {
@@ -418,27 +439,68 @@ fn navigate_mut<'a>(root: &'a mut DirNode, path: &[String]) -> Option<&'a mut Di
     Some(node)
 }
 
-fn render_truncated_root(root: &DirNode, max_chars: usize, top_k: usize, notice: &str) -> String {
+fn render_truncated_root(
+    root: &DirNode,
+    max_chars: usize,
+    top_k: usize,
+    notice: &str,
+) -> (String, Vec<ListRow>) {
     let mut out = String::new();
+    let mut rows = Vec::new();
     let mut remaining = max_chars;
     let child_summary_indent = "  ".repeat(root.depth + 2);
     for name in root.all_subitems_sorted() {
         let mut chunk = root.subitem_line(name);
         chunk.push('\n');
-        if let Some(child) = root.children.get(name) {
+        let child_summary = root.children.get(name).and_then(|child| {
             let summary = child.summary_str(top_k);
-            if !summary.is_empty() {
-                chunk.push_str(&format!("{child_summary_indent}{summary}\n"));
-            }
+            (!summary.is_empty()).then_some(summary)
+        });
+        if let Some(summary) = child_summary.as_deref() {
+            chunk.push_str(&format!("{child_summary_indent}{summary}\n"));
         }
         if chunk.len() > remaining {
             break;
         }
         out.push_str(&chunk);
         remaining -= chunk.len();
+        rows.push(list_entry_row(name, root.depth + 1));
+        if let Some(summary) = child_summary {
+            rows.push(ListRow::Summary {
+                depth: root.depth + 2,
+                text: summary,
+            });
+        }
+    }
+    push_notice(&mut out, &mut rows, notice);
+    (out, rows)
+}
+
+fn list_entry_row(name: &str, depth: usize) -> ListRow {
+    if name.ends_with('/') {
+        ListRow::Directory {
+            path: name.to_string(),
+            depth,
+        }
+    } else {
+        ListRow::File {
+            path: name.to_string(),
+            depth,
+        }
+    }
+}
+
+fn push_notice(out: &mut String, rows: &mut Vec<ListRow>, notice: &str) {
+    if notice.is_empty() {
+        return;
     }
     out.push_str(notice);
-    out
+    let text = notice.trim();
+    if !text.is_empty() {
+        rows.push(ListRow::Notice {
+            text: text.to_string(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -690,11 +752,18 @@ mod tests {
             root.add_item(&["nested", &name], false);
         }
         root.sort_recursive();
-        let body = budget_expand(&mut root, 180, 3, false, "NOTICE");
+        let (body, rows) = budget_expand(&mut root, 180, 3, false, "NOTICE");
         assert!(
             body.contains("files in subtree") && body.contains("*.rs"),
             "expected subtree summary, got: {body}"
         );
         assert!(!body.contains("file_00_aaaaaaaaaaaaaaaa.rs"), "{body}");
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, ListRow::Summary { .. })));
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            ListRow::File { path, .. } if path.contains("file_00_aaaaaaaaaaaaaaaa.rs")
+        )));
     }
 }

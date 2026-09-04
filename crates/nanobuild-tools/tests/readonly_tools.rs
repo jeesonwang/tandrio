@@ -7,7 +7,9 @@ use tokio_util::sync::CancellationToken;
 use nanobuild_tools::implementations::grep::{GrepArgs, GrepTool};
 use nanobuild_tools::implementations::list_dir::{ListDirArgs, ListDirTool};
 use nanobuild_tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
-use nanobuild_tools::{preview_summary, Tool, ToolContext};
+use nanobuild_tools::{
+    preview_summary, ListRow, SearchLineKind, Tool, ToolContext, ToolDisplayData, ToolRunResult,
+};
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
@@ -470,4 +472,100 @@ fn list_dir_source_does_not_spawn_shell() {
     let list = include_str!("../src/implementations/list_dir.rs");
     assert!(!list.contains("Command::new"));
     assert!(!list.contains("std::process"));
+}
+
+mod structured_display {
+    use super::*;
+
+    async fn grep_two_files(pattern: &str) -> ToolRunResult {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), format!("hello {pattern} world\n")).unwrap();
+        fs::write(dir.path().join("b.rs"), format!("foo {pattern} bar\n")).unwrap();
+        let result = GrepTool
+            .run(
+                &ctx_at(&dir),
+                GrepArgs {
+                    pattern: pattern.into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        require_rg(&result);
+        result
+    }
+
+    async fn list_nested_and_large_dir() -> ToolRunResult {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        for i in 0..300 {
+            fs::write(
+                dir.path()
+                    .join(format!("file_{i:03}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt")),
+                "x",
+            )
+            .unwrap();
+        }
+        ListDirTool
+            .run(
+                &ctx_at(&dir),
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn grep_display_groups_files_and_computes_match_ranges() {
+        let result = grep_two_files("needle").await;
+        let ToolDisplayData::Search(display) = result.display.expect("search display") else {
+            panic!("expected search display");
+        };
+        assert_eq!(display.groups.len(), 2);
+        assert!(display.groups.iter().all(|group| !group.path.is_empty()));
+        let match_line = display
+            .groups
+            .iter()
+            .flat_map(|g| &g.lines)
+            .find(|line| line.kind == SearchLineKind::Match)
+            .unwrap();
+        assert!(match_line.line_number >= 1);
+        assert!(!match_line.matched_ranges.is_empty());
+        let span = &match_line.matched_ranges[0];
+        assert_eq!(&match_line.text[span.clone()], "needle");
+    }
+
+    #[tokio::test]
+    async fn list_dir_display_rows_match_budget_expand_visible_output() {
+        let result = list_nested_and_large_dir().await;
+        let ToolDisplayData::List(display) = result.display.expect("list display") else {
+            panic!("expected list display");
+        };
+        assert!(display
+            .rows
+            .iter()
+            .any(|row| matches!(row, ListRow::Directory { .. } | ListRow::File { .. })));
+        assert_eq!(
+            display
+                .rows
+                .iter()
+                .any(|row| matches!(row, ListRow::Summary { .. } | ListRow::Notice { .. })),
+            display.truncated
+                || result.prompt_text.contains("too large to list fully")
+                || result.summary.contains("truncated")
+        );
+        for row in &display.rows {
+            match row {
+                ListRow::File { path, .. } | ListRow::Directory { path, .. } => {
+                    assert!(
+                        result.prompt_text.contains(path),
+                        "display row {path} is not in prompt_text: {}",
+                        result.prompt_text
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 }
