@@ -513,6 +513,29 @@ fn numbered_separator(line: &str) -> Option<char> {
     }
 }
 
+fn looks_like_search_path(token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    token.contains('/')
+        || Path::new(token)
+            .extension()
+            .is_some_and(|ext| !ext.is_empty())
+}
+
+fn is_heading_line(line: &str, separator: char) -> bool {
+    if separator != '-' {
+        return false;
+    }
+    if looks_like_search_path(line) {
+        return true;
+    }
+    let trimmed = line.trim_start();
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    looks_like_search_path(trimmed.get(digits + 1..).unwrap_or(""))
+}
+
 fn trim_line(line: &str) -> String {
     if line.chars().count() > MAX_CHARS_PER_LINE {
         let mut trimmed: String = line.chars().take(MAX_CHARS_PER_LINE).collect();
@@ -564,38 +587,40 @@ fn parse_search_groups(
             continue;
         }
         if let Some(separator) = numbered_separator(&line) {
-            let group = current.get_or_insert_with(|| SearchGroup {
-                path: String::new(),
-                lines: Vec::new(),
-            });
-            let (line_number, text) = split_numbered_line(&line);
-            let kind = if separator == ':' {
-                SearchLineKind::Match
-            } else {
-                SearchLineKind::Context
-            };
-            let matched_ranges = if kind == SearchLineKind::Match {
-                match_ranges(pattern, &text, case_insensitive, multiline)
-            } else {
-                Vec::new()
-            };
-            group.lines.push(SearchLine {
-                line_number,
-                kind,
-                text,
-                matched_ranges,
-            });
-        } else {
-            if let Some(group) = current.take() {
-                if !group.path.is_empty() || !group.lines.is_empty() {
-                    groups.push(group);
-                }
+            if !is_heading_line(&line, separator) {
+                let group = current.get_or_insert_with(|| SearchGroup {
+                    path: String::new(),
+                    lines: Vec::new(),
+                });
+                let (line_number, text) = split_numbered_line(&line);
+                let kind = if separator == ':' {
+                    SearchLineKind::Match
+                } else {
+                    SearchLineKind::Context
+                };
+                let matched_ranges = if kind == SearchLineKind::Match {
+                    match_ranges(pattern, &text, case_insensitive, multiline)
+                } else {
+                    Vec::new()
+                };
+                group.lines.push(SearchLine {
+                    line_number,
+                    kind,
+                    text,
+                    matched_ranges,
+                });
+                continue;
             }
-            current = Some(SearchGroup {
-                path: line,
-                lines: Vec::new(),
-            });
         }
+        if let Some(group) = current.take() {
+            if !group.path.is_empty() || !group.lines.is_empty() {
+                groups.push(group);
+            }
+        }
+        current = Some(SearchGroup {
+            path: line,
+            lines: Vec::new(),
+        });
     }
     if let Some(group) = current {
         if !group.path.is_empty() || !group.lines.is_empty() {
@@ -665,6 +690,34 @@ mod tests {
 
     fn deny_env_session() -> SessionPolicy {
         deny_session("**/.env")
+    }
+
+    #[test]
+    fn parse_search_groups_keeps_date_prefixed_heading_as_path() {
+        let groups = parse_search_groups(
+            "2026-09-03-note.md\n2-before\n3:needle\nplain.rs\n1:needle\n",
+            200,
+            "needle",
+            false,
+            false,
+        );
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups[0].path.contains("2026-09-03-note.md"),
+            "date-prefixed heading should stay a path: {:?}",
+            groups[0].path
+        );
+        assert_ne!(groups[0].path, "09-03-note.md");
+        assert!(!groups[0].path.is_empty());
+        let match_line = groups[0]
+            .lines
+            .iter()
+            .find(|line| line.kind == SearchLineKind::Match)
+            .expect("match line");
+        assert_eq!(match_line.line_number, 3);
+        assert_eq!(groups[0].lines[0].kind, SearchLineKind::Context);
+        assert_eq!(groups[0].lines[0].line_number, 2);
+        assert_eq!(groups[1].path, "plain.rs");
     }
 
     #[test]

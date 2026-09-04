@@ -537,6 +537,48 @@ mod structured_display {
     }
 
     #[tokio::test]
+    async fn grep_date_prefixed_heading_stays_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("2026-09-03-note.md"),
+            "alpha\nbeta\nneedle here\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("plain.rs"), "needle also\n").unwrap();
+        let result = GrepTool
+            .run(
+                &ctx_at(&dir),
+                GrepArgs {
+                    pattern: "needle".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        require_rg(&result);
+        let ToolDisplayData::Search(display) = result.display.expect("search display") else {
+            panic!("expected search display");
+        };
+        let dated = display
+            .groups
+            .iter()
+            .find(|group| group.path.contains("2026-09-03-note.md"))
+            .expect("date-prefixed file should be a search group path");
+        assert!(!dated.path.is_empty());
+        assert_ne!(dated.path, "09-03-note.md");
+        let match_line = dated
+            .lines
+            .iter()
+            .find(|line| line.kind == SearchLineKind::Match)
+            .expect("match line");
+        assert_eq!(match_line.line_number, 3);
+        assert_ne!(match_line.line_number, 2026);
+        assert!(display
+            .groups
+            .iter()
+            .any(|group| group.path.contains("plain.rs")));
+    }
+
+    #[tokio::test]
     async fn list_dir_display_rows_match_budget_expand_visible_output() {
         let result = list_nested_and_large_dir().await;
         let ToolDisplayData::List(display) = result.display.expect("list display") else {

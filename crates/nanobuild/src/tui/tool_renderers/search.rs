@@ -234,6 +234,42 @@ mod tests {
     }
 
     #[test]
+    fn search_date_prefixed_heading_keeps_path_not_year_number() {
+        let display = SearchDisplay {
+            pattern: "needle".into(),
+            scope: ".".into(),
+            groups: vec![SearchGroup {
+                path: "2026-09-03-note.md".into(),
+                lines: vec![SearchLine {
+                    line_number: 12,
+                    kind: SearchLineKind::Match,
+                    text: "needle".into(),
+                    matched_ranges: vec![0..6],
+                }],
+            }],
+            truncated: false,
+        };
+        let lines = render_search(&display);
+        assert!(
+            lines.iter().any(|line| {
+                line.spans.iter().any(|span| {
+                    span.text.contains("2026-09-03-note.md")
+                        && span.style.role == SpanRole::ToolPath
+                })
+            }),
+            "date-prefixed heading should render as a path"
+        );
+        assert!(
+            !lines.iter().any(|line| {
+                line.spans.iter().any(|span| {
+                    span.style.role == SpanRole::ToolNumber && span.text.contains("2026")
+                })
+            }),
+            "year prefix must not be a ToolNumber"
+        );
+    }
+
+    #[test]
     fn search_emphasizes_only_matched_ranges() {
         let lines = render_search(&sample_search_display());
         assert!(lines.iter().any(|line| line
