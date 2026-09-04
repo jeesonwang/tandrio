@@ -688,6 +688,7 @@ fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn painted_tool(
     name: &str,
     summary: &str,

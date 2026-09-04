@@ -4641,30 +4641,36 @@ Untracked files:
         let hunk_y = find_row(&v, "@@ -1").expect("hunk row");
         let context_y = find_row(&v, " context").expect("context row");
 
-        let rail_x = (0..buf.area().width)
-            .find(|&x| buf[(x, insert_y)].symbol() == "│")
-            .expect("insert rail");
         let insert_x = (0..buf.area().width)
             .find(|&x| buf[(x, insert_y)].symbol() == "+")
             .expect("insert plus");
-        assert_eq!(buf[(insert_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
-        assert_ne!(buf[(rail_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
+        assert_eq!(buf[(insert_x, insert_y)].bg, Color::Reset);
+        assert_ne!(buf[(insert_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
+        assert_eq!(buf[(insert_x, insert_y)].fg, rgb(FG));
+        assert_ne!(buf[(insert_x, insert_y)].fg, rgb(DIFF_INSERT));
         let delete_x = (0..buf.area().width)
             .find(|&x| buf[(x, delete_y)].symbol() == "-")
             .expect("delete minus");
-        assert_eq!(buf[(delete_x, delete_y)].bg, rgb(DIFF_DELETE_BG));
+        assert_eq!(buf[(delete_x, delete_y)].bg, Color::Reset);
+        assert_ne!(buf[(delete_x, delete_y)].bg, rgb(DIFF_DELETE_BG));
+        assert_eq!(buf[(delete_x, delete_y)].fg, rgb(FG));
+        assert_ne!(buf[(delete_x, delete_y)].fg, rgb(DIFF_DELETE));
         let meta_x = (0..buf.area().width)
             .find(|&x| buf[(x, meta_y)].symbol() == "d")
             .expect("diff meta");
         assert_eq!(buf[(meta_x, meta_y)].bg, Color::Reset);
+        assert_eq!(buf[(meta_x, meta_y)].fg, rgb(FG));
+        assert_ne!(buf[(meta_x, meta_y)].fg, rgb(DIFF_META));
         let hunk_x = (0..buf.area().width)
             .find(|&x| buf[(x, hunk_y)].symbol() == "@")
             .expect("hunk mark");
-        assert_ne!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_META));
-        assert_eq!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_HUNK));
+        assert_eq!(buf[(hunk_x, hunk_y)].bg, Color::Reset);
+        assert_eq!(buf[(hunk_x, hunk_y)].fg, rgb(FG));
+        assert_ne!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_HUNK));
         let context_x = (0..buf.area().width)
             .find(|&x| buf[(x, context_y)].symbol() == "c")
             .expect("context text");
+        assert_eq!(buf[(context_x, context_y)].fg, rgb(FG));
         assert_ne!(buf[(context_x, context_y)].bg, rgb(DIFF_INSERT_BG));
         assert_ne!(buf[(context_x, context_y)].bg, rgb(DIFF_DELETE_BG));
     }

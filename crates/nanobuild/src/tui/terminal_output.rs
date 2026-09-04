@@ -412,7 +412,7 @@ impl Perform for TerminalGrid {
     fn execute(&mut self, byte: u8) {
         match byte {
             0x08 => self.cursor_col = self.cursor_col.saturating_sub(1),
-            0x0A | 0x0B | 0x0C => self.newline(),
+            0x0A..=0x0C => self.newline(),
             0x0D => self.cursor_col = 0,
             _ => {}
         }

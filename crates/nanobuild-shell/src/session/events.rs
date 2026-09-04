@@ -114,6 +114,7 @@ fn session_event_channel_with_limit(
 }
 
 impl SessionEventSender {
+    #[allow(clippy::result_large_err)]
     pub fn send(&self, event: SessionEvent) -> Result<(), mpsc::error::SendError<SessionEvent>> {
         let cost = tool_output_cost(&event);
         if cost > 0 && !self.reserve_tool_output(cost) {

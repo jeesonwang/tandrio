@@ -11,6 +11,7 @@ pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);
 pub const DIM: (u8, u8, u8) = (0x6A, 0x6A, 0x6A);
 
 /// Secondary body text used for expanded tool output.
+#[allow(dead_code)]
 pub const TOOL_OUTPUT: (u8, u8, u8) = (0xB8, 0xB8, 0xB8);
 
 /// Paths inside expanded tool commands and output.

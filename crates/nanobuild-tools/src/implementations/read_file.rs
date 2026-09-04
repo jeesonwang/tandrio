@@ -649,7 +649,11 @@ mod tests {
     #[tokio::test]
     async fn read_display_last_empty_line_keeps_start_line() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("app.rs"), "fn first() {}\nfn second() {}\n\n").unwrap();
+        std::fs::write(
+            dir.path().join("app.rs"),
+            "fn first() {}\nfn second() {}\n\n",
+        )
+        .unwrap();
         let result = ReadFileTool
             .run(
                 &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),

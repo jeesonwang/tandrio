@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn copying_ansi_progress_uses_visible_text() {
         let copied = copy_tool_output("bash", "\x1b[31mred\x1b[0m\n10%\r20%\n");
-        assert_eq!(copied.contains('\u{1b}'), false);
+        assert!(!copied.contains('\u{1b}'));
         assert!(copied.contains("red"));
         assert!(copied.contains("20%"));
         assert!(!copied.contains("10%"));

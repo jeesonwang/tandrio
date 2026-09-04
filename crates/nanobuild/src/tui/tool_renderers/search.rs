@@ -159,6 +159,7 @@ fn plain(text: &str) -> MdSpan {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use nanobuild_tools::{
         SearchDisplay, SearchGroup, SearchLine, SearchLineKind, ToolDisplayData,

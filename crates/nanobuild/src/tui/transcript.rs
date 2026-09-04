@@ -615,6 +615,7 @@ impl TranscriptModel {
         self.entries.get_mut(index)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_running(
         &mut self,
         call_id: &str,
