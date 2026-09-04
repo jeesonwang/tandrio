@@ -8,6 +8,7 @@ mod render;
 mod scrollback;
 mod slash;
 mod syntax_highlight;
+mod terminal_output;
 mod text_selection;
 mod theme;
 mod tool_display;

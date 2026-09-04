@@ -10,6 +10,8 @@ use nanobuild_types::ConversationItem;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
+use super::tool_display::ToolProfile;
+
 const TOOL_SUMMARY_COLS: usize = 80;
 const TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 static NEXT_RENDER_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -359,6 +361,7 @@ impl TranscriptModel {
                                         &mut output,
                                         &mut output_truncated,
                                         content,
+                                        preserve_tool_controls(&call.name),
                                     ));
                             }
                         }
@@ -575,6 +578,7 @@ impl TranscriptModel {
                 output,
                 output_truncated,
                 text,
+                preserve_tool_controls(name),
             ));
             found = true;
         }
@@ -652,6 +656,7 @@ impl TranscriptModel {
                     output,
                     output_truncated,
                     preview,
+                    preserve_tool_controls(name),
                 ));
             }
             *output_truncated |= preview_truncated;
@@ -694,16 +699,32 @@ impl TranscriptModel {
     }
 }
 
-fn append_capped_output(output: &mut String, truncated: &mut bool, text: &str) -> u64 {
-    output.extend(text.chars().filter_map(|c| {
-        if c == '\r' {
-            Some('\n')
-        } else if c == '\n' || c == '\t' || !c.is_control() {
-            Some(c)
-        } else {
-            None
-        }
-    }));
+fn preserve_tool_controls(name: &str) -> bool {
+    matches!(
+        ToolProfile::for_name(name),
+        ToolProfile::Execute | ToolProfile::Task
+    )
+}
+
+fn append_capped_output(
+    output: &mut String,
+    truncated: &mut bool,
+    text: &str,
+    preserve_controls: bool,
+) -> u64 {
+    if preserve_controls {
+        output.push_str(text);
+    } else {
+        output.extend(text.chars().filter_map(|c| {
+            if c == '\r' {
+                Some('\n')
+            } else if c == '\n' || c == '\t' || !c.is_control() {
+                Some(c)
+            } else {
+                None
+            }
+        }));
+    }
     if output.len() <= TOOL_OUTPUT_BYTES {
         return 0;
     }
@@ -955,10 +976,115 @@ mod tests {
                 assert!(*output_truncated);
                 assert!(output.len() <= TOOL_OUTPUT_BYTES);
                 assert!(output.ends_with("later终"));
-                assert!(output.contains('\n'));
+                assert!(output.contains('\r'));
+                assert_eq!(output, "final output\rlater终");
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn start_named_tool(t: &mut TranscriptModel, call_id: &str, name: &str) {
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: call_id.into(),
+                name: name.into(),
+                summary: name.into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+    }
+
+    fn tool_output(t: &TranscriptModel) -> &str {
+        match &t.entries()[0] {
+            TranscriptEntry::Tool { output, .. } => output,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn execute_and_task_tools_preserve_esc_and_cr() {
+        for name in ["bash", "get_task_output", "kill_task"] {
+            let mut t = TranscriptModel::default();
+            start_named_tool(&mut t, "c1", name);
+            t.apply_event(
+                &SessionEvent::ToolOutputDelta {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    text: "10%\r20%\n\x1b[31mred\x1b[0m".into(),
+                },
+                now(),
+                tick(),
+            );
+            let output = tool_output(&t);
+            assert!(
+                output.contains('\r'),
+                "{name} should keep CR, got {output:?}"
+            );
+            assert!(
+                output.contains('\u{1b}'),
+                "{name} should keep ESC, got {output:?}"
+            );
+            assert_eq!(output, "10%\r20%\n\x1b[31mred\x1b[0m");
+        }
+    }
+
+    #[test]
+    fn non_terminal_tools_still_strip_controls() {
+        let mut t = TranscriptModel::default();
+        start_named_tool(&mut t, "c1", "grep");
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "grep".into(),
+                text: "a\rb\x1b[31mc".into(),
+            },
+            now(),
+            tick(),
+        );
+        let output = tool_output(&t);
+        assert!(!output.contains('\r'));
+        assert!(!output.contains('\u{1b}'));
+        assert_eq!(output, "a\nb[31mc");
+    }
+
+    #[test]
+    fn truncated_bash_output_recovers_from_incomplete_leading_escape() {
+        use crate::tui::terminal_output::{TerminalLimits, TerminalOutput};
+
+        let mut t = TranscriptModel::default();
+        start_named_tool(&mut t, "c1", "bash");
+        let incomplete = "\x1b[38;2";
+        let visible = "RECOVERED";
+        let pad_len = TOOL_OUTPUT_BYTES - incomplete.len() - visible.len();
+        let text = format!(
+            "{}{incomplete}m{}{visible}",
+            "x".repeat(32),
+            "y".repeat(pad_len.saturating_sub(1))
+        );
+        t.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text,
+            },
+            now(),
+            tick(),
+        );
+        let output = tool_output(&t);
+        assert!(output.len() <= TOOL_OUTPUT_BYTES);
+        assert!(
+            output.starts_with('\u{1b}') || output.contains('\u{1b}'),
+            "kept tail should still contain an escape, got {:?}",
+            &output[..output.len().min(16)]
+        );
+        let parsed = TerminalOutput::parse(output, TerminalLimits::production());
+        assert!(
+            parsed.plain_text().contains("RECOVERED"),
+            "visible tail after truncated CSI must remain, got {:?}",
+            parsed.plain_text()
+        );
     }
 
     #[test]

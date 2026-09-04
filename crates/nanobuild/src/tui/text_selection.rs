@@ -165,6 +165,64 @@ fn grapheme_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::terminal_output::{TerminalLimits, TerminalOutput};
+    use crate::tui::tool_display::ToolProfile;
+
+    fn copy_tool_output(name: &str, raw: &str) -> String {
+        let lines = visible_tool_lines(name, raw);
+        let Some(last) = lines.iter().rposition(|line| !line.text.is_empty()) else {
+            return String::new();
+        };
+        let last_width = UnicodeWidthStr::width(lines[last].text.as_str());
+        let selection = TextSelection {
+            anchor: TextPoint { line: 0, column: 0 },
+            head: TextPoint {
+                line: last,
+                column: last_width.saturating_sub(1),
+            },
+        };
+        selected_text(selection, |line| lines.get(line).cloned()).unwrap_or_default()
+    }
+
+    fn visible_tool_lines(name: &str, raw: &str) -> Vec<SelectableLine> {
+        match ToolProfile::for_name(name) {
+            ToolProfile::Execute | ToolProfile::Task => {
+                let parsed = TerminalOutput::parse(raw, TerminalLimits::test());
+                let plain = parsed.plain_text();
+                parsed
+                    .styled_lines()
+                    .into_iter()
+                    .map(|spans| {
+                        let mut text = String::new();
+                        for span in spans {
+                            if let Some(range) = span.source_range {
+                                let start = range.start as usize;
+                                let end = range.end as usize;
+                                if start <= end && end <= plain.len() {
+                                    text.push_str(&plain[start..end]);
+                                    continue;
+                                }
+                            }
+                            text.push_str(&span.text);
+                        }
+                        SelectableLine {
+                            text,
+                            display_start: 0,
+                            joiner: SelectionJoiner::Newline,
+                        }
+                    })
+                    .collect()
+            }
+            _ => raw
+                .split('\n')
+                .map(|text| SelectableLine {
+                    text: text.to_string(),
+                    display_start: 0,
+                    joiner: SelectionJoiner::Newline,
+                })
+                .collect(),
+        }
+    }
 
     #[test]
     fn wide_grapheme_columns_copy_whole_characters() {
@@ -204,5 +262,14 @@ mod tests {
             .as_deref(),
             Some("pha\n第二")
         );
+    }
+
+    #[test]
+    fn copying_ansi_progress_uses_visible_text() {
+        let copied = copy_tool_output("bash", "\x1b[31mred\x1b[0m\n10%\r20%\n");
+        assert_eq!(copied.contains('\u{1b}'), false);
+        assert!(copied.contains("red"));
+        assert!(copied.contains("20%"));
+        assert!(!copied.contains("10%"));
     }
 }
