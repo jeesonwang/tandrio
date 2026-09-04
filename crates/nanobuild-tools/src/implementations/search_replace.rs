@@ -1,11 +1,15 @@
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use similar::TextDiff;
+use similar::{ChangeTag, TextDiff};
 
 use crate::anchored::write_nofollow;
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::{
+    clamp_display_text, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
+    MAX_DISPLAY_BYTES,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchReplaceArgs {
@@ -120,18 +124,120 @@ impl Tool for SearchReplaceTool {
             );
         }
 
-        let diff = TextDiff::from_lines(&src, &new)
-            .unified_diff()
-            .context_radius(3)
-            .header(&args.file_path, &args.file_path)
-            .to_string();
+        let (hunks, additions, deletions) = structured_edit(&src, &new);
+        let diff = unified_summary(&args.file_path, &hunks);
 
         ToolRunResult::new(
             true,
             format!("updated {}", args.file_path),
             format!("{}\n{diff}", args.file_path),
         )
+        .with_display(ToolDisplayData::Edit(EditDisplay {
+            path: clamp_display_text(&args.file_path, MAX_DISPLAY_BYTES),
+            kind: EditKind::Update,
+            hunks: cap_hunks(hunks),
+            additions,
+            deletions,
+            line_count: None,
+            preview: None,
+        }))
     }
+}
+
+fn structured_edit(old: &str, new: &str) -> (Vec<DiffHunk>, usize, usize) {
+    let diff = TextDiff::from_lines(old, new);
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut hunks = Vec::new();
+    for group in diff.grouped_ops(3) {
+        let Some(first) = group.first() else { continue };
+        let header = format!(
+            "@@ -{},{} +{},{} @@",
+            first.old_range().start.saturating_add(1),
+            group.iter().map(|op| op.old_range().len()).sum::<usize>(),
+            first.new_range().start.saturating_add(1),
+            group.iter().map(|op| op.new_range().len()).sum::<usize>(),
+        );
+        let mut lines = Vec::new();
+        for op in &group {
+            for change in diff.iter_changes(op) {
+                let text = change.value().trim_end_matches('\n').to_string();
+                let (kind, old_line, new_line) = match change.tag() {
+                    ChangeTag::Equal => (
+                        DiffLineKind::Context,
+                        change.old_index().map(|i| i + 1),
+                        change.new_index().map(|i| i + 1),
+                    ),
+                    ChangeTag::Delete => {
+                        deletions += 1;
+                        (
+                            DiffLineKind::Delete,
+                            change.old_index().map(|i| i + 1),
+                            None,
+                        )
+                    }
+                    ChangeTag::Insert => {
+                        additions += 1;
+                        (
+                            DiffLineKind::Insert,
+                            None,
+                            change.new_index().map(|i| i + 1),
+                        )
+                    }
+                };
+                lines.push(DiffLine {
+                    old_line,
+                    new_line,
+                    kind,
+                    text,
+                });
+            }
+        }
+        hunks.push(DiffHunk { header, lines });
+    }
+    (hunks, additions, deletions)
+}
+
+fn unified_summary(path: &str, hunks: &[DiffHunk]) -> String {
+    let mut out = format!("--- {path}\n+++ {path}\n");
+    for hunk in hunks {
+        out.push_str(&hunk.header);
+        out.push('\n');
+        for line in &hunk.lines {
+            let sign = match line.kind {
+                DiffLineKind::Insert => '+',
+                DiffLineKind::Delete => '-',
+                DiffLineKind::Context | DiffLineKind::Hunk => ' ',
+            };
+            out.push(sign);
+            out.push_str(&line.text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn cap_hunks(hunks: Vec<DiffHunk>) -> Vec<DiffHunk> {
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for hunk in hunks {
+        if used >= MAX_DISPLAY_BYTES {
+            break;
+        }
+        let header = clamp_display_text(&hunk.header, MAX_DISPLAY_BYTES - used);
+        used += header.len();
+        let mut lines = Vec::new();
+        for mut line in hunk.lines {
+            if used >= MAX_DISPLAY_BYTES {
+                break;
+            }
+            line.text = clamp_display_text(&line.text, MAX_DISPLAY_BYTES - used);
+            used += line.text.len();
+            lines.push(line);
+        }
+        out.push(DiffHunk { header, lines });
+    }
+    out
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use crate::anchored::write_nofollow;
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::{clamp_display_text, EditDisplay, EditKind, ToolDisplayData, MAX_DISPLAY_BYTES};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WriteFileArgs {
@@ -40,6 +41,7 @@ impl Tool for WriteFileTool {
                 return permission_denied(&reason);
             }
         }
+        let existed = std::fs::symlink_metadata(&path).is_ok();
         let write_result =
             if let Some(root) = ctx.write_guard.as_ref().and_then(|g| g.write_root(&path)) {
                 write_nofollow(&root, &path, args.content.as_bytes())
@@ -61,11 +63,25 @@ impl Tool for WriteFileTool {
         }
 
         let n = args.content.lines().count();
+        let kind = if existed {
+            EditKind::Update
+        } else {
+            EditKind::Create
+        };
         ToolRunResult::new(
             true,
             format!("wrote {n} lines to {}", args.path),
             format!("{} ({n} lines)", args.path),
         )
+        .with_display(ToolDisplayData::Edit(EditDisplay {
+            path: clamp_display_text(&args.path, MAX_DISPLAY_BYTES),
+            kind,
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            line_count: Some(n),
+            preview: Some(clamp_display_text(&args.content, MAX_DISPLAY_BYTES)),
+        }))
     }
 }
 

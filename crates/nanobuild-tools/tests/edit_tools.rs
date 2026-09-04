@@ -5,11 +5,76 @@ use tokio_util::sync::CancellationToken;
 use nanobuild_tools::implementations::search_replace::{SearchReplaceArgs, SearchReplaceTool};
 use nanobuild_tools::implementations::write_file::{WriteFileArgs, WriteFileTool};
 use nanobuild_tools::{
-    mutation_intent_for, preview_summary, MutationIntent, Tool, ToolBridge, ToolContext,
+    mutation_intent_for, preview_summary, DiffLineKind, EditKind, MutationIntent, Tool, ToolBridge,
+    ToolContext, ToolDisplayData, ToolRunResult,
 };
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+}
+
+async fn run_search_replace(file: &str, old: &str, new: &str) -> ToolRunResult {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(file), format!("{old}\n")).unwrap();
+    SearchReplaceTool
+        .run(
+            &ctx_at(&dir),
+            SearchReplaceArgs {
+                file_path: file.into(),
+                old_string: old.into(),
+                new_string: new.into(),
+                replace_all: false,
+            },
+        )
+        .await
+}
+
+async fn run_write_file(path: &str, content: &str) -> ToolRunResult {
+    let dir = tempfile::tempdir().unwrap();
+    WriteFileTool
+        .run(
+            &ctx_at(&dir),
+            WriteFileArgs {
+                path: path.into(),
+                content: content.into(),
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn search_replace_display_has_update_hunks() {
+    let result = run_search_replace("file.rs", "old", "new").await;
+    let ToolDisplayData::Edit(display) = result.display.expect("edit display") else {
+        panic!("expected edit display");
+    };
+    assert_eq!(display.path, "file.rs");
+    assert_eq!(display.kind, EditKind::Update);
+    assert!(display.additions >= 1);
+    assert!(display.deletions >= 1);
+    assert!(display.hunks.iter().any(|hunk| {
+        hunk.lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Delete)
+            && hunk
+                .lines
+                .iter()
+                .any(|line| line.kind == DiffLineKind::Insert)
+    }));
+    assert_eq!(result.prompt_text, "updated file.rs");
+}
+
+#[tokio::test]
+async fn write_file_create_has_preview_not_fake_diff() {
+    let result = run_write_file("new.rs", "fn main() {}\n").await;
+    let ToolDisplayData::Edit(display) = result.display.expect("edit display") else {
+        panic!("expected edit display");
+    };
+    assert_eq!(display.kind, EditKind::Create);
+    assert_eq!(display.line_count, Some(1));
+    assert!(display.hunks.is_empty());
+    assert_eq!(display.preview.as_deref(), Some("fn main() {}\n"));
+    assert_eq!(result.prompt_text, "wrote 1 lines to new.rs");
 }
 
 #[tokio::test]

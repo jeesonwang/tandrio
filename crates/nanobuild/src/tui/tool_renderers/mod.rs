@@ -1,3 +1,4 @@
+mod edit;
 mod execute;
 
 use super::render::{prepare_tool_display_output, tool_output_spans};
@@ -8,8 +9,8 @@ use super::{MdSpan, SpanStyle};
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     match ToolProfile::for_name(ctx.name) {
         ToolProfile::Execute => execute::render(ctx),
-        ToolProfile::Edit
-        | ToolProfile::Read
+        ToolProfile::Edit => edit::render(ctx),
+        ToolProfile::Read
         | ToolProfile::Search
         | ToolProfile::List
         | ToolProfile::Task
@@ -17,7 +18,7 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     }
 }
 
-fn render_generic(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
+pub(super) fn render_generic(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
     if ctx.output_truncated {
         lines.push(ToolLogicalLine {
