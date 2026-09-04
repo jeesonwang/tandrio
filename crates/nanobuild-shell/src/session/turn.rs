@@ -207,8 +207,9 @@ pub async fn process_conversation_turn(
             });
             return TurnOutcome::Error { message };
         }
-        // 只看 items：空 CC 流 items=[] → Empty；[Reasoning] → Completed。
-        // 不要用 final_text.is_empty() 兼判，以免空 Assistant 被当成 Completed。
+        // Judge completion from items only: an empty CC stream (items=[]) is Empty,
+        // while a response containing only Reasoning items is Completed.
+        // Do not also check final_text.is_empty(), which would misclassify an empty Assistant.
         if response.items.is_empty() {
             return TurnOutcome::Empty;
         }
@@ -248,12 +249,15 @@ pub(crate) async fn drain_sample(
     cancel: &CancellationToken,
     request_id: &str,
 ) -> SampleOut {
+    // Drain events for this request until it completes, fails, is cancelled, or
+    // the shared sampler event channel becomes unusable.
     let mut rx = sampler_events.lock().await;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                // submit 与这里的 cancel 由同一个 worker 顺序发送；即使 actor 的
-                // best-effort cancel 早于 SamplerActor 注册，这一次也在 submit 之后。
+                // submit and this cancel are sent sequentially by the same worker;
+                // even if the actor's best-effort cancel ran before registration,
+                // this cancellation happens after submit.
                 sampler.cancel(request_id);
                 return SampleOut::Outcome(TurnOutcome::Cancelled);
             }
@@ -581,7 +585,7 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["system", "user", "reasoning", "assistant"]);
-        // JSONL 重载后保持 scope 与 opaque bytes 一致
+        // Reloading JSONL preserves the scope and opaque bytes.
         let reloaded = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
             .await
             .unwrap();
