@@ -684,6 +684,10 @@ fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
             joiner: line.joiner,
         }]
     } else {
+        let mut wrapped = wrapped;
+        if let Some(last) = wrapped.last_mut() {
+            last.joiner = line.joiner;
+        }
         wrapped
     }
 }
@@ -1227,9 +1231,13 @@ fn take_suffix_cols(s: &str, cols: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::text_selection::{selected_text, TextPoint, TextSelection};
     use crate::tui::SpanRole;
     use nanobuild_shell::SessionEvent;
-    use nanobuild_tools::{TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus};
+    use nanobuild_tools::{
+        ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
+        ToolDisplayStatus,
+    };
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
@@ -2672,5 +2680,190 @@ diff --git a/script.sql b/script.sql
                     .spans
                     .iter()
                     .any(|span| span.style.role == SpanRole::Plain)));
+    }
+
+    fn copy_painted(lines: &[PaintedLine], start: usize, end: usize) -> String {
+        let start_line = lines[start]
+            .selectable
+            .as_ref()
+            .expect("start line is selectable");
+        let end_line = lines[end]
+            .selectable
+            .as_ref()
+            .expect("end line is selectable");
+        let end_width = UnicodeWidthStr::width(end_line.text.as_str());
+        selected_text(
+            TextSelection {
+                anchor: TextPoint {
+                    line: start,
+                    column: start_line.display_start,
+                },
+                head: TextPoint {
+                    line: end,
+                    column: end_line
+                        .display_start
+                        .saturating_add(end_width.saturating_sub(1)),
+                },
+            },
+            |line| {
+                lines
+                    .get(line)
+                    .and_then(|painted| painted.selectable.clone())
+            },
+        )
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn list_summary_and_notice_stay_in_tree_and_selectable() {
+        let mut t = task_entry(
+            "list_dir",
+            ToolDisplayData::List(ListDisplay {
+                root: "src".into(),
+                rows: vec![
+                    ListRow::Directory {
+                        path: "tui/".into(),
+                        depth: 1,
+                    },
+                    ListRow::Summary {
+                        depth: 2,
+                        text: "12 files (rs, toml)".into(),
+                    },
+                    ListRow::Notice {
+                        text: "too large to list fully".into(),
+                    },
+                ],
+                entry_count: 12,
+                truncated: true,
+            }),
+        );
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let texts: Vec<String> = painted.iter().map(painted_text).collect();
+        let root = texts
+            .iter()
+            .position(|text| text.contains("src"))
+            .expect("root path");
+        let directory = texts
+            .iter()
+            .position(|text| text.contains("tui/"))
+            .expect("directory");
+        let summary = texts
+            .iter()
+            .position(|text| text.contains("12 files"))
+            .expect("summary");
+        let notice = texts
+            .iter()
+            .position(|text| text.contains("too large to list fully"))
+            .expect("notice");
+        assert!(
+            root < directory && directory < summary && summary < notice,
+            "summary/notice must stay in the tree after the path, got {texts:?}"
+        );
+        for (label, index) in [("summary", summary), ("notice", notice)] {
+            let line = &painted[index];
+            assert!(
+                line.selectable.is_some(),
+                "{label} must stay selectable, not an unselectable marker: {line:?}"
+            );
+            assert!(
+                !(line.selectable.is_none()
+                    && line.spans.len() == 1
+                    && line.spans[0].style == dim_style()),
+                "{label} must not use unselectable marker style: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_logical_line_restores_logical_joiner_on_last_row() {
+        let line = ToolLogicalLine {
+            spans: vec![MdSpan {
+                text: "hello world extra".into(),
+                style: SpanStyle::default(),
+                source_range: None,
+            }],
+            joiner: SelectionJoiner::Newline,
+            auxiliary: false,
+            hanging_indent: 0,
+        };
+        let rows = wrap_logical_line(&line, 8);
+        assert!(rows.len() > 1, "expected the logical line to wrap");
+        assert_eq!(
+            rows.last().map(|row| row.joiner),
+            Some(SelectionJoiner::Newline)
+        );
+        for (index, row) in rows
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(rows.len().saturating_sub(2))
+        {
+            assert!(
+                matches!(row.joiner, SelectionJoiner::Space | SelectionJoiner::Empty),
+                "wrap continuation {index} must keep Space/Empty"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapping_read_logical_lines_copy_with_newline_between_them() {
+        let mut t = task_entry(
+            "read_file",
+            ToolDisplayData::Read(ReadDisplay {
+                path: "file.rs".into(),
+                start_line: 1,
+                total_lines: 2,
+                content: "hello world extra\nfoo".into(),
+                truncated: false,
+            }),
+        );
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+        let painted = render_entry_painted(&t.entries()[0], 18);
+        let texts: Vec<String> = painted.iter().map(painted_text).collect();
+        let first_rows: Vec<usize> = painted
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text = painted_text(line);
+                line.selectable.is_some()
+                    && (text.contains("hello") || text.contains("world") || text.contains("extra"))
+                    && !text.contains("file.rs")
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let foo = painted
+            .iter()
+            .position(|line| {
+                line.selectable.is_some()
+                    && painted_text(line).contains("foo")
+                    && !painted_text(line).contains("hello")
+            })
+            .expect("second logical line");
+        assert!(
+            first_rows.len() > 1,
+            "first read line should wrap: {texts:?}"
+        );
+        let last_wrap = *first_rows.last().expect("wrapped continuation");
+        assert!(last_wrap < foo, "continuation should precede the next line");
+        assert_eq!(
+            painted[last_wrap]
+                .selectable
+                .as_ref()
+                .map(|selectable| selectable.joiner),
+            Some(SelectionJoiner::Newline),
+            "last wrap row must keep the logical newline joiner: {texts:?}"
+        );
+        let copied = copy_painted(&painted, last_wrap, foo);
+        assert!(
+            copied.contains('\n'),
+            "wrapped logical lines must copy with a newline between them, got {copied:?}"
+        );
+        assert!(
+            !copied.contains("extra foo") && !copied.contains("world foo"),
+            "wrap continuation must not join the next logical line with a space: {copied:?}"
+        );
     }
 }

@@ -92,7 +92,7 @@ fn indented_aux(depth: usize, text: &str) -> ToolLogicalLine {
     ToolLogicalLine {
         spans: vec![plain(&indent(depth)), styled(text, SpanRole::ToolAuxiliary)],
         joiner: SelectionJoiner::Boundary,
-        auxiliary: true,
+        auxiliary: false,
         hanging_indent: 0,
     }
 }
@@ -101,7 +101,7 @@ fn aux_line(text: &str) -> ToolLogicalLine {
     ToolLogicalLine {
         spans: vec![styled(text, SpanRole::ToolAuxiliary)],
         joiner: SelectionJoiner::Boundary,
-        auxiliary: true,
+        auxiliary: false,
         hanging_indent: 0,
     }
 }
@@ -185,7 +185,10 @@ mod tests {
             .iter()
             .any(|line| line.spans.iter().any(|span| span.text.contains("tui/"))));
         assert!(lines.iter().any(|line| {
-            line.auxiliary && line.spans.iter().any(|span| span.text.contains("12 files"))
+            !line.auxiliary
+                && line.spans.iter().any(|span| {
+                    span.style.role == SpanRole::ToolAuxiliary && span.text.contains("12 files")
+                })
         }));
         assert!(lines.iter().any(|line| {
             line.spans
@@ -193,11 +196,11 @@ mod tests {
                 .any(|span| span.style.role == SpanRole::ToolPath && span.text.contains("tui/"))
         }));
         assert!(lines.iter().any(|line| {
-            line.auxiliary
-                && line
-                    .spans
-                    .iter()
-                    .any(|span| span.text.contains("too large to list fully"))
+            !line.auxiliary
+                && line.spans.iter().any(|span| {
+                    span.style.role == SpanRole::ToolAuxiliary
+                        && span.text.contains("too large to list fully")
+                })
         }));
     }
 
