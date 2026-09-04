@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::paths::{resolve_path, workspace_display_path};
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::{clamp_display_text, ReadDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 
 fn schema_default_offset() -> Option<i64> {
     Some(1)
@@ -115,15 +116,24 @@ impl Tool for ReadFileTool {
         } else {
             "0".to_string()
         };
+        let raw_content = lines[start..end].join("\n");
+        let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
+        let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
+        let start_line = if start < end { start + 1 } else { start };
+        let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
 
         ToolRunResult::new(
             true,
             prompt_text,
-            format!(
-                "{} ({range} of {total})",
-                workspace_display_path(&ctx.cwd, &args.target_file)
-            ),
+            format!("{display_path} ({range} of {total})"),
         )
+        .with_display(ToolDisplayData::Read(ReadDisplay {
+            path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
+            start_line,
+            total_lines: total as usize,
+            content,
+            truncated,
+        }))
     }
 }
 
@@ -136,7 +146,27 @@ mod tests {
         ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, WritePathGuard,
     };
     use crate::tool::Tool;
+    use crate::ToolDisplayData;
     use tokio_util::sync::CancellationToken;
+
+    async fn read_lines_2_3_of_three_line_rust_file() -> ToolRunResult {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.rs"),
+            "fn first() {}\nfn second() {}\nfn third() {}\n",
+        )
+        .unwrap();
+        ReadFileTool
+            .run(
+                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                ReadFileArgs {
+                    target_file: "app.rs".into(),
+                    offset: Some(2),
+                    limit: Some(2),
+                },
+            )
+            .await
+    }
 
     fn deny_env() -> SessionPolicy {
         let policy = PermissionPolicy::compile(&[PermissionRule {
@@ -576,5 +606,17 @@ mod tests {
             "{}",
             result.prompt_text
         );
+    }
+
+    #[tokio::test]
+    async fn read_display_uses_absolute_range_and_raw_content() {
+        let result = read_lines_2_3_of_three_line_rust_file().await;
+        let ToolDisplayData::Read(display) = result.display.expect("read display") else {
+            panic!("expected read display");
+        };
+        assert_eq!(display.start_line, 2);
+        assert_eq!(display.total_lines, 3);
+        assert!(!display.content.contains('|') || !display.content.starts_with("2|"));
+        assert!(result.prompt_text.contains("2|"));
     }
 }

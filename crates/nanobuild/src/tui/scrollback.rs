@@ -857,6 +857,7 @@ mod tests {
     use std::time::Instant;
 
     use nanobuild_shell::{SessionEvent, TurnOutcome};
+    use nanobuild_tools::{ReadDisplay, ToolDisplayData};
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -950,6 +951,44 @@ mod tests {
 
     fn finish_tool(model: &mut TranscriptModel, call_id: &str, name: &str, summary: &str) {
         finish_tool_with_status(model, call_id, name, summary, true);
+    }
+
+    fn finish_read_with_display(
+        model: &mut TranscriptModel,
+        call_id: &str,
+        path: &str,
+        content: &str,
+    ) {
+        let display = Some(ToolDisplayData::Read(ReadDisplay {
+            path: path.into(),
+            start_line: 1,
+            total_lines: content.lines().count().max(1),
+            content: content.into(),
+            truncated: false,
+        }));
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: call_id.into(),
+                name: "read_file".into(),
+                summary: path.into(),
+                display: display.clone(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: path.into(),
+                preview: content.into(),
+                preview_truncated: false,
+                display,
+            },
+            now(),
+            tick(),
+        );
     }
 
     fn tool_entry(name: &str, summary: &str, output: &str) -> TranscriptEntry {
@@ -1076,6 +1115,33 @@ mod tests {
                 "",
             ]
         );
+    }
+
+    #[test]
+    fn grouped_read_expanded_height_includes_each_member_display() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "c1", "a.rs", "fn a() {}");
+        finish_read_with_display(&mut model, "c2", "b.rs", "fn b() {}");
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let collapsed_height = cache.total_lines();
+
+        model.set_collapsed(id, false);
+        cache.sync(&model, 80);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert!(
+            cache.total_lines() > collapsed_height,
+            "expanded grouped reads must grow with member content: {lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("a.rs")));
+        assert!(lines.iter().any(|line| line.contains("b.rs")));
+        assert!(lines.iter().any(|line| line.contains("fn a")));
+        assert!(lines.iter().any(|line| line.contains("fn b")));
     }
 
     #[test]
@@ -1416,7 +1482,7 @@ mod tests {
 
     #[test]
     fn cached_tool_rows_follow_width_and_render_revision() {
-        use nanobuild_tools::{ExecuteDisplay, ToolDisplayData};
+        use nanobuild_tools::ExecuteDisplay;
 
         let output = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
         let mut model = TranscriptModel::default();
