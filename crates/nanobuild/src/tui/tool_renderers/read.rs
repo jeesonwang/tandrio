@@ -391,4 +391,41 @@ mod tests {
         );
         assert!(gutter_numbers(&empty_lines).is_empty());
     }
+
+    #[test]
+    fn read_offset_past_eof_renders_empty_slice() {
+        let display = ReadDisplay {
+            path: "file.rs".into(),
+            start_line: 0,
+            total_lines: 3,
+            content: String::new(),
+            truncated: false,
+        };
+        let lines = render_read(&display);
+        assert!(
+            line_text(&lines[0]).contains("(0 of 3)"),
+            "{}",
+            line_text(&lines[0])
+        );
+        assert!(gutter_numbers(&lines).is_empty());
+    }
+
+    #[test]
+    fn read_last_empty_line_keeps_range_and_gutter() {
+        let display = ReadDisplay {
+            path: "file.rs".into(),
+            start_line: 3,
+            total_lines: 3,
+            content: String::new(),
+            truncated: false,
+        };
+        let lines = render_read(&display);
+        assert!(
+            line_text(&lines[0]).contains("(3-3 of 3)"),
+            "{}",
+            line_text(&lines[0])
+        );
+        assert_eq!(gutter_numbers(&lines), ["3"]);
+        assert_eq!(line_text(&lines[1]).trim(), "3");
+    }
 }

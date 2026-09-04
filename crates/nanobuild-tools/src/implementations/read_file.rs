@@ -119,7 +119,7 @@ impl Tool for ReadFileTool {
         let raw_content = lines[start..end].join("\n");
         let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
         let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
-        let start_line = if start < end { start + 1 } else { start };
+        let start_line = if start < end { start + 1 } else { 0 };
         let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
 
         ToolRunResult::new(
@@ -618,5 +618,53 @@ mod tests {
         assert_eq!(display.total_lines, 3);
         assert!(!display.content.contains('|') || !display.content.starts_with("2|"));
         assert!(result.prompt_text.contains("2|"));
+    }
+
+    #[tokio::test]
+    async fn read_display_offset_past_eof_is_empty_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.rs"),
+            "fn first() {}\nfn second() {}\nfn third() {}\n",
+        )
+        .unwrap();
+        let result = ReadFileTool
+            .run(
+                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                ReadFileArgs {
+                    target_file: "app.rs".into(),
+                    offset: Some(10),
+                    limit: Some(5),
+                },
+            )
+            .await;
+        let ToolDisplayData::Read(display) = result.display.expect("read display") else {
+            panic!("expected read display");
+        };
+        assert_eq!(display.start_line, 0);
+        assert_eq!(display.total_lines, 3);
+        assert!(display.content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_display_last_empty_line_keeps_start_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.rs"), "fn first() {}\nfn second() {}\n\n").unwrap();
+        let result = ReadFileTool
+            .run(
+                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                ReadFileArgs {
+                    target_file: "app.rs".into(),
+                    offset: Some(3),
+                    limit: Some(1),
+                },
+            )
+            .await;
+        let ToolDisplayData::Read(display) = result.display.expect("read display") else {
+            panic!("expected read display");
+        };
+        assert_eq!(display.start_line, 3);
+        assert_eq!(display.total_lines, 3);
+        assert!(display.content.is_empty());
     }
 }
