@@ -54,7 +54,6 @@ fn details_line(display: &EditDisplay) -> ToolLogicalLine {
         spans.push(MdSpan {
             text: format!("+{}", display.additions),
             style: SpanStyle {
-                role: SpanRole::ToolDiffInsert,
                 fg: Some(rgb(DIFF_INSERT)),
                 ..SpanStyle::default()
             },
@@ -64,7 +63,6 @@ fn details_line(display: &EditDisplay) -> ToolLogicalLine {
         spans.push(MdSpan {
             text: format!("-{}", display.deletions),
             style: SpanStyle {
-                role: SpanRole::ToolDiffDelete,
                 fg: Some(rgb(DIFF_DELETE)),
                 ..SpanStyle::default()
             },
@@ -296,6 +294,30 @@ mod tests {
                 span.style.bg.is_some()
                     && matches!(span.style.role, SpanRole::ToolDiffInsert | SpanRole::Plain)
             })
+        }));
+    }
+
+    #[test]
+    fn edit_details_counts_do_not_use_diff_roles() {
+        let lines = render_edit(&sample_update_display());
+        let details = &lines[0];
+        assert!(details.spans.iter().any(|span| span.text.contains('+')));
+        assert!(details.spans.iter().any(|span| span.text.contains('-')));
+        assert!(details.spans.iter().all(|span| {
+            !matches!(
+                span.style.role,
+                SpanRole::ToolDiffInsert | SpanRole::ToolDiffDelete
+            )
+        }));
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.style.role == SpanRole::ToolDiffInsert)
+        }));
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.style.role == SpanRole::ToolDiffDelete)
         }));
     }
 
