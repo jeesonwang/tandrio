@@ -4,9 +4,13 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::presentation::{
+    clamp_display_text, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus,
+    MAX_DISPLAY_BYTES,
+};
 use crate::schema::IntegerSchema;
 use crate::serde_lenient::resolve_task_ids;
-use crate::tasks::{TaskRegistry, TaskSnapshot};
+use crate::tasks::{display_status, TaskRegistry, TaskSnapshot};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 pub const MAX_MULTI_WAIT_IDS: usize = 20;
@@ -55,6 +59,35 @@ fn is_finished(snap: &TaskSnapshot) -> bool {
     !snap.status.is_running()
 }
 
+fn task_item(id: &str, snap: Option<&TaskSnapshot>, not_found: String) -> TaskItem {
+    match snap {
+        Some(snap) => TaskItem {
+            id: clamp_display_text(&snap.id, MAX_DISPLAY_BYTES),
+            status: display_status(snap.status),
+            output: snap.output.clone(),
+        },
+        None => TaskItem {
+            id: clamp_display_text(id, MAX_DISPLAY_BYTES),
+            status: ToolDisplayStatus::NotFound,
+            output: not_found,
+        },
+    }
+}
+
+fn bound_task_display(mut tasks: Vec<TaskItem>) -> TaskDisplay {
+    let mut remaining = MAX_DISPLAY_BYTES;
+    for task in &mut tasks {
+        task.id = clamp_display_text(&task.id, MAX_DISPLAY_BYTES);
+        task.output = clamp_display_text(&task.output, remaining.min(MAX_DISPLAY_BYTES));
+        remaining = remaining.saturating_sub(task.output.len());
+    }
+    TaskDisplay { tasks }
+}
+
+fn with_task_display(result: ToolRunResult, tasks: Vec<TaskItem>) -> ToolRunResult {
+    result.with_display(ToolDisplayData::Task(bound_task_display(tasks)))
+}
+
 #[async_trait]
 impl Tool for TaskOutputTool {
     type Args = TaskOutputArgs;
@@ -101,14 +134,17 @@ impl Tool for TaskOutputTool {
         if ids.len() == 1 {
             let id = &ids[0];
             return match results.into_iter().next().and_then(|(_, snap)| snap) {
-                Some(snap) => {
-                    ToolRunResult::new(true, snapshot_text(&snap), format!("get_task_output {id}"))
-                }
-                None => ToolRunResult::new(
-                    false,
-                    self.tasks.not_found_message(id, false),
-                    "unknown task",
+                Some(snap) => with_task_display(
+                    ToolRunResult::new(true, snapshot_text(&snap), format!("get_task_output {id}")),
+                    vec![task_item(id, Some(&snap), String::new())],
                 ),
+                None => {
+                    let message = self.tasks.not_found_message(id, false);
+                    with_task_display(
+                        ToolRunResult::new(false, message.clone(), "unknown task"),
+                        vec![task_item(id, None, message)],
+                    )
+                }
             };
         }
 
@@ -119,20 +155,28 @@ impl Tool for TaskOutputTool {
             .count();
         let mode = if waits { "wait_all" } else { "poll" };
         let mut sections = Vec::new();
+        let mut tasks = Vec::with_capacity(results.len());
         for (id, snap) in &results {
             match snap {
-                Some(snap) => sections.push(format!("=== {id} ===\n{}", snapshot_text(snap))),
-                None => sections.push(format!(
-                    "=== {id} ===\n{}",
-                    self.tasks.not_found_message(id, false)
-                )),
+                Some(snap) => {
+                    sections.push(format!("=== {id} ===\n{}", snapshot_text(snap)));
+                    tasks.push(task_item(id, Some(snap), String::new()));
+                }
+                None => {
+                    let message = self.tasks.not_found_message(id, false);
+                    sections.push(format!("=== {id} ===\n{message}"));
+                    tasks.push(task_item(id, None, message));
+                }
             }
         }
         sections.push(format!("{completed}/{total} tasks completed ({mode})"));
-        ToolRunResult::new(
-            true,
-            sections.join("\n\n"),
-            format!("{completed}/{total} tasks completed ({mode})"),
+        with_task_display(
+            ToolRunResult::new(
+                true,
+                sections.join("\n\n"),
+                format!("{completed}/{total} tasks completed ({mode})"),
+            ),
+            tasks,
         )
     }
 }

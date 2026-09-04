@@ -6,7 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use nanobuild_tools::implementations::bash::{clamp_timeout, BashArgs, BashTool};
 use nanobuild_tools::{
-    BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolDisplayData, ToolRunResult,
+    BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolDisplayData, ToolDisplayStatus,
+    ToolRunResult,
 };
 
 fn ctx(cwd: &Path) -> ToolContext {
@@ -344,7 +345,7 @@ async fn background_bash_finished_display_includes_task_id() {
     let id = task_id(&out.prompt_text);
     assert_eq!(display.command, "sleep 30");
     assert_eq!(display.task_id.as_deref(), Some(id.as_str()));
-    assert_eq!(out.prompt_text.contains("task_id:"), true);
+    assert!(out.prompt_text.contains("task_id:"));
     bridge.kill_all_background().await;
 }
 
@@ -1218,4 +1219,172 @@ fn background_task_tools_do_not_mention_subagents() {
         saw_kill |= spec.name == "kill_task";
     }
     assert!(saw_output && saw_kill);
+}
+
+mod task_display {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use super::*;
+
+    struct BgSession {
+        dir: tempfile::TempDir,
+        bridge: ToolBridge,
+    }
+
+    fn bg_slot() -> &'static Mutex<Option<Arc<BgSession>>> {
+        static SLOT: OnceLock<Mutex<Option<Arc<BgSession>>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    fn current_session() -> Arc<BgSession> {
+        bg_slot()
+            .lock()
+            .expect("task display session")
+            .clone()
+            .expect("run_background first")
+    }
+
+    async fn run_background(command: &str) -> ToolRunResult {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = live_bridge(dir.path());
+        let session = Arc::new(BgSession { dir, bridge });
+        *bg_slot().lock().expect("task display session") = Some(Arc::clone(&session));
+        session
+            .bridge
+            .call(
+                ctx(session.dir.path()),
+                "bash",
+                serde_json::json!({"command": command, "background": true}),
+                "c-task-display",
+            )
+            .await
+    }
+
+    fn display_task_id(started: &ToolRunResult) -> String {
+        if let Some(ToolDisplayData::Execute(display)) = &started.display {
+            if let Some(id) = &display.task_id {
+                return id.clone();
+            }
+        }
+        task_id(&started.prompt_text)
+    }
+
+    async fn get_task_output(id: &str) -> ToolRunResult {
+        let session = current_session();
+        let out = session
+            .bridge
+            .call(
+                ctx(session.dir.path()),
+                "get_task_output",
+                serde_json::json!({"task_ids": [id], "timeout": 2_000}),
+                "w-task-display",
+            )
+            .await;
+        session.bridge.kill_all_background().await;
+        out
+    }
+
+    async fn kill_display_status(id: &str) -> ToolDisplayStatus {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = live_bridge(dir.path());
+        let out = bridge
+            .call(
+                ctx(dir.path()),
+                "kill_task",
+                serde_json::json!({"task_id": id}),
+                "k-task-display",
+            )
+            .await;
+        match out.display {
+            Some(ToolDisplayData::Task(display)) => {
+                display.tasks.into_iter().next().expect("task item").status
+            }
+            _ => panic!("expected task display"),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_task_output_display_keeps_cr_progress_and_status() {
+        let started = run_background("printf '10%%\\r20%%\\n'").await;
+        let id = display_task_id(&started);
+        let polled = get_task_output(&id).await;
+        let ToolDisplayData::Task(display) = polled.display.expect("task display") else {
+            panic!("expected task display");
+        };
+        assert_eq!(display.tasks.len(), 1);
+        assert_eq!(display.tasks[0].id, id);
+        assert!(display.tasks[0].output.contains('\r') || display.tasks[0].output.contains("20%"));
+        assert!(matches!(
+            display.tasks[0].status,
+            ToolDisplayStatus::Running | ToolDisplayStatus::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn kill_task_display_maps_outcomes() {
+        assert_eq!(
+            kill_display_status("missing").await,
+            ToolDisplayStatus::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_task_display_maps_killed_and_already_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = live_bridge(dir.path());
+        let started = bridge
+            .call(
+                ctx(dir.path()),
+                "bash",
+                serde_json::json!({"command": "sleep 30", "background": true}),
+                "c-kill-display",
+            )
+            .await;
+        let id = display_task_id(&started);
+        let killed = bridge
+            .call(
+                ctx(dir.path()),
+                "kill_task",
+                serde_json::json!({"task_id": id}),
+                "k-kill-display",
+            )
+            .await;
+        let ToolDisplayData::Task(display) = killed.display.expect("task display") else {
+            panic!("expected task display");
+        };
+        assert_eq!(display.tasks[0].status, ToolDisplayStatus::Killed);
+        assert!(killed.prompt_text.starts_with("killed\n"));
+
+        let started = bridge
+            .call(
+                ctx(dir.path()),
+                "bash",
+                serde_json::json!({"command": "true", "background": true}),
+                "c-exited-display",
+            )
+            .await;
+        let id = display_task_id(&started);
+        let done = bridge
+            .call(
+                ctx(dir.path()),
+                "get_task_output",
+                serde_json::json!({"task_id": id, "timeout": 2_000}),
+                "w-exited-display",
+            )
+            .await;
+        assert!(done.prompt_text.contains("exit: 0"), "{}", done.prompt_text);
+        let already = bridge
+            .call(
+                ctx(dir.path()),
+                "kill_task",
+                serde_json::json!({"task_id": id}),
+                "k-exited-display",
+            )
+            .await;
+        let ToolDisplayData::Task(display) = already.display.expect("task display") else {
+            panic!("expected task display");
+        };
+        assert_eq!(display.tasks[0].status, ToolDisplayStatus::AlreadyExited);
+        assert!(already.prompt_text.starts_with("already_exited\n"));
+    }
 }

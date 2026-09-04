@@ -4,6 +4,10 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::presentation::{
+    clamp_display_text, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus,
+    MAX_DISPLAY_BYTES,
+};
 use crate::tasks::{KillOutcome, TaskRegistry};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
@@ -36,22 +40,52 @@ impl Tool for KillTaskTool {
     }
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        match self.tasks.kill(&args.task_id).await {
-            KillOutcome::Killed => ToolRunResult::new(
-                true,
-                "killed\nTask was terminated successfully",
-                format!("kill_task {}", args.task_id),
+        let id = args.task_id.as_str();
+        match self.tasks.kill(id).await {
+            KillOutcome::Killed => with_kill_display(
+                ToolRunResult::new(
+                    true,
+                    "killed\nTask was terminated successfully",
+                    format!("kill_task {id}"),
+                ),
+                id,
+                ToolDisplayStatus::Killed,
+                String::new(),
             ),
-            KillOutcome::AlreadyExited => ToolRunResult::new(
-                true,
-                "already_exited\nTask had already completed",
-                format!("kill_task {}", args.task_id),
+            KillOutcome::AlreadyExited => with_kill_display(
+                ToolRunResult::new(
+                    true,
+                    "already_exited\nTask had already completed",
+                    format!("kill_task {id}"),
+                ),
+                id,
+                ToolDisplayStatus::AlreadyExited,
+                String::new(),
             ),
-            KillOutcome::NotFound => ToolRunResult::new(
-                false,
-                self.tasks.not_found_message(&args.task_id, true),
-                "unknown task",
-            ),
+            KillOutcome::NotFound => {
+                let message = self.tasks.not_found_message(id, true);
+                with_kill_display(
+                    ToolRunResult::new(false, message.clone(), "unknown task"),
+                    id,
+                    ToolDisplayStatus::NotFound,
+                    message,
+                )
+            }
         }
     }
+}
+
+fn with_kill_display(
+    result: ToolRunResult,
+    id: &str,
+    status: ToolDisplayStatus,
+    output: String,
+) -> ToolRunResult {
+    result.with_display(ToolDisplayData::Task(TaskDisplay {
+        tasks: vec![TaskItem {
+            id: clamp_display_text(id, MAX_DISPLAY_BYTES),
+            status,
+            output: clamp_display_text(&output, MAX_DISPLAY_BYTES),
+        }],
+    }))
 }

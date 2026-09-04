@@ -6,6 +6,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::presentation::ToolDisplayStatus;
+
 const SIGTERM_GRACE: Duration = Duration::from_millis(200);
 const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_COMPLETED_TASKS: usize = 64;
@@ -45,6 +47,18 @@ impl TaskStatus {
             TaskStatus::Signaled(sig) => format!("signal: {sig}"),
             TaskStatus::Killed => "killed".into(),
         }
+    }
+}
+
+pub(crate) fn display_status(status: TaskStatus) -> ToolDisplayStatus {
+    match status {
+        TaskStatus::Running => ToolDisplayStatus::Running,
+        TaskStatus::Exited(0) => ToolDisplayStatus::Completed { exit_code: Some(0) },
+        TaskStatus::Exited(code) => ToolDisplayStatus::Failed {
+            exit_code: Some(code),
+        },
+        TaskStatus::Signaled(signal) => ToolDisplayStatus::Signaled { signal },
+        TaskStatus::Killed => ToolDisplayStatus::Killed,
     }
 }
 
@@ -369,5 +383,29 @@ mod tests {
     async fn kill_unknown_task_is_not_found() {
         let tasks = TaskRegistry::new();
         assert_eq!(tasks.kill("b-nope").await, KillOutcome::NotFound);
+    }
+
+    #[test]
+    fn display_status_maps_task_status() {
+        assert_eq!(
+            display_status(TaskStatus::Running),
+            ToolDisplayStatus::Running
+        );
+        assert_eq!(
+            display_status(TaskStatus::Exited(0)),
+            ToolDisplayStatus::Completed { exit_code: Some(0) }
+        );
+        assert_eq!(
+            display_status(TaskStatus::Exited(7)),
+            ToolDisplayStatus::Failed { exit_code: Some(7) }
+        );
+        assert_eq!(
+            display_status(TaskStatus::Signaled(15)),
+            ToolDisplayStatus::Signaled { signal: 15 }
+        );
+        assert_eq!(
+            display_status(TaskStatus::Killed),
+            ToolDisplayStatus::Killed
+        );
     }
 }

@@ -857,7 +857,10 @@ mod tests {
     use std::time::Instant;
 
     use nanobuild_shell::{SessionEvent, TurnOutcome};
-    use nanobuild_tools::{ListDisplay, ListRow, ReadDisplay, ToolDisplayData};
+    use nanobuild_tools::{
+        ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
+        ToolDisplayStatus,
+    };
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -2308,5 +2311,91 @@ mod tests {
         assert_eq!(window.len(), 3);
         assert!(flatten(window[0]).contains("row-5"));
         assert!(flatten(window[2]).contains("row-6"));
+    }
+
+    fn finish_task_with_display(
+        model: &mut TranscriptModel,
+        call_id: &str,
+        name: &str,
+        display: TaskDisplay,
+    ) {
+        let display = Some(ToolDisplayData::Task(display));
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: call_id.into(),
+                name: name.into(),
+                summary: name.into(),
+                display: display.clone(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: name.into(),
+                ok: true,
+                summary: name.into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display,
+            },
+            now(),
+            tick(),
+        );
+    }
+
+    #[test]
+    fn expanded_task_display_parses_cr_and_compact_kill_height() {
+        let mut model = TranscriptModel::default();
+        finish_task_with_display(
+            &mut model,
+            "w1",
+            "get_task_output",
+            TaskDisplay {
+                tasks: vec![TaskItem {
+                    id: "b-a".into(),
+                    status: ToolDisplayStatus::Completed { exit_code: Some(0) },
+                    output: "10%\r20%\n".into(),
+                }],
+            },
+        );
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert!(lines.iter().any(|line| line.contains("b-a")));
+        assert!(lines.iter().any(|line| line.contains("20%")));
+        assert!(!lines.iter().any(|line| line.contains("10%")));
+        assert!(lines.iter().any(|line| line.contains("completed")));
+
+        let mut kill_model = TranscriptModel::default();
+        finish_task_with_display(
+            &mut kill_model,
+            "k1",
+            "kill_task",
+            TaskDisplay {
+                tasks: vec![TaskItem {
+                    id: "b-1".into(),
+                    status: ToolDisplayStatus::Killed,
+                    output: String::new(),
+                }],
+            },
+        );
+        cache.sync(&kill_model, 80);
+        let kill_lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        assert!(
+            kill_lines.len() <= 3,
+            "kill should stay compact: {kill_lines:?}"
+        );
+        assert!(kill_lines.iter().any(|line| line.contains("killed")));
     }
 }

@@ -1228,6 +1228,7 @@ mod tests {
     use super::*;
     use crate::tui::SpanRole;
     use nanobuild_shell::SessionEvent;
+    use nanobuild_tools::{TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus};
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
@@ -2575,5 +2576,100 @@ diff --git a/script.sql b/script.sql
             assert_eq!(pad.style.role, SpanRole::Plain);
             assert_eq!(pad.source_range, None);
         }
+    }
+
+    fn task_entry(name: &str, display: ToolDisplayData) -> TranscriptModel {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: name.into(),
+                summary: name.into(),
+                display: Some(display.clone()),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: name.into(),
+                ok: true,
+                summary: name.into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: Some(display),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t
+    }
+
+    #[test]
+    fn task_display_vte_keeps_final_progress_and_status_text() {
+        let t = task_entry(
+            "get_task_output",
+            ToolDisplayData::Task(TaskDisplay {
+                tasks: vec![TaskItem {
+                    id: "b-a".into(),
+                    status: ToolDisplayStatus::Running,
+                    output: "10%\r20%\n".into(),
+                }],
+            }),
+        );
+        let lines = render_entry(&t.entries()[0], 80);
+        assert!(
+            lines.iter().any(|line| line.contains("b-a")),
+            "task id missing: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("running")),
+            "status text missing: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("20%")),
+            "final progress missing: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("10%")),
+            "overwritten progress must not remain: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn task_without_typed_display_falls_back_to_generic() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "get_task_output".into(),
+                summary: "legacy".into(),
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "get_task_output".into(),
+                ok: true,
+                summary: "legacy".into(),
+                preview: "plain task output".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert!(painted
+            .iter()
+            .any(|line| painted_text(line).contains("plain task output")
+                && line
+                    .spans
+                    .iter()
+                    .any(|span| span.style.role == SpanRole::Plain)));
     }
 }
