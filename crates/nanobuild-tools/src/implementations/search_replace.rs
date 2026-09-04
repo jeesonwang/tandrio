@@ -45,12 +45,11 @@ impl Tool for SearchReplaceTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if args.old_string.is_empty() {
-            return ToolRunResult {
-                ok: false,
-                prompt_text:
-                    "old_string must not be empty; use write_file to replace the whole file".into(),
-                summary: String::new(),
-            };
+            return ToolRunResult::new(
+                false,
+                "old_string must not be empty; use write_file to replace the whole file",
+                String::new(),
+            );
         }
 
         let path = resolve_path(&ctx.cwd, &args.file_path);
@@ -69,30 +68,30 @@ impl Tool for SearchReplaceTool {
         let src = match ctx.read_to_string_guarded(&path) {
             Ok(s) => s,
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("failed to read {}: {err}", path.display()),
-                    summary: String::new(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("failed to read {}: {err}", path.display()),
+                    String::new(),
+                );
             }
         };
 
         let count = src.matches(&args.old_string).count();
         if count == 0 {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("old_string not found in {}", args.file_path),
-                summary: String::new(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("old_string not found in {}", args.file_path),
+                String::new(),
+            );
         }
         if !args.replace_all && count > 1 {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!(
+            return ToolRunResult::new(
+                false,
+                format!(
                     "old_string matched {count} times; pass replace_all=true or provide a larger unique string"
                 ),
-                summary: String::new(),
-            };
+                String::new(),
+            );
         }
 
         let new = if args.replace_all {
@@ -114,11 +113,11 @@ impl Tool for SearchReplaceTool {
                 write_nofollow(&ctx.cwd, &path, new.as_bytes())
             };
         if let Err(err) = write_result {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("failed to write {}: {err}", path.display()),
-                summary: String::new(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("failed to write {}: {err}", path.display()),
+                String::new(),
+            );
         }
 
         let diff = TextDiff::from_lines(&src, &new)
@@ -127,11 +126,11 @@ impl Tool for SearchReplaceTool {
             .header(&args.file_path, &args.file_path)
             .to_string();
 
-        ToolRunResult {
-            ok: true,
-            prompt_text: format!("updated {}", args.file_path),
-            summary: format!("{}\n{diff}", args.file_path),
-        }
+        ToolRunResult::new(
+            true,
+            format!("updated {}", args.file_path),
+            format!("{}\n{diff}", args.file_path),
+        )
     }
 }
 

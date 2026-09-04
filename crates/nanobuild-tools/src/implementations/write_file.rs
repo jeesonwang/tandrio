@@ -53,19 +53,19 @@ impl Tool for WriteFileTool {
                 write_nofollow(&ctx.cwd, &path, args.content.as_bytes())
             };
         if let Err(err) = write_result {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("failed to write {}: {err}", path.display()),
-                summary: "write_file failed".into(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("failed to write {}: {err}", path.display()),
+                "write_file failed",
+            );
         }
 
         let n = args.content.lines().count();
-        ToolRunResult {
-            ok: true,
-            prompt_text: format!("wrote {n} lines to {}", args.path),
-            summary: format!("{} ({n} lines)", args.path),
-        }
+        ToolRunResult::new(
+            true,
+            format!("wrote {n} lines to {}", args.path),
+            format!("{} ({n} lines)", args.path),
+        )
     }
 }
 

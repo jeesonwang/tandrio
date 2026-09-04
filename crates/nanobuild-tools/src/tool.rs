@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
+use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
 #[derive(Clone, Debug)]
@@ -179,6 +180,23 @@ pub struct ToolRunResult {
     pub ok: bool,
     pub prompt_text: String,
     pub summary: String,
+    pub display: Option<ToolDisplayData>,
+}
+
+impl ToolRunResult {
+    pub fn new(ok: bool, prompt_text: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            ok,
+            prompt_text: prompt_text.into(),
+            summary: summary.into(),
+            display: None,
+        }
+    }
+
+    pub fn with_display(mut self, display: ToolDisplayData) -> Self {
+        self.display = Some(display);
+        self
+    }
 }
 
 #[async_trait]
@@ -196,9 +214,5 @@ pub fn permission_denied(reason: &str) -> ToolRunResult {
     } else {
         format!("permission denied: {reason}")
     };
-    ToolRunResult {
-        ok: false,
-        prompt_text,
-        summary: "permission denied".into(),
-    }
+    ToolRunResult::new(false, prompt_text, "permission denied")
 }

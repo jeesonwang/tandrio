@@ -73,22 +73,22 @@ impl Tool for ReadFileTool {
         let file = match ctx.open_guarded(&path) {
             Ok(file) => file,
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("failed to read {}: {err}", path.display()),
-                    summary: "read_file failed".into(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("failed to read {}: {err}", path.display()),
+                    "read_file failed",
+                );
             }
         };
 
         let lines = match BufReader::new(file).lines().collect::<Result<Vec<_>, _>>() {
             Ok(lines) => lines,
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("failed to read {}: {err}", path.display()),
-                    summary: "read_file failed".into(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("failed to read {}: {err}", path.display()),
+                    "read_file failed",
+                );
             }
         };
 
@@ -116,14 +116,14 @@ impl Tool for ReadFileTool {
             "0".to_string()
         };
 
-        ToolRunResult {
-            ok: true,
-            summary: format!(
+        ToolRunResult::new(
+            true,
+            prompt_text,
+            format!(
                 "{} ({range} of {total})",
                 workspace_display_path(&ctx.cwd, &args.target_file)
             ),
-            prompt_text,
-        }
+        )
     }
 }
 

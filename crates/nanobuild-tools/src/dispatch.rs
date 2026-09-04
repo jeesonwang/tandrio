@@ -29,11 +29,7 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         match serde_json::from_value::<T::Args>(args) {
             Ok(parsed) => self.0.run(&ctx, parsed).await.into(),
-            Err(_) => ToolRunResult {
-                ok: false,
-                prompt_text: "invalid arguments".to_string(),
-                summary: "invalid arguments".to_string(),
-            },
+            Err(_) => ToolRunResult::new(false, "invalid arguments", "invalid arguments"),
         }
     }
 }

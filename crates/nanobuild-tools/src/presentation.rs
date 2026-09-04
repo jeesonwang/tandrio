@@ -1,0 +1,302 @@
+pub const MAX_DISPLAY_BYTES: usize = 16 * 1024;
+
+pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolDisplayData {
+    Execute(ExecuteDisplay),
+    Edit(EditDisplay),
+    Read(ReadDisplay),
+    Search(SearchDisplay),
+    List(ListDisplay),
+    Task(TaskDisplay),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecuteDisplay {
+    pub command: String,
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    Create,
+    Update,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Insert,
+    Delete,
+    Hunk,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub header: String,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditDisplay {
+    pub path: String,
+    pub kind: EditKind,
+    pub hunks: Vec<DiffHunk>,
+    pub additions: usize,
+    pub deletions: usize,
+    pub line_count: Option<usize>,
+    pub preview: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadDisplay {
+    pub path: String,
+    pub start_line: usize,
+    pub total_lines: usize,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchDisplay {
+    pub pattern: String,
+    pub scope: String,
+    pub groups: Vec<SearchGroup>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchGroup {
+    pub path: String,
+    pub lines: Vec<SearchLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchLine {
+    pub line_number: usize,
+    pub kind: SearchLineKind,
+    pub text: String,
+    pub matched_ranges: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchLineKind {
+    Match,
+    Context,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListDisplay {
+    pub root: String,
+    pub rows: Vec<ListRow>,
+    pub entry_count: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListRow {
+    File { path: String, depth: usize },
+    Directory { path: String, depth: usize },
+    Summary { depth: usize, text: String },
+    Notice { text: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskDisplay {
+    pub tasks: Vec<TaskItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskItem {
+    pub id: String,
+    pub status: ToolDisplayStatus,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolDisplayStatus {
+    Running,
+    Completed { exit_code: Option<i32> },
+    Failed { exit_code: Option<i32> },
+    Signaled { signal: i32 },
+    Killed,
+    AlreadyExited,
+    NotFound,
+}
+
+pub fn started_display(name: &str, args: &serde_json::Value) -> Option<ToolDisplayData> {
+    match name {
+        "bash" => Some(ToolDisplayData::Execute(ExecuteDisplay {
+            command: clamp_display_text(args.get("command")?.as_str()?, MAX_DISPLAY_BYTES),
+            task_id: None,
+        })),
+        "read_file" => read_started(args),
+        "list_dir" => list_started(args),
+        "grep" => search_started(args),
+        "write_file" => write_started(args),
+        "search_replace" => replace_started(args),
+        "get_task_output" | "kill_task" => task_started(name, args),
+        _ => None,
+    }
+}
+
+fn read_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+    let path = clamp_display_text(args.get("target_file")?.as_str()?, MAX_DISPLAY_BYTES);
+    let start_line = args
+        .get("offset")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(1);
+    Some(ToolDisplayData::Read(ReadDisplay {
+        path,
+        start_line,
+        total_lines: 0,
+        content: String::new(),
+        truncated: false,
+    }))
+}
+
+fn list_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+    Some(ToolDisplayData::List(ListDisplay {
+        root: clamp_display_text(args.get("target_directory")?.as_str()?, MAX_DISPLAY_BYTES),
+        rows: Vec::new(),
+        entry_count: 0,
+        truncated: false,
+    }))
+}
+
+fn search_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+    let pattern = clamp_display_text(args.get("pattern")?.as_str()?, MAX_DISPLAY_BYTES);
+    let scope = args
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| args.get("glob").and_then(serde_json::Value::as_str))
+        .unwrap_or(".");
+    Some(ToolDisplayData::Search(SearchDisplay {
+        pattern,
+        scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
+        groups: Vec::new(),
+        truncated: false,
+    }))
+}
+
+fn write_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+    let path = clamp_display_text(args.get("path")?.as_str()?, MAX_DISPLAY_BYTES);
+    let preview = args
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .map(|content| clamp_display_text(content, MAX_DISPLAY_BYTES));
+    Some(ToolDisplayData::Edit(EditDisplay {
+        path,
+        kind: EditKind::Create,
+        hunks: Vec::new(),
+        additions: 0,
+        deletions: 0,
+        line_count: None,
+        preview,
+    }))
+}
+
+fn replace_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+    Some(ToolDisplayData::Edit(EditDisplay {
+        path: clamp_display_text(args.get("file_path")?.as_str()?, MAX_DISPLAY_BYTES),
+        kind: EditKind::Update,
+        hunks: Vec::new(),
+        additions: 0,
+        deletions: 0,
+        line_count: None,
+        preview: None,
+    }))
+}
+
+fn task_started(name: &str, args: &serde_json::Value) -> Option<ToolDisplayData> {
+    let ids = match name {
+        "kill_task" => vec![args.get("task_id")?.as_str()?.to_string()],
+        "get_task_output" => task_ids_from_args(args),
+        _ => return None,
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    Some(ToolDisplayData::Task(TaskDisplay {
+        tasks: ids
+            .into_iter()
+            .map(|id| TaskItem {
+                id: clamp_display_text(&id, MAX_DISPLAY_BYTES),
+                status: ToolDisplayStatus::Running,
+                output: String::new(),
+            })
+            .collect(),
+    }))
+}
+
+fn task_ids_from_args(args: &serde_json::Value) -> Vec<String> {
+    if let Some(ids) = args.get("task_ids").and_then(serde_json::Value::as_array) {
+        return ids
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    args.get("task_id")
+        .and_then(serde_json::Value::as_str)
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_started_display_keeps_command_from_arguments() {
+        let args = serde_json::json!({"command": "printf '$HOME'"});
+        let display = started_display("bash", &args).expect("bash display");
+        assert!(matches!(
+            display,
+            ToolDisplayData::Execute(ExecuteDisplay { command, task_id: None, .. })
+                if command == "printf '$HOME'"
+        ));
+    }
+
+    #[test]
+    fn unknown_tool_has_no_typed_started_display() {
+        assert_eq!(started_display("future_tool", &serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn clamp_display_text_cuts_on_utf8_boundary() {
+        let text = "ééé";
+        let clamped = clamp_display_text(text, 3);
+        assert_eq!(clamped, "é");
+        assert!(clamped.is_char_boundary(clamped.len()));
+    }
+
+    #[test]
+    fn malformed_started_args_return_none() {
+        assert_eq!(started_display("bash", &serde_json::json!({})), None);
+        assert_eq!(
+            started_display("read_file", &serde_json::json!({"offset": 2})),
+            None
+        );
+    }
+}

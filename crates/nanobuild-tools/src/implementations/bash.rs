@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::bridge::BashRegistry;
+use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::shell_state::{private_state_file, ShellState};
 use crate::tasks::{kill_pgid, BackgroundTask, TaskRegistry, TaskStatus};
 use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
@@ -405,10 +406,27 @@ fn take_readers(
 }
 
 fn spawn_failed(summary: String, err: impl std::fmt::Display) -> ToolRunResult {
-    ToolRunResult {
-        ok: false,
-        prompt_text: format!("failed to spawn command: {err}"),
-        summary,
+    ToolRunResult::new(false, format!("failed to spawn command: {err}"), summary)
+}
+
+fn execute_display(command: &str, task_id: Option<String>) -> ToolDisplayData {
+    ToolDisplayData::Execute(ExecuteDisplay {
+        command: clamp_display_text(command, MAX_DISPLAY_BYTES),
+        task_id,
+    })
+}
+
+fn foreground_result(
+    ok: bool,
+    prompt_text: String,
+    summary: String,
+    command: &str,
+) -> ToolRunResult {
+    let result = ToolRunResult::new(ok, prompt_text, summary);
+    if ok {
+        result.with_display(execute_display(command, None))
+    } else {
+        result
     }
 }
 
@@ -548,11 +566,8 @@ impl BashTool {
             active_waiters: Arc::new(AtomicUsize::new(0)),
         });
         let existing = output.lock().expect("task output").clone();
-        ToolRunResult {
-            ok: true,
-            prompt_text: background_prompt(&existing, &id),
-            summary,
-        }
+        ToolRunResult::new(true, background_prompt(&existing, &id), summary)
+            .with_display(execute_display(&args.command, Some(id)))
     }
 
     fn run_immediate_background(
@@ -629,11 +644,11 @@ impl Tool for BashTool {
         let state_file = match private_state_file() {
             Ok(file) => file,
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("failed to create shell state file: {err}"),
+                return ToolRunResult::new(
+                    false,
+                    format!("failed to create shell state file: {err}"),
                     summary,
-                };
+                );
             }
         };
         let state_path = state_file.path().to_path_buf();
@@ -699,22 +714,23 @@ impl Tool for BashTool {
                     apply_state_dump(&self.state, &state_path);
                     drop(state_file);
                     let (ok, outcome) = fg_result(status);
-                    return ToolRunResult {
+                    return foreground_result(
                         ok,
-                        prompt_text: prompt_text(stdout, stderr, outcome),
+                        prompt_text(stdout, stderr, outcome),
                         summary,
-                    };
+                        &args.command,
+                    );
                 }
                 BlockWait::Exited(Err(err)) => {
                     let _ = stdout_task.await;
                     let _ = stderr_task.await;
                     apply_state_dump(&self.state, &state_path);
                     drop(state_file);
-                    return ToolRunResult {
-                        ok: false,
-                        prompt_text: format!("failed to wait for command: {err}"),
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to wait for command: {err}"),
                         summary,
-                    };
+                    );
                 }
                 BlockWait::Deadline => {
                     kill_pgid(pgid, libc::SIGTERM);
@@ -729,15 +745,15 @@ impl Tool for BashTool {
                         .unwrap_or_default();
                     apply_state_dump(&self.state, &state_path);
                     drop(state_file);
-                    return ToolRunResult {
-                        ok: false,
-                        prompt_text: prompt_text(
+                    return ToolRunResult::new(
+                        false,
+                        prompt_text(
                             stdout,
                             stderr,
                             format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
                         ),
                         summary,
-                    };
+                    );
                 }
                 BlockWait::Cancelled => {
                     kill_pgid(pgid, libc::SIGTERM);
@@ -752,11 +768,11 @@ impl Tool for BashTool {
                         .unwrap_or_default();
                     apply_state_dump(&self.state, &state_path);
                     drop(state_file);
-                    return ToolRunResult {
-                        ok: false,
-                        prompt_text: prompt_text(stdout, stderr, "cancelled".into()),
+                    return ToolRunResult::new(
+                        false,
+                        prompt_text(stdout, stderr, "cancelled".into()),
                         summary,
-                    };
+                    );
                 }
                 BlockWait::Block => {
                     self.registry.clear(pgid);
@@ -785,11 +801,11 @@ impl Tool for BashTool {
                     let _ = stderr_task.await;
                     apply_state_dump(&self.state, &state_path);
                     drop(state_file);
-                    return ToolRunResult {
-                        ok: false,
-                        prompt_text: format!("failed to wait for command: {err}"),
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to wait for command: {err}"),
                         summary,
-                    };
+                    );
                 }
             },
             _ = deadline_sleep => Termination::Timeout,
@@ -824,10 +840,11 @@ impl Tool for BashTool {
         apply_state_dump(&self.state, &state_path);
         drop(state_file);
 
-        ToolRunResult {
+        foreground_result(
             ok,
-            prompt_text: prompt_text(stdout, stderr, outcome),
+            prompt_text(stdout, stderr, outcome),
             summary,
-        }
+            &args.command,
+        )
     }
 }

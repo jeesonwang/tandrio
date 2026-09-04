@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use nanobuild_tools::implementations::bash::{clamp_timeout, BashArgs, BashTool};
-use nanobuild_tools::{BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolRunResult};
+use nanobuild_tools::{
+    BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolDisplayData, ToolRunResult,
+};
 
 fn ctx(cwd: &Path) -> ToolContext {
     ToolContext::new(cwd.to_path_buf(), CancellationToken::new())
@@ -321,6 +323,28 @@ async fn background_returns_task_id_without_waiting() {
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(out.ok, "{}", out.prompt_text);
     assert!(out.prompt_text.contains("task_id:"), "{}", out.prompt_text);
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn background_bash_finished_display_includes_task_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = ToolBridge::mvp();
+    let out = bridge
+        .call(
+            ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+            "bash",
+            serde_json::json!({"command": "sleep 30", "background": true}),
+            "call-bg",
+        )
+        .await;
+    let ToolDisplayData::Execute(display) = out.display.expect("execute display") else {
+        panic!("expected execute display");
+    };
+    let id = task_id(&out.prompt_text);
+    assert_eq!(display.command, "sleep 30");
+    assert_eq!(display.task_id.as_deref(), Some(id.as_str()));
+    assert_eq!(out.prompt_text.contains("task_id:"), true);
     bridge.kill_all_background().await;
 }
 

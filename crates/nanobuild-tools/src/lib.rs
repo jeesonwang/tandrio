@@ -6,6 +6,7 @@ mod file_op_lock;
 pub mod implementations;
 mod paths;
 mod permission;
+mod presentation;
 mod preview;
 pub mod rules;
 mod schema;
@@ -31,6 +32,11 @@ pub use paths::{
 pub use permission::{
     grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,
     PermissionHandle, AUTO_ALLOW_TOOLS,
+};
+pub use presentation::{
+    clamp_display_text, started_display, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
+    ExecuteDisplay, ListDisplay, ListRow, ReadDisplay, SearchDisplay, SearchGroup, SearchLine,
+    SearchLineKind, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus, MAX_DISPLAY_BYTES,
 };
 pub use preview::{preview_summary, tool_argument_summary};
 pub use rules::{

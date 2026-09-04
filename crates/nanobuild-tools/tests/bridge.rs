@@ -31,11 +31,7 @@ impl Tool for PingTool {
     }
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        ToolRunResult {
-            ok: true,
-            prompt_text: format!("pong-{}", args.n),
-            summary: format!("pong-{}", args.n),
-        }
+        ToolRunResult::new(true, format!("pong-{}", args.n), format!("pong-{}", args.n))
     }
 }
 
@@ -58,15 +54,15 @@ impl Tool for ContextProbeTool {
     }
 
     async fn run(&self, ctx: &ToolContext, _args: Self::Args) -> Self::Output {
-        ToolRunResult {
-            ok: true,
-            prompt_text: format!(
+        ToolRunResult::new(
+            true,
+            format!(
                 "{}|cancelled={}",
                 ctx.cwd.display(),
                 ctx.cancel.is_cancelled()
             ),
-            summary: "context".into(),
-        }
+            "context",
+        )
     }
 }
 

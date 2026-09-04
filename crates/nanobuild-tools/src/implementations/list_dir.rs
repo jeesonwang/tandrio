@@ -55,11 +55,11 @@ impl Tool for ListDirTool {
             return crate::tool::permission_denied("");
         }
         if !root.is_dir() {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("not a directory: {}", root.display()),
-                summary: "list_dir failed".into(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("not a directory: {}", root.display()),
+                "list_dir failed",
+            );
         }
 
         let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
@@ -85,11 +85,7 @@ impl Tool for ListDirTool {
         } else {
             format!("{summary_path} ({entry_count} {noun})")
         };
-        ToolRunResult {
-            ok: true,
-            prompt_text,
-            summary,
-        }
+        ToolRunResult::new(true, prompt_text, summary)
     }
 }
 

@@ -171,11 +171,11 @@ impl ToolBridge {
     ) -> ToolRunResult {
         match self.tools.get(name) {
             Some(tool) => tool.call(ctx, args_json).await,
-            None => ToolRunResult {
-                ok: false,
-                prompt_text: format!("unknown tool: {name}"),
-                summary: format!("unknown tool: {name}"),
-            },
+            None => ToolRunResult::new(
+                false,
+                format!("unknown tool: {name}"),
+                format!("unknown tool: {name}"),
+            ),
         }
     }
 

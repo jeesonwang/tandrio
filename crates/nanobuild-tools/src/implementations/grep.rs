@@ -157,18 +157,18 @@ impl Tool for GrepTool {
         let meta = match std::fs::symlink_metadata(&root) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("path not found: {}", root.display()),
-                    summary: "grep failed".into(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("path not found: {}", root.display()),
+                    "grep failed",
+                );
             }
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("Error calling tool: {err}"),
-                    summary: "grep failed".into(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("Error calling tool: {err}"),
+                    "grep failed",
+                );
             }
         };
         if meta.file_type().is_symlink() {
@@ -181,18 +181,18 @@ impl Tool for GrepTool {
                 Ok(file) => Some(file),
                 Err(err) if is_nofollow_open_err(&err) => return no_matches(),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return ToolRunResult {
-                        ok: false,
-                        prompt_text: format!("path not found: {}", root.display()),
-                        summary: "grep failed".into(),
-                    };
+                    return ToolRunResult::new(
+                        false,
+                        format!("path not found: {}", root.display()),
+                        "grep failed",
+                    );
                 }
                 Err(err) => {
-                    return ToolRunResult {
-                        ok: false,
-                        prompt_text: format!("Error calling tool: {err}"),
-                        summary: "grep failed".into(),
-                    };
+                    return ToolRunResult::new(
+                        false,
+                        format!("Error calling tool: {err}"),
+                        "grep failed",
+                    );
                 }
             }
         } else {
@@ -261,18 +261,14 @@ impl Tool for GrepTool {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: "rg not found; install ripgrep".into(),
-                    summary: "grep failed".into(),
-                };
+                return ToolRunResult::new(false, "rg not found; install ripgrep", "grep failed");
             }
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("Error calling tool: {err}"),
-                    summary: "grep failed".into(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("Error calling tool: {err}"),
+                    "grep failed",
+                );
             }
         };
 
@@ -310,27 +306,23 @@ impl Tool for GrepTool {
                 stdout_abort.abort();
                 stderr_abort.abort();
                 let _ = child.wait().await;
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: "grep cancelled".into(),
-                    summary: "grep cancelled".into(),
-                };
+                return ToolRunResult::new(false, "grep cancelled", "grep cancelled");
             }
             _ = tokio::time::sleep(GREP_TIMEOUT) => {
                 let _ = child.start_kill();
                 stdout_abort.abort();
                 stderr_abort.abort();
                 let _ = child.wait().await;
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!(
+                return ToolRunResult::new(
+                    false,
+                    format!(
                         "Ripgrep search timed out after {} seconds. \
                          The search may have matched files but did not complete in time. \
                          Try searching a more specific path or pattern.",
                         GREP_TIMEOUT.as_secs()
                     ),
-                    summary: "grep failed".into(),
-                };
+                    "grep failed",
+                );
             }
             _ = capped_rx => {
                 let _ = child.start_kill();
@@ -342,11 +334,11 @@ impl Tool for GrepTool {
         let status = match status {
             Ok(status) => status,
             Err(err) => {
-                return ToolRunResult {
-                    ok: false,
-                    prompt_text: format!("Error calling tool: {err}"),
-                    summary: "grep failed".into(),
-                };
+                return ToolRunResult::new(
+                    false,
+                    format!("Error calling tool: {err}"),
+                    "grep failed",
+                );
             }
         };
         let (stdout, read_capped) = stdout_task.await.unwrap_or_default();
@@ -363,18 +355,18 @@ impl Tool for GrepTool {
             return no_matches();
         }
         if !read_capped && code == 2 {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("Error calling tool: {} (exit 2)", stderr.trim()),
-                summary: "grep failed".into(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("Error calling tool: {} (exit 2)", stderr.trim()),
+                "grep failed",
+            );
         }
         if !read_capped && code != 0 && code != 1 {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("Error calling tool: unknown error (exit {code})"),
-                summary: "grep failed".into(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("Error calling tool: unknown error (exit {code})"),
+                "grep failed",
+            );
         }
 
         let (prompt_text, match_count, truncated) =
@@ -384,20 +376,12 @@ impl Tool for GrepTool {
         } else {
             format!("{match_count} matches")
         };
-        ToolRunResult {
-            ok: true,
-            prompt_text,
-            summary,
-        }
+        ToolRunResult::new(true, prompt_text, summary)
     }
 }
 
 fn no_matches() -> ToolRunResult {
-    ToolRunResult {
-        ok: true,
-        prompt_text: "No matches found".into(),
-        summary: "0 matches".into(),
-    }
+    ToolRunResult::new(true, "No matches found", "0 matches")
 }
 
 fn is_nofollow_open_err(err: &std::io::Error) -> bool {

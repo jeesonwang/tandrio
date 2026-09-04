@@ -37,21 +37,21 @@ impl Tool for KillTaskTool {
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         match self.tasks.kill(&args.task_id).await {
-            KillOutcome::Killed => ToolRunResult {
-                ok: true,
-                prompt_text: "killed\nTask was terminated successfully".into(),
-                summary: format!("kill_task {}", args.task_id),
-            },
-            KillOutcome::AlreadyExited => ToolRunResult {
-                ok: true,
-                prompt_text: "already_exited\nTask had already completed".into(),
-                summary: format!("kill_task {}", args.task_id),
-            },
-            KillOutcome::NotFound => ToolRunResult {
-                ok: false,
-                prompt_text: self.tasks.not_found_message(&args.task_id, true),
-                summary: "unknown task".into(),
-            },
+            KillOutcome::Killed => ToolRunResult::new(
+                true,
+                "killed\nTask was terminated successfully",
+                format!("kill_task {}", args.task_id),
+            ),
+            KillOutcome::AlreadyExited => ToolRunResult::new(
+                true,
+                "already_exited\nTask had already completed",
+                format!("kill_task {}", args.task_id),
+            ),
+            KillOutcome::NotFound => ToolRunResult::new(
+                false,
+                self.tasks.not_found_message(&args.task_id, true),
+                "unknown task",
+            ),
         }
     }
 }

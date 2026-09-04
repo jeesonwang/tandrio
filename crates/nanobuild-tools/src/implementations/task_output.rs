@@ -75,18 +75,18 @@ impl Tool for TaskOutputTool {
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let ids = resolve_task_ids(&args.task_ids);
         if ids.is_empty() {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: "Provide a non-empty task_ids list.".into(),
-                summary: "invalid arguments".into(),
-            };
+            return ToolRunResult::new(
+                false,
+                "Provide a non-empty task_ids list.",
+                "invalid arguments",
+            );
         }
         if ids.len() > MAX_MULTI_WAIT_IDS {
-            return ToolRunResult {
-                ok: false,
-                prompt_text: format!("task_ids exceeds maximum of {MAX_MULTI_WAIT_IDS} entries."),
-                summary: "invalid arguments".into(),
-            };
+            return ToolRunResult::new(
+                false,
+                format!("task_ids exceeds maximum of {MAX_MULTI_WAIT_IDS} entries."),
+                "invalid arguments",
+            );
         }
         let waits = args.timeout.is_some_and(|ms| ms > 0);
         let timeout = args.timeout.unwrap_or(0).min(MAX_WAIT_MS);
@@ -101,16 +101,14 @@ impl Tool for TaskOutputTool {
         if ids.len() == 1 {
             let id = &ids[0];
             return match results.into_iter().next().and_then(|(_, snap)| snap) {
-                Some(snap) => ToolRunResult {
-                    ok: true,
-                    prompt_text: snapshot_text(&snap),
-                    summary: format!("get_task_output {id}"),
-                },
-                None => ToolRunResult {
-                    ok: false,
-                    prompt_text: self.tasks.not_found_message(id, false),
-                    summary: "unknown task".into(),
-                },
+                Some(snap) => {
+                    ToolRunResult::new(true, snapshot_text(&snap), format!("get_task_output {id}"))
+                }
+                None => ToolRunResult::new(
+                    false,
+                    self.tasks.not_found_message(id, false),
+                    "unknown task",
+                ),
             };
         }
 
@@ -131,11 +129,11 @@ impl Tool for TaskOutputTool {
             }
         }
         sections.push(format!("{completed}/{total} tasks completed ({mode})"));
-        ToolRunResult {
-            ok: true,
-            prompt_text: sections.join("\n\n"),
-            summary: format!("{completed}/{total} tasks completed ({mode})"),
-        }
+        ToolRunResult::new(
+            true,
+            sections.join("\n\n"),
+            format!("{completed}/{total} tasks completed ({mode})"),
+        )
     }
 }
 
