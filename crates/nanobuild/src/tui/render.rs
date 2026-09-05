@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
-use nanobuild_tools::{workspace_display_path, ToolDisplayData};
+use nanobuild_tools::{workspace_display_path, EditDisplay, EditKind, ToolDisplayData};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -96,6 +96,7 @@ pub(crate) struct PaintedLine {
     pub timestamp: Option<String>,
     pub style: LineStyle,
     pub anchor: AnchorPoint,
+    pub anchor_entry_id: Option<super::EntryId>,
     pub selectable: Option<SelectableLine>,
     pub frame: ToolFrame,
     pub background: Option<ToolLineBg>,
@@ -240,6 +241,9 @@ pub(crate) fn render_entry_painted_with_members(
             ..
         } => {
             if *collapsed {
+                if let Some(edit) = edit_header_display(name, display.as_ref()) {
+                    return vec![painted_edit_header(name, edit, *status, true, width, cwd)];
+                }
                 let (header, _) = split_tool_header(name, summary);
                 wrap_plain(
                     &tool_line(name, header, *status, true, width),
@@ -409,6 +413,7 @@ fn painted_line(spans: Vec<PaintedSpan>, style: LineStyle) -> PaintedLine {
         timestamp: None,
         style,
         anchor,
+        anchor_entry_id: None,
         selectable: None,
         frame: ToolFrame::None,
         background: None,
@@ -595,6 +600,96 @@ pub(crate) fn tool_label(name: &str) -> &str {
     }
 }
 
+fn edit_header_display<'a>(
+    name: &str,
+    display: Option<&'a ToolDisplayData>,
+) -> Option<&'a EditDisplay> {
+    match display {
+        Some(ToolDisplayData::Edit(edit)) if name == "search_replace" || !edit.hunks.is_empty() => {
+            Some(edit)
+        }
+        _ => None,
+    }
+}
+
+fn painted_edit_header(
+    name: &str,
+    edit: &EditDisplay,
+    status: ToolStatus,
+    collapsed: bool,
+    width: usize,
+    cwd: Option<&Path>,
+) -> PaintedLine {
+    let path = if collapsed {
+        edit.path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&edit.path)
+            .to_string()
+    } else {
+        cwd.map_or_else(
+            || edit.path.clone(),
+            |cwd| workspace_display_path(cwd, &edit.path),
+        )
+    };
+    let suffix = match status {
+        ToolStatus::Ok => "",
+        ToolStatus::Running => " running",
+        ToolStatus::Failed => " failed",
+    };
+    // Started displays are placeholders; never claim that zero lines changed
+    // before an edit completes. Create previews do not carry diff counts either.
+    let counts =
+        edit.kind == EditKind::Update && edit.preview.is_none() && status == ToolStatus::Ok;
+    let added = format!("+{}", edit.additions);
+    let deleted = format!("-{}", edit.deletions);
+    let prefix = format!("◆ {} ", tool_label(name));
+    let reserved = display_cols(&prefix)
+        + display_cols(suffix)
+        + if counts {
+            2 + added.len() + deleted.len()
+        } else {
+            0
+        };
+    let path = truncate_middle(&path, width.saturating_sub(reserved));
+    let mut spans = vec![PaintedSpan {
+        text: format!("{prefix}{path}"),
+        style: SpanStyle::default(),
+        source_range: None,
+    }];
+    if counts {
+        for (text, color) in [
+            (" ".to_string(), None),
+            (added, Some(super::DIFF_INSERT)),
+            ("/".to_string(), None),
+            (deleted, Some(super::DIFF_DELETE)),
+        ] {
+            spans.push(PaintedSpan {
+                text,
+                style: SpanStyle {
+                    fg: color.map(|(r, g, b)| super::TerminalColor::Rgb(r, g, b)),
+                    ..SpanStyle::default()
+                },
+                source_range: None,
+            });
+        }
+    }
+    if !suffix.is_empty() {
+        spans.push(PaintedSpan {
+            text: suffix.to_string(),
+            style: SpanStyle::default(),
+            source_range: None,
+        });
+    }
+    // Even a terminal narrower than the fixed label/counts stays single-row.
+    let mut remaining = width;
+    for span in &mut spans {
+        span.text = take_prefix_cols(&span.text, remaining).to_string();
+        remaining = remaining.saturating_sub(display_cols(&span.text));
+    }
+    painted_line(spans, LineStyle::ToolHeader(status))
+}
+
 fn split_tool_header<'a>(name: &str, summary: &'a str) -> (&'a str, Option<&'a str>) {
     if name != "bash" {
         return (summary, None);
@@ -638,6 +733,7 @@ fn render_tool_member(entry: &TranscriptEntry) -> Option<RenderToolMember<'_>> {
     match entry {
         TranscriptEntry::Tool {
             name,
+            summary,
             display,
             output,
             output_base_offset,
@@ -645,6 +741,7 @@ fn render_tool_member(entry: &TranscriptEntry) -> Option<RenderToolMember<'_>> {
             ..
         } => Some(RenderToolMember {
             name,
+            summary,
             display: display.as_ref(),
             output,
             output_base_offset: *output_base_offset,
@@ -685,8 +782,8 @@ fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
         }]
     } else {
         let mut wrapped = wrapped;
-        if let Some(last) = wrapped.last_mut() {
-            last.joiner = line.joiner;
+        if let Some(first) = wrapped.first_mut() {
+            first.joiner = line.joiner;
         }
         wrapped
     }
@@ -709,21 +806,32 @@ fn painted_tool(
     let title_width = width
         .saturating_sub(ToolFrame::rail(status, TOOL_TITLE_INDENT).cols())
         .max(1);
-    let mut lines = wrap_plain(
-        &tool_line(name, header, status, false, title_width),
-        title_width,
-        SpanStyle::default(),
-        LineStyle::ToolHeader(status),
-        None,
-        false,
-    );
+    let mut lines = if let Some(edit) = edit_header_display(name, display) {
+        vec![painted_edit_header(
+            name,
+            edit,
+            status,
+            false,
+            title_width,
+            cwd,
+        )]
+    } else {
+        wrap_plain(
+            &tool_line(name, header, status, false, title_width),
+            title_width,
+            SpanStyle::default(),
+            LineStyle::ToolHeader(status),
+            None,
+            false,
+        )
+    };
     apply_frame_to_lines(&mut lines, status, TOOL_TITLE_INDENT);
 
     let body_frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
     let output_width = width.saturating_sub(body_frame.cols()).max(1);
     let member_views: Vec<RenderToolMember<'_>> =
         members.iter().filter_map(render_tool_member).collect();
-    let logical = render_tool_body(RenderToolContext {
+    let body = render_tool_body(RenderToolContext {
         name,
         display,
         members: &member_views,
@@ -733,6 +841,7 @@ fn painted_tool(
         width: output_width,
         cwd,
     });
+    let logical = &body.lines;
     let owns_command = logical.iter().any(logical_line_has_command_prompt);
     if let Some(command) = command {
         if !owns_command {
@@ -747,7 +856,7 @@ fn painted_tool(
     let mut aux_rows = Vec::new();
     let mut body_rows = Vec::new();
     let mut in_prelude = true;
-    for line in &logical {
+    for line in logical {
         if line.auxiliary {
             aux_rows.extend(wrap_logical_line(line, output_width));
         } else if in_prelude
@@ -764,19 +873,28 @@ fn painted_tool(
         .any(|line| logical_line_is_framed_blank(line));
     if command.is_some() && !owns_command && !prelude_has_blank && !body_rows.is_empty() {
         let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
+        spacer.anchor = AnchorPoint::BeforeOutput;
         spacer.frame = ToolFrame::rail(status, 0);
         lines.push(spacer);
     }
     for line in prelude {
         if logical_line_is_framed_blank(line) {
             let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
+            spacer.anchor = AnchorPoint::BeforeOutput;
             spacer.frame = ToolFrame::rail(status, 0);
             lines.push(spacer);
         } else {
+            let mut command = ToolLogicalLine {
+                spans: line.spans.clone(),
+                joiner: line.joiner,
+                auxiliary: line.auxiliary,
+                hanging_indent: line.hanging_indent,
+            };
+            project_command_sources(&mut command.spans);
             lines.extend(
-                wrap_logical_line(line, output_width)
+                wrap_logical_line(&command, output_width)
                     .into_iter()
-                    .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true)),
+                    .map(|row| framed_command_line(row.spans, row.joiner, status)),
             );
         }
     }
@@ -786,7 +904,11 @@ fn painted_tool(
         TOOL_OUTPUT_VISIBLE_LINES
     };
     let mut hidden_marker_offset = None;
-    let hidden = if matches!(name, "list_dir" | "read_file_group" | "list_dir_group") {
+    // Edit hunks already contain bounded context. Generic head/tail clipping can
+    // discard the actual modifications, so retain the structured diff in full.
+    let hidden = if matches!(display, Some(ToolDisplayData::Edit(edit)) if !edit.hunks.is_empty())
+        || matches!(name, "list_dir" | "read_file_group" | "list_dir_group")
+    {
         0
     } else {
         let hidden = body_rows.len().saturating_sub(visible_lines);
@@ -827,6 +949,36 @@ fn painted_tool(
         .collect::<Vec<_>>();
     aux_painted.append(&mut painted_rows);
     lines.extend(aux_painted);
+    if body.structured {
+        for line in &mut lines {
+            let AnchorPoint::Content {
+                region: ContentRegion::ToolOutput,
+                source_offset,
+            } = line.anchor
+            else {
+                continue;
+            };
+            let member = body
+                .member_ranges
+                .iter()
+                .enumerate()
+                .find(|(_, range)| range.contains(&source_offset));
+            let base = member.map_or(0, |(_, range)| range.start);
+            line.anchor = AnchorPoint::Content {
+                region: ContentRegion::ToolDisplay,
+                source_offset: source_offset - base,
+            };
+            if let Some((index, _)) = member {
+                line.anchor_entry_id = Some(members[index].id());
+                for span in &mut line.spans {
+                    if let Some(range) = &mut span.source_range {
+                        range.start -= base;
+                        range.end -= base;
+                    }
+                }
+            }
+        }
+    }
     lines
 }
 
@@ -930,10 +1082,35 @@ fn prefixed_command_lines(command: &str, width: usize, status: ToolStatus) -> Ve
                 source_range: None,
             }),
     );
+    project_command_sources(&mut command_spans);
     wrap_spans_with_joiners(&command_spans, output_width)
         .into_iter()
-        .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true))
+        .map(|row| framed_command_line(row.spans, row.joiner, status))
         .collect()
+}
+
+fn project_command_sources(spans: &mut [MdSpan]) {
+    let mut offset = 0;
+    for span in spans {
+        let end = offset + span.text.len() as u64;
+        span.source_range = Some(offset..end);
+        offset = end;
+    }
+}
+
+fn framed_command_line(
+    spans: Vec<MdSpan>,
+    joiner: SelectionJoiner,
+    status: ToolStatus,
+) -> PaintedLine {
+    let mut line = framed_tool_body_line(spans, joiner, status, true);
+    if let AnchorPoint::Content { source_offset, .. } = line.anchor {
+        line.anchor = AnchorPoint::Content {
+            region: ContentRegion::ToolCommand,
+            source_offset,
+        };
+    }
+    line
 }
 
 fn strip_quotes(token: &str) -> &str {
@@ -1241,6 +1418,210 @@ mod tests {
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn edit_fixture(collapsed: bool, inserted: usize) -> TranscriptEntry {
+        use nanobuild_tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind};
+        let mut diff_lines = Vec::new();
+        for n in 1..=3 {
+            diff_lines.push(DiffLine {
+                old_line: Some(n),
+                new_line: Some(n),
+                kind: DiffLineKind::Context,
+                text: format!("context-{n}"),
+            });
+        }
+        for n in 0..inserted {
+            diff_lines.push(DiffLine {
+                old_line: None,
+                new_line: Some(4 + n),
+                kind: DiffLineKind::Insert,
+                text: format!("- **added-{n}**"),
+            });
+        }
+        for n in 4..=6 {
+            diff_lines.push(DiffLine {
+                old_line: Some(n),
+                new_line: Some(n + inserted),
+                kind: DiffLineKind::Context,
+                text: format!("context-{n}"),
+            });
+        }
+        let data = ToolDisplayData::Edit(EditDisplay {
+            path: "/workspace/progress.md".into(),
+            kind: EditKind::Update,
+            hunks: vec![DiffHunk {
+                header: "@@ sample @@".into(),
+                lines: diff_lines,
+            }],
+            additions: inserted,
+            deletions: 0,
+            line_count: None,
+            preview: None,
+        });
+        let mut model = TranscriptModel::default();
+        for event in [
+            SessionEvent::ToolStarted { call_id: "edit".into(), name: "search_replace".into(),
+                summary: "/workspace/progress.md\n--- progress.md\n+++ progress.md\n@@ legacy @@\n+legacy-preview".into(), display: None },
+            SessionEvent::ToolFinished { call_id: "edit".into(), name: "search_replace".into(), ok: true,
+                summary: "updated progress.md".into(), preview: "updated progress.md".into(),
+                preview_truncated: false, display: Some(data) },
+        ] {
+            model.apply_event(&event, chrono::Local::now(), std::time::Instant::now());
+        }
+        model.set_collapsed(model.entries()[0].id(), collapsed);
+        model.entries()[0].clone()
+    }
+
+    #[test]
+    fn edit_collapsed_header_shows_basename_and_final_counts() {
+        let mut entry = edit_fixture(true, 6);
+        if let TranscriptEntry::Tool {
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            data.deletions = 1;
+        }
+        let lines = render_entry_painted(&entry, 80);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(painted_text(&lines[0]), "◆ Edit progress.md +6/-1");
+        for (text, color) in [
+            ("+6", super::super::DIFF_INSERT),
+            ("-1", super::super::DIFF_DELETE),
+        ] {
+            let span = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap();
+            assert_eq!(
+                span.style.fg,
+                Some(super::super::TerminalColor::Rgb(color.0, color.1, color.2))
+            );
+            assert!(span.style.bg.is_none());
+        }
+    }
+
+    #[test]
+    fn edit_path_is_workspace_relative_when_expanded_and_basename_when_collapsed() {
+        let mut entry = edit_fixture(false, 6);
+        if let TranscriptEntry::Tool {
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            data.path = "/workspace/docs/guide/progress.md".into();
+        }
+
+        let expanded = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
+        assert_eq!(
+            painted_text(&expanded[0]),
+            "◆ Edit docs/guide/progress.md +6/-0"
+        );
+
+        if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
+            *collapsed = true;
+        }
+        let collapsed = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
+        assert_eq!(painted_text(&collapsed[0]), "◆ Edit progress.md +6/-0");
+    }
+
+    #[test]
+    fn edit_expanded_does_not_repeat_legacy_diff_or_update_details() {
+        let lines = render_entry_painted(&edit_fixture(false, 1), 100);
+        let text = lines
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("legacy"), "{text}");
+        assert!(!text.contains("Update  "), "{text}");
+        assert_eq!(text.matches("@@ sample @@").count(), 1);
+    }
+
+    #[test]
+    fn edit_short_hunk_keeps_all_context() {
+        let lines = render_entry_painted(&edit_fixture(false, 1), 100);
+        let text = lines
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("… +"), "{text}");
+        for n in 1..=6 {
+            assert!(text.contains(&format!("context-{n}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn edit_large_hunk_keeps_middle_changes_when_wrapped() {
+        let lines = render_entry_painted(&edit_fixture(false, 30), 24);
+        let text = lines
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for n in 0..30 {
+            assert!(
+                text.contains(&format!("added-{n}")),
+                "missing change {n}: {text}"
+            );
+        }
+        assert!(lines
+            .iter()
+            .all(|line| display_cols(&line.visual_text()) <= 24));
+    }
+
+    #[test]
+    fn edit_collapsed_long_filename_stays_one_line_with_counts() {
+        let mut entry = edit_fixture(true, 6);
+        if let TranscriptEntry::Tool {
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            data.path = "/workspace/很长的进度文件名称-progress.md".into();
+        }
+        let lines = render_entry(&entry, 26);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with(" +6/-0"), "{lines:?}");
+        assert!(display_cols(&lines[0]) <= 26);
+    }
+
+    fn write_preview_fixture(collapsed: bool) -> TranscriptEntry {
+        let mut entry = edit_fixture(collapsed, 0);
+        if let TranscriptEntry::Tool {
+            name,
+            summary,
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            *name = "write_file".into();
+            *summary = "progress.md (30 lines)".into();
+            data.hunks.clear();
+            data.line_count = Some(30);
+            data.preview = Some((0..30).map(|n| format!("preview-{n}\n")).collect());
+        }
+        entry
+    }
+
+    #[test]
+    fn edit_write_preview_does_not_claim_zero_changes() {
+        for collapsed in [false, true] {
+            let lines = render_entry(&write_preview_fixture(collapsed), 80);
+            assert!(!lines[0].contains("+0/-0"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn edit_write_preview_retains_bounded_output() {
+        let lines = render_entry(&write_preview_fixture(false), 80);
+        assert!(lines.iter().any(|line| line.contains("… +")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("preview-0")));
+        assert!(lines.iter().any(|line| line.contains("preview-29")));
+        assert!(!lines.iter().any(|line| line.contains("preview-15")));
     }
 
     #[test]
@@ -2222,7 +2603,7 @@ diff --git a/script.sql b/script.sql
             .find(|line| painted_text(line).trim_end_matches('│').trim().is_empty())
             .expect("command/output spacer");
         assert!(
-            matches!(spacer.anchor, AnchorPoint::Header),
+            matches!(spacer.anchor, AnchorPoint::BeforeOutput),
             "decorative rail must not steal output offset 0: {:?}",
             spacer.anchor
         );
@@ -2622,6 +3003,7 @@ diff --git a/script.sql b/script.sql
             ToolDisplayData::Task(TaskDisplay {
                 tasks: vec![TaskItem {
                     id: "b-a".into(),
+                    output_truncated: false,
                     status: ToolDisplayStatus::Running,
                     output: "10%\r20%\n".into(),
                 }],
@@ -2777,7 +3159,7 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
-    fn wrap_logical_line_restores_logical_joiner_on_last_row() {
+    fn wrap_logical_line_preserves_continuations_after_first_row() {
         let line = ToolLogicalLine {
             spans: vec![MdSpan {
                 text: "hello world extra".into(),
@@ -2791,15 +3173,10 @@ diff --git a/script.sql b/script.sql
         let rows = wrap_logical_line(&line, 8);
         assert!(rows.len() > 1, "expected the logical line to wrap");
         assert_eq!(
-            rows.last().map(|row| row.joiner),
+            rows.first().map(|row| row.joiner),
             Some(SelectionJoiner::Newline)
         );
-        for (index, row) in rows
-            .iter()
-            .enumerate()
-            .skip(1)
-            .take(rows.len().saturating_sub(2))
-        {
+        for (index, row) in rows.iter().enumerate().skip(1) {
             assert!(
                 matches!(row.joiner, SelectionJoiner::Space | SelectionJoiner::Empty),
                 "wrap continuation {index} must keep Space/Empty"
@@ -2849,12 +3226,12 @@ diff --git a/script.sql b/script.sql
         let last_wrap = *first_rows.last().expect("wrapped continuation");
         assert!(last_wrap < foo, "continuation should precede the next line");
         assert_eq!(
-            painted[last_wrap]
+            painted[foo]
                 .selectable
                 .as_ref()
                 .map(|selectable| selectable.joiner),
             Some(SelectionJoiner::Newline),
-            "last wrap row must keep the logical newline joiner: {texts:?}"
+            "next logical line must start with a newline joiner: {texts:?}"
         );
         let copied = copy_painted(&painted, last_wrap, foo);
         assert!(
@@ -2865,5 +3242,96 @@ diff --git a/script.sql b/script.sql
             !copied.contains("extra foo") && !copied.contains("world foo"),
             "wrap continuation must not join the next logical line with a space: {copied:?}"
         );
+    }
+
+    #[test]
+    fn wrapped_execute_output_copies_without_extra_newlines() {
+        for output in ["abcdefghijklmno", "hello world extra", "hello\nworld"] {
+            let t = task_entry(
+                "bash",
+                ToolDisplayData::Execute(nanobuild_tools::ExecuteDisplay {
+                    command: String::new(),
+                    task_id: None,
+                }),
+            );
+            let mut entry = t.entries()[0].clone();
+            if let TranscriptEntry::Tool { output: body, .. } = &mut entry {
+                *body = output.into();
+            }
+            let painted = render_entry_painted(&entry, 12);
+            let selected: Vec<_> = painted
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.selectable.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                copy_painted(&painted, selected[0], *selected.last().unwrap()),
+                output
+            );
+        }
+    }
+
+    #[test]
+    fn failed_tools_render_final_error_instead_of_started_display() {
+        for (name, args, error) in [
+            (
+                "search_replace",
+                serde_json::json!({"file_path":"a.rs"}),
+                "old_string not found in a.rs",
+            ),
+            (
+                "write_file",
+                serde_json::json!({"path":"a.rs", "content":"proposed content"}),
+                "failed to write a.rs: denied",
+            ),
+            (
+                "list_dir",
+                serde_json::json!({"target_directory":"missing"}),
+                "not a directory: missing",
+            ),
+            (
+                "grep",
+                serde_json::json!({"pattern":"["}),
+                "regex parse error: unclosed character class",
+            ),
+            (
+                "get_task_output",
+                serde_json::json!({"task_ids":["a"]}),
+                "task_ids exceeds maximum",
+            ),
+        ] {
+            let mut t = TranscriptModel::default();
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    summary: name.into(),
+                    display: nanobuild_tools::started_display(name, &args),
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            t.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: "c1".into(),
+                    name: name.into(),
+                    ok: false,
+                    summary: String::new(),
+                    preview: error.into(),
+                    preview_truncated: false,
+                    display: None,
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            t.set_collapsed(t.entries()[0].id(), false);
+            let text = render_entry(&t.entries()[0], 120).join("\n");
+            assert!(text.contains(error), "{name}: {text}");
+            assert!(
+                !text.contains("proposed content"),
+                "failed write showed uncommitted content"
+            );
+        }
     }
 }

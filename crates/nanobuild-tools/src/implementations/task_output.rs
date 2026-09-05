@@ -65,21 +65,31 @@ fn task_item(id: &str, snap: Option<&TaskSnapshot>, not_found: String) -> TaskIt
             id: clamp_display_text(&snap.id, MAX_DISPLAY_BYTES),
             status: display_status(snap.status),
             output: snap.output.clone(),
+            output_truncated: false,
         },
         None => TaskItem {
             id: clamp_display_text(id, MAX_DISPLAY_BYTES),
             status: ToolDisplayStatus::NotFound,
             output: not_found,
+            output_truncated: false,
         },
     }
 }
 
 fn bound_task_display(mut tasks: Vec<TaskItem>) -> TaskDisplay {
-    let mut remaining = MAX_DISPLAY_BYTES;
+    // Reserve a share for every task so a noisy earlier task cannot consume
+    // another task's diagnostic tail.
+    let per_task = MAX_DISPLAY_BYTES / tasks.len().max(1);
     for task in &mut tasks {
         task.id = clamp_display_text(&task.id, MAX_DISPLAY_BYTES);
-        task.output = clamp_display_text(&task.output, remaining.min(MAX_DISPLAY_BYTES));
-        remaining = remaining.saturating_sub(task.output.len());
+        if task.output.len() > per_task {
+            let mut start = task.output.len() - per_task;
+            while !task.output.is_char_boundary(start) {
+                start += 1;
+            }
+            task.output.drain(..start);
+            task.output_truncated = true;
+        }
     }
     TaskDisplay { tasks }
 }
@@ -184,6 +194,58 @@ impl Tool for TaskOutputTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_task_outputs_keep_each_tail_and_utf8_boundaries() {
+        let tasks = (0..2)
+            .map(|i| {
+                task_item(
+                    "",
+                    Some(&TaskSnapshot {
+                        id: format!("task-{i}"),
+                        command: String::new(),
+                        status: crate::TaskStatus::Exited(1),
+                        output: format!("{}FINAL_ERROR_{i}\n", "进度\n".repeat(4000)),
+                    }),
+                    String::new(),
+                )
+            })
+            .collect();
+        let display = bound_task_display(tasks);
+        assert!(
+            display
+                .tasks
+                .iter()
+                .map(|task| task.output.len())
+                .sum::<usize>()
+                <= MAX_DISPLAY_BYTES
+        );
+        for (i, task) in display.tasks.iter().enumerate() {
+            assert!(task.output_truncated);
+            assert!(
+                task.output.ends_with(&format!("FINAL_ERROR_{i}\n")),
+                "lost task {i} tail"
+            );
+            assert!(!task.output.contains('\u{fffd}'));
+        }
+    }
+
+    #[test]
+    fn small_task_outputs_are_unchanged() {
+        let task = task_item(
+            "",
+            Some(&TaskSnapshot {
+                id: "task".into(),
+                command: String::new(),
+                status: crate::TaskStatus::Exited(0),
+                output: "small\n".into(),
+            }),
+            String::new(),
+        );
+        let bounded = bound_task_display(vec![task]);
+        assert_eq!(bounded.tasks[0].output, "small\n");
+        assert!(!bounded.tasks[0].output_truncated);
+    }
 
     #[test]
     fn task_output_schema_omits_aliases_and_uses_integer_timeout() {

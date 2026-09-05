@@ -86,6 +86,7 @@ fn with_kill_display(
             id: clamp_display_text(id, MAX_DISPLAY_BYTES),
             status,
             output: clamp_display_text(&output, MAX_DISPLAY_BYTES),
+            output_truncated: output.len() > MAX_DISPLAY_BYTES,
         }],
     }))
 }

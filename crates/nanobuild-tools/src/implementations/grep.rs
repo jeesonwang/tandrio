@@ -513,29 +513,6 @@ fn numbered_separator(line: &str) -> Option<char> {
     }
 }
 
-fn looks_like_search_path(token: &str) -> bool {
-    let token = token.trim();
-    if token.is_empty() {
-        return false;
-    }
-    token.contains('/')
-        || Path::new(token)
-            .extension()
-            .is_some_and(|ext| !ext.is_empty())
-}
-
-fn is_heading_line(line: &str, separator: char) -> bool {
-    if separator != '-' {
-        return false;
-    }
-    if looks_like_search_path(line) {
-        return true;
-    }
-    let trimmed = line.trim_start();
-    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    looks_like_search_path(trimmed.get(digits + 1..).unwrap_or(""))
-}
-
 fn trim_line(line: &str) -> String {
     if line.chars().count() > MAX_CHARS_PER_LINE {
         let mut trimmed: String = line.chars().take(MAX_CHARS_PER_LINE).collect();
@@ -582,35 +559,51 @@ fn parse_search_groups(
     let (lines, _) = content_lines(stdout, head_limit, false);
     let mut groups = Vec::new();
     let mut current: Option<SearchGroup> = None;
+    let mut expect_heading = true;
     for line in lines {
-        if line.is_empty() || line == "--" {
+        if line.is_empty() {
+            expect_heading = true;
+            continue;
+        }
+        if line == "--" {
+            continue;
+        }
+        if expect_heading {
+            if let Some(group) = current.take() {
+                if !group.path.is_empty() || !group.lines.is_empty() {
+                    groups.push(group);
+                }
+            }
+            current = Some(SearchGroup {
+                path: line,
+                lines: Vec::new(),
+            });
+            expect_heading = false;
             continue;
         }
         if let Some(separator) = numbered_separator(&line) {
-            if !is_heading_line(&line, separator) {
-                let group = current.get_or_insert_with(|| SearchGroup {
-                    path: String::new(),
-                    lines: Vec::new(),
-                });
-                let (line_number, text) = split_numbered_line(&line);
-                let kind = if separator == ':' {
-                    SearchLineKind::Match
-                } else {
-                    SearchLineKind::Context
-                };
-                let matched_ranges = if kind == SearchLineKind::Match {
-                    match_ranges(pattern, &text, case_insensitive, multiline)
-                } else {
-                    Vec::new()
-                };
-                group.lines.push(SearchLine {
-                    line_number,
-                    kind,
-                    text,
-                    matched_ranges,
-                });
-                continue;
-            }
+            let group = current.get_or_insert_with(|| SearchGroup {
+                path: String::new(),
+                lines: Vec::new(),
+            });
+            let (line_number, text) = split_numbered_line(&line);
+            let kind = if separator == ':' {
+                SearchLineKind::Match
+            } else {
+                SearchLineKind::Context
+            };
+            let matched_ranges = if kind == SearchLineKind::Match {
+                match_ranges(pattern, &text, case_insensitive, multiline)
+            } else {
+                Vec::new()
+            };
+            group.lines.push(SearchLine {
+                line_number,
+                kind,
+                text,
+                matched_ranges,
+            });
+            continue;
         }
         if let Some(group) = current.take() {
             if !group.path.is_empty() || !group.lines.is_empty() {
@@ -621,6 +614,7 @@ fn parse_search_groups(
             path: line,
             lines: Vec::new(),
         });
+        expect_heading = false;
     }
     if let Some(group) = current {
         if !group.path.is_empty() || !group.lines.is_empty() {
@@ -718,6 +712,17 @@ mod tests {
         assert_eq!(groups[0].lines[0].kind, SearchLineKind::Context);
         assert_eq!(groups[0].lines[0].line_number, 2);
         assert_eq!(groups[1].path, "plain.rs");
+    }
+
+    #[test]
+    fn parse_search_groups_keeps_extensionless_digit_prefixed_heading_as_path() {
+        let groups = parse_search_groups("123-README\n1:needle\n", 200, "needle", false, false);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].path, "123-README");
+        assert_eq!(groups[0].lines.len(), 1);
+        assert_eq!(groups[0].lines[0].line_number, 1);
+        assert_eq!(groups[0].lines[0].kind, SearchLineKind::Match);
     }
 
     #[test]

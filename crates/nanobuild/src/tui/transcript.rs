@@ -637,7 +637,9 @@ impl TranscriptModel {
             ..
         }) = self.tool_mut(call_id, name)
         {
-            if display.is_some() {
+            // Only an execute command remains useful when the final result has no
+            // display. Other started displays are placeholders, not final output.
+            if display.is_some() || !matches!(stored_display, Some(ToolDisplayData::Execute(_))) {
                 *stored_display = display;
             }
             if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {

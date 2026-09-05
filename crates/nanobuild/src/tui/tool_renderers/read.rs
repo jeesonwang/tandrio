@@ -3,7 +3,7 @@ use std::path::Path;
 use nanobuild_tools::{ReadDisplay, ToolDisplayData};
 
 use super::render_generic;
-use crate::tui::syntax_highlight::highlight_file_line;
+use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
 use crate::tui::tool_display::{RenderToolContext, RenderToolMember, ToolLogicalLine};
 use crate::tui::{MdSpan, SpanRole, SpanStyle};
@@ -37,13 +37,14 @@ fn render_members(members: &[RenderToolMember<'_>]) -> Option<Vec<ToolLogicalLin
 fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = vec![details_line(display)];
     let rows = content_rows(display);
+    let highlighted_rows = highlight_file_lines(Path::new(&display.path), &rows);
     let width = gutter_width(display);
     let hanging = width + 1;
-    for (index, text) in rows.iter().enumerate() {
+    for (index, (text, highlighted)) in rows.iter().zip(highlighted_rows).enumerate() {
         lines.push(code_line(
-            &display.path,
             display.start_line + index,
             text,
+            highlighted,
             width,
             hanging,
         ));
@@ -94,14 +95,17 @@ fn content_rows(display: &ReadDisplay) -> Vec<&str> {
 }
 
 fn code_line(
-    path: &str,
     number: usize,
     text: &str,
+    mut content: Vec<MdSpan>,
     width: usize,
     hanging: usize,
 ) -> ToolLogicalLine {
     let mut spans = vec![gutter_span(number, width), plain(" ")];
-    let mut content = highlighted(path, text);
+    for span in &mut content {
+        span.source_range = None;
+    }
+    content.retain(|span| !span.text.is_empty());
     if content.is_empty() {
         content.push(plain(text));
     }
@@ -155,15 +159,6 @@ fn gutter_span(number: usize, width: usize) -> MdSpan {
         },
         source_range: None,
     }
-}
-
-fn highlighted(path: &str, text: &str) -> Vec<MdSpan> {
-    let mut spans = highlight_file_line(Path::new(path), text);
-    for span in &mut spans {
-        span.source_range = None;
-    }
-    spans.retain(|span| !span.text.is_empty());
-    spans
 }
 
 fn styled(text: &str, role: SpanRole) -> MdSpan {
@@ -258,6 +253,7 @@ mod tests {
             .iter()
             .map(|display| RenderToolMember {
                 name: "read_file",
+                summary: "read_file",
                 display: Some(display),
                 output: "",
                 output_base_offset: 0,
@@ -321,6 +317,26 @@ mod tests {
             .spans
             .iter()
             .any(|span| span.style.role == SpanRole::ToolNumber && span.text.contains("2")));
+    }
+
+    #[test]
+    fn read_highlight_preserves_multiline_comment_state() {
+        let display = sample_read("file.rs", 1, "/* open\ninside\n*/");
+        let lines = super::render_display(&display);
+        let comment_style = lines[1]
+            .spans
+            .iter()
+            .find(|span| span.text.contains("open"))
+            .expect("opening comment span")
+            .style;
+        let inside_style = lines[2]
+            .spans
+            .iter()
+            .find(|span| span.text.contains("inside"))
+            .expect("continued comment span")
+            .style;
+
+        assert_eq!(inside_style, comment_style);
     }
 
     #[test]

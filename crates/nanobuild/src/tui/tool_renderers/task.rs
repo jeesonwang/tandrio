@@ -8,13 +8,7 @@ use crate::tui::{MdSpan, SpanRole, SpanStyle};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     match ctx.display {
-        Some(ToolDisplayData::Task(display)) => {
-            let mut lines = render_task(display);
-            if ctx.output_truncated {
-                lines.push(auxiliary_line("… output truncated"));
-            }
-            lines
-        }
+        Some(ToolDisplayData::Task(display)) => render_task(display),
         _ => render_generic(ctx),
     }
 }
@@ -26,6 +20,9 @@ fn render_task(display: &TaskDisplay) -> Vec<ToolLogicalLine> {
             lines.push(section_separator());
         }
         lines.push(header_line(item));
+        if item.output_truncated {
+            lines.push(truncation_line());
+        }
         lines.extend(output_lines(&item.output));
     }
     lines
@@ -94,11 +91,14 @@ fn section_separator() -> ToolLogicalLine {
     }
 }
 
-fn auxiliary_line(text: &str) -> ToolLogicalLine {
+fn truncation_line() -> ToolLogicalLine {
     ToolLogicalLine {
-        spans: vec![styled(text, SpanRole::ToolAuxiliary)],
+        spans: vec![styled(
+            "… output truncated (showing tail)",
+            SpanRole::ToolAuxiliary,
+        )],
         joiner: SelectionJoiner::Boundary,
-        auxiliary: true,
+        auxiliary: false,
         hanging_indent: 0,
     }
 }
@@ -139,11 +139,13 @@ mod tests {
             tasks: vec![
                 TaskItem {
                     id: "b-a".into(),
+                    output_truncated: false,
                     status: ToolDisplayStatus::Running,
                     output: "10%\r20%\n".into(),
                 },
                 TaskItem {
                     id: "b-b".into(),
+                    output_truncated: false,
                     status: ToolDisplayStatus::Signaled { signal: 15 },
                     output: String::new(),
                 },
@@ -169,6 +171,7 @@ mod tests {
         let display = TaskDisplay {
             tasks: vec![TaskItem {
                 id: "b-1".into(),
+                output_truncated: false,
                 status: ToolDisplayStatus::Killed,
                 output: String::new(),
             }],
@@ -206,6 +209,7 @@ mod tests {
                     id: "b-1".into(),
                     status,
                     output: String::new(),
+                    output_truncated: false,
                 }],
             };
             let text = render_task(&display)
@@ -227,6 +231,42 @@ mod tests {
             unique.len(),
             rendered.len(),
             "status lines must differ by text: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn truncation_notice_stays_with_its_task_tail() {
+        let display = TaskDisplay {
+            tasks: vec![
+                TaskItem {
+                    id: "a".into(),
+                    status: ToolDisplayStatus::Running,
+                    output: "a tail".into(),
+                    output_truncated: true,
+                },
+                TaskItem {
+                    id: "b".into(),
+                    status: ToolDisplayStatus::Running,
+                    output: "b complete".into(),
+                    output_truncated: false,
+                },
+            ],
+        };
+        let lines = render_task(&display);
+        let texts: Vec<_> = lines.iter().map(line_text).collect();
+        assert!(texts[0].starts_with("a  "));
+        assert!(texts[1].contains("truncated"));
+        assert!(
+            !lines[1].auxiliary,
+            "notice must not be moved above the task header"
+        );
+        assert_eq!(texts[2], "a tail");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.contains("truncated"))
+                .count(),
+            1
         );
     }
 }

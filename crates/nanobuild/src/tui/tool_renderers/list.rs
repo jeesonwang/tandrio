@@ -229,6 +229,7 @@ mod tests {
             .iter()
             .map(|display| RenderToolMember {
                 name: "list_dir",
+                summary: "list_dir",
                 display: Some(display),
                 output: "",
                 output_base_offset: 0,

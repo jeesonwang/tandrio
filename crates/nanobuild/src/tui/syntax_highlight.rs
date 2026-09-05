@@ -35,10 +35,49 @@ pub fn highlight_file_line(path: impl AsRef<Path>, text: &str) -> Vec<MdSpan> {
     highlight_with(syntax, text).unwrap_or_else(|| plain_fallback(text))
 }
 
-fn syntax_for_file<'a>(set: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference {
-    if let Ok(Some(syntax)) = set.find_syntax_for_file(path) {
-        return syntax;
+pub fn highlight_file_lines(path: impl AsRef<Path>, lines: &[&str]) -> Vec<Vec<MdSpan>> {
+    let syntax_set = syntax_set();
+    let syntax = syntax_for_file(syntax_set, path.as_ref());
+    let themes = theme_set();
+    let Some(theme) = themes
+        .themes
+        .get("base16-ocean.dark")
+        .or_else(|| themes.themes.values().next())
+    else {
+        return lines.iter().map(|line| plain_fallback(line)).collect();
+    };
+    let highlighter = Highlighter::new(theme);
+    let mut parse_state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut highlighted = Vec::with_capacity(lines.len());
+
+    for text in lines {
+        let mut line = String::with_capacity(text.len() + 1);
+        line.push_str(text);
+        line.push('\n');
+        let Some(mut spans) = highlight_line_with_state(
+            &line,
+            0,
+            &mut parse_state,
+            &mut stack,
+            &highlighter,
+            syntax_set,
+        ) else {
+            return lines.iter().map(|line| plain_fallback(line)).collect();
+        };
+        if let Some(last) = spans.last_mut().filter(|span| span.text.ends_with('\n')) {
+            last.text.pop();
+            if let Some(range) = &mut last.source_range {
+                range.end = range.end.saturating_sub(1);
+            }
+        }
+        spans.retain(|span| !span.text.is_empty());
+        highlighted.push(merge_adjacent(spans));
     }
+    highlighted
+}
+
+fn syntax_for_file<'a>(set: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference {
     path.extension()
         .and_then(|ext| ext.to_str())
         .and_then(|ext| set.find_syntax_by_extension(ext))
@@ -59,27 +98,47 @@ fn highlight_with(syntax: &SyntaxReference, text: &str) -> Option<Vec<MdSpan>> {
     let mut offset = 0usize;
 
     for line in text.split_inclusive('\n') {
-        let ops = parse_state.parse_line(line, syntax_set).ok()?;
-        let mut pos = 0usize;
-        for (i, op) in ops {
-            if i > pos {
-                let chunk = &line[pos..i];
-                if !chunk.is_empty() {
-                    spans.push(span_for(chunk, offset + pos, &stack, &highlighter));
-                }
-                pos = i;
-            }
-            stack.apply(&op).ok()?;
-        }
-        if pos < line.len() {
-            let chunk = &line[pos..];
-            if !chunk.is_empty() {
-                spans.push(span_for(chunk, offset + pos, &stack, &highlighter));
-            }
-        }
+        spans.extend(highlight_line_with_state(
+            line,
+            offset,
+            &mut parse_state,
+            &mut stack,
+            &highlighter,
+            syntax_set,
+        )?);
         offset += line.len();
     }
     Some(merge_adjacent(spans))
+}
+
+fn highlight_line_with_state(
+    line: &str,
+    offset: usize,
+    parse_state: &mut ParseState,
+    stack: &mut ScopeStack,
+    highlighter: &Highlighter<'_>,
+    syntax_set: &SyntaxSet,
+) -> Option<Vec<MdSpan>> {
+    let ops = parse_state.parse_line(line, syntax_set).ok()?;
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    for (i, op) in ops {
+        if i > pos {
+            let chunk = &line[pos..i];
+            if !chunk.is_empty() {
+                spans.push(span_for(chunk, offset + pos, stack, highlighter));
+            }
+            pos = i;
+        }
+        stack.apply(&op).ok()?;
+    }
+    if pos < line.len() {
+        let chunk = &line[pos..];
+        if !chunk.is_empty() {
+            spans.push(span_for(chunk, offset + pos, stack, highlighter));
+        }
+    }
+    Some(spans)
 }
 
 fn span_for(text: &str, start: usize, stack: &ScopeStack, highlighter: &Highlighter<'_>) -> MdSpan {
@@ -247,7 +306,8 @@ fn word_end(source: &str, start: usize) -> (usize, bool) {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'"' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
+                        i += 1;
+                        i += utf8_len(bytes[i]);
                     } else {
                         i += utf8_len(bytes[i]);
                     }
@@ -443,6 +503,13 @@ mod tests {
     }
 
     #[test]
+    fn bash_highlight_unclosed_quote_with_escaped_utf8_preserves_text() {
+        let source = "\"\\é";
+        let spans = highlight_bash(source);
+        assert_eq!(concat(&spans), source);
+    }
+
+    #[test]
     fn highlight_file_line_preserves_text_and_highlights_rust() {
         let source = "fn main() { let x = \"hi\"; }";
         let spans = highlight_file_line(Path::new("app.rs"), source);
@@ -465,6 +532,16 @@ mod tests {
         let spans = highlight_file_line(Path::new("file.unknownextxyz"), source);
         assert_eq!(concat(&spans), source);
         assert!(spans.iter().all(|s| s.source_range.is_some()));
+    }
+
+    #[test]
+    fn extensionless_file_highlighting_does_not_sniff_file_contents() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("script");
+        std::fs::write(&path, "#!/bin/bash\necho hi\n").expect("write script");
+
+        let syntax = syntax_for_file(syntax_set(), &path);
+        assert_eq!(syntax.name, "Plain Text");
     }
 
     #[test]

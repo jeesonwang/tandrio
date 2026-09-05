@@ -412,6 +412,7 @@ impl Perform for TerminalGrid {
     fn execute(&mut self, byte: u8) {
         match byte {
             0x08 => self.cursor_col = self.cursor_col.saturating_sub(1),
+            0x09 => self.cursor_col = (self.cursor_col / 8 + 1) * 8,
             0x0A..=0x0C => self.newline(),
             0x0D => self.cursor_col = 0,
             _ => {}
@@ -468,6 +469,12 @@ mod tests {
     fn carriage_return_keeps_only_final_visible_progress() {
         let parsed = TerminalOutput::parse("10%\r20%\n", TerminalLimits::test());
         assert_eq!(parsed.plain_text(), "20%\n");
+    }
+
+    #[test]
+    fn tab_advances_to_next_eight_column_stop() {
+        let parsed = TerminalOutput::parse("a\tb\n", TerminalLimits::test());
+        assert_eq!(parsed.plain_text(), "a       b\n");
     }
 
     #[test]

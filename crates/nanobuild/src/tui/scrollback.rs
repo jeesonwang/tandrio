@@ -23,11 +23,15 @@ pub enum Focus {
 pub enum ContentRegion {
     Body,
     ToolOutput,
+    ToolDisplay,
+    ToolCommand,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorPoint {
     Header,
+    BeforeOutput,
+    After,
     Content {
         region: ContentRegion,
         source_offset: u64,
@@ -38,6 +42,8 @@ pub enum AnchorPoint {
 pub struct ScrollAnchor {
     pub entry_id: EntryId,
     pub point: AnchorPoint,
+    // Exact screen row is authoritative until the cached layout changes.
+    visual: Option<(u64, usize)>,
 }
 
 struct CachedLine {
@@ -143,6 +149,7 @@ impl Default for ScrollbackCache {
                 timestamp: None,
                 style: LineStyle::Plain,
                 anchor: AnchorPoint::Header,
+                anchor_entry_id: None,
                 selectable: None,
                 frame: ToolFrame::None,
                 background: None,
@@ -303,11 +310,17 @@ impl ScrollbackCache {
         let line = entry.lines.get(relative);
         Some(ScrollAnchor {
             entry_id: line.map_or(entry.id, |line| line.anchor_entry_id),
-            point: line.map_or(AnchorPoint::Header, |line| line.painted.anchor),
+            point: line.map_or(AnchorPoint::After, |line| line.painted.anchor),
+            visual: Some((self.generation, offset)),
         })
     }
 
     pub(crate) fn resolve(&self, model: &TranscriptModel, anchor: &ScrollAnchor) -> usize {
+        if let Some((generation, offset)) = anchor.visual {
+            if generation == self.generation {
+                return offset;
+            }
+        }
         if model.entry(anchor.entry_id).is_some() {
             return self.resolve_existing(model, anchor);
         }
@@ -499,6 +512,22 @@ impl ScrollbackCache {
         };
         match anchor.point {
             AnchorPoint::Header => cached.start_line,
+            AnchorPoint::BeforeOutput => {
+                cached.start_line
+                    + cached
+                        .lines
+                        .iter()
+                        .position(|line| line.painted.anchor == AnchorPoint::BeforeOutput)
+                        .unwrap_or(0)
+            }
+            AnchorPoint::After => {
+                cached.start_line
+                    + if cached.gap_after > 0 {
+                        cached.lines.len()
+                    } else {
+                        cached.lines.len().saturating_sub(1)
+                    }
+            }
             AnchorPoint::Content {
                 region,
                 source_offset,
@@ -744,13 +773,20 @@ fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> V
     render_entry_painted_with_members(snapshot, members, width, cwd)
         .into_iter()
         .map(|mut painted| {
-            let (anchor_entry_id, source_base) = match painted.anchor {
-                AnchorPoint::Content { source_offset, .. } => entry
+            let (anchor_entry_id, source_base) = match (painted.anchor_entry_id, painted.anchor) {
+                (Some(id), _) => (id, 0),
+                (
+                    None,
+                    AnchorPoint::Content {
+                        region: ContentRegion::ToolOutput,
+                        source_offset,
+                    },
+                ) => entry
                     .member_output_ranges
                     .iter()
                     .find(|range| range.start <= source_offset && source_offset < range.end)
                     .map_or((snapshot.id(), 0), |range| (range.id, range.start)),
-                AnchorPoint::Header => (snapshot.id(), 0),
+                _ => (snapshot.id(), 0),
             };
             if source_base > 0 {
                 if let AnchorPoint::Content {
@@ -1701,7 +1737,7 @@ mod tests {
                         .expect("header entry must remain in cache");
                     assert_eq!(resolved, start, "header roundtrip at {offset}");
                 }
-                AnchorPoint::Content { .. } => {
+                AnchorPoint::Content { .. } | AnchorPoint::BeforeOutput | AnchorPoint::After => {
                     assert_eq!(resolved, offset, "content roundtrip at {offset}");
                 }
             }
@@ -1879,6 +1915,74 @@ mod tests {
     }
 
     #[test]
+    fn bash_rows_keep_position_after_new_output_and_resize() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "bash-anchor".into(),
+                name: "bash".into(),
+                summary: "count".into(),
+                display: Some(ToolDisplayData::Execute(nanobuild_tools::ExecuteDisplay {
+                    command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
+                    task_id: None,
+                })),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolOutputDelta {
+                call_id: "bash-anchor".into(),
+                name: "bash".into(),
+                text: "20\n".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.echo_user("message below", now());
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 100);
+        // Header, command, pre-output blank, first output, inter-block gap.
+        let anchors: Vec<_> = (0..5)
+            .map(|row| (row, cache.anchor_at(row).unwrap()))
+            .collect();
+        for (row, anchor) in &anchors {
+            assert_eq!(cache.resolve(&model, anchor), *row, "initial row {row}");
+        }
+        model.echo_user("new message below", now());
+        cache.sync(&model, 100);
+        for (row, anchor) in &anchors {
+            assert_eq!(
+                cache.resolve(&model, anchor),
+                *row,
+                "new output moved row {row}"
+            );
+        }
+        let first_output = anchors[3].1;
+        cache.sync(&model, 24);
+        let resolved = cache.resolve(&model, &first_output);
+        assert_eq!(
+            cache.visible_painted(resolved, 1)[0].visual_text().trim(),
+            "│   20"
+        );
+        assert_eq!(cache.resolve(&model, &anchors[2].1), resolved - 1);
+        assert_eq!(cache.resolve(&model, &anchors[4].1), resolved + 1);
+        let command_anchor = cache.anchor_at(2).unwrap();
+        assert!(
+            matches!(command_anchor.point, AnchorPoint::Content {
+            region: ContentRegion::ToolCommand, source_offset,
+        } if source_offset > 0),
+            "wrapped command must have its own source coordinates"
+        );
+        model.echo_user("another update", now());
+        cache.sync(&model, 24);
+        assert_eq!(cache.resolve(&model, &command_anchor), 2);
+        model.set_collapsed(anchors[0].1.entry_id, true);
+        cache.sync(&model, 24);
+        assert_eq!(cache.resolve(&model, &first_output), 0);
+    }
+
+    #[test]
     fn tool_frame_preserves_output_anchors() {
         let mut model = TranscriptModel::default();
         model.apply_event(
@@ -1911,7 +2015,10 @@ mod tests {
             })
             .expect("framed blank row");
         assert!(
-            matches!(cache.anchor_at(spacer).unwrap().point, AnchorPoint::Header),
+            matches!(
+                cache.anchor_at(spacer).unwrap().point,
+                AnchorPoint::BeforeOutput
+            ),
             "chrome must not be an output content anchor: {:?}",
             cache.anchor_at(spacer)
         );
@@ -2016,6 +2123,7 @@ mod tests {
             &model,
             &ScrollAnchor {
                 entry_id: id,
+                visual: None,
                 point: AnchorPoint::Content {
                     region: ContentRegion::ToolOutput,
                     source_offset: base,
@@ -2283,6 +2391,7 @@ mod tests {
         let anchor = ScrollAnchor {
             entry_id: lost,
             point: AnchorPoint::Header,
+            visual: None,
         };
 
         let mut new = TranscriptModel::default();
@@ -2346,6 +2455,219 @@ mod tests {
     }
 
     #[test]
+    fn structured_read_anchors_roundtrip_and_survive_resize() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "r1", "a.rs", "first\nsecond\nthird");
+        let id = model.entries()[0].id();
+        model.set_collapsed(id, false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let row = cache
+            .visible_painted(0, 99)
+            .iter()
+            .position(|line| flatten(line).contains("2 second"))
+            .unwrap();
+        let anchor = cache.anchor_at(row).unwrap();
+        assert_eq!(cache.resolve(&model, &anchor), row);
+        cache.sync(&model, 24);
+        let resolved = cache.resolve(&model, &anchor);
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2 second"));
+    }
+
+    #[test]
+    fn structured_display_anchors_do_not_depend_on_prompt_preview() {
+        use nanobuild_tools::{
+            DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, SearchDisplay, SearchGroup,
+            SearchLine, SearchLineKind,
+        };
+        let cases = [
+            (
+                "search_replace",
+                ToolDisplayData::Edit(EditDisplay {
+                    path: "a.rs".into(),
+                    kind: EditKind::Update,
+                    additions: 1,
+                    deletions: 0,
+                    line_count: None,
+                    preview: None,
+                    hunks: vec![DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: DiffLineKind::Insert,
+                            text: "target_word".into(),
+                        }],
+                    }],
+                }),
+            ),
+            (
+                "list_dir",
+                ToolDisplayData::List(ListDisplay {
+                    root: "src".into(),
+                    rows: vec![ListRow::File {
+                        path: "target_word".into(),
+                        depth: 1,
+                    }],
+                    entry_count: 1,
+                    truncated: false,
+                }),
+            ),
+            (
+                "grep",
+                ToolDisplayData::Search(SearchDisplay {
+                    pattern: "word".into(),
+                    scope: ".".into(),
+                    truncated: false,
+                    groups: vec![SearchGroup {
+                        path: "a.rs".into(),
+                        lines: vec![SearchLine {
+                            line_number: 42,
+                            kind: SearchLineKind::Match,
+                            text: "target_word".into(),
+                            matched_ranges: Vec::new(),
+                        }],
+                    }],
+                }),
+            ),
+            (
+                "get_task_output",
+                ToolDisplayData::Task(TaskDisplay {
+                    tasks: vec![
+                        TaskItem {
+                            id: "a".into(),
+                            status: ToolDisplayStatus::Running,
+                            output: "earlier".into(),
+                            output_truncated: false,
+                        },
+                        TaskItem {
+                            id: "b".into(),
+                            status: ToolDisplayStatus::Running,
+                            output: "target_word".into(),
+                            output_truncated: false,
+                        },
+                    ],
+                }),
+            ),
+        ];
+        for (name, display) in cases {
+            let mut model = TranscriptModel::default();
+            model.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c".into(),
+                    name: name.into(),
+                    summary: name.into(),
+                    display: None,
+                },
+                now(),
+                tick(),
+            );
+            model.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: "c".into(),
+                    name: name.into(),
+                    ok: true,
+                    summary: name.into(),
+                    preview: String::new(),
+                    preview_truncated: false,
+                    display: Some(display),
+                },
+                now(),
+                tick(),
+            );
+            model.set_collapsed(model.entries()[0].id(), false);
+            let mut cache = ScrollbackCache::new();
+            cache.sync(&model, 80);
+            let row = cache
+                .visible_painted(0, 99)
+                .iter()
+                .position(|line| flatten(line).contains("target_word"))
+                .unwrap();
+            let anchor = cache.anchor_at(row).unwrap();
+            assert_eq!(cache.resolve(&model, &anchor), row, "{name}");
+            cache.sync(&model, 24);
+            let resolved = cache.resolve(&model, &anchor);
+            assert!(
+                flatten(cache.visible_painted(resolved, 1)[0]).contains("target_word"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_structured_rows_each_have_their_own_anchor() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(
+            &mut model,
+            "r",
+            "a.rs",
+            "abcdefghijklmnopqrstuvwxyz0123456789\n\nlast",
+        );
+        model.set_collapsed(model.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 16);
+        for (row, line) in cache.visible_painted(0, 99).iter().enumerate() {
+            if line.selectable.is_some() {
+                let anchor = cache.anchor_at(row).unwrap();
+                assert_eq!(cache.resolve(&model, &anchor), row, "{}", flatten(line));
+            }
+        }
+    }
+
+    #[test]
+    fn structured_group_anchor_keeps_member_when_an_earlier_read_finishes() {
+        let mut model = TranscriptModel::default();
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                summary: "a.rs".into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        finish_read_with_display(&mut model, "r2", "b.rs", "first\nsecond\nthird");
+        let second_id = model.entries()[1].id();
+        model.set_collapsed(second_id, false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let row = cache
+            .visible_painted(0, 99)
+            .iter()
+            .position(|line| flatten(line).contains("2 second"))
+            .unwrap();
+        let anchor = cache.anchor_at(row).unwrap();
+        assert_eq!(anchor.entry_id, second_id);
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: "a.rs".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: Some(ToolDisplayData::Read(ReadDisplay {
+                    path: "a.rs".into(),
+                    start_line: 1,
+                    total_lines: 1,
+                    content: "earlier".into(),
+                    truncated: false,
+                })),
+            },
+            now(),
+            tick(),
+        );
+        cache.sync(&model, 80);
+        let resolved = cache.resolve(&model, &anchor);
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2 second"));
+        assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second_id);
+        cache.sync(&model, 24);
+        let resolved = cache.resolve(&model, &anchor);
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2 second"));
+    }
+
+    #[test]
     fn expanded_task_display_parses_cr_and_compact_kill_height() {
         let mut model = TranscriptModel::default();
         finish_task_with_display(
@@ -2355,6 +2677,7 @@ mod tests {
             TaskDisplay {
                 tasks: vec![TaskItem {
                     id: "b-a".into(),
+                    output_truncated: false,
                     status: ToolDisplayStatus::Completed { exit_code: Some(0) },
                     output: "10%\r20%\n".into(),
                 }],
@@ -2380,6 +2703,7 @@ mod tests {
             TaskDisplay {
                 tasks: vec![TaskItem {
                     id: "b-1".into(),
+                    output_truncated: false,
                     status: ToolDisplayStatus::Killed,
                     output: String::new(),
                 }],

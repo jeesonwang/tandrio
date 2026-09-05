@@ -34,6 +34,7 @@ impl ToolProfile {
 #[allow(dead_code)]
 pub struct RenderToolMember<'a> {
     pub name: &'a str,
+    pub summary: &'a str,
     pub display: Option<&'a ToolDisplayData>,
     pub output: &'a str,
     pub output_base_offset: u64,
@@ -59,8 +60,86 @@ pub struct ToolLogicalLine {
     pub hanging_indent: usize,
 }
 
-pub fn render_tool_body(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
-    tool_renderers::render(ctx)
+pub struct RenderedToolBody {
+    pub lines: Vec<ToolLogicalLine>,
+    pub structured: bool,
+    pub member_ranges: Vec<std::ops::Range<u64>>,
+}
+
+pub fn render_tool_body(ctx: RenderToolContext<'_>) -> RenderedToolBody {
+    let grouped = matches!(ctx.name, "read_file_group" | "list_dir_group")
+        && ctx.members.iter().any(|member| member.display.is_some());
+    if grouped {
+        let mut lines = Vec::new();
+        let mut member_ranges = Vec::new();
+        let mut offset = 0;
+        for member in ctx.members {
+            let start = offset;
+            let mut member_lines = tool_renderers::render(RenderToolContext {
+                name: member.name,
+                display: member.display,
+                members: &[],
+                output: if member.output.is_empty() {
+                    member.summary
+                } else {
+                    member.output
+                },
+                output_base_offset: member.output_base_offset,
+                output_truncated: member.output_truncated,
+                width: ctx.width,
+                cwd: ctx.cwd,
+            });
+            // The separator belongs to the preceding member, so adding/removing
+            // adjacent tools does not change the next member's local offsets.
+            member_lines.push(ToolLogicalLine {
+                spans: Vec::new(),
+                joiner: SelectionJoiner::Boundary,
+                auxiliary: false,
+                hanging_indent: 0,
+            });
+            project_display_sources(&mut member_lines, &mut offset);
+            member_ranges.push(start..offset);
+            lines.extend(member_lines);
+        }
+        lines.pop();
+        return RenderedToolBody {
+            lines,
+            structured: true,
+            member_ranges,
+        };
+    }
+    let structured =
+        ctx.display.is_some() && !matches!(ctx.display, Some(ToolDisplayData::Execute(_)));
+    let mut lines = tool_renderers::render(ctx);
+    if structured {
+        project_display_sources(&mut lines, &mut 0);
+    }
+    RenderedToolBody {
+        lines,
+        structured,
+        member_ranges: Vec::new(),
+    }
+}
+
+// Structured displays have their own text, independent of the prompt preview.
+// Assign byte offsets before wrapping; styles and terminal width cannot change
+// the coordinate of a character. Even an empty row gets a distinct position.
+fn project_display_sources(lines: &mut [ToolLogicalLine], offset: &mut u64) {
+    for line in lines {
+        if line.spans.is_empty() {
+            line.spans.push(MdSpan {
+                text: String::new(),
+                style: Default::default(),
+                source_range: None,
+            });
+        }
+        for span in &mut line.spans {
+            let end = *offset + span.text.len() as u64;
+            span.source_range = Some(*offset..end);
+            *offset = end;
+        }
+        *offset += 1;
+    }
 }
 
 #[cfg(test)]
@@ -100,14 +179,14 @@ mod tests {
             width: 80,
             cwd: None,
         });
-        assert!(lines.iter().any(|line| {
+        assert!(lines.lines.iter().any(|line| {
             line.spans.iter().any(|span| {
                 span.text.contains("hello")
                     && span.style.role == SpanRole::Plain
                     && span.source_range == Some(10..15)
             })
         }));
-        assert!(lines.iter().any(|line| {
+        assert!(lines.lines.iter().any(|line| {
             line.auxiliary
                 && line
                     .spans

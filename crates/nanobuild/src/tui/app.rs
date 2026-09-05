@@ -2352,12 +2352,29 @@ fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Lin
     let mut painted = match line.style {
         LineStyle::User => return paint_user_line(line, width),
         LineStyle::ToolHeader(status) => {
-            let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
-            match status {
-                ToolStatus::Ok => paint_tool_status(text, " ok", rgb(OK)),
-                ToolStatus::Failed => paint_tool_status(text, " failed", rgb(FAILED)),
-                ToolStatus::Running => paint_running_tool(text, animation_tick),
-            }
+            // Structured headers carry count colors. Preserve their spans while
+            // retaining the existing status/animation treatment of plain text.
+            Line::from(
+                line.spans
+                    .into_iter()
+                    .flat_map(|span| {
+                        if span.style != SpanStyle::default() {
+                            return vec![Span::styled(
+                                span.text,
+                                compose_style(line.style, &span.style),
+                            )];
+                        }
+                        match status {
+                            ToolStatus::Ok => paint_tool_status(span.text, " ok", rgb(OK)),
+                            ToolStatus::Failed => {
+                                paint_tool_status(span.text, " failed", rgb(FAILED))
+                            }
+                            ToolStatus::Running => paint_running_tool(span.text, animation_tick),
+                        }
+                        .spans
+                    })
+                    .collect::<Vec<_>>(),
+            )
         }
         line_style => {
             let mut spans: Vec<Span> = line
@@ -2690,6 +2707,46 @@ mod tests {
 
     fn key(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn edit_header_preserves_count_colors_in_terminal_paint() {
+        let mut model = TranscriptModel::default();
+        model.echo_user("edit", chrono::Local::now());
+        let entry = TranscriptEntry::Tool {
+            id: model.entries()[0].id(),
+            call_id: Some("edit".into()),
+            name: "search_replace".into(),
+            summary: "/workspace/progress.md\n--- old\n+++ new".into(),
+            output: String::new(),
+            output_base_offset: 0,
+            output_truncated: false,
+            collapsed: true,
+            status: ToolStatus::Ok,
+            display: Some(nanobuild_tools::ToolDisplayData::Edit(
+                nanobuild_tools::EditDisplay {
+                    path: "/workspace/progress.md".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    hunks: vec![],
+                    additions: 6,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                },
+            )),
+        };
+        let rows = crate::tui::render::render_entry_painted(&entry, 80);
+        assert_eq!(rows.len(), 1);
+        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0);
+        for (text, color) in [("+6", DIFF_INSERT), ("-1", DIFF_DELETE)] {
+            let span = line
+                .spans
+                .iter()
+                .find(|s| s.content == text)
+                .expect("separate count span");
+            assert_eq!(span.style.fg, Some(rgb(color)));
+            assert!(span.style.bg.is_none());
+        }
     }
 
     fn key_code(code: KeyCode) -> Event {
@@ -4521,6 +4578,7 @@ mod tests {
             timestamp: None,
             style: LineStyle::ToolOutput,
             anchor: AnchorPoint::Header,
+            anchor_entry_id: None,
             selectable: None,
             frame: ToolFrame::None,
             background: None,
@@ -5390,6 +5448,74 @@ Untracked files:
             .as_ref()
             .is_some_and(|state| state.body_scroll > 0));
         assert!(v.follow);
+    }
+
+    #[test]
+    fn wheel_down_through_bash_blocks_reaches_bottom_without_bouncing() {
+        let mut v = TuiView::headless_for_test(150, 16);
+        for i in 0..12 {
+            let display = Some(nanobuild_tools::ToolDisplayData::Execute(
+                nanobuild_tools::ExecuteDisplay {
+                    command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
+                    task_id: None,
+                },
+            ));
+            v.apply_event(&SessionEvent::ToolStarted {
+                call_id: format!("wheel-{i}"),
+                name: "bash".into(),
+                summary: "统计提交数量".into(),
+                display: display.clone(),
+            });
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: format!("wheel-{i}"),
+                name: "bash".into(),
+                ok: true,
+                summary: "统计提交数量".into(),
+                preview: "20\n".into(),
+                preview_truncated: false,
+                display,
+            });
+        }
+        v.draw().unwrap();
+        v.scroll_to_top();
+        v.draw().unwrap();
+        for step in 0..60 {
+            let before = v.scroll;
+            v.handle_crossterm(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 4,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            }));
+            v.draw().unwrap();
+            assert!(
+                v.scroll > before,
+                "wheel step {step} bounced: {before} -> {}",
+                v.scroll
+            );
+            let after = v.scroll;
+            v.draw().unwrap();
+            assert_eq!(v.scroll, after, "idle redraw moved the viewport");
+            if v.follow {
+                break;
+            }
+        }
+        assert!(v.follow, "downward wheel never reached the bottom");
+        for _ in 0..60 {
+            let before = v.scroll;
+            v.handle_crossterm(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 4,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            }));
+            v.draw().unwrap();
+            assert!(v.scroll < before, "upward wheel failed to advance");
+            if v.scroll == 0 {
+                break;
+            }
+        }
+        assert_eq!(v.scroll, 0, "upward wheel never reached the top");
     }
 
     #[test]

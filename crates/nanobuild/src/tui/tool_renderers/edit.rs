@@ -17,9 +17,10 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
 }
 
 fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
-    let mut lines = vec![details_line(display)];
+    let mut lines = Vec::new();
     if display.hunks.is_empty() {
         if let Some(preview) = display.preview.as_deref() {
+            lines.push(details_line(display));
             lines.extend(preview_lines(preview));
         }
         return lines;
@@ -49,26 +50,6 @@ fn details_line(display: &EditDisplay) -> ToolLogicalLine {
     if let Some(n) = display.line_count {
         spans.push(plain(&format!("  ({n} lines)")));
     }
-    if !display.hunks.is_empty() {
-        spans.push(plain("  "));
-        spans.push(MdSpan {
-            text: format!("+{}", display.additions),
-            style: SpanStyle {
-                fg: Some(rgb(DIFF_INSERT)),
-                ..SpanStyle::default()
-            },
-            source_range: None,
-        });
-        spans.push(plain("/"));
-        spans.push(MdSpan {
-            text: format!("-{}", display.deletions),
-            style: SpanStyle {
-                fg: Some(rgb(DIFF_DELETE)),
-                ..SpanStyle::default()
-            },
-            source_range: None,
-        });
-    }
     ToolLogicalLine {
         spans,
         joiner: SelectionJoiner::Boundary,
@@ -93,13 +74,20 @@ fn hunk_line(path: &str, line: &DiffLine, old_width: usize, new_width: usize) ->
     if line.kind == DiffLineKind::Hunk {
         return marker_line(&line.text);
     }
-    let hanging = old_width + 1 + new_width + 1;
+    let hanging = old_width + 1 + new_width + 1 + 2;
     let mut spans = vec![
         gutter_span(line.old_line, old_width),
         plain(" "),
         gutter_span(line.new_line, new_width),
         plain(" "),
     ];
+    let mut sign = vec![plain(match line.kind {
+        DiffLineKind::Insert => "+ ",
+        DiffLineKind::Delete => "- ",
+        DiffLineKind::Context | DiffLineKind::Hunk => "  ",
+    })];
+    overlay_diff(&mut sign, line.kind);
+    spans.extend(sign);
     let mut content = highlighted(path, &line.text);
     if content.is_empty() {
         content.push(plain(&line.text));
@@ -178,9 +166,9 @@ fn overlay_diff(spans: &mut [MdSpan], kind: DiffLineKind) {
     for span in spans {
         span.style.role = role;
         span.style.bg = Some(bg);
-        if span.style.fg.is_none() {
-            span.style.fg = Some(fg);
-        }
+        // Diff semantics take precedence over syntax foregrounds (Markdown
+        // lists, for example, may otherwise paint an added line red).
+        span.style.fg = Some(fg);
     }
 }
 
@@ -298,12 +286,18 @@ mod tests {
     }
 
     #[test]
-    fn edit_details_counts_do_not_use_diff_roles() {
+    fn edit_hunk_header_does_not_use_diff_roles() {
         let lines = render_edit(&sample_update_display());
-        let details = &lines[0];
-        assert!(details.spans.iter().any(|span| span.text.contains('+')));
-        assert!(details.spans.iter().any(|span| span.text.contains('-')));
-        assert!(details.spans.iter().all(|span| {
+        let header = &lines[0];
+        assert_eq!(
+            header
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "@@ -1,1 +1,1 @@"
+        );
+        assert!(header.spans.iter().all(|span| {
             !matches!(
                 span.style.role,
                 SpanRole::ToolDiffInsert | SpanRole::ToolDiffDelete
@@ -352,5 +346,31 @@ mod tests {
     #[test]
     fn bash_diff_never_uses_edit_renderer() {
         assert_eq!(ToolProfile::for_name("bash"), ToolProfile::Execute);
+    }
+
+    #[test]
+    fn edit_markdown_diff_uses_semantic_colors_and_separate_signs() {
+        let mut display = sample_update_display();
+        display.path = "progress.md".into();
+        for line in &mut display.hunks[0].lines {
+            line.text = "- **item** — description".into();
+        }
+        let lines = render_edit(&display);
+        for (role, sign, color) in [
+            (SpanRole::ToolDiffInsert, "+ ", super::DIFF_INSERT),
+            (SpanRole::ToolDiffDelete, "- ", super::DIFF_DELETE),
+        ] {
+            let row = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|s| s.style.role == role))
+                .unwrap();
+            assert!(row
+                .spans
+                .iter()
+                .any(|s| s.text == sign && s.style.role == role));
+            for span in row.spans.iter().filter(|s| s.style.role == role) {
+                assert_eq!(span.style.fg, Some(super::rgb(color)), "{span:?}");
+            }
+        }
     }
 }

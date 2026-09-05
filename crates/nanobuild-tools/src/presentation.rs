@@ -130,6 +130,7 @@ pub struct TaskItem {
     pub id: String,
     pub status: ToolDisplayStatus,
     pub output: String,
+    pub output_truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,6 +245,7 @@ fn task_started(name: &str, args: &serde_json::Value) -> Option<ToolDisplayData>
                 id: clamp_display_text(&id, MAX_DISPLAY_BYTES),
                 status: ToolDisplayStatus::Running,
                 output: String::new(),
+                output_truncated: false,
             })
             .collect(),
     }))
