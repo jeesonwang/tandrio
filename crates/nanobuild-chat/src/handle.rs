@@ -440,8 +440,10 @@ mod tests {
         assert_eq!(ledger.authoritative_total, Some(1_000));
         assert_eq!(ledger.estimated_since_model, 0);
         chat.push_tool_result(ToolResultItem {
+            ok: None,
             tool_call_id: "c".into(),
             content: "x".repeat(400),
+            display: None,
         })
         .await
         .unwrap();
@@ -483,8 +485,10 @@ mod tests {
             .await
             .unwrap();
         chat.push_tool_result(ToolResultItem {
+            ok: None,
             tool_call_id: "c".into(),
             content: "x".repeat(400),
+            display: None,
         })
         .await
         .unwrap();

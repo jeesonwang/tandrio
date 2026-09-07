@@ -52,7 +52,9 @@ struct PreparedCall {
 }
 
 struct ExecutedCall {
+    ok: bool,
     content: String,
+    display: Option<ToolDisplayData>,
     discovered: Vec<std::path::PathBuf>,
 }
 
@@ -75,7 +77,9 @@ impl Slot {
         Self {
             id,
             outcome: Some(ExecutedCall {
+                ok: false,
                 content,
+                display: None,
                 discovered: Vec::new(),
             }),
             handle: None,
@@ -259,7 +263,9 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
 
 fn cancelled_execution() -> ExecutedCall {
     ExecutedCall {
+        ok: false,
         content: "cancelled".into(),
+        display: None,
         discovered: Vec::new(),
     }
 }
@@ -341,6 +347,7 @@ async fn execute_prepared(
     }
     let (preview, preview_truncated) =
         tool_result_preview(&prepared.call.name, &result.prompt_text);
+    let display = result.display;
     let _ = ctx.events.send(SessionEvent::ToolFinished {
         call_id,
         name,
@@ -348,7 +355,7 @@ async fn execute_prepared(
         summary: result.summary.clone(),
         preview: preview.to_string(),
         preview_truncated,
-        display: result.display,
+        display: display.clone(),
     });
     let mut discovered = Vec::new();
     for path in discovery_targets(&ctx, &prepared.call.name, &prepared.accesses) {
@@ -356,6 +363,8 @@ async fn execute_prepared(
     }
     ExecutedCall {
         content: result.prompt_text,
+        ok: result.ok,
+        display,
         discovered,
     }
 }
@@ -377,7 +386,9 @@ async fn join_slots(
                 slots[i].outcome = Some(match result {
                     Ok(executed) => executed,
                     Err(_) => ExecutedCall {
+                        ok: false,
                         content: "cancelled".into(),
+                        display: None,
                         discovered: Vec::new(),
                     },
                 });
@@ -403,7 +414,13 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             .as_ref()
             .map(|outcome| outcome.content.as_str())
             .unwrap_or("cancelled");
-        if let Err(error) = push_tool_result(ctx, &slot.id, content.to_string()).await {
+        let display = slot
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.display.as_ref());
+        let ok = slot.outcome.as_ref().is_some_and(|outcome| outcome.ok);
+        if let Err(error) = push_tool_result(ctx, &slot.id, content.to_string(), display, ok).await
+        {
             if cancelled {
                 let message = format!("failed to persist cancellation: {error}");
                 let _ = ctx.events.send(SessionEvent::Error {
@@ -563,11 +580,16 @@ async fn push_tool_result(
     ctx: &TurnCtx,
     tool_call_id: &str,
     content: String,
+    display: Option<&ToolDisplayData>,
+    ok: bool,
 ) -> nanobuild_chat::ChatResult<()> {
+    let display = display.map(serde_json::to_value).transpose()?;
     ctx.chat
         .push_tool_result(ToolResultItem {
+            ok: Some(ok),
             tool_call_id: tool_call_id.to_string(),
             content,
+            display,
         })
         .await
 }
@@ -1204,5 +1226,52 @@ mod tests {
             results[0].contains("UNIQUE_MUTATION"),
             "in-flight mutation must persist the real tool output, not a detached cancelled placeholder: {results:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn completed_tool_persists_its_display_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.rs"), "fn main() {}\n").unwrap();
+        let permission = Arc::new(AtomicPermission::allow_all());
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+
+        let batch = execute_tool_calls(
+            vec![
+                tool_call("c1", "read_file", r#"{"target_file":"sample.rs"}"#),
+                tool_call("c2", "read_file", r#"{"target_file":"missing.rs"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+
+        drop(ctx);
+        drop(chat);
+        let loaded = ChatStateHandle::load(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let items = loaded.items().await.unwrap();
+        let failed = items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(result) if result.tool_call_id == "c2" => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(failed.ok, Some(false));
+        assert!(failed.display.is_none());
+        let result = loaded
+            .items()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| matches!(item, ConversationItem::ToolResult(_)))
+            .expect("persisted tool result");
+        let encoded = serde_json::to_value(result).unwrap();
+        assert_eq!(encoded["ok"], true);
+        assert_eq!(encoded["display"]["type"], "read");
+        assert_eq!(encoded["display"]["data"]["path"], "sample.rs");
+        assert_eq!(encoded["display"]["data"]["content"], "fn main() {}");
     }
 }

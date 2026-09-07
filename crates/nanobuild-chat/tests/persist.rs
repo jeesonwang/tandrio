@@ -225,8 +225,10 @@ async fn build_request_order_is_system_then_history() {
     .await
     .unwrap();
     chat.push_tool_result(ToolResultItem {
+        ok: None,
         tool_call_id: "c1".into(),
         content: "data".into(),
+        display: None,
     })
     .await
     .unwrap();

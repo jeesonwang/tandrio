@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 pub const MAX_DISPLAY_BYTES: usize = 16 * 1024;
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
@@ -11,7 +13,8 @@ pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ToolDisplayData {
     Execute(ExecuteDisplay),
     Edit(EditDisplay),
@@ -21,20 +24,21 @@ pub enum ToolDisplayData {
     Task(TaskDisplay),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ExecuteDisplay {
     pub command: String,
     pub task_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EditKind {
     Create,
     Update,
     Delete,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     pub old_line: Option<usize>,
     pub new_line: Option<usize>,
@@ -42,7 +46,8 @@ pub struct DiffLine {
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     Context,
     Insert,
@@ -50,13 +55,13 @@ pub enum DiffLineKind {
     Hunk,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct DiffHunk {
     pub header: String,
     pub lines: Vec<DiffLine>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct EditDisplay {
     pub path: String,
     pub kind: EditKind,
@@ -67,7 +72,7 @@ pub struct EditDisplay {
     pub preview: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReadDisplay {
     pub path: String,
     pub start_line: usize,
@@ -76,7 +81,7 @@ pub struct ReadDisplay {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SearchDisplay {
     pub pattern: String,
     pub scope: String,
@@ -84,13 +89,13 @@ pub struct SearchDisplay {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SearchGroup {
     pub path: String,
     pub lines: Vec<SearchLine>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SearchLine {
     pub line_number: usize,
     pub kind: SearchLineKind,
@@ -98,13 +103,14 @@ pub struct SearchLine {
     pub matched_ranges: Vec<std::ops::Range<usize>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SearchLineKind {
     Match,
     Context,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ListDisplay {
     pub root: String,
     pub rows: Vec<ListRow>,
@@ -112,7 +118,8 @@ pub struct ListDisplay {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ListRow {
     File { path: String, depth: usize },
     Directory { path: String, depth: usize },
@@ -120,12 +127,12 @@ pub enum ListRow {
     Notice { text: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TaskDisplay {
     pub tasks: Vec<TaskItem>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TaskItem {
     pub id: String,
     pub status: ToolDisplayStatus,
@@ -133,7 +140,8 @@ pub struct TaskItem {
     pub output_truncated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolDisplayStatus {
     Running,
     Completed { exit_code: Option<i32> },

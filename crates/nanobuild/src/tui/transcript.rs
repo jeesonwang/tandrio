@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use nanobuild_shell::{SessionEvent, TurnOutcome};
-use nanobuild_tools::{tool_argument_summary, ToolDisplayData};
+use nanobuild_tools::{history_summary, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 use nanobuild_types::ConversationItem;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -306,7 +306,7 @@ impl TranscriptModel {
         let mut results = HashMap::new();
         for item in items {
             if let ConversationItem::ToolResult(result) = item {
-                results.insert(result.tool_call_id.as_str(), result.content.as_str());
+                results.insert(result.tool_call_id.as_str(), result);
             }
         }
 
@@ -348,19 +348,29 @@ impl TranscriptModel {
                     for call in &assistant.tool_calls {
                         let status = match results.get(call.id.as_str()) {
                             None => ToolStatus::Failed,
-                            Some(content) if tool_result_failed(content) => ToolStatus::Failed,
+                            Some(result)
+                                if !result
+                                    .ok
+                                    .unwrap_or_else(|| !tool_result_failed(&result.content)) =>
+                            {
+                                ToolStatus::Failed
+                            }
                             Some(_) => ToolStatus::Ok,
                         };
+                        let display = results
+                            .get(call.id.as_str())
+                            .and_then(|result| result.display.as_ref())
+                            .and_then(restore_tool_display);
                         let mut output = String::new();
                         let mut output_truncated = false;
                         let mut output_base_offset = 0u64;
-                        if call.name != "read_file" {
-                            if let Some(content) = results.get(call.id.as_str()) {
+                        if call.name != "read_file" || display.is_none() {
+                            if let Some(result) = results.get(call.id.as_str()) {
                                 output_base_offset =
                                     output_base_offset.saturating_add(append_capped_output(
                                         &mut output,
                                         &mut output_truncated,
-                                        content,
+                                        &result.content,
                                         preserve_tool_controls(&call.name),
                                     ));
                             }
@@ -370,14 +380,14 @@ impl TranscriptModel {
                         if call.name == "grep" && status == ToolStatus::Ok {
                             if let Some(result_summary) = results
                                 .get(call.id.as_str())
-                                .and_then(|content| grep_result_summary(content))
+                                .and_then(|result| grep_result_summary(&result.content))
                             {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
                         } else if call.name == "list_dir" && status == ToolStatus::Ok {
                             if let Some(result_summary) = results
                                 .get(call.id.as_str())
-                                .and_then(|content| list_dir_result_summary(content))
+                                .and_then(|result| list_dir_result_summary(&result.content))
                             {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
@@ -392,7 +402,7 @@ impl TranscriptModel {
                             output_truncated,
                             collapsed: readonly_tool(&call.name),
                             status,
-                            display: None,
+                            display,
                         });
                     }
                 }
@@ -843,11 +853,40 @@ fn tool_summary_from_arguments(cwd: &Path, name: &str, arguments: &str) -> Strin
     let Ok(args) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return String::new();
     };
-    if let Some(summary) = tool_argument_summary(cwd, name, &args) {
+    if let Some(summary) = history_summary(cwd, name, &args).filter(|summary| !summary.is_empty()) {
         return summary;
     }
     let one_line = arguments.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_display(&one_line, TOOL_SUMMARY_COLS)
+}
+
+fn restore_tool_display(value: &serde_json::Value) -> Option<ToolDisplayData> {
+    let display = serde_json::from_value::<ToolDisplayData>(value.clone()).ok()?;
+    let renderable = match &display {
+        ToolDisplayData::Read(read) => {
+            let rows = if read.content.is_empty() {
+                usize::from(read.start_line > 0 && read.total_lines > 0)
+            } else {
+                read.content.split('\n').count()
+            };
+            read.start_line
+                .checked_add(rows.saturating_sub(1))
+                .is_some()
+        }
+        ToolDisplayData::List(list) => list.rows.iter().all(|row| {
+            let depth = match row {
+                ListRow::File { depth, .. }
+                | ListRow::Directory { depth, .. }
+                | ListRow::Summary { depth, .. } => *depth,
+                ListRow::Notice { .. } => return true,
+            };
+            depth
+                .checked_mul(2)
+                .is_some_and(|indent_bytes| indent_bytes <= MAX_DISPLAY_BYTES)
+        }),
+        _ => true,
+    };
+    renderable.then_some(display)
 }
 
 fn truncate_display(text: &str, max_cols: usize) -> String {
@@ -1778,7 +1817,7 @@ mod tests {
                 status: ToolStatus::Ok,
                 ..
             } => {
-                assert_eq!(summary, r#"{ "path": "." }"#);
+                assert_eq!(summary, ". (0 lines)");
                 assert!(!summary.contains('\n'));
             }
             other => panic!("{other:?}"),
@@ -2350,7 +2389,181 @@ mod tests {
     }
 
     #[test]
-    fn tool_display_replace_items_leaves_none() {
+    fn tool_display_replace_items_restores_persisted_snapshot() {
+        let mut t = TranscriptModel::default();
+        let result: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "c1",
+            "content": "Updated /workspace/docs/progress.md",
+            "display": {
+                "type": "edit",
+                "data": {
+                    "path": "/workspace/docs/progress.md",
+                    "kind": "update",
+                    "hunks": [{
+                        "header": "@@ -1 +1 @@",
+                        "lines": [
+                            { "old_line": 1, "new_line": null, "kind": "delete", "text": "old" },
+                            { "old_line": null, "new_line": 1, "kind": "insert", "text": "new" }
+                        ]
+                    }],
+                    "additions": 1,
+                    "deletions": 1,
+                    "line_count": null,
+                    "preview": null
+                }
+            }
+        }))
+        .unwrap();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "search_replace".into(),
+                    arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+                }],
+            ),
+            result,
+        ]);
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Edit(display)),
+                ..
+            } => {
+                assert_eq!(display.path, "/workspace/docs/progress.md");
+                assert_eq!(display.additions, 1);
+                assert_eq!(display.deletions, 1);
+                assert_eq!(display.hunks.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn replayed_legacy_edit_uses_path_instead_of_argument_json() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "search_replace".into(),
+                    arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "Updated /workspace/docs/progress.md"),
+        ]);
+
+        match &t.entries()[0] {
+            TranscriptEntry::Tool { summary, .. } => {
+                assert_eq!(summary, "/workspace/docs/progress.md")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn replayed_legacy_read_keeps_its_result_body() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"target_file":"src/main.rs"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "1|fn main() {}"),
+        ]);
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+
+        let mut cache = crate::tui::scrollback::ScrollbackCache::new();
+        cache.sync(&t, 80);
+        let text = cache
+            .visible_painted(0, 100)
+            .iter()
+            .map(|line| line.visual_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("fn main() {}"), "{text}");
+    }
+
+    #[test]
+    fn replay_respects_persisted_status_instead_of_output_words() {
+        for (ok, content) in [
+            (false, "old_string not found in a.rs"),
+            (true, "permission denied is a message in this file"),
+        ] {
+            let result = serde_json::from_value(serde_json::json!({
+                "type": "tool_result", "tool_call_id": "c1", "content": content, "ok": ok
+            }))
+            .unwrap();
+            let mut t = TranscriptModel::default();
+            t.replace_items(&[
+                ConversationItem::assistant(
+                    "",
+                    vec![nanobuild_types::ToolCall {
+                        id: "c1".into(),
+                        name: "search_replace".into(),
+                        arguments: r#"{"file_path":"a.rs"}"#.into(),
+                    }],
+                ),
+                result,
+            ]);
+            assert!(
+                matches!(&t.entries()[0], TranscriptEntry::Tool { status, .. } if *status == if ok { ToolStatus::Ok } else { ToolStatus::Failed })
+            );
+        }
+    }
+
+    #[test]
+    fn replayed_groups_keep_legacy_and_structured_member_bodies() {
+        for name in ["read_file", "list_dir"] {
+            for structured in [false, true] {
+                let display = if !structured {
+                    serde_json::Value::Null
+                } else if name == "read_file" {
+                    serde_json::json!({"type":"read", "data":{"path":"second.rs", "start_line":1, "total_lines":1, "content":"SECOND_BODY", "truncated":false}})
+                } else {
+                    serde_json::json!({"type":"list", "data":{"root":"second", "rows":[{"type":"notice", "text":"SECOND_BODY"}], "entry_count":1, "truncated":false}})
+                };
+                let mut t = TranscriptModel::default();
+                t.replace_items(&[
+                    ConversationItem::assistant("", ["c1", "c2"].into_iter().map(|id| nanobuild_types::ToolCall {
+                        id: id.into(), name: name.into(), arguments: r#"{"target_file":"first.rs","target_directory":"."}"#.into(),
+                    }).collect()),
+                    ConversationItem::tool_result("c1", "FIRST_BODY"),
+                    serde_json::from_value(serde_json::json!({"type":"tool_result", "tool_call_id":"c2", "content":"SECOND_BODY", "display":display})).unwrap(),
+                ]);
+                t.set_collapsed(t.interactive_ids()[0], false);
+                let mut cache = crate::tui::scrollback::ScrollbackCache::new();
+                cache.sync(&t, 80);
+                let text = cache
+                    .visible_painted(0, 100)
+                    .iter()
+                    .map(|line| line.visual_text())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    text.contains("FIRST_BODY") && text.contains("SECOND_BODY"),
+                    "{name} structured={structured}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_persisted_display_falls_back_to_plain_history() {
+        let result: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "c1",
+            "content": "hello",
+            "display": { "type": "future_display", "data": {} }
+        }))
+        .unwrap();
         let mut t = TranscriptModel::default();
         t.replace_items(&[
             ConversationItem::assistant(
@@ -2361,11 +2574,101 @@ mod tests {
                     arguments: r#"{"command":"printf hello"}"#.into(),
                 }],
             ),
-            ConversationItem::tool_result("c1", "hello\n"),
+            result,
         ]);
+
         match &t.entries()[0] {
-            TranscriptEntry::Tool { display: None, .. } => {}
+            TranscriptEntry::Tool {
+                summary,
+                output,
+                display: None,
+                ..
+            } => {
+                assert_eq!(summary, "printf hello");
+                assert_eq!(output, "hello");
+            }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn persisted_list_with_unrenderable_depth_falls_back() {
+        let result: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "c1",
+            "content": "- x",
+            "display": {
+                "type": "list",
+                "data": {
+                    "root": ".",
+                    "rows": [{ "type": "file", "path": "x", "depth": usize::MAX }],
+                    "entry_count": 1,
+                    "truncated": false
+                }
+            }
+        }))
+        .unwrap();
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "list_dir".into(),
+                    arguments: r#"{"target_directory":"."}"#.into(),
+                }],
+            ),
+            result,
+        ]);
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Tool { display: None, .. }
+        ));
+        assert!(render_entry(&t.entries()[0], 80).join("\n").contains("- x"));
+    }
+
+    #[test]
+    fn persisted_read_with_overflowing_line_range_falls_back() {
+        let result: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "c1",
+            "content": "a\nb",
+            "display": {
+                "type": "read",
+                "data": {
+                    "path": "a.rs",
+                    "start_line": usize::MAX,
+                    "total_lines": usize::MAX,
+                    "content": "a\nb",
+                    "truncated": false
+                }
+            }
+        }))
+        .unwrap();
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"target_file":"a.rs"}"#.into(),
+                }],
+            ),
+            result,
+        ]);
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Tool { display: None, .. }
+        ));
+        assert!(render_entry(&t.entries()[0], 80)
+            .join("\n")
+            .contains("Read  a.rs"));
     }
 }

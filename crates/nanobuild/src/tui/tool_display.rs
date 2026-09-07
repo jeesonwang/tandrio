@@ -68,7 +68,10 @@ pub struct RenderedToolBody {
 
 pub fn render_tool_body(ctx: RenderToolContext<'_>) -> RenderedToolBody {
     let grouped = matches!(ctx.name, "read_file_group" | "list_dir_group")
-        && ctx.members.iter().any(|member| member.display.is_some());
+        && ctx
+            .members
+            .iter()
+            .any(|member| member.display.is_some() || !member.output.is_empty());
     if grouped {
         let mut lines = Vec::new();
         let mut member_ranges = Vec::new();

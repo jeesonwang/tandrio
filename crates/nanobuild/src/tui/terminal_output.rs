@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use vte::{Params, Parser, Perform};
 
 use super::{MdSpan, SpanStyle, TerminalColor};
@@ -33,6 +35,7 @@ impl TerminalLimits {
 struct Cell {
     text: String,
     style: SpanStyle,
+    continuation: bool,
 }
 
 impl Cell {
@@ -40,6 +43,7 @@ impl Cell {
         Self {
             text: String::new(),
             style: SpanStyle::default(),
+            continuation: false,
         }
     }
 
@@ -114,10 +118,48 @@ struct VisibleCell<'a> {
     style: SpanStyle,
 }
 
+#[cfg(test)]
+mod unicode_regressions {
+    use super::*;
+    #[test]
+    fn grapheme_expansion_at_right_edge_keeps_the_whole_emoji() {
+        let limits = TerminalLimits {
+            max_rows: 4,
+            max_cols: 3,
+            max_cells: 12,
+        };
+        assert_eq!(TerminalOutput::parse("ab❤️", limits).plain_text(), "ab\n❤️");
+        assert_eq!(
+            TerminalOutput::parse("ab中X", limits).plain_text(),
+            "ab\n中X"
+        );
+    }
+
+    #[test]
+    fn terminal_cursor_and_erase_use_display_columns() {
+        for (raw, expected) in [
+            ("中\r\x1b[2CX", "中X"),
+            ("e\u{301}\r\x1b[1CX", "e\u{301}X"),
+            ("中\rX", "X"),
+            ("中\r\x1b[1CX", " X"),
+            ("中\r\x1b[1C\x1b[K", ""),
+            ("中X\r\x1b[1C\x1b[1K", "  X"),
+            ("👩‍💻\r\x1b[2CX", "👩‍💻X"),
+        ] {
+            assert_eq!(
+                TerminalOutput::parse(raw, TerminalLimits::production()).plain_text(),
+                expected,
+                "{raw:?}"
+            );
+        }
+    }
+}
+
 fn visible_cells(row: &[Cell]) -> impl Iterator<Item = VisibleCell<'_>> {
     let last = row.iter().rposition(|cell| !cell.is_blank());
     row.iter()
         .take(last.map_or(0, |index| index + 1))
+        .filter(|cell| !cell.continuation)
         .map(|cell| VisibleCell {
             text: if cell.is_blank() {
                 " "
@@ -209,18 +251,65 @@ impl TerminalGrid {
     }
 
     fn write_char(&mut self, c: char) {
-        if self.cursor_col >= self.limits.max_cols {
-            self.newline();
+        // VTE emits scalars; combining marks and emoji ZWJ sequences extend the
+        // preceding grapheme, rather than consuming another terminal cell.
+        if !c.is_ascii() && self.cursor_col > 0 {
+            if let Some(row) = self.rows.get(self.cursor_row) {
+                let mut col = self.cursor_col - 1;
+                while col > 0 && row.get(col).is_some_and(|cell| cell.continuation) {
+                    col -= 1;
+                }
+                if let Some(previous) = row.get(col).filter(|cell| !cell.text.is_empty()) {
+                    let mut text = previous.text.clone();
+                    text.push(c);
+                    if text.graphemes(true).count() == 1 {
+                        let width = text.width().max(1);
+                        let style = previous.style;
+                        if col + width <= self.limits.max_cols {
+                            self.put_grapheme(col, text, width, style);
+                        } else if width <= self.limits.max_cols {
+                            clear_glyph(&mut self.rows[self.cursor_row], col);
+                            self.newline();
+                            self.put_grapheme(0, text, width, style);
+                        }
+                        return;
+                    }
+                }
+            }
         }
-        self.ensure_row(self.cursor_row);
-        if !self.pad_row(self.cursor_row, self.cursor_col) {
+        let text = c.to_string();
+        let width = text.width();
+        if width == 0 || width > self.limits.max_cols {
             return;
         }
-        self.rows[self.cursor_row][self.cursor_col] = Cell {
-            text: c.to_string(),
-            style: self.style,
+        if self.cursor_col + width > self.limits.max_cols {
+            self.newline();
+        }
+        self.put_grapheme(self.cursor_col, text, width, self.style);
+    }
+
+    fn put_grapheme(&mut self, col: usize, text: String, width: usize, style: SpanStyle) {
+        self.ensure_row(self.cursor_row);
+        if !self.pad_row(self.cursor_row, col + width - 1) {
+            return;
+        }
+        let row = &mut self.rows[self.cursor_row];
+        for index in col..col + width {
+            clear_glyph(row, index);
+        }
+        row[col] = Cell {
+            text,
+            style,
+            continuation: false,
         };
-        self.cursor_col += 1;
+        for cell in &mut row[col + 1..col + width] {
+            *cell = Cell {
+                text: String::new(),
+                style,
+                continuation: true,
+            };
+        }
+        self.cursor_col = col + width;
     }
 
     fn apply_sgr(&mut self, params: &Params) {
@@ -276,9 +365,15 @@ impl TerminalGrid {
         let col = self.cursor_col;
         let line = &mut self.rows[self.cursor_row];
         match mode {
-            0 => line.truncate(col.min(line.len())),
+            0 => {
+                clear_glyph(line, col);
+                line.truncate(col.min(line.len()));
+            }
             1 => {
                 let end = (col + 1).min(line.len());
+                if end > 0 {
+                    clear_glyph(line, end - 1);
+                }
                 for cell in &mut line[..end] {
                     *cell = Cell::blank();
                 }
@@ -326,6 +421,20 @@ impl TerminalGrid {
 
     fn cursor_back(&mut self, count: usize) {
         self.cursor_col = self.cursor_col.saturating_sub(count);
+    }
+}
+
+fn clear_glyph(row: &mut [Cell], col: usize) {
+    if col >= row.len() {
+        return;
+    }
+    let mut start = col;
+    while start > 0 && row[start].continuation {
+        start -= 1;
+    }
+    let end = (start + row[start].text.width().max(1)).min(row.len());
+    for cell in &mut row[start..end] {
+        *cell = Cell::blank();
     }
 }
 
@@ -394,18 +503,6 @@ fn cup_coord(param: Option<&[u16]>) -> usize {
 
 impl Perform for TerminalGrid {
     fn print(&mut self, c: char) {
-        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if width == 0 {
-            if self.cursor_col == 0 {
-                return;
-            }
-            let prev = self.cursor_col - 1;
-            self.ensure_row(self.cursor_row);
-            if prev < self.rows.get(self.cursor_row).map_or(0, Vec::len) {
-                self.rows[self.cursor_row][prev].text.push(c);
-            }
-            return;
-        }
         self.write_char(c);
     }
 

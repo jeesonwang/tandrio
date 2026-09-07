@@ -38,7 +38,7 @@ pub use presentation::{
     ExecuteDisplay, ListDisplay, ListRow, ReadDisplay, SearchDisplay, SearchGroup, SearchLine,
     SearchLineKind, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus, MAX_DISPLAY_BYTES,
 };
-pub use preview::{preview_summary, tool_argument_summary};
+pub use preview::{history_summary, preview_summary, tool_argument_summary};
 pub use rules::{
     accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,
     ApprovalScope, ApprovedAccessSet, AskMatch, BashEnforcement, PermissionPolicy, PermissionRule,

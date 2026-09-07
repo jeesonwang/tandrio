@@ -242,7 +242,7 @@ pub(crate) fn render_entry_painted_with_members(
         } => {
             if *collapsed {
                 if let Some(edit) = edit_header_display(name, display.as_ref()) {
-                    return vec![painted_edit_header(name, edit, *status, true, width, cwd)];
+                    return painted_edit_header(name, edit, *status, true, width, cwd);
                 }
                 let (header, _) = split_tool_header(name, summary);
                 wrap_plain(
@@ -619,7 +619,7 @@ fn painted_edit_header(
     collapsed: bool,
     width: usize,
     cwd: Option<&Path>,
-) -> PaintedLine {
+) -> Vec<PaintedLine> {
     let path = if collapsed {
         edit.path
             .rsplit(['/', '\\'])
@@ -651,7 +651,11 @@ fn painted_edit_header(
         } else {
             0
         };
-    let path = truncate_middle(&path, width.saturating_sub(reserved));
+    let path = if collapsed {
+        truncate_middle(&path, width.saturating_sub(reserved))
+    } else {
+        path
+    };
     let mut spans = vec![PaintedSpan {
         text: format!("{prefix}{path}"),
         style: SpanStyle::default(),
@@ -681,13 +685,24 @@ fn painted_edit_header(
             source_range: None,
         });
     }
+    if !collapsed {
+        let spans = spans
+            .into_iter()
+            .map(|span| MdSpan {
+                text: span.text,
+                style: span.style,
+                source_range: span.source_range,
+            })
+            .collect::<Vec<_>>();
+        return wrap_span_rows(&spans, width, LineStyle::ToolHeader(status), false);
+    }
     // Even a terminal narrower than the fixed label/counts stays single-row.
     let mut remaining = width;
     for span in &mut spans {
         span.text = take_prefix_cols(&span.text, remaining).to_string();
         remaining = remaining.saturating_sub(display_cols(&span.text));
     }
-    painted_line(spans, LineStyle::ToolHeader(status))
+    vec![painted_line(spans, LineStyle::ToolHeader(status))]
 }
 
 fn split_tool_header<'a>(name: &str, summary: &'a str) -> (&'a str, Option<&'a str>) {
@@ -807,14 +822,7 @@ fn painted_tool(
         .saturating_sub(ToolFrame::rail(status, TOOL_TITLE_INDENT).cols())
         .max(1);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
-        vec![painted_edit_header(
-            name,
-            edit,
-            status,
-            false,
-            title_width,
-            cwd,
-        )]
+        painted_edit_header(name, edit, status, false, title_width, cwd)
     } else {
         wrap_plain(
             &tool_line(name, header, status, false, title_width),
@@ -1501,6 +1509,27 @@ mod tests {
             );
             assert!(span.style.bg.is_none());
         }
+    }
+
+    #[test]
+    fn expanded_edit_wraps_full_relative_path() {
+        let path = "crates/nanobuild/src/tui/tool_renderers/very_long_directory/progress.md";
+        let mut entry = edit_fixture(false, 1);
+        if let TranscriptEntry::Tool {
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            data.path = format!("/workspace/{path}");
+        }
+        let lines = render_entry_painted_with_cwd(&entry, 40, Some(Path::new("/workspace")));
+        let header = lines
+            .iter()
+            .filter(|l| matches!(l.style, LineStyle::ToolHeader(_)))
+            .flat_map(|l| l.spans.iter().map(|s| s.text.as_str()))
+            .collect::<String>();
+        assert!(header.contains(path), "{header}");
+        assert!(lines.iter().all(|l| display_cols(&l.visual_text()) <= 40));
     }
 
     #[test]

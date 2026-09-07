@@ -6,15 +6,22 @@ use crate::paths::{resolve_path, workspace_display_path};
 use crate::tool::ToolContext;
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
-    if let Some(summary) = tool_argument_summary(&ctx.cwd, name, args) {
-        return summary;
+    match name {
+        "search_replace" => search_replace_summary(ctx, args).await,
+        _ => history_summary(&ctx.cwd, name, args).unwrap_or_default(),
+    }
+}
+
+pub fn history_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Option<String> {
+    if let Some(summary) = tool_argument_summary(cwd, name, args) {
+        return Some(summary);
     }
     match name {
-        "write_file" => write_file_summary(args),
-        "search_replace" => search_replace_summary(ctx, args).await,
-        "bash" => bash_summary(args),
-        "get_task_output" | "kill_task" => task_id_summary(args),
-        _ => String::new(),
+        "write_file" => Some(write_file_summary(args)),
+        "search_replace" => Some(path_argument_summary(cwd, args, "file_path")),
+        "bash" => Some(bash_summary(args)),
+        "get_task_output" | "kill_task" => Some(task_id_summary(args)),
+        _ => None,
     }
 }
 

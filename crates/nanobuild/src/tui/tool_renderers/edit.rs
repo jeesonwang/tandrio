@@ -3,7 +3,7 @@ use std::path::Path;
 use nanobuild_tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData};
 
 use super::render_generic;
-use crate::tui::syntax_highlight::highlight_file_line;
+use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
 use crate::tui::theme::{DIFF_DELETE, DIFF_DELETE_BG, DIFF_INSERT, DIFF_INSERT_BG};
 use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
@@ -34,8 +34,37 @@ fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
         if !hunk.header.is_empty() {
             lines.push(marker_line(&hunk.header));
         }
-        for line in &hunk.lines {
-            lines.push(hunk_line(&display.path, line, old_width, new_width));
+        // A diff interleaves two versions. Context advances both parsers; a
+        // truncation marker starts a fresh segment because text was omitted.
+        for segment in hunk
+            .lines
+            .split_inclusive(|line| line.kind == DiffLineKind::Hunk)
+        {
+            let old = segment
+                .iter()
+                .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Delete))
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>();
+            let new = segment
+                .iter()
+                .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Insert))
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>();
+            let mut old_styles = highlight_file_lines(Path::new(&display.path), &old).into_iter();
+            let mut new_styles = highlight_file_lines(Path::new(&display.path), &new).into_iter();
+            for line in segment {
+                let content = match line.kind {
+                    DiffLineKind::Delete => old_styles.next(),
+                    DiffLineKind::Insert => new_styles.next(),
+                    DiffLineKind::Context => {
+                        old_styles.next();
+                        new_styles.next()
+                    }
+                    DiffLineKind::Hunk => None,
+                }
+                .unwrap_or_default();
+                lines.push(hunk_line(line, content, old_width, new_width));
+            }
         }
     }
     lines
@@ -70,7 +99,12 @@ fn preview_lines(preview: &str) -> Vec<ToolLogicalLine> {
         .collect()
 }
 
-fn hunk_line(path: &str, line: &DiffLine, old_width: usize, new_width: usize) -> ToolLogicalLine {
+fn hunk_line(
+    line: &DiffLine,
+    mut content: Vec<MdSpan>,
+    old_width: usize,
+    new_width: usize,
+) -> ToolLogicalLine {
     if line.kind == DiffLineKind::Hunk {
         return marker_line(&line.text);
     }
@@ -88,7 +122,10 @@ fn hunk_line(path: &str, line: &DiffLine, old_width: usize, new_width: usize) ->
     })];
     overlay_diff(&mut sign, line.kind);
     spans.extend(sign);
-    let mut content = highlighted(path, &line.text);
+    for span in &mut content {
+        span.source_range = None;
+    }
+    content.retain(|span| !span.text.is_empty());
     if content.is_empty() {
         content.push(plain(&line.text));
     }
@@ -148,15 +185,6 @@ fn gutter_span(number: Option<usize>, width: usize) -> MdSpan {
         },
         source_range: None,
     }
-}
-
-fn highlighted(path: &str, text: &str) -> Vec<MdSpan> {
-    let mut spans = highlight_file_line(Path::new(path), text);
-    for span in &mut spans {
-        span.source_range = None;
-    }
-    spans.retain(|span| !span.text.is_empty());
-    spans
 }
 
 fn overlay_diff(spans: &mut [MdSpan], kind: DiffLineKind) {
@@ -224,6 +252,34 @@ mod tests {
     use nanobuild_tools::{
         DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
     };
+
+    #[test]
+    fn context_highlight_keeps_multiline_comment_state() {
+        let mut display = sample_update_display();
+        display.path = "test.rs".into();
+        display.hunks = vec![DiffHunk {
+            header: String::new(),
+            lines: ["/*", "value", "*/", "/* value */"]
+                .into_iter()
+                .map(|text| DiffLine {
+                    old_line: Some(1),
+                    new_line: Some(1),
+                    kind: DiffLineKind::Context,
+                    text: text.into(),
+                })
+                .collect(),
+        }];
+        let rows = super::render_display(&display);
+        let fg = |row: &crate::tui::tool_display::ToolLogicalLine| {
+            row.spans
+                .iter()
+                .find(|s| s.text.contains("value"))
+                .unwrap()
+                .style
+                .fg
+        };
+        assert_eq!(fg(&rows[1]), fg(&rows[3]));
+    }
 
     use super::super::render;
     use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine, ToolProfile};

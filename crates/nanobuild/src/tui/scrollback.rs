@@ -109,6 +109,8 @@ struct MemberCacheKey {
     id: EntryId,
     display: Option<ToolDisplayData>,
     output: String,
+    output_base_offset: u64,
+    output_truncated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +212,12 @@ impl ScrollbackCache {
                 cached.id == entry.snapshot.id()
                     && cached.member_ids == entry.member_ids
                     && cached.snapshot == *entry.snapshot.as_ref()
-                    && cached.member_keys == member_cache_keys(entry)
+                    && cached.member_keys.len() == entry.members.len()
+                    && cached
+                        .member_keys
+                        .iter()
+                        .zip(&entry.members)
+                        .all(|(key, member)| key.matches(member))
                     && cached.gap_after == entry.gap_after
                     && cached.style_generation == RENDERER_STYLE_GENERATION
             })
@@ -636,17 +643,45 @@ fn member_cache_key(entry: &TranscriptEntry) -> MemberCacheKey {
             id,
             display,
             output,
+            output_base_offset,
+            output_truncated,
             ..
         } => MemberCacheKey {
             id: *id,
             display: display.clone(),
             output: output.clone(),
+            output_base_offset: *output_base_offset,
+            output_truncated: *output_truncated,
         },
         other => MemberCacheKey {
             id: other.id(),
             display: None,
             output: String::new(),
+            output_base_offset: 0,
+            output_truncated: false,
         },
+    }
+}
+
+impl MemberCacheKey {
+    fn matches(&self, entry: &TranscriptEntry) -> bool {
+        match entry {
+            TranscriptEntry::Tool {
+                id,
+                display,
+                output,
+                output_base_offset,
+                output_truncated,
+                ..
+            } => {
+                self.id == *id
+                    && self.display.as_ref() == display.as_ref()
+                    && self.output == *output
+                    && self.output_base_offset == *output_base_offset
+                    && self.output_truncated == *output_truncated
+            }
+            other => self.id == other.id() && self.display.is_none() && self.output.is_empty(),
+        }
     }
 }
 

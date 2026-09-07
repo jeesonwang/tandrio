@@ -50,6 +50,11 @@ pub struct AssistantItem {
 pub struct ToolResultItem {
     pub tool_call_id: String,
     pub content: String,
+    /// None denotes a legacy result whose execution status was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -468,8 +473,10 @@ impl ConversationItem {
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self::ToolResult(ToolResultItem {
+            ok: None,
             tool_call_id: tool_call_id.into(),
             content: content.into(),
+            display: None,
         })
     }
     pub fn system_reminder(content: impl Into<String>) -> Self {
@@ -512,8 +519,10 @@ mod tests {
                 }],
             }),
             ConversationItem::ToolResult(ToolResultItem {
+                ok: None,
                 tool_call_id: "c1".into(),
                 content: "fn main() {}".into(),
+                display: None,
             }),
             ConversationItem::SystemReminder(SystemReminderItem {
                 content: "stop looping".into(),
@@ -536,6 +545,32 @@ mod tests {
             reminder_back,
             ConversationItem::system_reminder("stop looping")
         );
+    }
+
+    #[test]
+    fn tool_result_preserves_optional_display_snapshot() {
+        let line = r#"{"type":"tool_result","tool_call_id":"c1","content":"ok","display":{"type":"execute","data":{"command":"printf hello","task_id":null}}}"#;
+        let item: ConversationItem = serde_json::from_str(line).unwrap();
+        let encoded = serde_json::to_value(item).unwrap();
+
+        assert_eq!(
+            encoded.get("display"),
+            Some(&serde_json::json!({
+                "type": "execute",
+                "data": { "command": "printf hello", "task_id": null }
+            }))
+        );
+    }
+
+    #[test]
+    fn legacy_tool_result_without_display_still_loads() {
+        let line = r#"{"type":"tool_result","tool_call_id":"c1","content":"ok"}"#;
+        let item: ConversationItem = serde_json::from_str(line).unwrap();
+
+        match item {
+            ConversationItem::ToolResult(result) => assert!(result.display.is_none()),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

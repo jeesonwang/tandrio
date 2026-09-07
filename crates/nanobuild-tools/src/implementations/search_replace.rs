@@ -218,31 +218,114 @@ fn unified_summary(path: &str, hunks: &[DiffHunk]) -> String {
 }
 
 fn cap_hunks(hunks: Vec<DiffHunk>) -> Vec<DiffHunk> {
+    // Spend the budget on changed lines before context. Charge per-row overhead
+    // as well as text so empty lines cannot create an unbounded display.
+    const ROW_COST: usize = 64;
+    const MAX_ROWS: usize = 128;
+    const MAX_LINE_BYTES: usize = 2048;
     let mut used = 0usize;
-    let mut out = Vec::new();
-    for hunk in hunks {
-        if used >= MAX_DISPLAY_BYTES {
-            break;
-        }
-        let header = clamp_display_text(&hunk.header, MAX_DISPLAY_BYTES - used);
-        used += header.len();
-        let mut lines = Vec::new();
-        for mut line in hunk.lines {
-            if used >= MAX_DISPLAY_BYTES {
-                break;
+    let mut count = 0usize;
+    let mut retained = hunks
+        .iter()
+        .map(|h| vec![None; h.lines.len()])
+        .collect::<Vec<Vec<Option<String>>>>();
+    for changed in [true, false] {
+        for (hunk, selected) in hunks.iter().zip(&mut retained) {
+            for (line, slot) in hunk.lines.iter().zip(selected) {
+                if matches!(line.kind, DiffLineKind::Insert | DiffLineKind::Delete) != changed {
+                    continue;
+                }
+                if count >= MAX_ROWS || used + ROW_COST >= MAX_DISPLAY_BYTES {
+                    continue;
+                }
+                let budget = (MAX_DISPLAY_BYTES - used - ROW_COST).min(MAX_LINE_BYTES);
+                let mut text = clamp_display_text(&line.text, budget);
+                if text.len() < line.text.len() {
+                    let suffix = " … truncated";
+                    text = clamp_display_text(&line.text, budget.saturating_sub(suffix.len()));
+                    text.push_str(suffix);
+                }
+                used += text.len() + ROW_COST;
+                count += 1;
+                *slot = Some(text);
             }
-            line.text = clamp_display_text(&line.text, MAX_DISPLAY_BYTES - used);
-            used += line.text.len();
+        }
+    }
+    let mut out = Vec::new();
+    let mut skipped_hunk = false;
+    for (hunk, selected) in hunks.into_iter().zip(retained) {
+        if selected.iter().all(Option::is_none) {
+            skipped_hunk = true;
+            continue;
+        }
+        let header = clamp_display_text(&hunk.header, 256);
+        let mut lines = Vec::new();
+        let mut skipped = skipped_hunk;
+        skipped_hunk = false;
+        for (mut line, text) in hunk.lines.into_iter().zip(selected) {
+            let Some(text) = text else {
+                skipped = true;
+                continue;
+            };
+            if skipped {
+                lines.push(truncated_diff_line());
+                skipped = false;
+            }
+            line.text = text;
             lines.push(line);
+        }
+        if skipped {
+            lines.push(truncated_diff_line());
         }
         out.push(DiffHunk { header, lines });
     }
+    if skipped_hunk {
+        if let Some(last) = out.last_mut() {
+            last.lines.push(truncated_diff_line());
+        }
+    }
     out
+}
+
+fn truncated_diff_line() -> DiffLine {
+    DiffLine {
+        old_line: None,
+        new_line: None,
+        kind: DiffLineKind::Hunk,
+        text: "… diff truncated".into(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_context_keeps_modifications_and_marks_truncation() {
+        let context = "x".repeat(MAX_DISPLAY_BYTES + 10);
+        let (hunks, _, _) =
+            structured_edit(&format!("{context}\nold\n"), &format!("{context}\nnew\n"));
+        let capped = cap_hunks(hunks);
+        let lines = capped.iter().flat_map(|h| &h.lines).collect::<Vec<_>>();
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Delete && l.text == "old"));
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Insert && l.text == "new"));
+        assert!(lines.iter().any(|l| l.text.contains("truncated")));
+    }
+
+    #[test]
+    fn empty_diff_lines_cannot_bypass_display_budget() {
+        let (hunks, _, _) = structured_edit("old\n", &"\n".repeat(20_000));
+        let capped = cap_hunks(hunks);
+        assert!(capped.iter().map(|h| h.lines.len()).sum::<usize>() < 1024);
+        assert!(capped
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.text.contains("truncated")));
+    }
     use crate::rules::{
         PermissionPolicy, PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool,
         SessionPolicy, WritePathGuard,
