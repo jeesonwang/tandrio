@@ -43,7 +43,7 @@ use super::TranscriptEntry;
 use super::{
     render_footer, render_header, shorten_cwd, slash_matches, tool_label, EntryId, Focus, InputBox,
     LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind,
-    TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptModel, BG_RESET, BRANCH,
+    TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptModel, WordStyle, BG_RESET, BRANCH,
     DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED,
     FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG,
     WRITING,
@@ -332,19 +332,18 @@ impl TuiView {
         self.dirty = true;
         match event {
             Event::Key(key) if self.copy_permission_selection_if_requested(&key) => None,
-            Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
-                KeyCode::Char('f' | 'F') => {
-                    if let Some(state) = self.permission.as_mut() {
-                        state.expanded = !state.expanded;
-                        state.body_scroll = 0;
-                        self.permission_text_selection = None;
-                    }
-                    None
+            Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
+                if let Some(state) = self.permission.as_mut() {
+                    state.expanded = !state.expanded;
+                    state.body_scroll = 0;
+                    self.permission_text_selection = None;
                 }
-                KeyCode::Char('c' | 'C') => Some(InputEvent::CtrlC),
-                KeyCode::Char('d' | 'D') => Some(InputEvent::Eof),
-                _ => None,
-            },
+                None
+            }
+            Event::Key(key) if ctrl_char(&key, 'c') => Some(InputEvent::CtrlC),
+            Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
+                Some(InputEvent::Eof)
+            }
             Event::Resize(w, h) => {
                 self.width = w;
                 self.height = h;
@@ -395,6 +394,9 @@ impl TuiView {
     }
 
     fn handle_permission_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
         match key.code {
             KeyCode::PageUp | KeyCode::PageDown if self.rewind.is_some() => None,
             KeyCode::PageUp if self.permission.as_ref().is_some_and(|s| s.edit_preview) => {
@@ -445,6 +447,9 @@ impl TuiView {
     }
 
     fn handle_rewind_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
         match key.code {
             KeyCode::PageUp | KeyCode::PageDown => None,
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
@@ -564,6 +569,9 @@ impl TuiView {
     }
 
     fn handle_session_picker_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
         match key.code {
             KeyCode::Up => {
                 if let Some(state) = self.session_picker.as_mut() {
@@ -1669,6 +1677,9 @@ impl TuiView {
     }
 
     fn handle_input_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if self.apply_readline_key(&key) {
+            return None;
+        }
         match key.code {
             KeyCode::Enter
                 if key
@@ -1702,23 +1713,11 @@ impl TuiView {
                 None
             }
             KeyCode::Up => {
-                if self.input.overlay_open() {
-                    self.input.move_slash(-1);
-                } else if self.input.is_multiline() {
-                    self.input.move_vertical(-1);
-                } else {
-                    self.input.history(-1);
-                }
+                self.input_move_vertical(-1);
                 None
             }
             KeyCode::Down => {
-                if self.input.overlay_open() {
-                    self.input.move_slash(1);
-                } else if self.input.is_multiline() {
-                    self.input.move_vertical(1);
-                } else {
-                    self.input.history(1);
-                }
+                self.input_move_vertical(1);
                 None
             }
             KeyCode::Left => {
@@ -1737,11 +1736,67 @@ impl TuiView {
                 self.input.move_end();
                 None
             }
-            KeyCode::Char(c) if !c.is_control() => {
+            KeyCode::Char(c) if !c.is_control() && !has_edit_modifier(&key) => {
                 self.input.insert(c);
                 None
             }
             _ => None,
+        }
+    }
+
+    fn apply_readline_key(&mut self, key: &KeyEvent) -> bool {
+        let mods = key.modifiers;
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let super_ = mods.intersects(KeyModifiers::SUPER | KeyModifiers::META);
+        match key.code {
+            KeyCode::Char('\u{0002}') if mods.is_empty() => self.input.move_left(),
+            KeyCode::Char('\u{0006}') if mods.is_empty() => self.input.move_right(),
+            KeyCode::Char('a' | 'A') if ctrl => self.input.move_home(),
+            KeyCode::Char('e' | 'E') if ctrl => self.input.move_end(),
+            KeyCode::Char('b' | 'B') if ctrl => self.input.move_left(),
+            KeyCode::Char('f' | 'F') if ctrl => self.input.move_right(),
+            KeyCode::Char('h' | 'H') if ctrl => self.input.backspace(),
+            KeyCode::Char('d' | 'D') if ctrl => self.input.delete(),
+            KeyCode::Char('w' | 'W') if ctrl => {
+                self.input
+                    .delete_word_backward(WordStyle::WhitespaceDelimited);
+            }
+            KeyCode::Char('u' | 'U') if ctrl => self.input.kill_to_line_start(),
+            KeyCode::Char('k' | 'K') if ctrl => self.input.kill_to_line_end(),
+            KeyCode::Char('b' | 'B') if alt => self.input.move_word_left(WordStyle::Small),
+            KeyCode::Char('f' | 'F') if alt => self.input.move_word_right(WordStyle::Small),
+            KeyCode::Char('d' | 'D') if alt || super_ => {
+                self.input.delete_word_forward(WordStyle::Small);
+            }
+            KeyCode::Left if ctrl || alt => self.input.move_word_left(WordStyle::Small),
+            KeyCode::Right if ctrl || alt => self.input.move_word_right(WordStyle::Small),
+            KeyCode::Backspace if ctrl || alt => {
+                self.input.delete_word_backward(WordStyle::Small);
+            }
+            KeyCode::Char('p' | 'P') if ctrl => self.input_move_vertical(-1),
+            KeyCode::Char('n' | 'N') if ctrl => self.input_move_vertical(1),
+            KeyCode::Char('Z') if ctrl || super_ => {
+                let _ = self.input.redo();
+            }
+            KeyCode::Char('z') if (ctrl || super_) && mods.contains(KeyModifiers::SHIFT) => {
+                let _ = self.input.redo();
+            }
+            KeyCode::Char('z') if ctrl || super_ => {
+                let _ = self.input.undo();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn input_move_vertical(&mut self, delta: i32) {
+        if self.input.overlay_open() {
+            self.input.move_slash(delta);
+        } else if self.input.is_multiline() {
+            self.input.move_vertical(delta);
+        } else {
+            self.input.history(delta);
         }
     }
 
@@ -2283,6 +2338,24 @@ fn is_copy_chord(key: &KeyEvent) -> bool {
         && key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
+}
+
+fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
+    matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&expected))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+        )
+}
+
+fn has_edit_modifier(key: &KeyEvent) -> bool {
+    key.modifiers.intersects(
+        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+    )
 }
 
 fn permission_key(key: KeyEvent) -> Option<InputEvent> {
@@ -3908,22 +3981,110 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_and_ctrl_d_always_become_input_events() {
+    fn ctrl_c_always_becomes_ctrl_c() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('x'));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC)
         ));
-        assert!(matches!(
-            v.handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)),
-            Some(InputEvent::Eof)
-        ));
+        assert_eq!(v.input.buffer(), "x");
         v.set_permission_ask(Some(("bash", "echo")));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC)
         ));
+    }
+
+    #[test]
+    fn ctrl_d_is_eof_only_when_input_is_empty() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Some(InputEvent::Eof)
+        ));
+        v.handle_crossterm(key('x'));
+        v.handle_crossterm(key_code(KeyCode::Home));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert_eq!(v.input.buffer(), "");
+    }
+
+    #[test]
+    fn ctrl_a_e_w_edit_the_input_box() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for ch in "git hello-world".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        v.handle_crossterm(key_mod(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.cursor(), 0);
+        v.handle_crossterm(key_mod(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.cursor(), "git hello-world".len());
+        v.handle_crossterm(key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.buffer(), "git ");
+    }
+
+    #[test]
+    fn permission_ctrl_f_still_toggles_expansion() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(!v.permission.as_ref().unwrap().expanded);
+        v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(v.permission.as_ref().unwrap().expanded);
+    }
+
+    #[test]
+    fn permission_ctrl_a_does_not_submit_accept() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(v.permission.is_some());
+    }
+
+    #[test]
+    fn ctrl_z_undoes_typed_text() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('a'));
+        v.handle_crossterm(key('b'));
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.buffer(), "");
+        v.handle_crossterm(key_mod(
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(v.input.buffer(), "ab");
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.buffer(), "");
+        v.handle_crossterm(key_mod(
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(v.input.buffer(), "ab");
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::SUPER));
+        assert_eq!(v.input.buffer(), "");
+    }
+
+    #[test]
+    fn unmapped_ctrl_char_is_not_inserted() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('x'));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('l'), KeyModifiers::CONTROL))
+            .is_none());
+        assert_eq!(v.input.buffer(), "x");
+    }
+
+    #[test]
+    fn rewind_ctrl_n_does_not_confirm_no() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(v.rewind.is_some());
     }
 
     #[test]
