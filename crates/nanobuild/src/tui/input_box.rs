@@ -6,6 +6,42 @@ use super::{slash_matches, slash_visible, SlashEntry};
 use crate::input::split_continuation;
 
 const HISTORY_CAP: usize = 256;
+const UNDO_CAP: usize = 100;
+
+#[derive(Clone)]
+struct UndoEntry {
+    buffer: String,
+    cursor: usize,
+    pending_cont: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MutationKind {
+    Insert,
+    Delete,
+    Kill,
+    Replace,
+}
+
+struct UndoState {
+    stack: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
+    last_kind: Option<MutationKind>,
+    last_cursor: usize,
+    last_insert_ws: bool,
+}
+
+impl Default for UndoState {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            redo: Vec::new(),
+            last_kind: None,
+            last_cursor: 0,
+            last_insert_ws: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WordStyle {
@@ -48,16 +84,23 @@ pub struct InputBox {
     pending_cont: Option<String>,
     slash_dismissed: bool,
     hist_draft: Option<String>,
+    undo: UndoState,
     #[cfg(test)]
     edit_refreshes: usize,
 }
 
 impl InputBox {
     pub fn insert(&mut self, ch: char) {
-        self.edit_live();
+        if self.undo.last_kind == Some(MutationKind::Insert)
+            && self.undo.last_insert_ws != ch.is_whitespace()
+        {
+            self.undo.last_kind = None;
+        }
+        self.pre_mutate(MutationKind::Insert);
         self.buffer.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
-        self.after_edit();
+        self.undo.last_insert_ws = ch.is_whitespace();
+        self.post_mutate();
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -68,17 +111,28 @@ impl InputBox {
         if filtered.is_empty() {
             return;
         }
-        self.edit_live();
+        if let Some(first) = filtered.chars().next() {
+            if self.undo.last_kind == Some(MutationKind::Insert)
+                && self.undo.last_insert_ws != first.is_whitespace()
+            {
+                self.undo.last_kind = None;
+            }
+        }
+        self.pre_mutate(MutationKind::Insert);
         self.buffer.insert_str(self.cursor, &filtered);
         self.cursor += filtered.len();
-        self.after_edit();
+        if let Some(last) = filtered.chars().last() {
+            self.undo.last_insert_ws = last.is_whitespace();
+        }
+        self.post_mutate();
     }
 
     pub fn backspace(&mut self) {
-        self.edit_live();
         if self.cursor == 0 {
+            self.edit_live();
             return;
         }
+        self.pre_mutate(MutationKind::Delete);
         let prev = self.buffer[..self.cursor]
             .chars()
             .next_back()
@@ -87,14 +141,15 @@ impl InputBox {
         let start = self.cursor - prev;
         self.buffer.replace_range(start..self.cursor, "");
         self.cursor = start;
-        self.after_edit();
+        self.post_mutate();
     }
 
     pub fn delete(&mut self) {
-        self.edit_live();
         if self.cursor >= self.buffer.len() {
+            self.edit_live();
             return;
         }
+        self.pre_mutate(MutationKind::Delete);
         let next = self.buffer[self.cursor..]
             .chars()
             .next()
@@ -102,7 +157,7 @@ impl InputBox {
             .unwrap_or(0);
         self.buffer
             .replace_range(self.cursor..self.cursor + next, "");
-        self.after_edit();
+        self.post_mutate();
     }
 
     pub fn move_left(&mut self) {
@@ -134,10 +189,10 @@ impl InputBox {
         if start == self.cursor {
             return;
         }
-        self.edit_live();
+        self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..self.cursor, "");
         self.cursor = start;
-        self.after_edit();
+        self.post_mutate();
     }
 
     pub fn delete_word_forward(&mut self, style: WordStyle) {
@@ -145,9 +200,9 @@ impl InputBox {
         if end == self.cursor {
             return;
         }
-        self.edit_live();
+        self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(self.cursor..end, "");
-        self.after_edit();
+        self.post_mutate();
     }
 
     pub fn move_word_left(&mut self, style: WordStyle) {
@@ -169,10 +224,10 @@ impl InputBox {
         } else {
             return;
         };
-        self.edit_live();
+        self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..self.cursor, "");
         self.cursor = start;
-        self.after_edit();
+        self.post_mutate();
     }
 
     pub fn kill_to_line_end(&mut self) {
@@ -186,9 +241,9 @@ impl InputBox {
         } else {
             return;
         };
-        self.edit_live();
+        self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(self.cursor..end, "");
-        self.after_edit();
+        self.post_mutate();
     }
 
     fn word_boundary_left(&self, style: WordStyle) -> usize {
@@ -288,11 +343,12 @@ impl InputBox {
         let Some(entry) = self.selected_slash() else {
             return;
         };
-        self.edit_live();
+        self.pre_mutate(MutationKind::Replace);
         self.buffer = entry.tab.to_string();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = false;
+        self.undo.last_cursor = self.cursor;
     }
 
     pub fn move_slash(&mut self, delta: i32) {
@@ -327,6 +383,7 @@ impl InputBox {
                 if delta > 0 {
                     return;
                 }
+                self.pre_mutate(MutationKind::Replace);
                 self.hist_draft = Some(self.buffer.clone());
                 let back = (-delta) as usize;
                 self.hist_idx = Some(len.saturating_sub(back).min(len - 1));
@@ -334,12 +391,15 @@ impl InputBox {
             Some(idx) => {
                 let next = idx as i32 + delta;
                 if next >= len as i32 {
+                    self.pre_mutate(MutationKind::Replace);
                     self.hist_idx = None;
                     self.buffer = self.hist_draft.take().unwrap_or_default();
                     self.cursor = self.buffer.len();
                     self.slash_dismissed = true;
+                    self.undo.last_cursor = self.cursor;
                     return;
                 }
+                self.pre_mutate(MutationKind::Replace);
                 self.hist_idx = Some(next.max(0) as usize);
             }
         }
@@ -348,6 +408,7 @@ impl InputBox {
                 self.buffer = line.clone();
                 self.cursor = self.buffer.len();
                 self.slash_dismissed = true;
+                self.undo.last_cursor = self.cursor;
             }
         }
     }
@@ -357,6 +418,7 @@ impl InputBox {
         self.cursor = 0;
         self.hist_idx = None;
         self.hist_draft = None;
+        self.undo = UndoState::default();
 
         let line = if !self.slash_dismissed && slash_visible(&raw) {
             match self.entry_for(&raw) {
@@ -392,7 +454,7 @@ impl InputBox {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.edit_live();
+        self.pre_mutate(MutationKind::Replace);
         self.buffer = text
             .chars()
             .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
@@ -401,9 +463,18 @@ impl InputBox {
         self.slash_idx = 0;
         self.slash_dismissed = true;
         self.pending_cont = None;
+        self.undo.last_cursor = self.cursor;
     }
 
     pub fn clear(&mut self) {
+        if self.is_empty() && self.cursor == 0 {
+            self.hist_idx = None;
+            self.hist_draft = None;
+            self.slash_idx = 0;
+            self.slash_dismissed = false;
+            return;
+        }
+        self.pre_mutate(MutationKind::Replace);
         self.buffer.clear();
         self.cursor = 0;
         self.hist_idx = None;
@@ -411,6 +482,35 @@ impl InputBox {
         self.slash_idx = 0;
         self.slash_dismissed = false;
         self.pending_cont = None;
+        self.post_mutate();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(entry) = self.undo.stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo.redo.push(current);
+        self.restore(entry);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(entry) = self.undo.redo.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo.stack.push(current);
+        self.restore(entry);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undo.redo.is_empty()
     }
 
     pub fn buffer(&self) -> &str {
@@ -465,6 +565,49 @@ impl InputBox {
             return None;
         }
         matches.get(self.slash_idx.min(matches.len() - 1)).copied()
+    }
+
+    fn snapshot(&self) -> UndoEntry {
+        UndoEntry {
+            buffer: self.buffer.clone(),
+            cursor: self.cursor,
+            pending_cont: self.pending_cont.clone(),
+        }
+    }
+
+    fn restore(&mut self, entry: UndoEntry) {
+        self.buffer = entry.buffer;
+        self.cursor = entry.cursor;
+        self.pending_cont = entry.pending_cont;
+        self.undo.last_kind = None;
+        self.undo.last_cursor = self.cursor;
+        self.edit_live();
+        self.after_edit();
+    }
+
+    fn pre_mutate(&mut self, kind: MutationKind) {
+        self.edit_live();
+        let should_push = match self.undo.last_kind {
+            None => true,
+            Some(prev) => {
+                prev != kind
+                    || self.cursor != self.undo.last_cursor
+                    || matches!(kind, MutationKind::Kill | MutationKind::Replace)
+            }
+        };
+        if should_push {
+            self.undo.stack.push(self.snapshot());
+            if self.undo.stack.len() > UNDO_CAP {
+                self.undo.stack.remove(0);
+            }
+        }
+        self.undo.redo.clear();
+        self.undo.last_kind = Some(kind);
+    }
+
+    fn post_mutate(&mut self) {
+        self.undo.last_cursor = self.cursor;
+        self.after_edit();
     }
 
     fn edit_live(&mut self) {
@@ -751,6 +894,162 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.kill_to_line_start();
         box_.kill_to_line_end();
+        assert_eq!(box_.buffer(), "");
+    }
+
+    #[test]
+    fn consecutive_inserts_undo_as_one_step_until_whitespace() {
+        let mut box_ = InputBox::default();
+        for ch in "ab cd".chars() {
+            box_.insert(ch);
+        }
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "ab ");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "ab");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "");
+        assert!(!box_.undo());
+    }
+
+    #[test]
+    fn consecutive_backspaces_undo_as_one_step() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("abcd");
+        box_.backspace();
+        box_.backspace();
+        assert_eq!(box_.buffer(), "ab");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "abcd");
+    }
+
+    #[test]
+    fn kill_steps_are_discrete() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("git commit -m hello");
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        assert_eq!(box_.buffer(), "git commit ");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "git commit -m ");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "git commit -m hello");
+    }
+
+    #[test]
+    fn clear_is_undoable_and_restores_pending_continuation() {
+        let mut box_ = InputBox::default();
+        for ch in "hello\\".chars() {
+            box_.insert(ch);
+        }
+        assert!(box_.submit().is_none());
+        box_.insert_str("world");
+        box_.clear();
+        assert!(box_.is_empty());
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "world");
+        box_.insert_str("!");
+        assert_eq!(box_.submit().as_deref(), Some("hello\nworld!"));
+    }
+
+    #[test]
+    fn submit_clears_undo_history() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("hello");
+        assert!(box_.can_undo());
+        assert_eq!(box_.submit().as_deref(), Some("hello"));
+        assert!(!box_.can_undo());
+        assert!(!box_.undo());
+    }
+
+    #[test]
+    fn continuation_submit_clears_undo_history() {
+        let mut box_ = InputBox::default();
+        for ch in "hello\\".chars() {
+            box_.insert(ch);
+        }
+        assert!(box_.submit().is_none());
+        assert!(!box_.can_undo());
+        box_.insert_str("world");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "");
+    }
+
+    #[test]
+    fn redo_restores_undone_insert_and_new_edit_drops_redo() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("ab");
+        assert!(box_.undo());
+        assert!(box_.can_redo());
+        assert!(box_.redo());
+        assert_eq!(box_.buffer(), "ab");
+        assert!(!box_.can_redo());
+        assert!(box_.undo());
+        box_.insert('x');
+        assert!(!box_.can_redo());
+        assert_eq!(box_.buffer(), "x");
+    }
+
+    #[test]
+    fn undo_stack_depth_is_capped_at_100() {
+        let mut box_ = InputBox::default();
+        for i in 0..105 {
+            box_.insert_str(&format!("w{i} "));
+        }
+        let mut steps = 0;
+        while box_.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, 100);
+    }
+
+    #[test]
+    fn history_replace_is_undoable_back_to_draft() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("old");
+        assert_eq!(box_.submit().as_deref(), Some("old"));
+        box_.insert_str("draft");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "old");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "draft");
+    }
+
+    #[test]
+    fn set_text_is_a_discrete_undo_step() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("draft");
+        box_.set_text("restored");
+        assert_eq!(box_.buffer(), "restored");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "draft");
+    }
+
+    #[test]
+    fn undo_restores_cursor_position() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("abcd");
+        box_.move_left();
+        box_.move_left();
+        box_.insert('X');
+        assert_eq!(box_.buffer(), "abXcd");
+        assert_eq!(box_.cursor(), 3);
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "abcd");
+        assert_eq!(box_.cursor(), 2);
+    }
+
+    #[test]
+    fn cursor_motion_breaks_insert_batch() {
+        let mut box_ = InputBox::default();
+        box_.insert('a');
+        box_.insert('b');
+        box_.move_left();
+        box_.insert('X');
+        assert_eq!(box_.buffer(), "aXb");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "ab");
+        assert!(box_.undo());
         assert_eq!(box_.buffer(), "");
     }
 }
