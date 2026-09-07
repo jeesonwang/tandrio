@@ -7,6 +7,37 @@ use crate::input::split_continuation;
 
 const HISTORY_CAP: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordStyle {
+    Small,
+    WhitespaceDelimited,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Word,
+    Punctuation,
+}
+
+fn word_class(ch: char, style: WordStyle) -> WordClass {
+    if ch.is_whitespace() {
+        WordClass::Whitespace
+    } else if style == WordStyle::WhitespaceDelimited || ch.is_alphanumeric() || ch == '_' {
+        WordClass::Word
+    } else {
+        WordClass::Punctuation
+    }
+}
+
+fn prev_char(text: &str, cursor: usize) -> Option<char> {
+    text[..cursor].chars().next_back()
+}
+
+fn next_char(text: &str, cursor: usize) -> Option<char> {
+    text[cursor..].chars().next()
+}
+
 #[derive(Default)]
 pub struct InputBox {
     buffer: String,
@@ -96,6 +127,83 @@ impl InputBox {
             .map(|c| c.len_utf8())
             .unwrap_or(0);
         self.cursor += next;
+    }
+
+    pub fn delete_word_backward(&mut self, style: WordStyle) {
+        let start = self.word_boundary_left(style);
+        if start == self.cursor {
+            return;
+        }
+        self.edit_live();
+        self.buffer.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        self.after_edit();
+    }
+
+    pub fn delete_word_forward(&mut self, style: WordStyle) {
+        let end = self.word_boundary_right(style);
+        if end == self.cursor {
+            return;
+        }
+        self.edit_live();
+        self.buffer.replace_range(self.cursor..end, "");
+        self.after_edit();
+    }
+
+    pub fn move_word_left(&mut self, style: WordStyle) {
+        self.cursor = self.word_boundary_left(style);
+    }
+
+    pub fn move_word_right(&mut self, style: WordStyle) {
+        self.cursor = self.word_boundary_right(style);
+    }
+
+    fn word_boundary_left(&self, style: WordStyle) -> usize {
+        let mut index = self.cursor;
+        while let Some(ch) = prev_char(&self.buffer, index) {
+            if word_class(ch, style) != WordClass::Whitespace {
+                break;
+            }
+            index -= ch.len_utf8();
+        }
+        let class = prev_char(&self.buffer, index).map(|ch| word_class(ch, style));
+        let Some(class) = class else {
+            return index;
+        };
+        if class == WordClass::Whitespace {
+            return index;
+        }
+        while let Some(ch) = prev_char(&self.buffer, index) {
+            if word_class(ch, style) != class {
+                break;
+            }
+            index -= ch.len_utf8();
+        }
+        index
+    }
+
+    fn word_boundary_right(&self, style: WordStyle) -> usize {
+        let mut index = self.cursor;
+        while let Some(ch) = next_char(&self.buffer, index) {
+            if word_class(ch, style) != WordClass::Whitespace {
+                break;
+            }
+            index += ch.len_utf8();
+        }
+        let class = next_char(&self.buffer, index).map(|ch| word_class(ch, style));
+        let Some(class) = class else {
+            return index;
+        };
+        if class == WordClass::Whitespace {
+            return index;
+        }
+        while let Some(ch) = next_char(&self.buffer, index) {
+            if word_class(ch, style) != class {
+                break;
+            }
+            index += ch.len_utf8();
+        }
+        index
     }
 
     pub fn move_home(&mut self) {
@@ -515,5 +623,58 @@ mod tests {
         assert_eq!(&box_.buffer()[box_.cursor()..], "ab你\nx\nyz界");
         box_.move_end();
         assert_eq!(&box_.buffer()[box_.cursor()..], "\nx\nyz界");
+    }
+
+    #[test]
+    fn ctrl_w_unix_word_rubout_deletes_to_whitespace() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("git commit -m hello-world");
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        assert_eq!(box_.buffer(), "git commit -m ");
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        assert_eq!(box_.buffer(), "git commit ");
+    }
+
+    #[test]
+    fn small_word_delete_stops_at_punctuation() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("hello-world");
+        box_.delete_word_backward(WordStyle::Small);
+        assert_eq!(box_.buffer(), "hello-");
+        assert_eq!(box_.cursor(), "hello-".len());
+    }
+
+    #[test]
+    fn small_word_move_and_forward_delete() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("hello-world");
+        box_.move_home();
+        box_.move_word_right(WordStyle::Small);
+        assert_eq!(box_.cursor(), "hello".len());
+        box_.delete_word_forward(WordStyle::Small);
+        assert_eq!(box_.buffer(), "helloworld");
+        box_.move_word_left(WordStyle::Small);
+        assert_eq!(box_.cursor(), 0);
+    }
+
+    #[test]
+    fn word_ops_are_noops_on_empty_and_edges() {
+        let mut box_ = InputBox::default();
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        box_.delete_word_forward(WordStyle::Small);
+        box_.move_word_left(WordStyle::Small);
+        box_.move_word_right(WordStyle::Small);
+        assert_eq!(box_.buffer(), "");
+        assert_eq!(box_.cursor(), 0);
+    }
+
+    #[test]
+    fn unix_word_rubout_treats_newline_as_whitespace() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("foo\nbar");
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        assert_eq!(box_.buffer(), "foo\n");
+        box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        assert_eq!(box_.buffer(), "");
     }
 }
