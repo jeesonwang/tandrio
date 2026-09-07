@@ -68,7 +68,7 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     lines
 }
 
-fn command_line(command: &str) -> ToolLogicalLine {
+pub(crate) fn command_line(command: &str) -> ToolLogicalLine {
     let mut spans = vec![MdSpan {
         text: "$ ".into(),
         style: SpanStyle {

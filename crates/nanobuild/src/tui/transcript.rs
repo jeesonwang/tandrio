@@ -100,6 +100,7 @@ pub struct TranscriptModel {
     render_revision: u64,
     turn_started: Option<Instant>,
     thought_started: Option<Instant>,
+    pending_permission: Option<EntryId>,
 }
 
 impl Default for TranscriptModel {
@@ -112,6 +113,7 @@ impl Default for TranscriptModel {
             render_revision: next_render_revision(),
             turn_started: None,
             thought_started: None,
+            pending_permission: None,
         }
     }
 }
@@ -271,6 +273,7 @@ impl TranscriptModel {
 
     pub fn set_permission_ask(&mut self, name: &str, summary: &str) {
         let id = self.alloc_id();
+        self.pending_permission = Some(id);
         self.push_entry(TranscriptEntry::Tool {
             id,
             call_id: None,
@@ -285,13 +288,45 @@ impl TranscriptModel {
         });
     }
 
+    pub fn set_permission_preview(
+        &mut self,
+        name: &str,
+        preview: &nanobuild_tools::PermissionPreview,
+    ) {
+        self.set_permission_ask(name, &preview.summary);
+        if let Some(TranscriptEntry::Tool {
+            call_id, display, ..
+        }) = self.entries.last_mut()
+        {
+            *call_id = Some(preview.call_id.clone());
+            *display = preview.display.clone();
+        }
+    }
+
     pub fn permission_resolved(&mut self, allowed: bool) {
+        let pending = self.pending_permission.take();
         if allowed {
             return;
         }
         let mut failed = false;
-        if let Some(TranscriptEntry::Tool { status, .. }) = self.last_running_mut() {
+        let entry = match pending {
+            Some(id) => self.entry_mut(id),
+            None => self.last_running_mut(),
+        };
+        if let Some(TranscriptEntry::Tool {
+            name,
+            summary,
+            output,
+            collapsed,
+            status,
+            display,
+            ..
+        }) = entry
+        {
             *status = ToolStatus::Failed;
+            if is_edit_tool(name, display) {
+                collapse_failed_edit(summary, output, collapsed, display, "");
+            }
             failed = true;
         }
         if failed {
@@ -300,6 +335,7 @@ impl TranscriptModel {
     }
 
     pub fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.pending_permission = None;
         self.turn_started = None;
         self.thought_started = None;
 
@@ -531,18 +567,17 @@ impl TranscriptModel {
         let mut merged = false;
         if let Some(TranscriptEntry::Tool {
             call_id: last_call_id,
-            name: last_name,
             summary: last_summary,
             display: last_display,
             ..
-        }) = self.last_running_mut()
+        }) = self.running_tool_mut(call_id, name)
         {
-            if last_name == name && last_call_id.is_none() {
-                *last_call_id = Some(call_id.to_string());
-                *last_summary = summary.to_string();
+            *last_call_id = Some(call_id.to_string());
+            *last_summary = summary.to_string();
+            if display.is_some() && !keep_edit_preview(last_display, &display) {
                 *last_display = display.clone();
-                merged = true;
             }
+            merged = true;
         }
         if merged {
             self.bump_revision();
@@ -573,6 +608,36 @@ impl TranscriptModel {
                 }
             )
         })
+    }
+
+    fn running_tool_mut(&mut self, call_id: &str, name: &str) -> Option<&mut TranscriptEntry> {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| {
+                matches!(
+                    entry,
+                    TranscriptEntry::Tool {
+                        call_id: Some(id),
+                        status: ToolStatus::Running,
+                        ..
+                    } if id == call_id
+                )
+            })
+            .or_else(|| {
+                self.entries.iter().rposition(|entry| {
+                    matches!(
+                        entry,
+                        TranscriptEntry::Tool {
+                            call_id: None,
+                            name: tool_name,
+                            status: ToolStatus::Running,
+                            ..
+                        } if tool_name == name
+                    )
+                })
+            })?;
+        self.entries.get_mut(index)
     }
 
     fn append_tool_output(&mut self, call_id: &str, name: &str, text: &str) {
@@ -642,14 +707,18 @@ impl TranscriptModel {
             output_base_offset,
             output_truncated,
             summary,
+            collapsed,
             status,
             display: stored_display,
             ..
         }) = self.tool_mut(call_id, name)
         {
-            // Only an execute command remains useful when the final result has no
-            // display. Other started displays are placeholders, not final output.
-            if display.is_some() || !matches!(stored_display, Some(ToolDisplayData::Execute(_))) {
+            // Execute commands and reviewed edit hunks remain useful when the
+            // final result has no display. Other started displays are placeholders.
+            if !keep_edit_preview(stored_display, &display)
+                && (display.is_some()
+                    || !matches!(stored_display, Some(ToolDisplayData::Execute(_))))
+            {
                 *stored_display = display;
             }
             if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
@@ -678,6 +747,9 @@ impl TranscriptModel {
             } else {
                 ToolStatus::Failed
             };
+            if !ok && is_edit_tool(name, stored_display) {
+                collapse_failed_edit(summary, output, collapsed, stored_display, final_summary);
+            }
             found = true;
         }
         if found {
@@ -789,6 +861,49 @@ fn tool_result_failed(content: &str) -> bool {
 
 fn readonly_tool(name: &str) -> bool {
     matches!(name, "read_file" | "list_dir" | "grep")
+}
+
+fn is_edit_tool(name: &str, display: &Option<ToolDisplayData>) -> bool {
+    matches!(ToolProfile::for_name(name), ToolProfile::Edit)
+        || matches!(display, Some(ToolDisplayData::Edit(_)))
+}
+
+fn collapse_failed_edit(
+    summary: &mut String,
+    output: &mut String,
+    collapsed: &mut bool,
+    display: &Option<ToolDisplayData>,
+    fallback_reason: &str,
+) {
+    *collapsed = true;
+    if let Some(ToolDisplayData::Edit(edit)) = display {
+        *summary = edit.path.clone();
+    } else if let Some(first) = summary.lines().next() {
+        if first.len() != summary.len() {
+            *summary = first.to_string();
+        }
+    }
+    if output.is_empty() {
+        let reason = if fallback_reason.is_empty() {
+            "cancelled"
+        } else {
+            fallback_reason
+        };
+        output.push_str(reason);
+    }
+}
+
+fn keep_edit_preview(stored: &Option<ToolDisplayData>, incoming: &Option<ToolDisplayData>) -> bool {
+    matches!(
+        (stored, incoming),
+        (
+            Some(ToolDisplayData::Edit(old)),
+            Some(ToolDisplayData::Edit(new))
+        ) if !old.hunks.is_empty() && new.hunks.is_empty()
+    ) || matches!(
+        (stored, incoming),
+        (Some(ToolDisplayData::Edit(old)), None) if !old.hunks.is_empty()
+    )
 }
 
 fn append_summary_detail(summary: &mut String, detail: &str) {
@@ -1243,6 +1358,38 @@ mod tests {
             .any(|e| matches!(e, TranscriptEntry::System { text, .. } if text == "cancelled")));
     }
 
+    fn permission_edit_preview() -> nanobuild_tools::PermissionPreview {
+        nanobuild_tools::PermissionPreview {
+            call_id: "edit-1".into(),
+            summary: "docs/CHANGELOG.md".into(),
+            display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                path: "docs/CHANGELOG.md".into(),
+                kind: nanobuild_tools::EditKind::Update,
+                hunks: vec![nanobuild_tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![
+                        nanobuild_tools::DiffLine {
+                            old_line: Some(1),
+                            new_line: None,
+                            kind: nanobuild_tools::DiffLineKind::Delete,
+                            text: "old_value".into(),
+                        },
+                        nanobuild_tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: nanobuild_tools::DiffLineKind::Insert,
+                            text: "new_value".into(),
+                        },
+                    ],
+                }],
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+            })),
+        }
+    }
+
     #[test]
     fn permission_preview_then_deny_marks_failed_without_tool_started() {
         let mut t = TranscriptModel::default();
@@ -1253,13 +1400,230 @@ mod tests {
                 name,
                 summary,
                 status: ToolStatus::Failed,
+                collapsed: true,
+                output,
                 ..
             }] => {
                 assert_eq!(name, "search_replace");
-                assert!(summary.contains("+++ b"));
+                assert_eq!(summary, "--- a");
+                assert_eq!(output, "cancelled");
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn permission_edit_preview_cancel_auto_collapses_without_dropping_hunks() {
+        let mut t = TranscriptModel::default();
+        t.set_permission_preview("search_replace", &permission_edit_preview());
+        t.permission_resolved(false);
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                name,
+                summary,
+                status: ToolStatus::Failed,
+                collapsed: true,
+                output,
+                display: Some(ToolDisplayData::Edit(edit)),
+                ..
+            } => {
+                assert_eq!(name, "search_replace");
+                assert_eq!(summary, "docs/CHANGELOG.md");
+                assert_eq!(output, "cancelled");
+                assert!(!edit.hunks.is_empty());
+                assert_eq!((edit.additions, edit.deletions), (1, 1));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn structured_permission_preview_merges_by_call_id() {
+        let mut t = TranscriptModel::default();
+        let preview = nanobuild_tools::PermissionPreview {
+            call_id: "edit-1".into(),
+            summary: "src/main.rs".into(),
+            display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                path: "src/main.rs".into(),
+                kind: nanobuild_tools::EditKind::Update,
+                hunks: vec![nanobuild_tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![],
+                }],
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+            })),
+        };
+        t.set_permission_preview("search_replace", &preview);
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Edit(_)),
+                ..
+            }
+        ));
+        t.permission_resolved(true);
+        t.tool_started("edit-1", "search_replace", "src/main.rs", nanobuild_tools::started_display("search_replace", &serde_json::json!({"file_path":"src/main.rs","old_string":"old","new_string":"new"})));
+        assert_eq!(t.entries().len(), 1);
+        assert!(
+            matches!(&t.entries()[0], TranscriptEntry::Tool {display:Some(ToolDisplayData::Edit(edit)),..} if !edit.hunks.is_empty())
+        );
+        t.permission_resolved(false);
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn finish_running_keeps_permission_edit_hunks_when_result_has_no_display() {
+        let mut t = TranscriptModel::default();
+        t.set_permission_preview(
+            "search_replace",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "edit-1".into(),
+                summary: "src/main.rs".into(),
+                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                    path: "src/main.rs".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![],
+                    }],
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                })),
+            },
+        );
+        t.permission_resolved(true);
+        t.tool_started(
+            "edit-1",
+            "search_replace",
+            "src/main.rs",
+            nanobuild_tools::started_display(
+                "search_replace",
+                &serde_json::json!({
+                    "file_path": "src/main.rs",
+                    "old_string": "old",
+                    "new_string": "new"
+                }),
+            ),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "edit-1".into(),
+                name: "search_replace".into(),
+                ok: false,
+                summary: "old_string not found in src/main.rs".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                collapsed: true,
+                output,
+                display: Some(ToolDisplayData::Edit(edit)),
+                ..
+            } => {
+                assert!(
+                    !edit.hunks.is_empty(),
+                    "failed search_replace must keep the reviewed hunks"
+                );
+                assert_eq!(output, "old_string not found in src/main.rs");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_started_prefers_exact_call_id_over_later_nameless_running() {
+        let mut t = TranscriptModel::default();
+        t.set_permission_preview(
+            "search_replace",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "edit-1".into(),
+                summary: "src/main.rs".into(),
+                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                    path: "src/main.rs".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![],
+                    }],
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                })),
+            },
+        );
+        t.set_permission_ask("search_replace", "other.rs");
+        t.tool_started(
+            "edit-1",
+            "search_replace",
+            "src/main.rs",
+            nanobuild_tools::started_display(
+                "search_replace",
+                &serde_json::json!({
+                    "file_path": "src/main.rs",
+                    "old_string": "old",
+                    "new_string": "new"
+                }),
+            ),
+        );
+        assert_eq!(t.entries().len(), 2);
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                call_id: Some(id),
+                display: Some(ToolDisplayData::Edit(edit)),
+                ..
+            } => {
+                assert_eq!(id, "edit-1");
+                assert!(
+                    !edit.hunks.is_empty(),
+                    "exact call_id must keep the permission hunks"
+                );
+            }
+            other => panic!("first entry stolen: {other:?}"),
+        }
+        assert!(
+            matches!(&t.entries()[1], TranscriptEntry::Tool { call_id: None, .. }),
+            "later nameless running entry must not absorb ToolStarted"
+        );
+    }
+
+    #[test]
+    fn denying_permission_does_not_fail_another_running_call() {
+        let mut t = TranscriptModel::default();
+        t.set_permission_ask("search_replace", "src/main.rs");
+        t.tool_started("other", "bash", "echo", None);
+        t.permission_resolved(false);
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &t.entries()[1],
+            TranscriptEntry::Tool {
+                status: ToolStatus::Running,
+                ..
+            }
+        ));
     }
 
     #[test]

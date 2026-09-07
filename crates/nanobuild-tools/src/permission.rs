@@ -85,6 +85,13 @@ pub enum PermissionDecision {
     Cancelled,
 }
 
+#[derive(Clone, Debug)]
+pub struct PermissionPreview {
+    pub call_id: String,
+    pub summary: String,
+    pub display: Option<crate::ToolDisplayData>,
+}
+
 #[async_trait]
 pub trait PermissionHandle: Send + Sync {
     async fn request(
@@ -93,6 +100,15 @@ pub trait PermissionHandle: Send + Sync {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision;
+    async fn request_preview(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.request(name, &crate::preview::plain_text_preview(preview), grant)
+            .await
+    }
     fn set_bypass(&self, on: bool);
     fn bypass(&self) -> bool;
     fn set_accept_edits(&self, on: bool);
@@ -176,5 +192,99 @@ impl PermissionHandle for AtomicPermission {
             .lock()
             .expect("permission grants")
             .contains(&GrantKey::from_grant(grant))
+    }
+}
+
+#[cfg(test)]
+mod preview_compatibility_tests {
+    use super::*;
+
+    struct LegacyPermission(Mutex<String>);
+
+    #[async_trait]
+    impl PermissionHandle for LegacyPermission {
+        async fn request(
+            &self,
+            _: &str,
+            summary: &str,
+            _: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            *self.0.lock().unwrap() = summary.to_owned();
+            PermissionDecision::Deny
+        }
+        fn set_bypass(&self, _: bool) {}
+        fn bypass(&self) -> bool {
+            false
+        }
+        fn set_accept_edits(&self, _: bool) {}
+        fn accept_edits(&self) -> bool {
+            false
+        }
+        fn grant(&self, _: PermissionGrant) {}
+        fn is_granted(&self, _: &PermissionGrant) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_permission_receives_command_and_edit_details() {
+        let legacy = LegacyPermission(Mutex::new(String::new()));
+        let command = format!(
+            "echo {}\nprintf done",
+            "x".repeat(crate::MAX_DISPLAY_BYTES + 1)
+        );
+        let preview = PermissionPreview {
+            call_id: "bash-1".into(),
+            summary: "Run command".into(),
+            display: Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
+                command: command.clone(),
+                task_id: None,
+            })),
+        };
+        assert_eq!(
+            legacy.request_preview("bash", &preview, None).await,
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            *legacy.0.lock().unwrap(),
+            format!("Run command\n$ {command}")
+        );
+
+        let preview = PermissionPreview {
+            call_id: "edit-1".into(),
+            summary: "a.txt".into(),
+            display: Some(crate::ToolDisplayData::Edit(crate::EditDisplay {
+                path: "a.txt".into(),
+                kind: crate::EditKind::Update,
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+                hunks: vec![crate::DiffHunk {
+                    header: "@@ -1,1 +1,1 @@".into(),
+                    lines: vec![
+                        crate::DiffLine {
+                            old_line: Some(1),
+                            new_line: None,
+                            kind: crate::DiffLineKind::Delete,
+                            text: "old".into(),
+                        },
+                        crate::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: crate::DiffLineKind::Insert,
+                            text: "new".into(),
+                        },
+                    ],
+                }],
+            })),
+        };
+        legacy
+            .request_preview("search_replace", &preview, None)
+            .await;
+        assert_eq!(
+            *legacy.0.lock().unwrap(),
+            "a.txt\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+        );
     }
 }

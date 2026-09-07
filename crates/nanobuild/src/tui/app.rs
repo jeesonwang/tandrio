@@ -333,6 +333,14 @@ impl TuiView {
         match event {
             Event::Key(key) if self.copy_permission_selection_if_requested(&key) => None,
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
+                KeyCode::Char('f' | 'F') => {
+                    if let Some(state) = self.permission.as_mut() {
+                        state.expanded = !state.expanded;
+                        state.body_scroll = 0;
+                        self.permission_text_selection = None;
+                    }
+                    None
+                }
                 KeyCode::Char('c' | 'C') => Some(InputEvent::CtrlC),
                 KeyCode::Char('d' | 'D') => Some(InputEvent::Eof),
                 _ => None,
@@ -389,6 +397,26 @@ impl TuiView {
     fn handle_permission_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::PageUp | KeyCode::PageDown if self.rewind.is_some() => None,
+            KeyCode::PageUp if self.permission.as_ref().is_some_and(|s| s.edit_preview) => {
+                self.scroll_by(-(self.page.max(1) as i32));
+                None
+            }
+            KeyCode::PageDown if self.permission.as_ref().is_some_and(|s| s.edit_preview) => {
+                self.scroll_by(self.page.max(1) as i32);
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k' | 'K')
+                if self.permission.as_ref().is_some_and(|s| s.edit_preview) =>
+            {
+                self.scroll_by(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J')
+                if self.permission.as_ref().is_some_and(|s| s.edit_preview) =>
+            {
+                self.scroll_by(1);
+                None
+            }
             KeyCode::PageUp => {
                 self.scroll_permission(-(self.permission_page() as i32));
                 None
@@ -618,7 +646,13 @@ impl TuiView {
     }
 
     fn begin_text_selection(&mut self, column: u16, row: u16) {
-        if self.permission.is_some() {
+        if self.permission.is_some()
+            && !(self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                && self
+                    .card_layout
+                    .as_ref()
+                    .is_some_and(|layout| row < layout.outer.y))
+        {
             self.begin_permission_text_selection(column, row);
             return;
         }
@@ -767,7 +801,7 @@ impl TuiView {
         }
         let area = layout.outer;
         let mut lines = vec![None; area.height as usize];
-        let mut insert = |rect: Rect, row: usize, text: String| {
+        let mut insert = |rect: Rect, row: usize, text: String, joiner: SelectionJoiner| {
             let y = rect.y.saturating_add(row as u16);
             let Some(index) = y.checked_sub(area.y).map(usize::from) else {
                 return;
@@ -778,7 +812,7 @@ impl TuiView {
             lines[index] = Some(SelectableLine {
                 text: text.trim_end().to_string(),
                 display_start: rect.x.saturating_sub(area.x) as usize,
-                joiner: SelectionJoiner::Newline,
+                joiner,
             });
         };
 
@@ -787,6 +821,7 @@ impl TuiView {
                 layout.header,
                 0,
                 truncate_cols(permission_title(area.width), layout.header.width as usize),
+                SelectionJoiner::Newline,
             );
         }
         if layout.header.height > 1 {
@@ -794,16 +829,26 @@ impl TuiView {
                 layout.header,
                 1,
                 truncate_cols(tool_label(&state.tool_name), layout.header.width as usize),
+                SelectionJoiner::Newline,
             );
         }
 
-        let body_lines = wrap_card_lines(&state.summary, layout.body.width as usize);
+        let body_lines = permission_body_rows_with_joiners(state, layout.body.width as usize);
         for row in 0..layout.body.height as usize {
             let text = body_lines
                 .get(layout.visible_body.start.saturating_add(row))
-                .cloned()
+                .map(|(line, _)| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
                 .unwrap_or_default();
-            insert(layout.body, row, text);
+            let joiner = body_lines
+                .get(layout.visible_body.start.saturating_add(row))
+                .map(|(_, joiner)| *joiner)
+                .unwrap_or(SelectionJoiner::Newline);
+            insert(layout.body, row, text, joiner);
         }
 
         for (row, (idx, _)) in layout.row_hits.iter().enumerate() {
@@ -818,7 +863,7 @@ impl TuiView {
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>();
-            insert(layout.footer, row, text);
+            insert(layout.footer, row, text, SelectionJoiner::Newline);
         }
         Some((area, lines))
     }
@@ -851,6 +896,10 @@ impl TuiView {
     }
 
     fn handle_wheel(&mut self, dir: i32) {
+        if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
+            self.scroll_by(dir.saturating_mul(3));
+            return;
+        }
         if self.permission.is_some() {
             self.scroll_permission(dir.saturating_mul(3));
             return;
@@ -980,8 +1029,21 @@ impl TuiView {
             .map(|layout| layout.body.height as usize)
             .unwrap_or(1)
             .max(1);
-        let inner = self.width.saturating_sub(2) as usize;
-        let body_len = wrap_card_lines(&state.summary, inner).len();
+        let inner = self
+            .card_layout
+            .as_ref()
+            .map(|layout| layout.body.width as usize)
+            .unwrap_or(self.width.saturating_sub(3) as usize);
+        if !state.expanded {
+            let collapsed_len = permission_body_rows(state, inner).len();
+            state.expanded = true;
+            let expanded_len = permission_body_rows(state, inner).len();
+            if collapsed_len < expanded_len {
+                state.body_scroll = 0;
+                return;
+            }
+        }
+        let body_len = permission_body_rows(state, inner).len();
         state.scroll_by(delta, visible, body_len);
     }
 
@@ -1039,7 +1101,7 @@ impl TuiView {
         let permission_body_lines = self
             .permission
             .as_ref()
-            .map(|state| wrap_card_lines(&state.summary, inner_w).len())
+            .map(|state| permission_body_rows(state, self.width.saturating_sub(3) as usize).len())
             .unwrap_or(0);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
@@ -1047,7 +1109,7 @@ impl TuiView {
         let status_line = self.turn_status.line(now, width, self.used_tokens);
         let cue_active = !self.follow
             && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0 || self.new_output);
-        let screen = allocate_screen(LayoutRequest {
+        let mut screen = allocate_screen(LayoutRequest {
             width: self.width.max(1),
             height: self.height,
             permission: self.permission.is_some(),
@@ -1060,6 +1122,15 @@ impl TuiView {
             status: status_line.is_some(),
             input_content_rows: estimated.lines.len() as u16,
         });
+        // Keep the pending diff in the uncovered transcript viewport.
+        if self
+            .permission
+            .as_ref()
+            .is_some_and(|state| state.edit_preview)
+            && screen.card.y >= screen.transcript.y
+        {
+            screen.transcript.height = screen.card.y.saturating_sub(screen.transcript.y);
+        }
         self.input_area = screen.input;
         let header = render_header(
             self.branch.as_deref(),
@@ -1137,10 +1208,7 @@ impl TuiView {
                 .map(|state| {
                     card_title = permission_title(screen.card.width).to_string();
                     card_header_lines = vec![tool_label(&state.tool_name).to_string()];
-                    card_body_lines = wrap_card_lines(&state.summary, perm_inner)
-                        .into_iter()
-                        .map(|line| Line::from(Span::styled(line, Style::default().fg(rgb(FG)))))
-                        .collect();
+                    card_body_lines = permission_body_rows(state, perm_inner);
                     card_selected = Some(state.selected);
                     card_hovered = state.hovered;
                     state.body_scroll
@@ -1988,6 +2056,30 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
+        self.clear_permission_state();
+        self.transcript.set_permission_preview(name, preview);
+        let mut state = PermissionCardState::new(name, &preview.summary);
+        state.command = match &preview.display {
+            Some(nanobuild_tools::ToolDisplayData::Execute(display)) => {
+                Some(display.command.clone())
+            }
+            _ => None,
+        };
+        if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &preview.display {
+            state.edit_preview = true;
+            state.summary = format!(
+                "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
+                nanobuild_tools::workspace_display_path(&self.cwd, &edit.path)
+            );
+        }
+        self.permission = Some(state);
+        self.note_new_output();
+        self.turn_status
+            .set_permission_waiting(true, Instant::now());
+        self.dirty = true;
+    }
+
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
         self.rewind = overlay;
         self.dirty = true;
@@ -2267,6 +2359,93 @@ fn paint_header(header: &str, branch: Option<&str>) -> Line<'static> {
         header.to_string(),
         Style::default().fg(rgb(FG)),
     ))
+}
+
+fn permission_body_rows(state: &PermissionCardState, width: usize) -> Vec<Line<'static>> {
+    permission_body_rows_with_joiners(state, width)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+fn permission_plain_rows(text: &str, width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
+    wrap_card_lines(text, width)
+        .into_iter()
+        .map(|text| {
+            (
+                Line::from(Span::styled(text, Style::default().fg(rgb(FG)))),
+                SelectionJoiner::Newline,
+            )
+        })
+        .collect()
+}
+
+fn permission_expand_hint(width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
+    wrap_card_lines("… Ctrl-F to expand", width)
+        .into_iter()
+        .map(|text| {
+            (
+                Line::from(Span::styled(text, Style::default().fg(rgb(BRANCH)))),
+                SelectionJoiner::Newline,
+            )
+        })
+        .collect()
+}
+
+fn permission_body_rows_with_joiners(
+    state: &PermissionCardState,
+    width: usize,
+) -> Vec<(Line<'static>, SelectionJoiner)> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let Some(command) = &state.command else {
+        return permission_plain_rows(&state.summary, width);
+    };
+    let command_rows = {
+        let logical = super::tool_renderers::command_line(command);
+        super::render::wrap_logical_line(&logical, width)
+            .into_iter()
+            .map(|row| {
+                (
+                    Line::from(
+                        row.spans
+                            .into_iter()
+                            .map(|span| {
+                                Span::styled(
+                                    span.text,
+                                    compose_style(LineStyle::ToolOutput, &span.style),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    row.joiner,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let description_rows = if !state.summary.is_empty() && command != &state.summary {
+        permission_plain_rows(&state.summary, width)
+    } else {
+        Vec::new()
+    };
+    const COLLAPSED_BODY: usize = 4;
+    if !state.expanded && description_rows.len() + command_rows.len() > COLLAPSED_BODY + 1 {
+        let command_keep = command_rows.len().min(COLLAPSED_BODY);
+        let desc_keep = COLLAPSED_BODY
+            .saturating_sub(command_keep)
+            .min(description_rows.len());
+        let mut rows = description_rows
+            .into_iter()
+            .take(desc_keep)
+            .collect::<Vec<_>>();
+        rows.extend(command_rows.into_iter().take(command_keep));
+        rows.extend(permission_expand_hint(width));
+        return rows;
+    }
+    let mut rows = description_rows;
+    rows.extend(command_rows);
+    rows
 }
 
 fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
@@ -2702,7 +2881,7 @@ mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn key(c: char) -> Event {
@@ -3019,7 +3198,9 @@ mod tests {
         let body = v.card_layout.as_ref().expect("permission card").body;
         let row = body.y;
         assert!(buffer_row(&v, row).contains("echo alpha beta gamma"));
-        let start = body.x + UnicodeWidthStr::width("echo ") as u16;
+        let row_text = buffer_row(&v, row);
+        let start =
+            UnicodeWidthStr::width(&row_text[..row_text.find("alpha beta").unwrap()]) as u16;
         let end = start + "alpha beta".len() as u16 - 1;
 
         assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
@@ -3215,6 +3396,421 @@ mod tests {
         assert!(v.permission_text_selection.is_none());
         assert!(v.permission_press.is_none());
         assert!(v.last_permission_click.is_none());
+    }
+
+    #[test]
+    fn permission_bash_preserves_syntax_colors() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "printf '%s' \"hello\"")));
+        v.draw().unwrap();
+        let layout = v.card_layout.as_ref().unwrap();
+        let buf = v.test_backend().buffer();
+        let mut colors = std::collections::HashSet::new();
+        for y in layout.body.y..layout.body.bottom() {
+            for x in layout.body.x..layout.body.right() {
+                let cell = &buf[(x, y)];
+                if !cell.symbol().trim().is_empty() {
+                    colors.insert(cell.fg);
+                }
+            }
+        }
+        assert!(
+            colors.len() > 1,
+            "command rendered in one color: {colors:?}"
+        );
+    }
+
+    #[test]
+    fn permission_long_command_can_expand() {
+        let mut v = TuiView::headless_for_test(80, 32);
+        let command = (0..16)
+            .map(|i| format!("echo row{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        v.set_permission_ask(Some(("bash", &command)));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Ctrl-F"));
+        let before = v.card_layout.as_ref().unwrap().body.height;
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        )));
+        v.draw().unwrap();
+        assert!(v.card_layout.as_ref().unwrap().body.height > before);
+        assert!(buffer_has(&v, "Allow for this session"));
+    }
+
+    #[test]
+    fn permission_copy_does_not_add_newlines_at_soft_wraps() {
+        let mut v = TuiView::headless_for_test(24, 30);
+        v.set_permission_ask(Some(("bash", "echo abcdefghijklmnopqrstuvwxyz")));
+        v.draw().unwrap();
+        let layout = v.card_layout.as_ref().unwrap();
+        let (area, lines) = v.permission_selectable_lines().unwrap();
+        let row = (layout.body.y + 1 - area.y) as usize;
+        assert!(matches!(
+            lines[row].as_ref().unwrap().joiner,
+            SelectionJoiner::Space | SelectionJoiner::Empty
+        ));
+    }
+
+    #[test]
+    fn permission_edit_preview_is_visible_above_compact_card() {
+        let mut v = TuiView::headless_for_test(100, 30);
+        let mut preview = nanobuild_tools::PermissionPreview {
+            call_id: "edit-ui".into(),
+            summary: "src/main.rs".into(),
+            display: Some(nanobuild_tools::ToolDisplayData::Edit(
+                nanobuild_tools::EditDisplay {
+                    path: "src/main.rs".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![
+                            nanobuild_tools::DiffLine {
+                                old_line: Some(1),
+                                new_line: None,
+                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                text: "old_value".into(),
+                            },
+                            nanobuild_tools::DiffLine {
+                                old_line: None,
+                                new_line: Some(1),
+                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                text: "new_value".into(),
+                            },
+                        ],
+                    }],
+                },
+            )),
+        };
+        v.set_permission_preview("search_replace", &preview);
+        v.draw().unwrap();
+        let layout = v.card_layout.as_ref().unwrap();
+        let preview_y = find_row(&v, "new_value").expect("pending diff visible");
+        assert!(preview_y < layout.outer.y);
+        assert!(buffer_has(&v, "Allow Edit to src/main.rs?"));
+        assert!(!buffer_has(&v, "+++ src/main.rs"));
+        let text = buffer_row(&v, preview_y);
+        let x = UnicodeWidthStr::width(&text[..text.find("new_value").unwrap()]) as u16;
+        v.begin_text_selection(x, preview_y);
+        v.update_text_selection(x + 8, preview_y);
+        assert!(v.text_selection.is_some_and(|s| s.dragging));
+        if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
+            edit.hunks[0]
+                .lines
+                .extend((2..60).map(|i| nanobuild_tools::DiffLine {
+                    old_line: None,
+                    new_line: Some(i),
+                    kind: nanobuild_tools::DiffLineKind::Insert,
+                    text: format!("long_diff_{i}"),
+                }));
+        }
+        let mut v = TuiView::headless_for_test(100, 30);
+        v.set_permission_preview("search_replace", &preview);
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "old_value"));
+        for _ in 0..10 {
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+        }
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "old_value"));
+        assert!(
+            !v.follow,
+            "Edit permission must allow inspecting scrollback"
+        );
+        v.permission_resolved(false);
+        assert!(v.transcript.entries().iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                collapsed: true,
+                ..
+            }
+        )));
+    }
+
+    fn edit_permission_preview(path: &str) -> nanobuild_tools::PermissionPreview {
+        nanobuild_tools::PermissionPreview {
+            call_id: "edit-cancel".into(),
+            summary: path.into(),
+            display: Some(nanobuild_tools::ToolDisplayData::Edit(
+                nanobuild_tools::EditDisplay {
+                    path: path.into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![
+                            nanobuild_tools::DiffLine {
+                                old_line: Some(1),
+                                new_line: None,
+                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                text: "old_value".into(),
+                            },
+                            nanobuild_tools::DiffLine {
+                                old_line: None,
+                                new_line: Some(1),
+                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                text: "new_value".into(),
+                            },
+                        ],
+                    }],
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
+        let mut v = TuiView::headless_for_test(100, 24);
+        v.set_header(None, Path::new("/workspace"));
+        v.set_permission_preview(
+            "search_replace",
+            &edit_permission_preview("docs/CHANGELOG.md"),
+        );
+        v.draw().unwrap();
+        assert!(
+            buffer_has(&v, "new_value"),
+            "permission preview shows hunks"
+        );
+
+        v.permission_resolved(false);
+        v.draw().unwrap();
+        let collapsed = buffer_text(&v);
+        assert!(
+            collapsed.contains("CHANGELOG.md") && collapsed.contains("failed"),
+            "cancelled edit collapses to filename + failed:\n{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("new_value") && !collapsed.contains("old_value"),
+            "collapsed cancelled edit must hide the diff:\n{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("+1") && !collapsed.contains("-1"),
+            "cancelled collapsed header must not show diffstat:\n{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("+++ "),
+            "must not dump unified diff:\n{collapsed}"
+        );
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_enter());
+        v.draw().unwrap();
+        let expanded = buffer_text(&v);
+        assert!(
+            expanded.contains("docs/CHANGELOG.md"),
+            "keyboard expand shows the relative path:\n{expanded}"
+        );
+        assert!(
+            expanded.contains("cancelled") && expanded.contains("new_value"),
+            "keyboard expand shows the cancel reason and structured diff:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("+++ "),
+            "expanded body must stay structured:\n{expanded}"
+        );
+
+        v.handle_crossterm(key_enter());
+        v.draw().unwrap();
+        let folded = buffer_text(&v);
+        assert!(
+            !folded.contains("new_value") && folded.contains("failed"),
+            "keyboard collapse must hide the body again:\n{folded}"
+        );
+
+        let y = find_row(&v, "Edit").expect("collapsed header");
+        v.handle_crossterm(mouse_down(2, y));
+        v.draw().unwrap();
+        let mouse_expanded = buffer_text(&v);
+        assert!(
+            mouse_expanded.contains("new_value"),
+            "clicking the header must expand:\n{mouse_expanded}"
+        );
+        v.handle_crossterm(mouse_down(2, y));
+        v.draw().unwrap();
+        let mouse_folded = buffer_text(&v);
+        assert!(
+            !mouse_folded.contains("new_value"),
+            "clicking the header again must collapse:\n{mouse_folded}"
+        );
+    }
+
+    #[test]
+    fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
+        let mut bash = TuiView::headless_for_test(100, 30);
+        bash.set_permission_ask(Some(("bash", "echo hi")));
+        bash.draw().unwrap();
+        let bash_card = bash.card_layout.as_ref().unwrap().outer;
+        assert!(
+            bash_card.y >= bash.transcript_area.y
+                && bash_card.bottom() <= bash.transcript_area.bottom(),
+            "bash permission overlays the transcript"
+        );
+
+        let mut plain = TuiView::headless_for_test(100, 30);
+        plain.set_permission_ask(Some(("search_replace", "src/main.rs")));
+        plain.draw().unwrap();
+        let plain_card = plain.card_layout.as_ref().unwrap().outer;
+        assert!(
+            plain_card.y >= plain.transcript_area.y
+                && plain_card.bottom() <= plain.transcript_area.bottom(),
+            "search_replace without edit_preview must overlay, not shrink the transcript\n{}",
+            plain.test_backend()
+        );
+
+        let preview = nanobuild_tools::PermissionPreview {
+            call_id: "edit-ui".into(),
+            summary: "src/main.rs".into(),
+            display: Some(nanobuild_tools::ToolDisplayData::Edit(
+                nanobuild_tools::EditDisplay {
+                    path: "src/main.rs".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![nanobuild_tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: nanobuild_tools::DiffLineKind::Insert,
+                            text: "new_value".into(),
+                        }],
+                    }],
+                },
+            )),
+        };
+        let mut edit = TuiView::headless_for_test(100, 30);
+        edit.set_permission_preview("search_replace", &preview);
+        edit.draw().unwrap();
+        let card = edit.card_layout.as_ref().unwrap().outer;
+        assert_eq!(
+            edit.transcript_area.bottom(),
+            card.y,
+            "edit preview must leave the pending diff in an uncovered transcript viewport"
+        );
+    }
+
+    #[test]
+    fn permission_collapsed_bash_keeps_command_when_description_is_long() {
+        let mut v = TuiView::headless_for_test(80, 32);
+        v.set_permission_preview(
+            "bash",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "bash-1".into(),
+                summary: (0..8)
+                    .map(|i| format!("desc-line-{i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                display: Some(nanobuild_tools::ToolDisplayData::Execute(
+                    nanobuild_tools::ExecuteDisplay {
+                        command: "unique-approved-command".into(),
+                        task_id: None,
+                    },
+                )),
+            },
+        );
+        v.draw().unwrap();
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        let in_card_body = |v: &TuiView, needle: &str| {
+            (body.y..body.y.saturating_add(body.height)).any(|y| buffer_row(v, y).contains(needle))
+        };
+        assert!(
+            in_card_body(&v, "unique-approved-command"),
+            "collapsed bash must keep the command being approved\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "Ctrl-F"));
+    }
+
+    #[test]
+    fn permission_edit_preview_jk_scroll_transcript_not_options() {
+        let mut preview = nanobuild_tools::PermissionPreview {
+            call_id: "edit-ui".into(),
+            summary: "src/main.rs".into(),
+            display: Some(nanobuild_tools::ToolDisplayData::Edit(
+                nanobuild_tools::EditDisplay {
+                    path: "src/main.rs".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![
+                            nanobuild_tools::DiffLine {
+                                old_line: Some(1),
+                                new_line: None,
+                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                text: "old_value".into(),
+                            },
+                            nanobuild_tools::DiffLine {
+                                old_line: None,
+                                new_line: Some(1),
+                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                text: "new_value".into(),
+                            },
+                        ],
+                    }],
+                },
+            )),
+        };
+        if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
+            edit.hunks[0]
+                .lines
+                .extend((2..60).map(|i| nanobuild_tools::DiffLine {
+                    old_line: None,
+                    new_line: Some(i),
+                    kind: nanobuild_tools::DiffLineKind::Insert,
+                    text: format!("long_diff_{i}"),
+                }));
+        }
+        let mut v = TuiView::headless_for_test(100, 30);
+        v.set_permission_preview("search_replace", &preview);
+        v.draw().unwrap();
+        for _ in 0..10 {
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+        }
+        v.draw().unwrap();
+        let scroll_before = v.scroll;
+        let page = v.page.max(1) as usize;
+        assert!(
+            page > 1,
+            "edit preview transcript page must be large enough to distinguish line vs page scroll"
+        );
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+        assert_eq!(
+            v.scroll,
+            scroll_before + 1,
+            "j must scroll the pending diff by one line, not a full page ({page})"
+        );
+        let scroll_after_j = v.scroll;
+        assert!(v.handle_crossterm(key('k')).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+        assert_eq!(v.scroll, scroll_before);
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+        assert_eq!(v.scroll, scroll_after_j);
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+        assert_eq!(
+            v.scroll,
+            scroll_after_j + page,
+            "PageDown must keep paging the transcript"
+        );
     }
 
     #[test]
@@ -5064,6 +5660,13 @@ Untracked files:
         (0..v.test_backend().buffer().area().height).any(|y| buffer_row(v, y).contains(needle))
     }
 
+    fn buffer_text(v: &TuiView) -> String {
+        (0..v.test_backend().buffer().area().height)
+            .map(|y| buffer_row(v, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn find_row(v: &TuiView, needle: &str) -> Option<u16> {
         (0..v.test_backend().buffer().area().height).find(|&y| buffer_row(v, y).contains(needle))
     }
@@ -5421,12 +6024,31 @@ Untracked files:
         assert!(buffer_has(&v, "Bash"));
         assert!(buffer_has(&v, "Allow"));
         let body = v.card_layout.as_ref().expect("permission card").body;
-        let in_card_body = |v: &TuiView, needle: &str| {
+        let in_card_body = |v: &TuiView, body: Rect, needle: &str| {
             (body.y..body.y.saturating_add(body.height)).any(|y| buffer_row(v, y).contains(needle))
         };
         assert!(
-            in_card_body(&v, "perm-body-00"),
+            in_card_body(&v, body, "perm-body-00"),
             "first summary line starts in the card body\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        let _ = v.draw();
+        assert!(
+            v.permission
+                .as_ref()
+                .is_some_and(|state| state.expanded && state.body_scroll == 0),
+            "first PageDown must expand a collapsed bash card without jumping"
+        );
+        let body = v.card_layout.as_ref().expect("permission card").body;
+        assert!(
+            in_card_body(&v, body, "perm-body-00"),
+            "expand-in-place must keep the first command line visible\n{}",
+            v.test_backend()
+        );
+        assert!(
+            in_card_body(&v, body, "perm-body-04"),
+            "newly revealed command lines under the fold must stay on screen\n{}",
             v.test_backend()
         );
         assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
@@ -5440,7 +6062,7 @@ Untracked files:
         assert!(
             !(body.y..body.y.saturating_add(body.height))
                 .any(|y| buffer_row(&v, y).contains("perm-body-00")),
-            "scrolled body should hide the first summary line\n{}",
+            "second PageDown should hide the first summary line\n{}",
             v.test_backend()
         );
         assert!(v

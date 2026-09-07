@@ -1,9 +1,45 @@
 use serde_json::Value;
-use similar::TextDiff;
 
-use crate::implementations::search_replace::SearchReplaceArgs;
+use crate::implementations::search_replace::{cap_hunks, structured_edit, SearchReplaceArgs};
 use crate::paths::{resolve_path, workspace_display_path};
 use crate::tool::ToolContext;
+use crate::{
+    clamp_display_text, EditDisplay, EditKind, ExecuteDisplay, PermissionPreview, ToolDisplayData,
+    MAX_DISPLAY_BYTES,
+};
+
+pub async fn permission_preview(
+    ctx: &ToolContext,
+    call_id: &str,
+    name: &str,
+    args: &Value,
+) -> PermissionPreview {
+    let (summary, display) = match name {
+        "search_replace" => search_replace_preview(ctx, args),
+        "bash" => (
+            args.get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| args.get("command").and_then(Value::as_str).unwrap_or(""))
+                .to_string(),
+            args.get("command").and_then(Value::as_str).map(|command| {
+                ToolDisplayData::Execute(ExecuteDisplay {
+                    command: command.to_string(),
+                    task_id: None,
+                })
+            }),
+        ),
+        _ => (
+            history_summary(&ctx.cwd, name, args).unwrap_or_default(),
+            None,
+        ),
+    };
+    PermissionPreview {
+        call_id: call_id.to_string(),
+        summary,
+        display,
+    }
+}
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
     match name {
@@ -104,6 +140,53 @@ fn bash_summary(args: &Value) -> String {
 }
 
 async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
+    let (summary, display) = search_replace_preview(ctx, args);
+    plain_text_preview(&PermissionPreview {
+        call_id: String::new(),
+        summary,
+        display,
+    })
+}
+
+pub fn plain_text_preview(preview: &PermissionPreview) -> String {
+    if let Some(ToolDisplayData::Execute(execute)) = &preview.display {
+        return if preview.summary.is_empty() || preview.summary == execute.command {
+            execute.command.clone()
+        } else {
+            format!("{}\n$ {}", preview.summary, execute.command)
+        };
+    }
+    let Some(ToolDisplayData::Edit(edit)) = &preview.display else {
+        return preview.summary.clone();
+    };
+    let mut diff = format!(
+        "{}\n--- {}\n+++ {}\n",
+        preview.summary, edit.path, edit.path
+    );
+    for hunk in &edit.hunks {
+        diff.push_str(&hunk.header);
+        diff.push('\n');
+        for line in &hunk.lines {
+            diff.push(match line.kind {
+                crate::DiffLineKind::Insert => '+',
+                crate::DiffLineKind::Delete => '-',
+                _ => ' ',
+            });
+            diff.push_str(&line.text);
+            diff.push('\n');
+        }
+    }
+    diff
+}
+
+fn search_replace_preview(ctx: &ToolContext, args: &Value) -> (String, Option<ToolDisplayData>) {
+    match search_replace_edit(ctx, args) {
+        Ok(edit) => (edit.path.clone(), Some(ToolDisplayData::Edit(edit))),
+        Err(summary) => (summary, None),
+    }
+}
+
+fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisplay, String> {
     let SearchReplaceArgs {
         file_path,
         old_string,
@@ -111,7 +194,7 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         replace_all,
     } = match serde_json::from_value(args.clone()) {
         Ok(args) => args,
-        Err(_) => return "invalid arguments".to_string(),
+        Err(_) => return Err("invalid arguments".to_string()),
     };
     let path = resolve_path(&ctx.cwd, &file_path);
     if ctx
@@ -119,35 +202,116 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         .as_ref()
         .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
     {
-        return format!("{file_path}: permission denied");
+        return Err(format!("{file_path}: permission denied"));
     }
     if old_string.is_empty() {
-        return format!(
+        return Err(format!(
             "{file_path}: old_string must not be empty; use write_file to replace the whole file"
-        );
+        ));
     }
     let src = match ctx.read_to_string_guarded(&path) {
         Ok(src) => src,
-        Err(_) => return file_path.to_string(),
+        Err(err) => return Err(format!("{file_path}: failed to read: {err}")),
     };
     let count = src.matches(&old_string).count();
     if count == 0 {
-        return format!("{file_path}: old_string not found in {file_path}");
+        return Err(format!("{file_path}: old_string not found in {file_path}"));
     }
     if !replace_all && count > 1 {
-        return format!(
+        return Err(format!(
             "{file_path}: old_string matched {count} times; pass replace_all=true or provide a larger unique string"
-        );
+        ));
     }
     let next = if replace_all {
         src.replace(&old_string, &new_string)
     } else {
         src.replacen(&old_string, &new_string, 1)
     };
-    let diff = TextDiff::from_lines(&src, &next)
-        .unified_diff()
-        .context_radius(3)
-        .header(&file_path, &file_path)
-        .to_string();
-    format!("{file_path}\n{diff}")
+    let (hunks, additions, deletions) = structured_edit(&src, &next);
+    Ok(EditDisplay {
+        path: clamp_display_text(&file_path, MAX_DISPLAY_BYTES),
+        kind: EditKind::Update,
+        hunks: cap_hunks(hunks),
+        additions,
+        deletions,
+        line_count: None,
+        preview: None,
+    })
+}
+
+#[cfg(test)]
+mod permission_preview_tests {
+    use super::*;
+    use crate::{DiffLineKind, ToolDisplayData};
+
+    fn context(cwd: &std::path::Path) -> ToolContext {
+        ToolContext {
+            cwd: cwd.to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            output: None,
+            read_guard: None,
+            read_phase: crate::ReadGuardPhase::Preview,
+            write_guard: None,
+            snapshot: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_preview_preserves_full_command_and_call_id() {
+        let command = format!(
+            "echo {}\nprintf done",
+            "x".repeat(crate::MAX_DISPLAY_BYTES + 1)
+        );
+        let preview = permission_preview(
+            &context(std::path::Path::new(".")),
+            "call-2",
+            "bash",
+            &serde_json::json!({"command":command,"description":"Run command"}),
+        )
+        .await;
+        assert_eq!(preview.call_id, "call-2");
+        assert_eq!(preview.summary, "Run command");
+        let Some(ToolDisplayData::Execute(display)) = preview.display else {
+            panic!("missing execute preview")
+        };
+        assert_eq!(display.command, command);
+    }
+
+    #[tokio::test]
+    async fn permission_preview_has_numbered_diff_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "keep\nold\n").unwrap();
+        let preview = permission_preview(
+            &context(dir.path()),
+            "edit-1",
+            "search_replace",
+            &serde_json::json!({"file_path":"a.txt","old_string":"old","new_string":"new"}),
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "keep\nold\n");
+        let Some(ToolDisplayData::Edit(display)) = preview.display else {
+            panic!("missing edit preview")
+        };
+        assert_eq!((display.additions, display.deletions), (1, 1));
+        assert!(display
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.kind == DiffLineKind::Insert && l.new_line == Some(2) && l.text == "new"));
+    }
+
+    #[tokio::test]
+    async fn permission_preview_read_failure_is_explicit_without_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview = permission_preview(
+            &context(dir.path()),
+            "edit-1",
+            "search_replace",
+            &serde_json::json!({"file_path":"missing.txt","old_string":"old","new_string":"new"}),
+        )
+        .await;
+        assert!(preview.summary.contains("failed to read"));
+        assert!(preview.display.is_none());
+    }
 }

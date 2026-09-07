@@ -51,6 +51,9 @@ pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
 pub(crate) struct PermissionCardState {
     pub(crate) tool_name: String,
     pub(crate) summary: String,
+    pub(crate) command: Option<String>,
+    pub(crate) expanded: bool,
+    pub(crate) edit_preview: bool,
     pub(crate) body_scroll: usize,
     pub(crate) selected: usize,
     pub(crate) hovered: Option<usize>,
@@ -61,6 +64,9 @@ impl PermissionCardState {
         Self {
             tool_name: tool_name.to_string(),
             summary: summary.to_string(),
+            command: (tool_name == "bash").then(|| summary.to_string()),
+            expanded: false,
+            edit_preview: false,
             body_scroll: 0,
             selected: 0,
             hovered: None,
@@ -291,7 +297,7 @@ pub(crate) fn layout_permission_card(
     let mut options_h = option_count
         .min(area.height)
         .max(u16::from(option_count > 0));
-    let mut body_h = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let mut body_h = body_lines.min(area.height as usize) as u16;
     let mut gap_h = u16::from(body_lines > 0 && option_count > 0);
 
     let fits = |pad_top: u16, header_h: u16, body_h: u16, gap_h: u16, options_h: u16| {
@@ -338,7 +344,7 @@ pub(crate) fn layout_permission_card(
         .saturating_add(gap_h)
         .saturating_add(options_h);
     let extra = area.height.saturating_sub(used);
-    let max_body = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let max_body = body_lines.min(area.height as usize) as u16;
     let grow_body = max_body.saturating_sub(body_h).min(extra);
     body_h = body_h.saturating_add(grow_body);
 
@@ -622,7 +628,7 @@ pub(crate) fn layout_card(
 fn preferred_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
         let foot = req.permission_footer_lines.max(1);
-        let body = req.permission_body_lines.min(MAX_BODY_ROWS) as u16;
+        let body = u16::try_from(req.permission_body_lines).unwrap_or(u16::MAX);
         let gap = u16::from(body > 0);
         1u16.saturating_add(2)
             .saturating_add(body)
@@ -1151,7 +1157,7 @@ pub(crate) fn render_permission_card(
                     .get(start.saturating_add(row))
                     .cloned()
                     .unwrap_or_default();
-                line = line.patch_style(Style::default().fg(rgb(FG)).bg(rgb(USER_BG)));
+                line = line.patch_style(Style::default().bg(rgb(USER_BG)));
                 let used = line.width();
                 if used < width {
                     line.push_span(Span::styled(

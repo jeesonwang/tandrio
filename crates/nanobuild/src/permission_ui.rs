@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nanobuild_tools::{PermissionDecision, PermissionGrant, PermissionHandle};
+use nanobuild_tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 use tokio::sync::{mpsc, oneshot};
 
 pub struct PermissionAsk {
     pub name: String,
     pub summary: String,
+    pub preview: Option<PermissionPreview>,
     pub grant: Option<PermissionGrant>,
     pub reply: oneshot::Sender<PermissionDecision>,
 }
@@ -79,20 +80,17 @@ impl PermissionHandle for InteractivePermission {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        let (reply, rx) = oneshot::channel();
-        if self
-            .asks
-            .send(PermissionAsk {
-                name: name.to_string(),
-                summary: summary.to_string(),
-                grant,
-                reply,
-            })
-            .is_err()
-        {
-            return PermissionDecision::Cancelled;
-        }
-        rx.await.unwrap_or(PermissionDecision::Cancelled)
+        self.send_request(name, summary, None, grant).await
+    }
+
+    async fn request_preview(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.send_request(name, &preview.summary, Some(preview.clone()), grant)
+            .await
     }
 
     fn set_bypass(&self, on: bool) {
@@ -117,5 +115,31 @@ impl PermissionHandle for InteractivePermission {
 
     fn is_granted(&self, grant: &PermissionGrant) -> bool {
         InteractivePermission::is_granted(self, grant)
+    }
+}
+
+impl InteractivePermission {
+    async fn send_request(
+        &self,
+        name: &str,
+        summary: &str,
+        preview: Option<PermissionPreview>,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .asks
+            .send(PermissionAsk {
+                name: name.to_string(),
+                summary: summary.to_string(),
+                preview,
+                grant,
+                reply,
+            })
+            .is_err()
+        {
+            return PermissionDecision::Cancelled;
+        }
+        rx.await.unwrap_or(PermissionDecision::Cancelled)
     }
 }

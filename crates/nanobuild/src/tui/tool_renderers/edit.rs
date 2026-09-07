@@ -11,9 +11,38 @@ use crate::tui::{MdSpan, SpanRole, SpanStyle, TerminalColor};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     match ctx.display {
-        Some(ToolDisplayData::Edit(display)) => render_display(display),
+        Some(ToolDisplayData::Edit(display)) => {
+            let mut lines = reason_lines(ctx.output, !display.hunks.is_empty());
+            if display.hunks.is_empty() && display.preview.is_none() {
+                if lines.is_empty() {
+                    return render_generic(ctx);
+                }
+                return lines;
+            }
+            lines.extend(render_display(display));
+            lines
+        }
         _ => render_generic(ctx),
     }
+}
+
+fn reason_lines(output: &str, has_hunks: bool) -> Vec<ToolLogicalLine> {
+    if output.is_empty() || (has_hunks && looks_like_unified_diff(output)) {
+        return Vec::new();
+    }
+    output
+        .lines()
+        .map(|text| ToolLogicalLine {
+            spans: vec![styled(text, SpanRole::ToolAuxiliary)],
+            joiner: SelectionJoiner::Newline,
+            auxiliary: false,
+            hanging_indent: 0,
+        })
+        .collect()
+}
+
+fn looks_like_unified_diff(text: &str) -> bool {
+    text.starts_with("--- ") || text.contains("\n--- ")
 }
 
 fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
@@ -314,17 +343,43 @@ mod tests {
     }
 
     fn render_edit(display: &EditDisplay) -> Vec<ToolLogicalLine> {
+        render_edit_with_output(display, "")
+    }
+
+    fn render_edit_with_output(display: &EditDisplay, output: &str) -> Vec<ToolLogicalLine> {
         let data = ToolDisplayData::Edit(display.clone());
         render(RenderToolContext {
             name: "search_replace",
             display: Some(&data),
             members: &[],
-            output: "",
+            output,
             output_base_offset: 0,
             output_truncated: false,
             width: 80,
             cwd: None,
         })
+    }
+
+    #[test]
+    fn cancelled_edit_body_leads_with_reason_then_colored_hunks() {
+        let lines = render_edit_with_output(&sample_update_display(), "cancelled");
+        let text = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.starts_with("cancelled"), "{text}");
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.style.role == SpanRole::ToolDiffInsert && span.style.bg.is_some())
+        }));
+        assert!(!text.contains("+++ "), "{text}");
     }
 
     #[test]

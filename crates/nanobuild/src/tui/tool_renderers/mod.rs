@@ -1,5 +1,6 @@
 mod edit;
 mod execute;
+pub(crate) use execute::command_line;
 mod list;
 mod read;
 mod search;

@@ -1,6 +1,6 @@
 use nanobuild_tools::{
     accesses_for, format_agents_md_discovery_reminder, grant_for, is_auto_allow, is_edit_tool,
-    normalize_path, parse_agents_md_discovery_reminder, preview_summary, resolve_path,
+    normalize_path, parse_agents_md_discovery_reminder, permission_preview, resolve_path,
     within_write_boundary, ApprovedAccessSet, PermissionDecision, PolicyEvaluation, PolicyVerdict,
     ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
     ToolOutputDelta, ToolRunResult, WritePathGuard,
@@ -222,7 +222,8 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
     }
 
     let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
-    let summary = preview_summary(&tool_ctx, &call.name, &args).await;
+    let preview = permission_preview(&tool_ctx, &call.id, &call.name, &args).await;
+    let summary = preview.summary.clone();
     let grant = grant_for(&ctx.cwd, &call.name, &args);
 
     let forced_ask = matches!(verdict, Some(PolicyVerdict::Ask(_))) && !ctx.permission.bypass();
@@ -239,7 +240,7 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
             } else {
                 tokio::select! {
                     _ = cancel.cancelled() => PermissionDecision::Cancelled,
-                    decision = ctx.permission.request(&call.name, &summary, grant) => decision,
+                    decision = ctx.permission.request_preview(&call.name, &preview, grant) => decision,
                 }
             }
         }

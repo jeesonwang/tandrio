@@ -244,7 +244,10 @@ pub(crate) fn render_entry_painted_with_members(
                 if let Some(edit) = edit_header_display(name, display.as_ref()) {
                     return painted_edit_header(name, edit, *status, true, width, cwd);
                 }
-                let (header, _) = split_tool_header(name, summary);
+                let (header, _) = split_tool_header(name, summary, display.as_ref());
+                if name == "bash" {
+                    return painted_tool_status_header(name, header, *status, true, width);
+                }
                 wrap_plain(
                     &tool_line(name, header, *status, true, width),
                     width,
@@ -656,11 +659,12 @@ fn painted_edit_header(
     } else {
         path
     };
-    let mut spans = vec![PaintedSpan {
+    let leading = vec![MdSpan {
         text: format!("{prefix}{path}"),
         style: SpanStyle::default(),
         source_range: None,
     }];
+    let mut trailing = Vec::new();
     if counts {
         for (text, color) in [
             (" ".to_string(), None),
@@ -668,7 +672,7 @@ fn painted_edit_header(
             ("/".to_string(), None),
             (deleted, Some(super::DIFF_DELETE)),
         ] {
-            spans.push(PaintedSpan {
+            trailing.push(MdSpan {
                 text,
                 style: SpanStyle {
                     fg: color.map(|(r, g, b)| super::TerminalColor::Rgb(r, g, b)),
@@ -679,24 +683,21 @@ fn painted_edit_header(
         }
     }
     if !suffix.is_empty() {
-        spans.push(PaintedSpan {
+        trailing.push(MdSpan {
             text: suffix.to_string(),
             style: SpanStyle::default(),
             source_range: None,
         });
     }
     if !collapsed {
-        let spans = spans
-            .into_iter()
-            .map(|span| MdSpan {
-                text: span.text,
-                style: span.style,
-                source_range: span.source_range,
-            })
-            .collect::<Vec<_>>();
-        return wrap_span_rows(&spans, width, LineStyle::ToolHeader(status), false);
+        return wrap_header_keeping_trailing(leading, trailing, width, status);
     }
     // Even a terminal narrower than the fixed label/counts stays single-row.
+    let mut spans: Vec<PaintedSpan> = leading
+        .into_iter()
+        .chain(trailing)
+        .map(PaintedSpan::from)
+        .collect();
     let mut remaining = width;
     for span in &mut spans {
         span.text = take_prefix_cols(&span.text, remaining).to_string();
@@ -705,15 +706,111 @@ fn painted_edit_header(
     vec![painted_line(spans, LineStyle::ToolHeader(status))]
 }
 
-fn split_tool_header<'a>(name: &str, summary: &'a str) -> (&'a str, Option<&'a str>) {
+fn wrap_header_keeping_trailing(
+    leading: Vec<MdSpan>,
+    trailing: Vec<MdSpan>,
+    width: usize,
+    status: ToolStatus,
+) -> Vec<PaintedLine> {
+    let reserved = trailing
+        .iter()
+        .map(|span| display_cols(&span.text))
+        .sum::<usize>();
+    let wrap_width = width.saturating_sub(reserved).max(1);
+    let mut rows = wrap_span_rows(&leading, wrap_width, LineStyle::ToolHeader(status), false);
+    if rows.is_empty() {
+        rows.push(painted_line(Vec::new(), LineStyle::ToolHeader(status)));
+    }
+    if let Some(first) = rows.first_mut() {
+        first
+            .spans
+            .extend(trailing.into_iter().map(PaintedSpan::from));
+    }
+    rows
+}
+
+fn painted_tool_status_header(
+    name: &str,
+    header: &str,
+    status: ToolStatus,
+    collapsed: bool,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let suffix = match status {
+        ToolStatus::Running => " running",
+        ToolStatus::Ok => "",
+        ToolStatus::Failed => " failed",
+    };
+    let prefix = if header.is_empty() {
+        format!("◆ {}", tool_label(name))
+    } else {
+        format!("◆ {}  ", tool_label(name))
+    };
+    let reserved = display_cols(&prefix) + display_cols(suffix);
+    let body = if collapsed {
+        truncate_middle(header, width.saturating_sub(reserved))
+    } else {
+        header.to_string()
+    };
+    let leading = vec![MdSpan {
+        text: format!("{prefix}{body}"),
+        style: SpanStyle::default(),
+        source_range: None,
+    }];
+    let trailing = if suffix.is_empty() {
+        Vec::new()
+    } else {
+        vec![MdSpan {
+            text: suffix.to_string(),
+            style: SpanStyle::default(),
+            source_range: None,
+        }]
+    };
+    if collapsed {
+        let mut spans: Vec<PaintedSpan> = leading
+            .into_iter()
+            .chain(trailing)
+            .map(PaintedSpan::from)
+            .collect();
+        let mut remaining = width;
+        for span in &mut spans {
+            span.text = take_prefix_cols(&span.text, remaining).to_string();
+            remaining = remaining.saturating_sub(display_cols(&span.text));
+        }
+        vec![painted_line(spans, LineStyle::ToolHeader(status))]
+    } else {
+        wrap_header_keeping_trailing(leading, trailing, width, status)
+    }
+}
+
+fn split_tool_header<'a>(
+    name: &str,
+    summary: &'a str,
+    display: Option<&ToolDisplayData>,
+) -> (&'a str, Option<&'a str>) {
     if name != "bash" {
         return (summary, None);
     }
-    match summary.split_once("\n$ ") {
-        Some((title, command)) if !title.is_empty() && !command.is_empty() => {
-            (title.lines().next().unwrap_or(title), Some(command))
+    let execute_owns_command =
+        matches!(display, Some(ToolDisplayData::Execute(exec)) if !exec.command.is_empty());
+    if let Some((title, command)) = summary.split_once("\n$ ") {
+        if !title.is_empty() && !command.is_empty() {
+            let title = title.lines().next().unwrap_or(title);
+            let command = if execute_owns_command {
+                None
+            } else {
+                Some(command)
+            };
+            return (title, command);
         }
-        _ => (summary, None),
+    }
+    let header = summary.lines().next().unwrap_or(summary);
+    if execute_owns_command {
+        (header, None)
+    } else if header.len() < summary.len() {
+        (header, Some(summary))
+    } else {
+        (header, None)
     }
 }
 
@@ -776,7 +873,7 @@ fn logical_line_is_framed_blank(line: &ToolLogicalLine) -> bool {
     !line.auxiliary && line.spans.iter().all(|span| span.text.is_empty())
 }
 
-fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
+pub(crate) fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
     if line.spans.iter().all(|span| span.text.is_empty()) {
         return vec![WrappedRow {
             spans: line.spans.clone(),
@@ -817,12 +914,14 @@ fn painted_tool(
     context: RenderContext<'_>,
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
-    let (header, command) = split_tool_header(name, summary);
+    let (header, command) = split_tool_header(name, summary, display);
     let title_width = width
         .saturating_sub(ToolFrame::rail(status, TOOL_TITLE_INDENT).cols())
         .max(1);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
         painted_edit_header(name, edit, status, false, title_width, cwd)
+    } else if name == "bash" {
+        painted_tool_status_header(name, header, status, false, title_width)
     } else {
         wrap_plain(
             &tool_line(name, header, status, false, title_width),
@@ -1065,33 +1164,9 @@ fn prefixed_command_lines(command: &str, width: usize, status: ToolStatus) -> Ve
     let output_width = width
         .saturating_sub(ToolFrame::rail(status, TOOL_BODY_INDENT).cols())
         .max(1);
-    let mut command_spans = Vec::new();
-    command_spans.push(MdSpan {
-        text: "$ ".to_string(),
-        style: SpanStyle {
-            role: SpanRole::ToolPrompt,
-            ..SpanStyle::default()
-        },
-        source_range: None,
-    });
-    command_spans.extend(
-        command
-            .split_inclusive(char::is_whitespace)
-            .map(|part| MdSpan {
-                text: part.to_string(),
-                style: SpanStyle {
-                    role: if looks_like_tool_path(part.trim()) {
-                        SpanRole::ToolPath
-                    } else {
-                        SpanRole::Plain
-                    },
-                    ..SpanStyle::default()
-                },
-                source_range: None,
-            }),
-    );
-    project_command_sources(&mut command_spans);
-    wrap_spans_with_joiners(&command_spans, output_width)
+    let mut logical = super::tool_renderers::command_line(command);
+    project_command_sources(&mut logical.spans);
+    wrap_logical_line(&logical, output_width)
         .into_iter()
         .map(|row| framed_command_line(row.spans, row.joiner, status))
         .collect()
@@ -1479,6 +1554,203 @@ mod tests {
         }
         model.set_collapsed(model.entries()[0].id(), collapsed);
         model.entries()[0].clone()
+    }
+
+    fn cancelled_edit_fixture(collapsed: bool) -> TranscriptEntry {
+        let mut entry = edit_fixture(collapsed, 1);
+        if let TranscriptEntry::Tool {
+            status,
+            output,
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            *status = ToolStatus::Failed;
+            *output = "cancelled".into();
+            data.path = "/workspace/docs/CHANGELOG.md".into();
+            data.additions = 4;
+            data.deletions = 2;
+        }
+        entry
+    }
+
+    #[test]
+    fn cancelled_edit_collapsed_is_one_line_filename_and_status() {
+        let lines = render_entry_painted_with_cwd(
+            &cancelled_edit_fixture(true),
+            80,
+            Some(Path::new("/workspace")),
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = painted_text(&lines[0]);
+        assert_eq!(text, "◆ Edit CHANGELOG.md failed");
+        assert!(
+            !text.contains("+4") && !text.contains("-2"),
+            "cancelled collapsed header must not show diffstat: {text}"
+        );
+    }
+
+    #[test]
+    fn cancelled_edit_expanded_shows_reason_and_structured_diff() {
+        let lines = render_entry_painted_with_cwd(
+            &cancelled_edit_fixture(false),
+            100,
+            Some(Path::new("/workspace")),
+        );
+        let text = lines
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            painted_text(&lines[0]).contains("docs/CHANGELOG.md"),
+            "expanded header must use the relative path: {text}"
+        );
+        assert!(
+            painted_text(&lines[0]).contains("failed"),
+            "expanded header keeps the failed suffix: {text}"
+        );
+        assert!(text.contains("cancelled"), "{text}");
+        assert!(text.contains("added-0"), "{text}");
+        assert!(!text.contains("+++ "), "{text}");
+        assert!(!text.contains("--- CHANGELOG.md"), "{text}");
+        assert!(
+            lines.iter().any(|line| line.spans.iter().any(|span| {
+                span.style.role == SpanRole::ToolDiffInsert && span.style.bg.is_some()
+            })),
+            "expanded cancelled edit must paint structured insert backgrounds: {text}"
+        );
+        let header = painted_text(&lines[0]);
+        assert!(
+            !header.contains("+4") && !header.contains("-2"),
+            "cancelled header must not show diffstat: {header}"
+        );
+    }
+
+    #[test]
+    fn cancelled_edit_toggle_hides_and_restores_body() {
+        let mut entry = cancelled_edit_fixture(true);
+        let collapsed = render_entry_painted(&entry, 100);
+        assert_eq!(collapsed.len(), 1);
+        if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
+            *collapsed = false;
+        }
+        let expanded = render_entry_painted(&entry, 100);
+        assert!(
+            expanded.len() > collapsed.len(),
+            "expand must restore the structured body"
+        );
+        if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
+            *collapsed = true;
+        }
+        let folded = render_entry_painted(&entry, 100);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(painted_text(&folded[0]), painted_text(&collapsed[0]));
+    }
+
+    #[test]
+    fn cancelled_edit_expanded_long_path_keeps_failed_on_first_header_line() {
+        let mut entry = cancelled_edit_fixture(false);
+        if let TranscriptEntry::Tool {
+            display: Some(ToolDisplayData::Edit(data)),
+            ..
+        } = &mut entry
+        {
+            data.path =
+                "/workspace/crates/nanobuild/src/tui/tool_renderers/nested/deep/CHANGELOG.md"
+                    .into();
+        }
+        let lines = render_entry_painted_with_cwd(&entry, 40, Some(Path::new("/workspace")));
+        let header: Vec<String> = lines
+            .iter()
+            .filter(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .map(painted_text)
+            .collect();
+        assert!(
+            header[0].contains("failed"),
+            "failed must stay on the first header line: {header:?}"
+        );
+        assert!(
+            header.iter().skip(1).all(|line| !line.contains("failed")),
+            "wrapped header continuations must not steal failed: {header:?}"
+        );
+        let joined = header.join("");
+        assert!(
+            joined.contains("tool_renderers/nested/deep/CHANGELOG.md"),
+            "expanded header must still show the full relative path: {header:?}"
+        );
+    }
+
+    fn cancelled_bash_without_description(collapsed: bool) -> TranscriptEntry {
+        let command = "echo row0\necho row1\n+++\necho rowN";
+        let mut model = TranscriptModel::default();
+        model.set_permission_preview(
+            "bash",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "bash-1".into(),
+                summary: command.into(),
+                display: Some(ToolDisplayData::Execute(nanobuild_tools::ExecuteDisplay {
+                    command: command.into(),
+                    task_id: None,
+                })),
+            },
+        );
+        model.permission_resolved(false);
+        model.set_collapsed(model.entries()[0].id(), collapsed);
+        model.entries()[0].clone()
+    }
+
+    #[test]
+    fn cancelled_bash_without_description_collapse_hides_script() {
+        let lines = render_entry_painted(&cancelled_bash_without_description(true), 80);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = painted_text(&lines[0]);
+        assert!(text.contains("Bash"), "{text}");
+        assert!(text.contains("failed"), "{text}");
+        assert!(
+            !text.contains("echo rowN") && !text.contains("+++"),
+            "collapsed bash title must not dump the script: {text}"
+        );
+        assert_eq!(text.matches("echo row0").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn cancelled_bash_without_description_expand_shows_command_in_body() {
+        let lines = render_entry_painted(&cancelled_bash_without_description(false), 80);
+        let header: Vec<String> = lines
+            .iter()
+            .filter(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .map(painted_text)
+            .collect();
+        let body: Vec<String> = lines
+            .iter()
+            .filter(|line| !matches!(line.style, LineStyle::ToolHeader(_)))
+            .map(painted_text)
+            .collect();
+        assert!(
+            header[0].contains("failed"),
+            "failed must stay on the first header line: {header:?}"
+        );
+        assert!(
+            header.iter().all(|line| !line.contains('$')),
+            "command prompt belongs in the body, not the title: {header:?}"
+        );
+        assert!(
+            header
+                .iter()
+                .all(|line| !line.contains("echo rowN") && !line.contains("+++")),
+            "expanded title must not dump later script lines: {header:?}"
+        );
+        let body_text = body.join("\n");
+        assert!(
+            body_text.contains('$') && body_text.contains("echo rowN"),
+            "expanded body must show the $ command once: {body_text}"
+        );
+        assert_eq!(
+            body_text.matches("echo rowN").count(),
+            1,
+            "command must not be duplicated in the body: {body_text}"
+        );
     }
 
     #[test]
@@ -2249,13 +2521,12 @@ mod tests {
             span.style.role == SpanRole::ToolPath
                 && span.text.contains("crates/nanobuild/src/tui/render.rs")
         }));
-        let plain_command: String = command
+        let command_text: String = command
             .spans
             .iter()
-            .filter(|span| span.style.role == SpanRole::Plain)
             .map(|span| span.text.as_str())
             .collect();
-        assert!(plain_command.contains("cargo test -p nanobuild"));
+        assert!(command_text.contains("cargo test -p nanobuild"));
 
         let output = painted
             .iter()
@@ -2660,13 +2931,21 @@ diff --git a/script.sql b/script.sql
             "relative path missing: {command:?}"
         );
         assert!(
-            path_text.contains("~/work/file.rs"),
-            "quoted home path missing: {command:?}"
+            command
+                .spans
+                .iter()
+                .any(|span| span.style.role == SpanRole::ToolString
+                    && span.text.contains("~/work/file.rs")),
+            "quoted path should retain shell string highlighting: {command:?}"
         );
         assert!(
-            command.spans.iter().any(|span| {
-                span.text.contains("--path=foo/bar") && span.style.role != SpanRole::ToolPath
-            }),
+            command
+                .spans
+                .iter()
+                .filter(|span| span.style.role != SpanRole::ToolPath)
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+                .contains("--path=foo/bar"),
             "flag values must not be treated as paths: {command:?}"
         );
     }

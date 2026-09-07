@@ -46,6 +46,9 @@ pub trait SessionView: Send {
     fn apply_event(&mut self, event: &SessionEvent);
     fn system(&mut self, text: &str, kind: SystemKind);
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>);
+    fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
+        self.set_permission_ask(Some((name, &nanobuild_tools::plain_text_preview(preview))));
+    }
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>);
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);

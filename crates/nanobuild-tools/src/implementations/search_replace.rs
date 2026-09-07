@@ -144,7 +144,7 @@ impl Tool for SearchReplaceTool {
     }
 }
 
-fn structured_edit(old: &str, new: &str) -> (Vec<DiffHunk>, usize, usize) {
+pub(crate) fn structured_edit(old: &str, new: &str) -> (Vec<DiffHunk>, usize, usize) {
     let diff = TextDiff::from_lines(old, new);
     let mut additions = 0usize;
     let mut deletions = 0usize;
@@ -217,7 +217,7 @@ fn unified_summary(path: &str, hunks: &[DiffHunk]) -> String {
     out
 }
 
-fn cap_hunks(hunks: Vec<DiffHunk>) -> Vec<DiffHunk> {
+pub(crate) fn cap_hunks(hunks: Vec<DiffHunk>) -> Vec<DiffHunk> {
     // Spend the budget on changed lines before context. Charge per-row overhead
     // as well as text so empty lines cannot create an unbounded display.
     const ROW_COST: usize = 64;

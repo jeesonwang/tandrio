@@ -31,14 +31,16 @@ pub use paths::{
 };
 pub use permission::{
     grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,
-    PermissionHandle, AUTO_ALLOW_TOOLS,
+    PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     clamp_display_text, started_display, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
     ExecuteDisplay, ListDisplay, ListRow, ReadDisplay, SearchDisplay, SearchGroup, SearchLine,
     SearchLineKind, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus, MAX_DISPLAY_BYTES,
 };
-pub use preview::{history_summary, preview_summary, tool_argument_summary};
+pub use preview::{
+    history_summary, permission_preview, plain_text_preview, preview_summary, tool_argument_summary,
+};
 pub use rules::{
     accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,
     ApprovalScope, ApprovedAccessSet, AskMatch, BashEnforcement, PermissionPolicy, PermissionRule,

@@ -1635,6 +1635,94 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_edit_cache_hides_and_restores_structured_body() {
+        let mut model = TranscriptModel::default();
+        model.set_permission_preview(
+            "search_replace",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "edit-1".into(),
+                summary: "docs/CHANGELOG.md".into(),
+                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                    path: "docs/CHANGELOG.md".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![
+                            nanobuild_tools::DiffLine {
+                                old_line: Some(1),
+                                new_line: None,
+                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                text: "old_value".into(),
+                            },
+                            nanobuild_tools::DiffLine {
+                                old_line: None,
+                                new_line: Some(1),
+                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                text: "new_value".into(),
+                            },
+                        ],
+                    }],
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: None,
+                })),
+            },
+        );
+        model.permission_resolved(false);
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let collapsed_height = cache.total_lines();
+        let collapsed: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            collapsed.iter().any(|line| line.contains("CHANGELOG.md")),
+            "{collapsed:?}"
+        );
+        assert!(
+            collapsed.iter().all(|line| !line.contains("new_value")),
+            "cache must hide hunks while collapsed: {collapsed:?}"
+        );
+
+        model.set_collapsed(id, false);
+        cache.sync(&model, 80);
+        let expanded: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            cache.total_lines() > collapsed_height,
+            "expand must grow the cached layout: {expanded:?}"
+        );
+        assert!(
+            expanded.iter().any(|line| line.contains("new_value")),
+            "{expanded:?}"
+        );
+        assert!(
+            expanded.iter().any(|line| line.contains("cancelled")),
+            "{expanded:?}"
+        );
+
+        model.set_collapsed(id, true);
+        cache.sync(&model, 80);
+        let folded: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert_eq!(cache.total_lines(), collapsed_height);
+        assert!(
+            folded.iter().all(|line| !line.contains("new_value")),
+            "cache must drop hunks after folding: {folded:?}"
+        );
+    }
+
+    #[test]
     fn cached_tool_rows_follow_width_and_render_revision() {
         use nanobuild_tools::ExecuteDisplay;
 

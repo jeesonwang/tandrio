@@ -798,7 +798,11 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
-                view.set_permission_ask(Some((&ask.name, &ask.summary)));
+                if let Some(preview) = &ask.preview {
+                    view.set_permission_preview(&ask.name, preview);
+                } else {
+                    view.set_permission_ask(Some((&ask.name, &ask.summary)));
+                }
                 active_ask = Some(ask);
             },
             event = events.recv() => match event {
