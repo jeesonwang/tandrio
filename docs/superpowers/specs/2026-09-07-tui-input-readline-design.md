@@ -153,10 +153,10 @@ impl InputBox {
 | Alt-D | `delete_word_forward(Small)` |
 | Ctrl-Backspace / Alt-Backspace | `delete_word_backward(Small)` |
 | Ctrl-P / Ctrl-N | 与 Up / Down 相同：斜杠移动、多行走行、单行走历史 |
-| Ctrl-Z / Cmd-Z（`Char('z')` + CONTROL 或 SUPER） | `undo` |
-| Ctrl-Shift-Z / Cmd-Shift-Z（`Char('Z')` + CONTROL 或 SUPER） | `redo` |
+| Ctrl-Z / Cmd-Z（`Char('z')` + CONTROL / SUPER / META，无 SHIFT） | `undo` |
+| Ctrl-Shift-Z / Cmd-Shift-Z | `redo`。终端可能报 `Char('Z')`，也可能报 `Char('z')` + SHIFT；两种都认。 |
 
-字母键大小写：Ctrl-A 与 Ctrl-a 同等（`Char('a' \| 'A')` + CONTROL），与现有 Ctrl-C/F 一致。undo 例外：小写 `z` 才是 undo，大写 `Z` 是 redo，避免与 Shift 冲突。
+字母键大小写：Ctrl-A 与 Ctrl-a 同等（`Char('a' \| 'A')` + CONTROL），与现有 Ctrl-C/F 一致。undo 例外：小写 `z` 且无 SHIFT 才是 undo；带 SHIFT 的 `z`/`Z` 是 redo。macOS 的 Cmd 可能是 `SUPER` 或 `META`，与现有复制快捷键一样两种都认。
 
 ### 路由白名单
 
@@ -170,7 +170,9 @@ impl InputBox {
 
 `is_empty()` 已包含 `pending_cont`：有未完成续行时 Ctrl-D 删除而不是 EOF。
 
-权限 / rewind / session picker 打开时，带 `CONTROL`、`ALT` 或 `SUPER` 的字符键不得当作 `y` / `a` / `n` 或数字选项。今天这些浮层按 `KeyCode::Char` 匹配、不看修饰键；放开顶层 CONTROL 拦截后，若不加这道过滤，Ctrl-A / Ctrl-N 会误触 Accept / No。白名单仍只有权限卡 Ctrl-F 与全局 Ctrl-C。
+权限 / rewind / session picker 打开时，带 `CONTROL`、`ALT`、`SUPER` 或 `META` 的字符键不得当作 `y` / `a` / `n` 或数字选项。今天这些浮层按 `KeyCode::Char` 匹配、不看修饰键；放开顶层 CONTROL 拦截后，若不加这道过滤，Ctrl-A / Ctrl-N 会误触 Accept / No。白名单仍只有权限卡 Ctrl-F 与全局 Ctrl-C。
+
+输入焦点下，映射表以外的 CONTROL / ALT / SUPER / META 字符键吞掉，不得插入对应字母。Grok textarea 对未分类和弦返回 `None`；nanobuild 去掉顶层 CONTROL 拦截后，若仍走现有 `Char(c) if !c.is_control()`，Ctrl-L / Ctrl-R 会把 `l`/`r` 打进缓冲。
 
 ## Undo / Redo
 
@@ -253,7 +255,8 @@ struct PendingEsc {
 
 - 空 undo / redo：对应按键吞掉，不报错。
 - 缓冲为空时 Ctrl-W / Ctrl-U / Ctrl-K / 词移动：空操作。
-- 权限卡打开时 Ctrl-A/E/W/U/Z 不改输入框（浮层拥有除白名单外的键，与现在一致：未匹配则 `None`）。
+- 未映射的 CONTROL / ALT / SUPER / META 字符键：吞掉，不插入、不报错。
+- 权限卡打开时 Ctrl-A/E/W/U/Z 不改输入框（浮层拥有除白名单外的键，与现在一致：未匹配则 `None`）。`set_permission_ask` 与 `set_permission_preview` 打开权限卡时都取消 Esc arm。
 - 终端把 Ctrl-Z 当 SIGTSTP：raw mode 下 crossterm 应收成按键；本设计不改信号。
 - 800ms 用 `Instant` 比较；测试通过写入已过期的 `until` 覆盖，不 `sleep`。
 
@@ -267,6 +270,7 @@ struct PendingEsc {
 - Small 删词：`hello-world` 停在连字符。
 - Ctrl-U / Ctrl-K 只改当前逻辑行；行首 Ctrl-U 删上一换行；行尾 Ctrl-K 删下一换行。
 - 连续插入合成一步；插入空格后继续打字断开为两步。
+- 两次插入之间若移动过光标，则分成两步。
 - 连续退格合成一步；Kill 每下独立。
 - undo 恢复 cursor 与 `pending_cont`；redo 对称。
 - 深度超过 100 时最旧丢失。
@@ -276,11 +280,14 @@ struct PendingEsc {
 **`app.rs` / `TuiView`**
 
 - Ctrl-A / Ctrl-E / Ctrl-W 到达输入框，不再被顶层 CONTROL 分支吞掉。
+- 未映射的 Ctrl-L 不插入 `l`。
 - 权限卡打开时 Ctrl-F 仍切换展开。
 - 空缓冲 Ctrl-D 仍是 `Eof`；非空 Ctrl-D 删除且不产生 `Eof`。
 - Ctrl-C 在有草稿时仍是 `CtrlC`（不先清空）。
 - 权限卡打开时 Ctrl-A 不产生 Allow / Accept 类 `InputEvent`。
+- rewind 确认卡打开时 Ctrl-N 不产生 `RewindCancel`。
 - 斜杠打开时第一次 Esc 关卡且 buffer 仍在；第二次才进入 Clear arm。
+- 仅有 System、没有 User 的 transcript：两次 Esc 不产生 `/rewind`。
 - 有草稿：Esc 出现 `press again to clear`；800ms 内再 Esc 后 `input_is_empty()`。
 - 有草稿：第一次 Esc 后等待超过 TTL，再 Esc 仍只是重新 arm，不清空。
 - 空框 + 注入一条 User：第一次 Esc 无 overlay、无 toast；第二次产生 `InputEvent::Line("/rewind")`。

@@ -19,6 +19,7 @@
 - 不新增 `InputEvent` 变体。
 - 光标继续按 UTF-8 `char` 边界移动，不引入 `unicode-segmentation`。
 - 不把 Ctrl-R 绑成 redo。
+- 未映射的 CONTROL / ALT / SUPER / META 字符键吞掉，不得插入对应字母。
 - 每个任务先写失败测试，再做最小实现；每个任务结束只提交该任务列出的文件。
 - 提交前该任务相关测试必须通过。全量 `cargo fmt`、`cargo test -p nanobuild --lib tui::`、`cargo clippy -p nanobuild --all-targets -- -D warnings` 在最后任务执行。
 - 不要把无关脏文件（例如未跟踪的 `CHANGELOG.md`）带进提交。
@@ -532,6 +533,34 @@ EOF
         assert!(box_.undo());
         assert_eq!(box_.buffer(), "draft");
     }
+
+    #[test]
+    fn undo_restores_cursor_position() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("abcd");
+        box_.move_left();
+        box_.move_left();
+        box_.insert('X');
+        assert_eq!(box_.buffer(), "abXcd");
+        assert_eq!(box_.cursor(), 3);
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "abcd");
+        assert_eq!(box_.cursor(), 2);
+    }
+
+    #[test]
+    fn cursor_motion_breaks_insert_batch() {
+        let mut box_ = InputBox::default();
+        box_.insert('a');
+        box_.insert('b');
+        box_.move_left();
+        box_.insert('X');
+        assert_eq!(box_.buffer(), "aXb");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "ab");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "");
+    }
 ```
 
 `clear_is_undoable_and_restores_pending_continuation` 依赖：续行 `submit` 清空 undo 后，随后插入的 `world` 是新 Insert；`clear` 是 Replace，undo 应回到 `world` 且 `pending_cont` 仍为 `hello`。若实现把 `pending_cont` 漏出快照，最后 `submit` 会变成 `"world!"` 而不是 `"hello\nworld!"`。
@@ -664,12 +693,11 @@ impl Default for UndoState {
 
 接线规则（保持现有公开方法签名）：
 
-- `insert` / `insert_str`：`begin_insert` 后改 buffer，再 `post_mutate`。`insert_str` 在 `filtered` 为空时仍直接 return。
-- `backspace` / `delete`：空操作（光标在端点）不 `pre_mutate`。否则 `pre_mutate(Delete)`。
-- `delete_word_*` / `kill_to_line_*`：把原来的 `edit_live(); ...; after_edit();` 换成 `pre_mutate(Kill); ...; post_mutate();`。空操作不压栈。
-- `set_text` / `tab_complete`：`pre_mutate(Replace)`，改完 `post_mutate`。`set_text` 仍清 `pending_cont`。
-- `clear`：若 `is_empty()` 且 `cursor == 0` 则只重置 hist/slash 字段；否则 `pre_mutate(Replace)` 再清空。
-- `history`：在即将改 `buffer` 之前 `pre_mutate(Replace)`，改完 `post_mutate`（不要 `after_edit` 把 `slash_dismissed` 清掉；现有 `history` 设 `slash_dismissed = true`，`post_mutate` 会调用 `after_edit` 把它设回 `false`）。**不要**对 `history` 使用 `post_mutate`。改为：`pre_mutate(Replace)`，改 buffer/cursor，只更新 `self.undo.last_cursor = self.cursor`，保持现有 `slash_dismissed = true`。
+- `insert` / `insert_str`：见下方完整函数。`insert_str` 在 `filtered` 为空时仍直接 return。
+- `backspace` / `delete`：光标在端点时不 `pre_mutate`（不压栈），但仍调用现有的 `edit_live()`，以免历史浏览中在行首退格时不再退出浏览。否则 `pre_mutate(Delete)`。
+- `delete_word_*` / `kill_to_line_*`：把原来的 `edit_live(); ...; after_edit();` 换成 `pre_mutate(Kill); ...; post_mutate();`。空操作（边界相等）在 `pre_mutate` 之前 return。
+- `set_text` / `tab_complete` / `history`：**不要** `post_mutate`。`after_edit()` 会把 `slash_dismissed` 设回 `false`，而这三处今天依赖 `slash_dismissed = true`（或 tab 自己的 false）。改为 `pre_mutate(Replace)`，改 buffer/cursor，再 `self.undo.last_cursor = self.cursor`。
+- `clear`：若 `is_empty()` 且 `cursor == 0` 则只重置 hist/slash 字段；否则 `pre_mutate(Replace)` 再清空，可用 `post_mutate`（clear 本来就把 `slash_dismissed = false`）。
 - `submit`：在 `take` buffer 之后 `self.undo = UndoState::default();`，无论返回 `None` 还是 `Some`。
 
 `insert` / `insert_str` 最终形态：
@@ -711,7 +739,162 @@ impl Default for UndoState {
         }
         self.post_mutate();
     }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            self.edit_live();
+            return;
+        }
+        self.pre_mutate(MutationKind::Delete);
+        let prev = self.buffer[..self.cursor]
+            .chars()
+            .next_back()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        let start = self.cursor - prev;
+        self.buffer.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        self.post_mutate();
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.buffer.len() {
+            self.edit_live();
+            return;
+        }
+        self.pre_mutate(MutationKind::Delete);
+        let next = self.buffer[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.buffer
+            .replace_range(self.cursor..self.cursor + next, "");
+        self.post_mutate();
+    }
+
+    pub fn tab_complete(&mut self) {
+        let Some(entry) = self.selected_slash() else {
+            return;
+        };
+        self.pre_mutate(MutationKind::Replace);
+        self.buffer = entry.tab.to_string();
+        self.cursor = self.buffer.len();
+        self.slash_idx = 0;
+        self.slash_dismissed = false;
+        self.undo.last_cursor = self.cursor;
+    }
+
+    pub fn history(&mut self, delta: i32) {
+        if self.overlay_open() || self.history.is_empty() || delta == 0 {
+            return;
+        }
+        let len = self.history.len();
+        match self.hist_idx {
+            None => {
+                if delta > 0 {
+                    return;
+                }
+                self.pre_mutate(MutationKind::Replace);
+                self.hist_draft = Some(self.buffer.clone());
+                let back = (-delta) as usize;
+                self.hist_idx = Some(len.saturating_sub(back).min(len - 1));
+            }
+            Some(idx) => {
+                let next = idx as i32 + delta;
+                if next >= len as i32 {
+                    self.pre_mutate(MutationKind::Replace);
+                    self.hist_idx = None;
+                    self.buffer = self.hist_draft.take().unwrap_or_default();
+                    self.cursor = self.buffer.len();
+                    self.slash_dismissed = true;
+                    self.undo.last_cursor = self.cursor;
+                    return;
+                }
+                self.pre_mutate(MutationKind::Replace);
+                self.hist_idx = Some(next.max(0) as usize);
+            }
+        }
+        if let Some(idx) = self.hist_idx {
+            if let Some(line) = self.history.get(idx) {
+                self.buffer = line.clone();
+                self.cursor = self.buffer.len();
+                self.slash_dismissed = true;
+                self.undo.last_cursor = self.cursor;
+            }
+        }
+    }
+
+    pub fn submit(&mut self) -> Option<String> {
+        let raw = std::mem::take(&mut self.buffer);
+        self.cursor = 0;
+        self.hist_idx = None;
+        self.hist_draft = None;
+        self.undo = UndoState::default();
+
+        let line = if !self.slash_dismissed && slash_visible(&raw) {
+            match self.entry_for(&raw) {
+                Some(entry) => entry.command.to_string(),
+                None => raw,
+            }
+        } else {
+            raw
+        };
+        self.slash_idx = 0;
+        self.slash_dismissed = false;
+
+        if let Some(part) = split_continuation(&line) {
+            self.pending_cont = Some(match self.pending_cont.take() {
+                Some(buf) => format!("{buf}\n{part}"),
+                None => part,
+            });
+            return None;
+        }
+
+        let text = match self.pending_cont.take() {
+            Some(buf) => format!("{buf}\n{line}"),
+            None => line,
+        };
+        if !text.is_empty() {
+            self.remember(text.clone());
+        }
+        Some(text)
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.pre_mutate(MutationKind::Replace);
+        self.buffer = text
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .collect();
+        self.cursor = self.buffer.len();
+        self.slash_idx = 0;
+        self.slash_dismissed = true;
+        self.pending_cont = None;
+        self.undo.last_cursor = self.cursor;
+    }
+
+    pub fn clear(&mut self) {
+        if self.is_empty() && self.cursor == 0 {
+            self.hist_idx = None;
+            self.hist_draft = None;
+            self.slash_idx = 0;
+            self.slash_dismissed = false;
+            return;
+        }
+        self.pre_mutate(MutationKind::Replace);
+        self.buffer.clear();
+        self.cursor = 0;
+        self.hist_idx = None;
+        self.hist_draft = None;
+        self.slash_idx = 0;
+        self.slash_dismissed = false;
+        self.pending_cont = None;
+        self.post_mutate();
+    }
 ```
+
+词/行 kill 方法把 `edit_live(); ...; after_edit();` 换成 `pre_mutate(MutationKind::Kill); ...; self.post_mutate();`。空操作仍在调用 `pre_mutate` 之前 return。
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -719,7 +902,7 @@ impl Default for UndoState {
 cargo test -p nanobuild --lib tui::input_box -- --nocapture
 ```
 
-Expected: PASS，包括 Task 1–2 旧测试。若 `clear_is_undoable_and_restores_pending_continuation` 失败，检查 `UndoEntry.pending_cont` 是否在 `clear` 的 `pre_mutate` 里被快照。
+Expected: PASS，包括 Task 1–2 旧测试，以及现有 `history_load_dismisses_slash_overlay` / `paste_refreshes_edit_state_once`。若 `clear_is_undoable_and_restores_pending_continuation` 失败，检查 `UndoEntry.pending_cont` 是否在 `clear` 的 `pre_mutate` 里被快照。若 `history_load_dismisses_slash_overlay` 失败，说明 `history` 误走了 `post_mutate`→`after_edit`。
 
 - [ ] **Step 5: Commit**
 
@@ -745,8 +928,10 @@ EOF
 - Produces:
   - `handle_crossterm` 不再吞掉除 Ctrl-C / 空 Ctrl-D / 权限 Ctrl-F 以外的 CONTROL 键。
   - 输入焦点下的按键映射见 spec 表（Ctrl-A/E/B/F/H/W/U/K/P/N、Alt-B/F/D、Ctrl-←/→、Ctrl-Backspace、Ctrl-Z、Cmd-Z、Ctrl-Shift-Z、裸 `\u{0002}` / `\u{0006}`）。
-  - 权限 / rewind / picker 打开时，带 CONTROL/ALT/SUPER 的 `Char` 不得当作 `y`/`a`/`n` 或数字。
+  - 权限 / rewind / picker 打开时，带 CONTROL/ALT/SUPER/META 的 `Char` 不得当作 `y`/`a`/`n` 或数字。
+  - 映射表以外的 CONTROL/ALT/SUPER/META 字符键吞掉，不得插入。
   - Ctrl-C 始终 `InputEvent::CtrlC`。Ctrl-D 仅 `input.is_empty()` 时 `Eof`。
+  - Cmd 修饰认 `SUPER` 或 `META`。`Char('z')` + SHIFT + Ctrl/Cmd 也是 redo。
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -828,6 +1013,35 @@ EOF
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
         assert_eq!(v.input.buffer(), "ab");
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.buffer(), "");
+        v.handle_crossterm(key_mod(
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(v.input.buffer(), "ab");
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::SUPER));
+        assert_eq!(v.input.buffer(), "");
+    }
+
+    #[test]
+    fn unmapped_ctrl_char_is_not_inserted() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('x'));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('l'), KeyModifiers::CONTROL))
+            .is_none());
+        assert_eq!(v.input.buffer(), "x");
+    }
+
+    #[test]
+    fn rewind_ctrl_n_does_not_confirm_no() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(v.rewind.is_some());
     }
 ```
 
@@ -845,6 +1059,8 @@ Expected:
 - `ctrl_a_e_w_edit_the_input_box`：光标/buffer 不变（CONTROL 被吞）。
 - `ctrl_d_is_eof_only_when_input_is_empty`：非空时仍返回 `Eof`。
 - `permission_ctrl_a_does_not_submit_accept`：返回 `Some(Line("a"))`。
+- `rewind_ctrl_n_does_not_confirm_no`：当前返回 `Some(RewindCancel)`。
+- `unmapped_ctrl_char_is_not_inserted`：**现在就会过**（顶层 CONTROL 把 Ctrl-L 吞掉）。它不是本步的失败锚点；去掉拦截后若 Char 臂不看修饰键，这个测试会变成失败。Step 3 必须带着修饰键过滤一起落地，Step 4 再确认它仍过。
 
 - [ ] **Step 3: Write the minimal implementation**
 
@@ -878,9 +1094,18 @@ fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
 
 fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char(_))
-        && key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        && key.modifiers.intersects(
+            KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::META,
+        )
+}
+
+fn has_edit_modifier(key: &KeyEvent) -> bool {
+    key.modifiers.intersects(
+        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+    )
 }
 ```
 
@@ -894,18 +1119,7 @@ fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
 
 `handle_rewind_key` 的 `Char('k'|'j')` 导航同样被这条挡住 Ctrl-K/J，符合 spec。
 
-4. `handle_slash_key` 增加 Ctrl-P/N，与 Up/Down 相同：
-
-```rust
-            KeyCode::Char('p' | 'P') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.move_slash(-1);
-                None
-            }
-            KeyCode::Char('n' | 'N') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.move_slash(1);
-                None
-            }
-```
+4. **不要**在 `handle_slash_key` 再写一套 Ctrl-P/N。斜杠未匹配键已经 `_ => self.handle_key(key)`，会进到 `handle_input_key` 的 `apply_readline_key`；`input_move_vertical` 在 `overlay_open()` 时走 `move_slash`。
 
 5. 在 `handle_input_key` 开头调用 `if self.apply_readline_key(&key) { return None; }`。实现 `apply_readline_key`：
 
@@ -914,7 +1128,7 @@ fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
-        let super_ = mods.contains(KeyModifiers::SUPER);
+        let super_ = mods.intersects(KeyModifiers::SUPER | KeyModifiers::META);
         match key.code {
             KeyCode::Char('\u{0002}') if mods.is_empty() => self.input.move_left(),
             KeyCode::Char('\u{0006}') if mods.is_empty() => self.input.move_right(),
@@ -945,6 +1159,9 @@ fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
             KeyCode::Char('Z') if ctrl || super_ => {
                 let _ = self.input.redo();
             }
+            KeyCode::Char('z') if (ctrl || super_) && mods.contains(KeyModifiers::SHIFT) => {
+                let _ = self.input.redo();
+            }
             KeyCode::Char('z') if ctrl || super_ => {
                 let _ = self.input.undo();
             }
@@ -966,9 +1183,27 @@ fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
 
 `handle_input_key` 的 Up/Down 改成调用 `input_move_vertical`，避免三处复制。
 
-`handle_input_key` 的 `KeyCode::Char(c) if !c.is_control()` 必须排在 `apply_readline_key` 之后，这样 Ctrl-A 不会当字符插入。`apply_readline_key` 在 match 前调用即可。
+`handle_input_key` 的字符插入臂必须同时拒绝修饰键，否则放开 CONTROL 拦截后 Ctrl-L 会插入 `l`：
 
-注意：`Char('d')` + CONTROL 在非空时由 `apply_readline_key` 删除；空时在 `handle_crossterm` 已变成 `Eof`，不会到达这里。
+```rust
+    fn handle_input_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if self.apply_readline_key(&key) {
+            return None;
+        }
+        match key.code {
+            // …现有 Enter / Backspace / Delete / Tab / 方向键 / Home / End 保持不变…
+            KeyCode::Char(c) if !c.is_control() && !has_edit_modifier(&key) => {
+                self.input.insert(c);
+                None
+            }
+            _ => None,
+        }
+    }
+```
+
+`apply_readline_key` 必须在 match 之前调用。Task 5 会删掉这里的 `KeyCode::Esc` 臂；本任务先留着。
+
+注意：`Char('d')` + CONTROL 在非空时由 `apply_readline_key` 删除；空时在 `handle_crossterm` 已变成 `Eof`，不会到达这里。`handle_scrollback_key` 的字母落入输入框条件已经要求修饰键为空或仅 SHIFT，Ctrl-A 在滚动区仍是空操作，符合 spec。
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -979,6 +1214,8 @@ cargo test -p nanobuild --lib tui::app::tests::ctrl_c_always_becomes_ctrl_c -- -
 cargo test -p nanobuild --lib tui::app::tests::permission_ctrl_f_still_toggles_expansion -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::permission_ctrl_a_does_not_submit_accept -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::ctrl_z_undoes_typed_text -- --nocapture
+cargo test -p nanobuild --lib tui::app::tests::unmapped_ctrl_char_is_not_inserted -- --nocapture
+cargo test -p nanobuild --lib tui::app::tests::rewind_ctrl_n_does_not_confirm_no -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::permission_keys_and_enter_ignored -- --nocapture
 ```
 
@@ -1011,12 +1248,14 @@ EOF
   - `TranscriptModel::has_user_entry(&self) -> bool`
   - `const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800)`
   - `enum EscArm { Clear, Rewind }`
+  - `enum EscPolicy { NotEsc, Handled(Option<InputEvent>) }`（不要 `Option<Option<InputEvent>>`）
   - `struct PendingEsc { arm: EscArm, until: Instant }`
   - `TuiView.pending_esc: Option<PendingEsc>`
   - 无修饰 Esc 按 spec 优先级 1–7 处理
   - 第二次 Rewind 返回 `Some(InputEvent::Line("/rewind".into()))`，不走 `InputBox::submit`
   - 取消 Clear arm 时清掉 `press again to clear` toast
-  - `set_input` / `clear_input` / `set_permission_ask` / `set_rewind_overlay` / `set_session_picker` 取消 arm
+  - `set_input` / `clear_input` / `set_permission_ask` / `set_permission_preview` / `set_rewind_overlay` / `set_session_picker` 取消 arm
+  - `handle_scrollback_key` 的 `Esc | Tab` 臂改成只处理 `Tab`；Esc 全部由 `try_handle_esc_policy` 消费
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1032,6 +1271,14 @@ EOF
         assert!(!v.input.overlay_open());
         assert_eq!(v.input.buffer(), "/");
         assert!(v.pending_esc.is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert_eq!(v.input.buffer(), "/");
+        assert!(matches!(
+            v.pending_esc.as_ref().map(|pending| pending.arm),
+            Some(EscArm::Clear)
+        ));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.input_is_empty());
     }
 
     #[test]
@@ -1091,6 +1338,17 @@ EOF
     fn empty_session_esc_esc_does_not_rewind() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_none());
+    }
+
+    #[test]
+    fn system_only_transcript_does_not_rewind() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.system("hello", SystemKind::Info);
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_none());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     }
 
@@ -1179,6 +1437,11 @@ enum EscArm {
     Rewind,
 }
 
+enum EscPolicy {
+    NotEsc,
+    Handled(Option<InputEvent>),
+}
+
 struct PendingEsc {
     arm: EscArm,
     until: Instant,
@@ -1211,17 +1474,15 @@ struct PendingEsc {
         }
     }
 
-    fn try_handle_esc_policy(&mut self, key: &KeyEvent) -> Option<Option<InputEvent>> {
-        // None = 不是 Esc 策略（已取消过期/其它键的 arm，调用方继续走普通按键）。
-        // Some(event) = 已消费这次 Esc。
+    fn try_handle_esc_policy(&mut self, key: &KeyEvent) -> EscPolicy {
         if key.code != KeyCode::Esc || !key.modifiers.is_empty() {
             self.cancel_esc_arm();
-            return None;
+            return EscPolicy::NotEsc;
         }
         let now = Instant::now();
         if let Some(pending) = self.pending_esc.take() {
             if now <= pending.until {
-                return Some(match pending.arm {
+                return EscPolicy::Handled(match pending.arm {
                     EscArm::Clear => {
                         self.input.clear();
                         self.toast = None;
@@ -1240,7 +1501,7 @@ struct PendingEsc {
             (false, Focus::Scrollback, false) => self.focus = Focus::Input,
             (false, Focus::Input, false) => {}
         }
-        Some(None)
+        EscPolicy::Handled(None)
     }
 ```
 
@@ -1264,8 +1525,9 @@ struct PendingEsc {
             self.input.dismiss_slash();
             return None;
         }
-        if let Some(outcome) = self.try_handle_esc_policy(&key) {
-            return outcome;
+        match self.try_handle_esc_policy(&key) {
+            EscPolicy::Handled(outcome) => return outcome,
+            EscPolicy::NotEsc => {}
         }
         if self.slash_card_open() {
             return self.handle_slash_key(key);
@@ -1274,9 +1536,18 @@ struct PendingEsc {
     }
 ```
 
-从 `handle_input_key` 和 `handle_scrollback_key` **删除** `KeyCode::Esc` 分支。`handle_slash_key` 的 Esc 分支可留作死代码防护，但 `dispatch_key` 已先处理斜杠 Esc，进不到那里。
+从 `handle_input_key` **删除** `KeyCode::Esc` 分支。`handle_slash_key` 的 Esc 分支可留作死代码防护，但 `dispatch_key` 已先处理斜杠 Esc，进不到那里。
 
-`set_input` / `clear_input` / `set_permission_ask` / `set_rewind_overlay` / `set_session_picker` 开头调用 `self.cancel_esc_arm()`。
+把 `handle_scrollback_key` 的组合臂改成只处理 Tab（不要留下 `Esc | Tab`）：
+
+```rust
+            KeyCode::Tab => {
+                self.focus = Focus::Input;
+                None
+            }
+```
+
+`set_input` / `clear_input` / `set_permission_ask` / `set_permission_preview` / `set_rewind_overlay` / `set_session_picker` 开头调用 `self.cancel_esc_arm()`。
 
 `handle_crossterm` 的 Paste 在写入前 `cancel_esc_arm()`。
 
@@ -1289,6 +1560,7 @@ cargo test -p nanobuild --lib tui::app::tests::expired_clear_arm_does_not_clear_
 cargo test -p nanobuild --lib tui::app::tests::typing_cancels_clear_arm_and_toast -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::empty_prompt_esc_esc_emits_rewind_when_user_exists -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::empty_session_esc_esc_does_not_rewind -- --nocapture
+cargo test -p nanobuild --lib tui::app::tests::system_only_transcript_does_not_rewind -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::scrollback_esc_with_draft_returns_to_input -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::scrollback_esc_esc_rewinds_when_empty_with_user -- --nocapture
 cargo test -p nanobuild --lib tui::app::tests::ctrl_z_restores_draft_cleared_by_esc_esc -- --nocapture
@@ -1343,7 +1615,7 @@ Expected: 全部 PASS。若失败，只修本计划引入的回归，不要顺�
 cargo clippy -p nanobuild --all-targets -- -D warnings
 ```
 
-Expected: 退出码 0。若 clippy 对 `Option<Option<InputEvent>>` 报 `type_complexity`，在 Task 5 的返回类型上加 `#[allow(clippy::type_complexity)]` 或改成 `enum EscPolicy { Ignored, Handled(Option<InputEvent>) }`——不要改行为。
+Expected: 退出码 0。Task 5 已使用 `EscPolicy`，不应再出现 `type_complexity`。若还有新警告，只修本计划引入的。
 
 - [ ] **Step 4: Commit formatting or lint-only edits if any**
 
@@ -1374,10 +1646,25 @@ EOF
 | WordStyle + 词删除/移动 | Task 1 |
 | Ctrl-U/K 逻辑行 kill 与边界换行 | Task 2 |
 | undo 分批、cap 100、pending_cont、submit 清栈、clear/history Replace | Task 3 |
+| 光标恢复、移动光标后插入断开分批 | Task 3 |
 | CONTROL 白名单、映射表、Ctrl-D 空/非空、Ctrl-C、权限 Ctrl-F、浮层修饰键 | Task 4 |
+| 未映射 Ctrl-L 不插入；Cmd-Z；`z`+SHIFT redo | Task 4 |
+| rewind Ctrl-N 不确认 No | Task 4 |
 | Ctrl-Z / Cmd-Z / Ctrl-Shift-Z | Task 4（TUI）+ Task 3（引擎） |
 | Esc 优先级、800ms、toast 文案、`/rewind` Line、滚动区分流 | Task 5 |
-| 斜杠 Esc 不进入双击 | Task 5 |
+| 斜杠 Esc 关卡后第二次才 arm Clear | Task 5 |
+| 仅 System、无 User 不打开 rewind | Task 5 |
+| `set_permission_preview` 取消 arm | Task 5 |
 | Esc-Esc 清空可 undo | Task 5 `ctrl_z_restores_draft_cleared_by_esc_esc` |
 | 不引入 textarea、不新增 InputEvent、不改 session_ui rewind | 全任务 |
 | fmt / tui tests / clippy -D warnings | Task 6 |
+
+## Review follow-up (2026-09-07)
+
+对照 spec 与 `app.rs` / `input_box.rs` / Grok `classify_key_event` 二次审核后补上：
+
+1. 放开 CONTROL 拦截后，现有 `Char(c) if !c.is_control()` 会把 Ctrl-L 等打进缓冲；Task 4 必须同时过滤修饰键。
+2. 部分终端对 Ctrl-Shift-Z 报 `Char('z')` + SHIFT，不只是 `Char('Z')`。
+3. `history` / `set_text` / `tab_complete` 不能走 `post_mutate`→`after_edit`，否则斜杠浮层会在换稿后重新打开。
+4. `handle_scrollback_key` 今天是 `Esc | Tab` 一条臂，不能只「删掉 Esc」而不写出 Tab 替换。
+5. `has_user_entry` 必须用 User 变体，不能用 `entries.is_empty()`；补 System-only 测试。
