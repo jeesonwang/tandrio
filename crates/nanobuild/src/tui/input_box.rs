@@ -388,6 +388,9 @@ impl InputBox {
                     self.undo.last_cursor = self.cursor;
                     return;
                 }
+                if idx == 0 && delta < 0 {
+                    return;
+                }
                 self.push_history_checkpoint();
                 self.hist_idx = Some(next.max(0) as usize);
             }
@@ -1034,6 +1037,22 @@ mod tests {
         assert_eq!(box_.buffer(), "old");
         assert!(box_.undo());
         assert_eq!(box_.buffer(), "draft");
+    }
+
+    #[test]
+    fn history_up_at_oldest_does_not_checkpoint() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("old");
+        assert_eq!(box_.submit().as_deref(), Some("old"));
+        box_.insert_str("draft");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "old");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "old");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "draft");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "");
     }
 
     #[test]

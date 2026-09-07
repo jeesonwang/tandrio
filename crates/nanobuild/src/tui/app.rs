@@ -360,8 +360,12 @@ impl TuiView {
                 }
                 None
             }
-            Event::Key(key) if ctrl_char(&key, 'c') => Some(InputEvent::CtrlC),
+            Event::Key(key) if ctrl_char(&key, 'c') => {
+                self.cancel_esc_arm();
+                Some(InputEvent::CtrlC)
+            }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
+                self.cancel_esc_arm();
                 Some(InputEvent::Eof)
             }
             Event::Resize(w, h) => {
@@ -8038,6 +8042,30 @@ Untracked files:
         assert_eq!(v.input.buffer(), "hi");
         let _ = v.draw();
         assert!(!buffer_has(&v, "press again to clear"));
+    }
+
+    #[test]
+    fn ctrl_c_cancels_clear_arm_so_next_esc_rearms() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key('i'));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(matches!(
+            v.pending_esc.as_ref().map(|pending| pending.arm),
+            Some(EscArm::Clear)
+        ));
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC)
+        ));
+        assert!(v.pending_esc.is_none());
+        assert_eq!(v.input.buffer(), "hi");
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert_eq!(v.input.buffer(), "hi");
+        assert!(matches!(
+            v.pending_esc.as_ref().map(|pending| pending.arm),
+            Some(EscArm::Clear)
+        ));
     }
 
     #[test]
