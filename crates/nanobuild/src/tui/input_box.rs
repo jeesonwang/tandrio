@@ -383,7 +383,7 @@ impl InputBox {
                 if delta > 0 {
                     return;
                 }
-                self.pre_mutate(MutationKind::Replace);
+                self.push_history_checkpoint();
                 self.hist_draft = Some(self.buffer.clone());
                 let back = (-delta) as usize;
                 self.hist_idx = Some(len.saturating_sub(back).min(len - 1));
@@ -391,7 +391,7 @@ impl InputBox {
             Some(idx) => {
                 let next = idx as i32 + delta;
                 if next >= len as i32 {
-                    self.pre_mutate(MutationKind::Replace);
+                    self.push_history_checkpoint();
                     self.hist_idx = None;
                     self.buffer = self.hist_draft.take().unwrap_or_default();
                     self.cursor = self.buffer.len();
@@ -399,7 +399,7 @@ impl InputBox {
                     self.undo.last_cursor = self.cursor;
                     return;
                 }
-                self.pre_mutate(MutationKind::Replace);
+                self.push_history_checkpoint();
                 self.hist_idx = Some(next.max(0) as usize);
             }
         }
@@ -583,6 +583,15 @@ impl InputBox {
         self.undo.last_cursor = self.cursor;
         self.edit_live();
         self.after_edit();
+    }
+
+    fn push_history_checkpoint(&mut self) {
+        self.undo.stack.push(self.snapshot());
+        if self.undo.stack.len() > UNDO_CAP {
+            self.undo.stack.remove(0);
+        }
+        self.undo.redo.clear();
+        self.undo.last_kind = Some(MutationKind::Replace);
     }
 
     fn pre_mutate(&mut self, kind: MutationKind) {
@@ -1010,6 +1019,22 @@ mod tests {
         assert_eq!(box_.submit().as_deref(), Some("old"));
         box_.insert_str("draft");
         box_.history(-1);
+        assert_eq!(box_.buffer(), "old");
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "draft");
+    }
+
+    #[test]
+    fn history_down_restores_live_draft() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("old");
+        assert_eq!(box_.submit().as_deref(), Some("old"));
+        box_.insert_str("draft");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "old");
+        box_.history(1);
+        assert_eq!(box_.buffer(), "draft");
+        assert!(box_.undo());
         assert_eq!(box_.buffer(), "old");
         assert!(box_.undo());
         assert_eq!(box_.buffer(), "draft");
