@@ -60,6 +60,8 @@ const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
 const NEW_MESSAGES_CUE: &str = "↓ New messages";
 const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
+const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
+const ESC_CLEAR_HINT: &str = "press again to clear";
 type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
@@ -76,6 +78,22 @@ struct InputLayout {
 
 struct Toast {
     text: String,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscArm {
+    Clear,
+    Rewind,
+}
+
+enum EscPolicy {
+    NotEsc,
+    Handled(Option<InputEvent>),
+}
+
+struct PendingEsc {
+    arm: EscArm,
     until: Instant,
 }
 
@@ -201,6 +219,7 @@ pub struct TuiView {
     last_permission_click: Option<(Instant, usize)>,
     permission_press: Option<usize>,
     toast: Option<Toast>,
+    pending_esc: Option<PendingEsc>,
     replace_pending: bool,
     clipboard: Arc<dyn Clipboard>,
     copy_tx: tokio::sync::mpsc::UnboundedSender<CopyResult>,
@@ -298,6 +317,7 @@ impl TuiView {
             last_permission_click: None,
             permission_press: None,
             toast: None,
+            pending_esc: None,
             replace_pending: false,
             clipboard: Arc::new(SystemClipboard::new()),
             copy_tx,
@@ -360,6 +380,7 @@ impl TuiView {
                 None
             }
             Event::Paste(text) => {
+                self.cancel_esc_arm();
                 self.focus = Focus::Input;
                 self.input.insert_str(&text);
                 None
@@ -377,15 +398,82 @@ impl TuiView {
             && self.input.overlay_open()
     }
 
+    fn cancel_esc_arm(&mut self) {
+        if matches!(
+            self.pending_esc.as_ref().map(|pending| pending.arm),
+            Some(EscArm::Clear)
+        ) {
+            if self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == ESC_CLEAR_HINT)
+            {
+                self.toast = None;
+            }
+        }
+        self.pending_esc = None;
+    }
+
+    fn arm_esc(&mut self, arm: EscArm, now: Instant) {
+        self.pending_esc = Some(PendingEsc {
+            arm,
+            until: now + ESC_DOUBLE_PRESS_TTL,
+        });
+        if arm == EscArm::Clear {
+            self.toast(ESC_CLEAR_HINT, ESC_DOUBLE_PRESS_TTL);
+        }
+    }
+
+    fn try_handle_esc_policy(&mut self, key: &KeyEvent) -> EscPolicy {
+        if key.code != KeyCode::Esc || !key.modifiers.is_empty() {
+            self.cancel_esc_arm();
+            return EscPolicy::NotEsc;
+        }
+        let now = Instant::now();
+        if let Some(pending) = self.pending_esc.take() {
+            if now <= pending.until {
+                return EscPolicy::Handled(match pending.arm {
+                    EscArm::Clear => {
+                        self.input.clear();
+                        self.toast = None;
+                        None
+                    }
+                    EscArm::Rewind => Some(InputEvent::Line("/rewind".into())),
+                });
+            }
+        }
+        let has_draft = !self.input.is_empty();
+        let has_user = self.transcript.has_user_entry();
+        match (has_draft, self.focus, has_user) {
+            (true, Focus::Input, _) => self.arm_esc(EscArm::Clear, now),
+            (true, Focus::Scrollback, _) => self.focus = Focus::Input,
+            (false, _, true) => self.arm_esc(EscArm::Rewind, now),
+            (false, Focus::Scrollback, false) => self.focus = Focus::Input,
+            (false, Focus::Input, false) => {}
+        }
+        EscPolicy::Handled(None)
+    }
+
     fn dispatch_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         if self.permission.is_some() {
+            self.cancel_esc_arm();
             return self.handle_permission_key(key);
         }
         if self.rewind.is_some() {
+            self.cancel_esc_arm();
             return self.handle_rewind_key(key);
         }
         if self.session_picker.is_some() {
+            self.cancel_esc_arm();
             return self.handle_session_picker_key(key);
+        }
+        if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            self.input.dismiss_slash();
+            return None;
+        }
+        match self.try_handle_esc_policy(&key) {
+            EscPolicy::Handled(outcome) => return outcome,
+            EscPolicy::NotEsc => {}
         }
         if self.slash_card_open() {
             return self.handle_slash_key(key);
@@ -1706,12 +1794,6 @@ impl TuiView {
                 self.enter_scrollback();
                 None
             }
-            KeyCode::Esc => {
-                if self.input.overlay_open() {
-                    self.input.dismiss_slash();
-                }
-                None
-            }
             KeyCode::Up => {
                 self.input_move_vertical(-1);
                 None
@@ -1802,7 +1884,7 @@ impl TuiView {
 
     fn handle_scrollback_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
-            KeyCode::Esc | KeyCode::Tab => {
+            KeyCode::Tab => {
                 self.focus = Focus::Input;
                 None
             }
@@ -2093,6 +2175,7 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        self.cancel_esc_arm();
         self.clear_permission_state();
         match ask {
             Some((name, summary)) => {
@@ -2112,6 +2195,7 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
+        self.cancel_esc_arm();
         self.clear_permission_state();
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
@@ -2136,6 +2220,7 @@ impl SessionView for TuiView {
     }
 
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
+        self.cancel_esc_arm();
         self.rewind = overlay;
         self.dirty = true;
     }
@@ -2232,11 +2317,13 @@ impl SessionView for TuiView {
     }
 
     fn clear_input(&mut self) {
+        self.cancel_esc_arm();
         self.input.clear();
         self.dirty = true;
     }
 
     fn set_input(&mut self, text: &str) {
+        self.cancel_esc_arm();
         self.input.set_text(text);
         self.focus = Focus::Input;
         self.dirty = true;
@@ -2256,6 +2343,7 @@ impl SessionView for TuiView {
     }
 
     fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
+        self.cancel_esc_arm();
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
         self.focus = Focus::Input;
@@ -7080,7 +7168,7 @@ Untracked files:
         fill_users(&mut v, 30);
         let _ = v.draw();
         if v.focus == Focus::Scrollback {
-            v.handle_crossterm(key_code(KeyCode::Esc));
+            v.handle_crossterm(key_code(KeyCode::Tab));
         }
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.handle_crossterm(key_code(KeyCode::Home));
@@ -7893,5 +7981,139 @@ Untracked files:
             "20x6 permission keeps action rows\n{}",
             tiny.test_backend()
         );
+    }
+
+    #[test]
+    fn slash_escape_dismisses_overlay_without_clearing() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('/'));
+        assert!(v.input.overlay_open());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(!v.input.overlay_open());
+        assert_eq!(v.input.buffer(), "/");
+        assert!(v.pending_esc.is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert_eq!(v.input.buffer(), "/");
+        assert!(matches!(
+            v.pending_esc.as_ref().map(|pending| pending.arm),
+            Some(EscArm::Clear)
+        ));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.input_is_empty());
+    }
+
+    #[test]
+    fn esc_esc_clears_draft_after_hint() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key('i'));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert_eq!(v.input.buffer(), "hi");
+        let _ = v.draw();
+        assert!(buffer_has(&v, "press again to clear"));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.input_is_empty());
+        assert!(v.pending_esc.is_none());
+    }
+
+    #[test]
+    fn expired_clear_arm_does_not_clear_on_next_esc() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.pending_esc.as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.input.buffer(), "h");
+        assert!(matches!(
+            v.pending_esc.as_ref().map(|p| p.arm),
+            Some(EscArm::Clear)
+        ));
+    }
+
+    #[test]
+    fn typing_cancels_clear_arm_and_toast() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key('i'));
+        assert!(v.pending_esc.is_none());
+        assert_eq!(v.input.buffer(), "hi");
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "press again to clear"));
+    }
+
+    #[test]
+    fn empty_prompt_esc_esc_emits_rewind_when_user_exists() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("hello");
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_some());
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "press again to clear"));
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::Line(ref s)) if s == "/rewind"
+        ));
+        assert!(v.input.buffer().is_empty());
+        assert_eq!(v.input.history_len(), 0);
+    }
+
+    #[test]
+    fn empty_session_esc_esc_does_not_rewind() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_none());
+    }
+
+    #[test]
+    fn system_only_transcript_does_not_rewind() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.system("hello", SystemKind::Info);
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.pending_esc.is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    }
+
+    #[test]
+    fn scrollback_esc_with_draft_returns_to_input() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("hello");
+        let _ = v.draw();
+        v.handle_crossterm(key('x'));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.focus, Focus::Input);
+        assert_eq!(v.input.buffer(), "x");
+        assert!(v.pending_esc.is_none());
+    }
+
+    #[test]
+    fn scrollback_esc_esc_rewinds_when_empty_with_user() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("hello");
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::Line(ref s)) if s == "/rewind"
+        ));
+    }
+
+    #[test]
+    fn ctrl_z_restores_draft_cleared_by_esc_esc() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key('i'));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.input_is_empty());
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.buffer(), "hi");
     }
 }

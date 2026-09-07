@@ -127,6 +127,12 @@ impl TranscriptModel {
         &self.entries
     }
 
+    pub fn has_user_entry(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::User { .. }))
+    }
+
     pub fn content_revision(&self) -> u64 {
         self.content_revision
     }

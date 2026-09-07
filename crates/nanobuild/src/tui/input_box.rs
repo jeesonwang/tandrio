@@ -525,6 +525,11 @@ impl InputBox {
         self.buffer.is_empty() && self.pending_cont.is_none()
     }
 
+    #[cfg(test)]
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
     pub fn is_multiline(&self) -> bool {
         self.buffer.contains('\n')
     }
