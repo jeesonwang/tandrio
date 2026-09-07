@@ -402,14 +402,12 @@ impl TuiView {
         if matches!(
             self.pending_esc.as_ref().map(|pending| pending.arm),
             Some(EscArm::Clear)
-        ) {
-            if self
-                .toast
-                .as_ref()
-                .is_some_and(|toast| toast.text == ESC_CLEAR_HINT)
-            {
-                self.toast = None;
-            }
+        ) && self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.text == ESC_CLEAR_HINT)
+        {
+            self.toast = None;
         }
         self.pending_esc = None;
     }

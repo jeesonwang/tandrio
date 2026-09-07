@@ -23,24 +23,13 @@ enum MutationKind {
     Replace,
 }
 
+#[derive(Default)]
 struct UndoState {
     stack: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     last_kind: Option<MutationKind>,
     last_cursor: usize,
     last_insert_ws: bool,
-}
-
-impl Default for UndoState {
-    fn default() -> Self {
-        Self {
-            stack: Vec::new(),
-            redo: Vec::new(),
-            last_kind: None,
-            last_cursor: 0,
-            last_insert_ws: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,10 +494,12 @@ impl InputBox {
         true
     }
 
+    #[cfg(test)]
     pub fn can_undo(&self) -> bool {
         !self.undo.stack.is_empty()
     }
 
+    #[cfg(test)]
     pub fn can_redo(&self) -> bool {
         !self.undo.redo.is_empty()
     }
