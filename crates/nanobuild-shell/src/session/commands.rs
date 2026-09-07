@@ -28,6 +28,7 @@ pub enum SessionCommand {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RewindReport {
     pub target: Option<u64>,
+    pub prompt_text: Option<String>,
     pub restored: Vec<PathBuf>,
     pub deleted: Vec<PathBuf>,
     pub conflicts: Vec<Conflict>,

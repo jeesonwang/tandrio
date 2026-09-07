@@ -68,6 +68,7 @@ pub trait SessionView: Send {
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
     fn clear_input(&mut self);
+    fn set_input(&mut self, text: &str);
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
     fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>);
@@ -129,6 +130,8 @@ impl SessionView for NullView {
     }
 
     fn clear_input(&mut self) {}
+
+    fn set_input(&mut self, _text: &str) {}
 
     fn set_ui_operation(&mut self, _operation: Option<UiOperation>) {}
 

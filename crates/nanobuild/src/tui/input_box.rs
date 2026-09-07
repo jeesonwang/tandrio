@@ -250,6 +250,18 @@ impl InputBox {
         self.slash_dismissed = true;
     }
 
+    pub fn set_text(&mut self, text: &str) {
+        self.edit_live();
+        self.buffer = text
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .collect();
+        self.cursor = self.buffer.len();
+        self.slash_idx = 0;
+        self.slash_dismissed = true;
+        self.pending_cont = None;
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.cursor = 0;
@@ -438,6 +450,18 @@ mod tests {
 
         assert_eq!(box_.buffer(), pasted);
         assert_eq!(box_.edit_refreshes, 1);
+    }
+
+    #[test]
+    fn set_text_replaces_draft_with_full_prompt() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("draft");
+
+        box_.set_text("line one\nline two\u{1b}!");
+
+        assert_eq!(box_.buffer(), "line one\nline two!");
+        assert_eq!(box_.cursor(), "line one\nline two!".len());
+        assert!(!box_.overlay_open());
     }
 
     #[test]

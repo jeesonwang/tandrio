@@ -94,6 +94,8 @@ struct RecordingView {
     ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
     session_pickers: Arc<Mutex<Vec<Option<Vec<SessionPickerEntry>>>>>,
     turn_ended: Arc<AtomicUsize>,
+    input_text: Arc<Mutex<Option<String>>>,
+    systems: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordingView {
@@ -106,6 +108,8 @@ impl RecordingView {
             ui_ops: Arc::new(Mutex::new(Vec::new())),
             session_pickers: Arc::new(Mutex::new(Vec::new())),
             turn_ended: Arc::new(AtomicUsize::new(0)),
+            input_text: Arc::new(Mutex::new(None)),
+            systems: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -124,6 +128,7 @@ impl SessionView for RecordingView {
         self.inner.apply_event(event);
     }
     fn system(&mut self, text: &str, kind: SystemKind) {
+        self.systems.lock().expect("systems").push(text.to_string());
         self.inner.system(text, kind);
     }
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
@@ -174,6 +179,10 @@ impl SessionView for RecordingView {
     }
     fn clear_input(&mut self) {
         self.inner.clear_input();
+    }
+    fn set_input(&mut self, text: &str) {
+        *self.input_text.lock().expect("input_text") = Some(text.to_string());
+        self.inner.set_input(text);
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
         self.ui_ops.lock().expect("ui_ops").push(operation);
@@ -1348,13 +1357,26 @@ struct RewindLatch {
     cancel_count: Arc<AtomicUsize>,
 }
 
+fn successful_rewind_report() -> RewindReport {
+    RewindReport {
+        message: "rewound".into(),
+        prompt_text: Some("line one\nline two".into()),
+        ..Default::default()
+    }
+}
+
 fn spawn_latched_rewind_handle(cancel_open: oneshot::Receiver<()>) -> (SessionHandle, RewindLatch) {
-    spawn_latched_rewind_handle_at(cancel_open, PathBuf::from("/tmp/rewind-latch.jsonl"))
+    spawn_latched_rewind_handle_at(
+        cancel_open,
+        PathBuf::from("/tmp/rewind-latch.jsonl"),
+        successful_rewind_report(),
+    )
 }
 
 fn spawn_latched_rewind_handle_at(
     complete: oneshot::Receiver<()>,
     session_path: PathBuf,
+    report: RewindReport,
 ) -> (SessionHandle, RewindLatch) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = session_event_channel();
@@ -1378,7 +1400,7 @@ fn spawn_latched_rewind_handle_at(
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
-                    let _ = respond_to.send(RewindReport::default());
+                    let _ = respond_to.send(report.clone());
                 }
                 SessionCommand::Cancel { respond_to } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
@@ -1442,6 +1464,44 @@ async fn start_rewind_ui(
         test_wiring(),
     ));
     (ui, input_tx, latch)
+}
+
+async fn start_recording_rewind_ui(
+    complete: oneshot::Receiver<()>,
+    report: RewindReport,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    RewindLatch,
+    Arc<Mutex<Option<String>>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let (handle, latch) =
+        spawn_latched_rewind_handle_at(complete, PathBuf::from("/tmp/rewind-latch.jsonl"), report);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let input_text = view.input_text.clone();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+    (ui, input_tx, latch, input_text, systems)
 }
 
 async fn confirm_rewind(input_tx: &mpsc::UnboundedSender<InputEvent>, latch: &RewindLatch) {
@@ -1521,6 +1581,91 @@ async fn rewind_confirmation_can_be_cancelled() {
         .expect("ui should finish after cancelling rewind")
         .expect("ui task");
     assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn successful_rewind_restores_prompt_in_view() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch, input_text, _systems) =
+        start_recording_rewind_ui(open_rx, successful_rewind_report()).await;
+
+    confirm_rewind(&input_tx, &latch).await;
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if input_text.lock().expect("input_text").as_deref() == Some("line one\nline two") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("successful rewind should restore the prompt");
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn cancelling_rewind_confirmation_does_not_restore_prompt() {
+    let (_open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch, input_text, _systems) =
+        start_recording_rewind_ui(open_rx, successful_rewind_report()).await;
+
+    input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("n".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 0);
+    assert_eq!(*input_text.lock().expect("input_text"), None);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after cancelling rewind")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(*input_text.lock().expect("input_text"), None);
+}
+
+#[tokio::test]
+async fn failed_rewind_does_not_restore_prompt() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let mut report = RewindReport::error("rewind failed");
+    report.prompt_text = Some("should not restore".into());
+    let (ui, input_tx, latch, input_text, systems) =
+        start_recording_rewind_ui(open_rx, report).await;
+
+    confirm_rewind(&input_tx, &latch).await;
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|text| text == "rewind failed")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("failed rewind should surface an error");
+    assert_eq!(*input_text.lock().expect("input_text"), None);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(*input_text.lock().expect("input_text"), None);
 }
 
 fn two_session_files() -> (tempfile::TempDir, String, PathBuf, String, PathBuf) {
@@ -1718,7 +1863,8 @@ async fn queued_prompt_resume_enters_cancelling_not_creating() {
 async fn resume_waits_for_rewind_without_cancel() {
     let (_dir, _id_a, path_a, _id_b, path_b) = two_session_files();
     let (open_tx, open_rx) = oneshot::channel::<()>();
-    let (handle, latch) = spawn_latched_rewind_handle_at(open_rx, path_a);
+    let (handle, latch) =
+        spawn_latched_rewind_handle_at(open_rx, path_a, successful_rewind_report());
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = hanging_factory(calls.clone());
     let events = handle.subscribe().unwrap();

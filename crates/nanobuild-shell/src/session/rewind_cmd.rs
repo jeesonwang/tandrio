@@ -36,6 +36,10 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
             "rewind target is not present in the remaining conversation; it may have been compacted",
         );
     };
+    let prompt_text = match &items[cut] {
+        ConversationItem::User(user) => user.content.clone(),
+        _ => unreachable!("rewind target must point at a user item"),
+    };
     let new_items = items[..cut].to_vec();
     let remaining_points: Vec<_> = points
         .into_iter()
@@ -74,6 +78,9 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
 
     let mut report = commit_rewind(&ctx.chat, txn, chat_guard).await;
     report.recovered_transaction |= recovered_transaction;
+    if report.message == "rewound" {
+        report.prompt_text = Some(prompt_text);
+    }
     report
 }
 

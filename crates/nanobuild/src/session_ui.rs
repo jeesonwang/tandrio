@@ -873,6 +873,9 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
                             view.replace_items(&handle.items().await.unwrap_or_default());
+                            if let Some(prompt) = report.prompt_text.as_deref() {
+                                view.set_input(prompt);
+                            }
                         }
                         show_rewind_report(view, &report);
                     }

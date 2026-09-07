@@ -2181,6 +2181,12 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_input(&mut self, text: &str) {
+        self.input.set_text(text);
+        self.focus = Focus::Input;
+        self.dirty = true;
+    }
+
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
         if operation.is_some() {
             self.turn_status.clear_cancelling();
@@ -3888,6 +3894,17 @@ mod tests {
         assert!(!v.input_is_empty());
         v.clear_input();
         assert!(v.input_is_empty());
+    }
+
+    #[test]
+    fn set_input_restores_full_prompt_at_cursor_end() {
+        let mut v = TuiView::headless_for_test(80, 24);
+
+        v.set_input("line one\nline two");
+
+        assert_eq!(v.input.buffer(), "line one\nline two");
+        assert_eq!(v.input.cursor(), "line one\nline two".len());
+        assert!(!v.input_is_empty());
     }
 
     #[test]

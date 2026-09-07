@@ -551,6 +551,7 @@ async fn rewind_truncates_conversation_without_touching_files() {
         "{report:?}"
     );
     assert_eq!(report.target, Some(2));
+    assert_eq!(report.prompt_text.as_deref(), Some("write two"));
     assert!(
         report.restored.is_empty() && report.deleted.is_empty(),
         "{report:?}"
@@ -581,6 +582,28 @@ async fn rewind_truncates_conversation_without_touching_files() {
     assert!(users.contains(&1));
     assert!(!users.contains(&2));
     assert!(users.iter().any(|index| *index >= 3), "{users:?}");
+}
+
+#[tokio::test]
+async fn rewind_report_keeps_full_multiline_prompt_text() {
+    let spawned = spawn_allowed(vec![completed_text("first"), completed_text("second")]).await;
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p1", "hello").await,
+        TurnOutcome::Completed {
+            final_text: "first".into()
+        }
+    );
+    let prompt = "line one\nline two";
+    assert_eq!(
+        prompt_and_wait(&spawned.handle, "p2", prompt).await,
+        TurnOutcome::Completed {
+            final_text: "second".into()
+        }
+    );
+
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert_eq!(report.message, "rewound");
+    assert_eq!(report.prompt_text.as_deref(), Some(prompt));
 }
 
 #[tokio::test]
