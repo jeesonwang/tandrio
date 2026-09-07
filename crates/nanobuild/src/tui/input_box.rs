@@ -158,6 +158,39 @@ impl InputBox {
         self.cursor = self.word_boundary_right(style);
     }
 
+    pub fn kill_to_line_start(&mut self) {
+        let line_start = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let start = if self.cursor > line_start {
+            line_start
+        } else if self.cursor > 0 {
+            self.cursor - 1
+        } else {
+            return;
+        };
+        self.edit_live();
+        self.buffer.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        self.after_edit();
+    }
+
+    pub fn kill_to_line_end(&mut self) {
+        let line_end = self.buffer[self.cursor..]
+            .find('\n')
+            .map_or(self.buffer.len(), |index| self.cursor + index);
+        let end = if self.cursor < line_end {
+            line_end
+        } else if self.cursor < self.buffer.len() {
+            self.cursor + 1
+        } else {
+            return;
+        };
+        self.edit_live();
+        self.buffer.replace_range(self.cursor..end, "");
+        self.after_edit();
+    }
+
     fn word_boundary_left(&self, style: WordStyle) -> usize {
         let mut index = self.cursor;
         while let Some(ch) = prev_char(&self.buffer, index) {
@@ -675,6 +708,49 @@ mod tests {
         box_.delete_word_backward(WordStyle::WhitespaceDelimited);
         assert_eq!(box_.buffer(), "foo\n");
         box_.delete_word_backward(WordStyle::WhitespaceDelimited);
+        assert_eq!(box_.buffer(), "");
+    }
+
+    #[test]
+    fn kill_to_line_start_and_end_stay_on_logical_line() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("aaa\nbb\nccc");
+        box_.move_home();
+        box_.move_vertical(-1);
+        box_.move_right();
+        box_.move_right();
+        assert_eq!(&box_.buffer()[..box_.cursor()], "aaa\nbb");
+        box_.kill_to_line_start();
+        assert_eq!(box_.buffer(), "aaa\n\nccc");
+        assert_eq!(box_.cursor(), "aaa\n".len());
+        box_.kill_to_line_end();
+        assert_eq!(box_.buffer(), "aaa\nccc");
+        assert_eq!(box_.cursor(), "aaa\n".len());
+    }
+
+    #[test]
+    fn kill_at_line_boundary_removes_newline() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("aaa\nbbb");
+        box_.move_home();
+        box_.kill_to_line_start();
+        assert_eq!(box_.buffer(), "aaabbb");
+        assert_eq!(box_.cursor(), 3);
+
+        let mut box_ = InputBox::default();
+        box_.insert_str("aaa\nbbb");
+        box_.move_home();
+        box_.move_left();
+        box_.kill_to_line_end();
+        assert_eq!(box_.buffer(), "aaabbb");
+        assert_eq!(box_.cursor(), 3);
+    }
+
+    #[test]
+    fn kill_on_empty_buffer_is_noop() {
+        let mut box_ = InputBox::default();
+        box_.kill_to_line_start();
+        box_.kill_to_line_end();
         assert_eq!(box_.buffer(), "");
     }
 }
