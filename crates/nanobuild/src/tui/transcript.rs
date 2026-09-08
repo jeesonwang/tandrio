@@ -482,6 +482,31 @@ impl TranscriptModel {
         self.next_entry_id = 0;
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_tool_entry(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        summary: &str,
+        display: Option<ToolDisplayData>,
+        collapsed: bool,
+    ) -> EntryId {
+        let id = self.alloc_id();
+        self.push_entry(TranscriptEntry::Tool {
+            id,
+            call_id: Some(call_id.to_string()),
+            name: name.to_string(),
+            summary: summary.to_string(),
+            output: String::new(),
+            output_base_offset: 0,
+            output_truncated: false,
+            collapsed,
+            status: ToolStatus::Ok,
+            display,
+        });
+        id
+    }
+
     fn push_entry(&mut self, entry: TranscriptEntry) {
         self.entries.push(entry);
         self.bump_revision();

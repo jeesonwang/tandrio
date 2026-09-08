@@ -4084,10 +4084,29 @@ mod tests {
         );
         assert_eq!(v.activity_state.revision(), revision_grouped);
 
+        let fill_body = (1..=40)
+            .map(|n| format!("e2e-thought-fill-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fill_id = v.transcript.push_tool_entry(
+            "fill1",
+            "read_file",
+            "src/fill.rs",
+            Some(view_read_display("src/fill.rs", &fill_body)),
+            false,
+        );
+        v.dirty = true;
+        let _ = v.draw();
+
         v.focus = Focus::Scrollback;
         v.selection = Some(InteractionTarget::Member(thought));
-        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         pin_viewport_to(&mut v, InteractionTarget::Member(thought));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!v.follow, "opening Thought must keep a manual viewport");
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::Member(thought))
+        );
         let _ = v.draw();
         assert!(painted_has(&v, "e2e-thought-plan"));
         assert!(matches!(
@@ -4127,8 +4146,19 @@ mod tests {
                 InteractionTarget::Member(read_id),
                 InteractionTarget::Member(search_id),
                 InteractionTarget::Member(thought),
+                InteractionTarget::Member(fill_id),
                 InteractionTarget::Member(list_id),
             ]
+        );
+        assert_eq!(
+            group_id_of(&v.activity_units, thought),
+            Some(read_id),
+            "completed Thought must join the open group"
+        );
+        assert_eq!(
+            group_id_of(&v.activity_units, list_id),
+            Some(read_id),
+            "next ToolStarted must merge into the open group"
         );
         assert!(matches!(
             v.transcript.entry(thought),
@@ -4197,6 +4227,11 @@ mod tests {
             v.scrollback.interactive_targets(),
             vec![InteractionTarget::GroupHeader(read_id)]
         );
+        assert!(!v.follow, "output updates must keep the manual viewport");
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::GroupHeader(read_id))
+        );
 
         v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let _ = v.draw();
@@ -4212,6 +4247,7 @@ mod tests {
                 InteractionTarget::Member(read_id),
                 InteractionTarget::Member(search_id),
                 InteractionTarget::Member(thought),
+                InteractionTarget::Member(fill_id),
                 InteractionTarget::Member(list_id),
             ]
         );
