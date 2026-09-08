@@ -17,8 +17,8 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 
 1. 连续只读活动（`read_file`、`list_dir`、`grep`）合成**混合种类**的一组，折叠标签按种类分桶：`Listed 1 dir, Searched 7 patterns, Read 14 files`。
 2. **两级展开**：展开组只露出成员折叠行；再打开某个成员才画出该成员正文。
-3. 折叠组头用 `›`（U+203A），展开组头用 `⌄`（U+2304）。成员默认 `◆`；仅当前选中的成员把 `◆` 换成开合符。
-4. 单条 Read / List / Search 不成组，继续各自现有单卡（Read 走已落地的 3a）。
+3. 折叠组头用 `›`（U+203A），展开组头用 `⌄`（U+2304）。未选中的只读行用 `◆`；选中后换成开合符。
+4. 单条 Read / List / Search 不成组，继续各自现有单卡（Read 走已落地的 3a）。未选中仍是 `◆`；选中折叠换成 `›`，选中展开换成 `⌄`。无左轨。
 5. 已完成且折叠的 Thought 吸进相邻活动组：不进组头计数，展开后按原顺序插在成员之间。
 
 ## 非目标
@@ -38,9 +38,9 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 | --- | --- | --- |
 | 分组模型 | 混合种类 verb-run，不是按工具名各折一摞 | 对齐 Grok 与用户给出的折叠文案 |
 | 展开模型 | 两级：组 → 成员一行 → 成员正文 | 14 个 Read + 7 次 Search 不能一次倒 body |
-| 组头符号 | 折叠 `›`，展开 `⌄` | 用户指定；`⌄` 与 `›` 同为细线 1 列，不用实心 `▾`/`▼` |
-| 成员符号 | 未选中 `◆`；选中折叠 `›`；选中已展开 `⌄` | 截图里成员是菱形；选中行才露出第二级开合 |
-| 单卡符号 | 单独的 Read/List/Search/Bash/Edit/Thought 仍用 `◆` | `›`/`⌄` 只表示「这是一个活动组」 |
+| 组头符号 | 折叠 `›`，展开 `⌄`（不论是否选中） | 用户指定；`⌄` 与 `›` 同为细线 1 列，不用实心 `▾`/`▼` |
+| 只读行符号 | 未选中 `◆`；选中折叠 `›`；选中已展开 `⌄` | 组成员和单条 Read/List/Search 同一套；选中才露出开合 |
+| 其他单卡 | Bash / Edit / Thought 仍用 `◆` | 破坏性操作和思考不是活动组开合列表 |
 | 成组门槛 | 至少 2 个工具成员；Thought 不计入门槛 | 保住单文件 Read 的 3a 路径头 |
 | 运行/失败 | 运行中和失败的只读工具都进组 | 避免第二条调用进来时卡片跳变；失败用 ` · N failed` |
 | Thought | 已完成的吸入（不论是否展开过正文）；`live` 的打断 run | 避免把 `Thinking…` 藏进折叠组头；组内展开 Thought 与展开 Read 同一套两级 |
@@ -103,7 +103,9 @@ Read 正文规则与单卡 3a 相同：路径只在成员头上；body 只有行
 ### 与单卡、破坏性工具的关系
 
 ```text
-◆ Read  input_box.rs (1-3 of 3)
+◆ Read  input_box.rs (1-3 of 3)          ← 单条，未选中
+› Read  input_box.rs (1-3 of 3)          ← 同一条，选中且折叠
+⌄ Read  src/tui/input_box.rs (1-3 of 3)  ← 同一条，选中且展开（无左轨）
 
 › Listed 1 dir, Searched 1 pattern, Read 2 files
 
@@ -137,7 +139,7 @@ Bash / Edit / User / Assistant / 运行中的 Thought 打断 run。打断之后�
 | Read, Thought（已完成折叠）, Read | 一组，展开后 Thought 夹在两个 Read 之间 |
 | Read, Thinking…（live）, Read | 两段单卡，中间 `Thinking…` |
 | Read, Thought | 不成组（只有 1 个工具成员） |
-| 单个 Read | 单卡 `◆ Read  basename (range)` |
+| 单个 Read | 不成组；未选中 `◆ Read  basename (range)`，选中折叠 `› Read  …` |
 
 run 的代表 id 是第一个**工具**成员的 `EntryId`。领先的 Thought 仍按原顺序出现在展开后的成员列表里。
 
@@ -259,24 +261,27 @@ display_entries：扫描混合活动 run
 - 成员折叠行是组渲染器输出的逻辑行，带该成员的 `anchor_entry_id`。
 - 成员正文调用现有 `tool_renderers::{read,list,search}` 或 Thought 渲染；Read 成员在组内仍走 `render_display`（代码行），路径只出现在成员头，不在 body 里重复 `path_line`。
 - `grep` 在组内展开时取消现有 8 行 Search 截断，与 Read/List 一样画完整结构化 body（组已经把默认折叠压成一行，展开成员就是用户要看全文）。
-- 复制：组头可选范围为标签文本，不含 `›`/`⌄`；成员头不含行首符号。左轨本来就不存在。
+- 复制：组头可选范围为标签文本，不含 `›`/`⌄`；成员头和单条 Read/List/Search 头也不含行首符号。左轨本来就不存在。
 
 ### 符号
 
 | 字符 | Unicode | 用途 |
 | --- | --- | --- |
-| `›` | U+203A | 折叠组头；选中且折叠的成员 |
-| `⌄` | U+2304 | 展开组头；选中且已展开的成员 |
-| `◆` | U+25C6 | 未选中的组成员；所有不成组的卡片 |
+| `›` | U+203A | 折叠组头；选中且折叠的只读行（组成员或单条 Read/List/Search） |
+| `⌄` | U+2304 | 展开组头；选中且已展开的只读行 |
+| `◆` | U+25C6 | 未选中的只读行；Bash / Edit / Thought 单卡 |
 
 三个符号都必须是 1 列宽。不需要 Windows ConHost 回退路径（nanobuild TUI 目标环境不是 ConHost）。
+
+开合符是**选中态叠在子弹上的替换**，不是第二种卡片类型：未选中的只读行（无论单卡还是组成员）始终画 `◆`；选中后按折叠/展开换成 `›` / `⌄`。活动组头例外：它没有 `◆`，折叠永远 `›`、展开永远 `⌄`。
 
 ## 与单文件 Read 3a 的边界
 
 | | 单条 Read | 活动组里的 Read 成员 |
 | --- | --- | --- |
-| 折叠 | `◆ Read  basename (range)` | 组折叠时不可见；组展开时 `◆ Read  basename  (range)` |
-| 展开 | 组头即路径头，body 只有代码 | 成员头保留路径/范围，body 只有代码 |
+| 折叠未选中 | `◆ Read  basename (range)` | 组折叠时不可见；组展开未选中时 `◆ Read  basename  (range)` |
+| 折叠选中 | `› Read  basename (range)` | `› Read  basename  (range)` |
+| 展开选中 | `⌄ Read  {workspace path} (range)`，body 只有代码 | 成员头 `⌄ Read  …`，body 只有代码 |
 | 左轨 | 无 | 无 |
 | gutter | `{:>w$}  `（数字 + 两空格） | 相同 |
 | 不成组 | 始终 | 仅当 run 工具数 ≥ 2 |
@@ -286,7 +291,7 @@ display_entries：扫描混合活动 run
 至少覆盖：
 
 1. 连续 Read+Grep+List 折叠为一行 `› Listed …, Searched …, Read …`，顺序为首次出现顺序。
-2. 单条 Read 不成组，仍是 `◆ Read  …`，无 `›`，无左轨。
+2. 单条 Read 不成组，无左轨；未选中 `◆ Read  …`，选中折叠 `› Read  …`，选中展开 `⌄ Read  …`。单条 List / Search 同样换符。
 3. Bash / Edit 打断：两侧各自成组或成单卡。
 4. 两个 Read 夹一条已完成折叠 Thought：成一组；折叠看不到 Thought；展开后 Thought 行夹在两个 Read 之间。
 5. `Thinking…` 打断 run。
@@ -303,5 +308,5 @@ display_entries：扫描混合活动 run
 1. 折叠混合组与用户指定文案一致：`› Listed 1 dir, Searched 7 patterns, Read 14 files` 这种分桶标签。
 2. 展开组视觉与参考截图同构：仅组头 `⌄`，成员 `◆` 一行、同列、muted、无左轨、Thought 按顺序插入。
 3. 两级展开可用键盘（Enter / Left / Right）和点击组头/成员头完成。
-4. 单文件 Read 3a 行为不被组逻辑改回去。
+4. 单文件 Read 3a 行为不被组逻辑改回去；选中时换 `›`/`⌄`，未选中仍是 `◆`，始终无左轨。
 5. 现有 Bash / Edit 单卡、选择、滚动锚点、非组工具测试仍通过。
