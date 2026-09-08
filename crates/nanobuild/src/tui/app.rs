@@ -2661,7 +2661,17 @@ fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
         SpanRole::ToolVariable => {
             style = style.fg(rgb(BRANCH));
         }
-        SpanRole::ToolArgument | SpanRole::ToolOperator | SpanRole::Link | SpanRole::Plain => {}
+        SpanRole::ToolRunning => {
+            style = style.fg(rgb(RUNNING));
+        }
+        SpanRole::ToolFailed => {
+            style = style.fg(rgb(FAILED));
+        }
+        SpanRole::ToolArgument
+        | SpanRole::ToolOperator
+        | SpanRole::Link
+        | SpanRole::Plain
+        | SpanRole::ToolIndicator => {}
     }
     if let Some(fg) = span.fg {
         style = style.fg(terminal_color(fg));

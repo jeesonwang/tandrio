@@ -31,6 +31,9 @@ pub enum SpanRole {
     #[allow(dead_code)]
     ToolMatch,
     ToolAuxiliary,
+    ToolIndicator,
+    ToolRunning,
+    ToolFailed,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -575,5 +578,22 @@ mod tests {
         assert_eq!(rows[0][0].text, "  keep  spaces");
         assert_eq!(rows[0][0].style.role, SpanRole::CodeBlock);
         assert_eq!(src_slice(src, &rows[0][0]), "  keep  spaces");
+    }
+
+    #[test]
+    fn markdown_does_not_emit_display_only_tool_roles() {
+        let src = "› running failed `code` [link](url) **bold**\n- item\n```\n!~ failed\n```\n";
+        let rows = parse_markdown(src);
+        assert!(
+            rows.iter().all(|row| {
+                row.iter().all(|span| {
+                    !matches!(
+                        span.style.role,
+                        SpanRole::ToolIndicator | SpanRole::ToolRunning | SpanRole::ToolFailed
+                    )
+                })
+            }),
+            "{rows:?}"
+        );
     }
 }

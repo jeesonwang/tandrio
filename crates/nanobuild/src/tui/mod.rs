@@ -1,4 +1,5 @@
 mod activity;
+mod activity_header;
 mod app;
 mod card;
 mod clipboard;
