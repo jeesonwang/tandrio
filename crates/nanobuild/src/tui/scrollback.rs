@@ -289,6 +289,10 @@ impl ScrollbackCache {
         self.generation
     }
 
+    pub(crate) fn session_epoch(&self) -> Option<u64> {
+        self.session_epoch
+    }
+
     #[cfg(test)]
     fn display_builds(&self) -> usize {
         self.display_builds

@@ -477,6 +477,11 @@ impl TranscriptModel {
         id
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_next_entry_id(&mut self) {
+        self.next_entry_id = 0;
+    }
+
     fn push_entry(&mut self, entry: TranscriptEntry) {
         self.entries.push(entry);
         self.bump_revision();

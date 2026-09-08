@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -1576,7 +1577,7 @@ impl TuiView {
         };
         self.card_layout = card_layout;
         self.rebuild_hits(offset, page as usize);
-        if page > 0 && self.scroll >= follow_off {
+        if page > 0 && self.scroll >= follow_off && !(self.selection.is_some() && !self.follow) {
             self.follow = true;
             self.new_output = false;
             self.anchor = None;
@@ -1589,9 +1590,12 @@ impl TuiView {
 
     fn sync_scrollback(&mut self) {
         let width = self.width.max(1) as usize;
-        let keep_visible = self
-            .scrollback
-            .keep_visible_members(self.selection, self.anchor.as_ref());
+        let keep_visible = if self.scrollback.session_epoch() == Some(self.session_epoch) {
+            self.scrollback
+                .keep_visible_members(self.selection, self.anchor.as_ref())
+        } else {
+            HashSet::new()
+        };
         let old_targets = self.scrollback.interactive_targets();
         let units = scan_activity(self.transcript.entries());
         let mapping = self.activity_state.reconcile(
@@ -2051,9 +2055,7 @@ impl TuiView {
             InteractionTarget::GroupHeader(group_id) => {
                 if self.activity_state.expanded(group_id) {
                     if let Some(first) = first_member_of(&self.activity_units, group_id) {
-                        let next = InteractionTarget::Member(first);
-                        self.selection = Some(next);
-                        self.reveal(next);
+                        self.select_target(InteractionTarget::Member(first));
                     }
                 } else {
                     self.with_header_anchor(target, |view| {
@@ -2167,7 +2169,11 @@ impl TuiView {
             self.scroll
         };
         let ids = self.scrollback.interactive_in_view(start, page);
-        self.selection = ids.last().copied();
+        if let Some(target) = ids.last().copied() {
+            self.select_target(target);
+        } else {
+            self.selection = None;
+        }
     }
 
     fn move_selection(&mut self, dir: i32) {
@@ -2188,8 +2194,34 @@ impl TuiView {
             None if dir >= 0 => ids[0],
             None => ids[ids.len() - 1],
         };
-        self.selection = Some(next);
-        self.reveal(next);
+        self.select_target(next);
+    }
+
+    fn select_target(&mut self, target: InteractionTarget) {
+        let changed = self.selection != Some(target);
+        self.selection = Some(target);
+        if changed {
+            self.leave_follow_for_selection();
+        }
+        self.reveal(target);
+    }
+
+    fn leave_follow_for_selection(&mut self) {
+        self.sync_scrollback();
+        let page = self.page.max(1) as usize;
+        let visible = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        if self.follow {
+            self.seen_revision = self.transcript.content_revision();
+            self.new_output = false;
+        }
+        self.follow = false;
+        let max = self.last_total.saturating_sub(self.page.max(1) as usize);
+        self.scroll = visible.min(max);
+        self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
     fn reveal(&mut self, target: InteractionTarget) {
@@ -7174,6 +7206,65 @@ Untracked files:
     }
 
     #[test]
+    fn keyboard_selection_exits_follow_even_if_target_visible() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        finish_view_tool(&mut v, "t1", "bash", "alpha-cmd");
+        finish_view_tool(&mut v, "t2", "bash", "beta-cmd");
+        let _ = v.draw();
+        assert!(v.follow);
+        let ids = v.transcript.interactive_ids();
+        let alpha = InteractionTarget::Member(ids[ids.len() - 2]);
+        let beta = InteractionTarget::Member(ids[ids.len() - 1]);
+        let page = v.page.max(1) as usize;
+        let follow_off = v.scrollback.follow_offset(page);
+        let in_view = v.scrollback.interactive_in_view(follow_off, page);
+        assert!(
+            in_view.contains(&alpha) && in_view.contains(&beta),
+            "both tool titles must already be visible at the follow viewport"
+        );
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(beta));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.selection, Some(alpha));
+        let _ = v.draw();
+        assert!(
+            !v.follow,
+            "selecting a still-visible target must leave follow"
+        );
+        assert!(
+            buffer_has(&v, "alpha-cmd"),
+            "selected title must stay on screen\n{}",
+            v.test_backend()
+        );
+        let scroll_before = v.scroll;
+
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "streamed-output\n".repeat(40),
+        });
+        let _ = v.draw();
+        assert!(
+            !v.follow,
+            "streaming must not resume follow after selection"
+        );
+        assert_eq!(
+            v.scroll, scroll_before,
+            "streaming must not yank the viewport back to the bottom"
+        );
+        assert!(
+            buffer_has(&v, "alpha-cmd"),
+            "selected title must remain visible after streaming\n{}",
+            v.test_backend()
+        );
+        assert!(
+            v.scroll < v.scrollback.follow_offset(v.page.max(1) as usize),
+            "viewport must stay pinned above the new bottom"
+        );
+    }
+
+    #[test]
     fn enter_scrollback_after_echo_user_uses_follow_viewport() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::ToolStarted {
@@ -8191,6 +8282,80 @@ Untracked files:
             v.selection,
             Some(old_id),
             "same numeric id must not restore the previous session target"
+        );
+    }
+
+    fn readonly_group_items(user: &str, files: &[&str]) -> Vec<ConversationItem> {
+        let calls = files
+            .iter()
+            .enumerate()
+            .map(|(index, path)| nanobuild_types::ToolCall {
+                id: format!("r{index}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "target_file": path }).to_string(),
+            })
+            .collect::<Vec<_>>();
+        let mut items = vec![
+            ConversationItem::user(user),
+            ConversationItem::assistant("", calls),
+        ];
+        items.extend(files.iter().enumerate().map(|(index, path)| {
+            ConversationItem::tool_result(format!("r{index}"), format!("1|// {path}"))
+        }));
+        items
+    }
+
+    #[test]
+    fn replace_items_into_readonly_group_stays_collapsed() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("old-prompt");
+        finish_view_tool(&mut v, "old", "bash", "build");
+        let _ = v.draw();
+        let bash_id = v
+            .transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool { id, name, .. } if name == "bash" => Some(*id),
+                _ => None,
+            })
+            .expect("old bash");
+        assert!(
+            v.scrollback
+                .keep_visible_members(v.selection, v.anchor.as_ref())
+                .contains(&bash_id),
+            "expanded bash must be in the pre-replace keep_visible set"
+        );
+
+        v.transcript.reset_next_entry_id();
+        v.replace_items(&readonly_group_items(
+            "new-prompt",
+            &["src/a.rs", "src/b.rs"],
+        ));
+        let _ = v.draw();
+
+        let group_id = v
+            .transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool { id, name, .. } if name == "read_file" => Some(*id),
+                _ => None,
+            })
+            .expect("replacement reads");
+        assert!(
+            !v.activity_state.expanded(group_id),
+            "full replace must initialize a new readonly group collapsed"
+        );
+        assert!(
+            buffer_has(&v, "Read 2 files"),
+            "collapsed replacement group header must render\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "a.rs") && !buffer_has(&v, "b.rs"),
+            "stale keep_visible must not expand the replacement group\n{}",
+            v.test_backend()
         );
     }
 
