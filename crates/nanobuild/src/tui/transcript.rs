@@ -338,7 +338,6 @@ impl TranscriptModel {
             name,
             summary,
             output,
-            collapsed,
             status,
             display,
             ..
@@ -346,7 +345,7 @@ impl TranscriptModel {
         {
             *status = ToolStatus::Failed;
             if is_edit_tool(name, display) {
-                collapse_failed_edit(summary, output, collapsed, display, "");
+                record_failed_edit(summary, output, display, "");
             }
             failed = true;
         }
@@ -728,7 +727,6 @@ impl TranscriptModel {
             output_base_offset,
             output_truncated,
             summary,
-            collapsed,
             status,
             display: stored_display,
             ..
@@ -769,7 +767,7 @@ impl TranscriptModel {
                 ToolStatus::Failed
             };
             if !ok && is_edit_tool(name, stored_display) {
-                collapse_failed_edit(summary, output, collapsed, stored_display, final_summary);
+                record_failed_edit(summary, output, stored_display, final_summary);
             }
             found = true;
         }
@@ -897,14 +895,12 @@ fn is_edit_tool(name: &str, display: &Option<ToolDisplayData>) -> bool {
         || matches!(display, Some(ToolDisplayData::Edit(_)))
 }
 
-fn collapse_failed_edit(
+fn record_failed_edit(
     summary: &mut String,
     output: &mut String,
-    collapsed: &mut bool,
     display: &Option<ToolDisplayData>,
     fallback_reason: &str,
 ) {
-    *collapsed = true;
     if let Some(ToolDisplayData::Edit(edit)) = display {
         *summary = edit.path.clone();
     } else if let Some(first) = summary.lines().next() {
@@ -1429,7 +1425,7 @@ mod tests {
                 name,
                 summary,
                 status: ToolStatus::Failed,
-                collapsed: true,
+                collapsed: false,
                 output,
                 ..
             }] => {
@@ -1442,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_edit_preview_cancel_auto_collapses_without_dropping_hunks() {
+    fn permission_edit_preview_cancel_keeps_expansion_without_dropping_hunks() {
         let mut t = TranscriptModel::default();
         t.set_permission_preview("search_replace", &permission_edit_preview());
         t.permission_resolved(false);
@@ -1451,7 +1447,7 @@ mod tests {
                 name,
                 summary,
                 status: ToolStatus::Failed,
-                collapsed: true,
+                collapsed: false,
                 output,
                 display: Some(ToolDisplayData::Edit(edit)),
                 ..
@@ -1561,7 +1557,7 @@ mod tests {
         match &t.entries()[0] {
             TranscriptEntry::Tool {
                 status: ToolStatus::Failed,
-                collapsed: true,
+                collapsed: false,
                 output,
                 display: Some(ToolDisplayData::Edit(edit)),
                 ..
@@ -2343,6 +2339,145 @@ mod tests {
                 ),
                 "replayed {name} should be collapsed"
             );
+        }
+    }
+
+    #[test]
+    fn activity_defaults_cover_live_tools() {
+        for (name, expected) in [
+            ("bash", false),
+            ("write_file", false),
+            ("search_replace", false),
+            ("read_file", true),
+            ("list_dir", true),
+            ("grep", true),
+        ] {
+            let mut model = TranscriptModel::default();
+            model.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c".into(),
+                    name: name.into(),
+                    summary: "example".into(),
+                    display: None,
+                },
+                now(),
+                tick(),
+            );
+            assert!(matches!(
+                &model.entries()[0],
+                TranscriptEntry::Tool { collapsed, .. } if *collapsed == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn activity_defaults_cover_replayed_tools() {
+        for (name, expected) in [
+            ("bash", false),
+            ("write_file", false),
+            ("search_replace", false),
+            ("read_file", true),
+            ("list_dir", true),
+            ("grep", true),
+        ] {
+            let mut model = TranscriptModel::default();
+            model.replace_items(&[
+                ConversationItem::assistant(
+                    "",
+                    vec![nanobuild_types::ToolCall {
+                        id: "c".into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ConversationItem::tool_result("c", "ok"),
+            ]);
+            assert!(
+                matches!(
+                    &model.entries()[0],
+                    TranscriptEntry::Tool { collapsed, .. } if *collapsed == expected
+                ),
+                "replayed {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn activity_denied_edit_keeps_expansion() {
+        let mut model = TranscriptModel::default();
+        model.set_permission_preview("search_replace", &permission_edit_preview());
+        let id = model.entries()[0].id();
+        model.set_collapsed(id, false);
+        model.permission_resolved(false);
+        assert!(matches!(
+            model.entry(id),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                status: ToolStatus::Failed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn activity_user_collapse_survives_output_and_failed_finish() {
+        for want_collapsed in [false, true] {
+            for name in ["bash", "write_file", "search_replace", "read_file", "list_dir", "grep"]
+            {
+                let mut model = TranscriptModel::default();
+                model.apply_event(
+                    &SessionEvent::ToolStarted {
+                        call_id: "c".into(),
+                        name: name.into(),
+                        summary: "example".into(),
+                        display: None,
+                    },
+                    now(),
+                    tick(),
+                );
+                let id = model.entries()[0].id();
+                model.set_collapsed(id, want_collapsed);
+                model.apply_event(
+                    &SessionEvent::ToolOutputDelta {
+                        call_id: "c".into(),
+                        name: name.into(),
+                        text: "chunk".into(),
+                    },
+                    now(),
+                    tick(),
+                );
+                assert!(
+                    matches!(
+                        model.entry(id),
+                        Some(TranscriptEntry::Tool { collapsed, .. }) if *collapsed == want_collapsed
+                    ),
+                    "{name} collapsed={want_collapsed} after output"
+                );
+                model.apply_event(
+                    &SessionEvent::ToolFinished {
+                        call_id: "c".into(),
+                        name: name.into(),
+                        ok: false,
+                        summary: "failed".into(),
+                        preview: "err".into(),
+                        preview_truncated: false,
+                        display: None,
+                    },
+                    now(),
+                    tick(),
+                );
+                assert!(
+                    matches!(
+                        model.entry(id),
+                        Some(TranscriptEntry::Tool {
+                            collapsed,
+                            status: ToolStatus::Failed,
+                            ..
+                        }) if *collapsed == want_collapsed
+                    ),
+                    "{name} collapsed={want_collapsed} after failed finish"
+                );
+            }
         }
     }
 
