@@ -2,33 +2,14 @@ use nanobuild_tools::{ListDisplay, ListRow, ToolDisplayData};
 
 use super::render_generic;
 use crate::tui::text_selection::SelectionJoiner;
-use crate::tui::tool_display::{RenderToolContext, RenderToolMember, ToolLogicalLine};
+use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
 use crate::tui::{MdSpan, SpanRole, SpanStyle};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
-    if let Some(lines) = render_members(ctx.members) {
-        return lines;
-    }
     match ctx.display {
         Some(ToolDisplayData::List(display)) => render_display(display),
         _ => render_generic(ctx),
     }
-}
-
-fn render_members(members: &[RenderToolMember<'_>]) -> Option<Vec<ToolLogicalLine>> {
-    let mut lines = Vec::new();
-    let mut rendered = false;
-    for member in members {
-        let Some(ToolDisplayData::List(display)) = member.display else {
-            continue;
-        };
-        if rendered {
-            lines.push(group_separator());
-        }
-        lines.extend(render_display(display));
-        rendered = true;
-    }
-    rendered.then_some(lines)
 }
 
 fn render_display(display: &ListDisplay) -> Vec<ToolLogicalLine> {
@@ -110,15 +91,6 @@ fn indent(depth: usize) -> String {
     "  ".repeat(depth)
 }
 
-fn group_separator() -> ToolLogicalLine {
-    ToolLogicalLine {
-        spans: Vec::new(),
-        joiner: SelectionJoiner::Boundary,
-        auxiliary: false,
-        hanging_indent: 0,
-    }
-}
-
 fn styled(text: &str, role: SpanRole) -> MdSpan {
     MdSpan {
         text: text.to_string(),
@@ -143,7 +115,7 @@ mod tests {
     use nanobuild_tools::{ListDisplay, ListRow, ToolDisplayData};
 
     use super::super::render;
-    use crate::tui::tool_display::{RenderToolContext, RenderToolMember, ToolLogicalLine};
+    use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
     use crate::tui::SpanRole;
 
     fn render_list(display: &ListDisplay) -> Vec<ToolLogicalLine> {
@@ -202,56 +174,5 @@ mod tests {
                         && span.text.contains("too large to list fully")
                 })
         }));
-    }
-
-    #[test]
-    fn grouped_list_renders_each_member_display_with_separator() {
-        let first = ListDisplay {
-            root: "src".into(),
-            rows: vec![ListRow::File {
-                path: "a.rs".into(),
-                depth: 1,
-            }],
-            entry_count: 1,
-            truncated: false,
-        };
-        let second = ListDisplay {
-            root: "tests".into(),
-            rows: vec![ListRow::File {
-                path: "b.rs".into(),
-                depth: 1,
-            }],
-            entry_count: 1,
-            truncated: false,
-        };
-        let data = [ToolDisplayData::List(first), ToolDisplayData::List(second)];
-        let members: Vec<RenderToolMember<'_>> = data
-            .iter()
-            .map(|display| RenderToolMember {
-                name: "list_dir",
-                summary: "list_dir",
-                display: Some(display),
-                output: "",
-                output_base_offset: 0,
-                output_truncated: false,
-            })
-            .collect();
-        let lines = render(RenderToolContext {
-            name: "list_dir_group",
-            display: None,
-            members: &members,
-            output: "should-not-render-as-tree",
-            output_base_offset: 0,
-            output_truncated: false,
-            width: 80,
-            cwd: None,
-        });
-        assert!(lines
-            .iter()
-            .any(|line| line.spans.iter().any(|span| span.text.contains("src"))));
-        assert!(lines
-            .iter()
-            .any(|line| line.spans.iter().any(|span| span.text.contains("tests"))));
-        assert!(lines.iter().any(|line| line.spans.is_empty()));
     }
 }

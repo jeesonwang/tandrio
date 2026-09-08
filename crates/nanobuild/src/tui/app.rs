@@ -5456,6 +5456,8 @@ mod tests {
             selectable: None,
             frame: ToolFrame::None,
             background: None,
+            target: None,
+            header: None,
         };
         let painted = paint_entry_line(line, 80, 0);
         assert_eq!(

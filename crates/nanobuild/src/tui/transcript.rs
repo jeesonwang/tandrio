@@ -2422,8 +2422,14 @@ mod tests {
     #[test]
     fn activity_user_collapse_survives_output_and_failed_finish() {
         for want_collapsed in [false, true] {
-            for name in ["bash", "write_file", "search_replace", "read_file", "list_dir", "grep"]
-            {
+            for name in [
+                "bash",
+                "write_file",
+                "search_replace",
+                "read_file",
+                "list_dir",
+                "grep",
+            ] {
                 let mut model = TranscriptModel::default();
                 model.apply_event(
                     &SessionEvent::ToolStarted {
@@ -3089,9 +3095,16 @@ mod tests {
                     ConversationItem::tool_result("c1", "FIRST_BODY"),
                     serde_json::from_value(serde_json::json!({"type":"tool_result", "tool_call_id":"c2", "content":"SECOND_BODY", "display":display})).unwrap(),
                 ]);
-                t.set_collapsed(t.interactive_ids()[0], false);
+                for id in t.interactive_ids() {
+                    t.set_collapsed(id, false);
+                }
+                let units = crate::tui::activity::scan_activity(t.entries());
+                let mut state = crate::tui::activity::ActivityState::default();
+                if let crate::tui::activity::ActivityUnit::Group(run) = &units[0] {
+                    state.set_expanded(run.group_id, true);
+                }
                 let mut cache = crate::tui::scrollback::ScrollbackCache::new();
-                cache.sync(&t, 80);
+                cache.sync_activity(&t, 80, None, &units, &state, 1);
                 let text = cache
                     .visible_painted(0, 100)
                     .iter()

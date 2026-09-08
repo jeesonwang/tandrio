@@ -6,18 +6,19 @@ use nanobuild_tools::{workspace_display_path, EditDisplay, EditKind, ToolDisplay
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::activity::InteractionTarget;
+use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::tool_display::{render_tool_body, RenderToolContext, RenderToolMember, ToolLogicalLine};
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    ContentRegion, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
+    ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
     TranscriptModel, WrappedRow, TIMESTAMP_COLS,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
-const SEARCH_OUTPUT_VISIBLE_LINES: usize = 16;
 const TOOL_TITLE_INDENT: u8 = 1;
 const TOOL_BODY_INDENT: u8 = 3;
 
@@ -90,6 +91,13 @@ pub(crate) enum ToolLineBg {
     DiffDelete,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderPresentation {
+    pub readonly: bool,
+    pub expanded: bool,
+    pub group: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PaintedLine {
     pub spans: Vec<PaintedSpan>,
@@ -100,6 +108,8 @@ pub(crate) struct PaintedLine {
     pub selectable: Option<SelectableLine>,
     pub frame: ToolFrame,
     pub background: Option<ToolLineBg>,
+    pub target: Option<InteractionTarget>,
+    pub header: Option<HeaderPresentation>,
 }
 
 impl PaintedLine {
@@ -241,26 +251,7 @@ pub(crate) fn render_entry_painted_with_members(
             ..
         } => {
             if *collapsed {
-                if let Some(edit) = edit_header_display(name, display.as_ref()) {
-                    return painted_edit_header(name, edit, *status, true, width, cwd);
-                }
-                let (header, _) = split_tool_header(name, summary, display.as_ref());
-                let header = if name == "read_file" {
-                    read_header(header, display.as_ref(), true, cwd)
-                } else {
-                    header.to_string()
-                };
-                if name == "bash" {
-                    return painted_tool_status_header(name, &header, *status, true, width);
-                }
-                wrap_plain(
-                    &tool_line(name, &header, *status, true, width),
-                    width,
-                    SpanStyle::default(),
-                    LineStyle::ToolHeader(*status),
-                    None,
-                    false,
-                )
+                painted_collapsed_tool_header(name, summary, *status, display.as_ref(), width, cwd)
             } else {
                 painted_tool(
                     name,
@@ -297,7 +288,280 @@ pub(crate) fn render_entry_painted_with_members(
         ),
     };
     normalize_entry_selection_joiners(&mut lines);
+    annotate_card_lines(&mut lines, snapshot);
     lines
+}
+
+pub(crate) fn render_activity_member(
+    entry: &TranscriptEntry,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    let mut lines = render_member_header(entry, width, cwd);
+    if !member_collapsed(entry) {
+        lines.extend(render_member_body(entry, width, cwd));
+    }
+    normalize_entry_selection_joiners(&mut lines);
+    annotate_card_lines(&mut lines, entry);
+    lines
+}
+
+pub(crate) fn render_activity_group(
+    group_id: EntryId,
+    members: &[&TranscriptEntry],
+    expanded: bool,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    let header = ActivityHeader::from_members(members);
+    let status = group_tool_status(members);
+    let mut header_line = painted_activity_header_line(&header, expanded, width, status);
+    header_line.target = Some(InteractionTarget::GroupHeader(group_id));
+    header_line.header = Some(HeaderPresentation {
+        readonly: true,
+        expanded,
+        group: true,
+    });
+    header_line.anchor = AnchorPoint::Header;
+    header_line.anchor_entry_id = Some(group_id);
+    let mut lines = vec![header_line];
+    if !expanded {
+        return lines;
+    }
+    for member in members {
+        lines.extend(render_activity_member(member, width, cwd));
+    }
+    lines
+}
+
+fn painted_activity_header_line(
+    header: &ActivityHeader,
+    expanded: bool,
+    width: usize,
+    status: ToolStatus,
+) -> PaintedLine {
+    let spans = header
+        .spans(expanded, width)
+        .into_iter()
+        .map(PaintedSpan::from)
+        .collect();
+    let mut line = painted_line(spans, LineStyle::ToolHeader(status));
+    line.anchor = AnchorPoint::Header;
+    line
+}
+
+fn group_tool_status(members: &[&TranscriptEntry]) -> ToolStatus {
+    let mut running = false;
+    let mut failed = false;
+    for member in members {
+        if let TranscriptEntry::Tool { status, .. } = member {
+            match status {
+                ToolStatus::Failed => failed = true,
+                ToolStatus::Running => running = true,
+                ToolStatus::Ok => {}
+            }
+        }
+    }
+    if failed {
+        ToolStatus::Failed
+    } else if running {
+        ToolStatus::Running
+    } else {
+        ToolStatus::Ok
+    }
+}
+
+fn member_collapsed(entry: &TranscriptEntry) -> bool {
+    matches!(
+        entry,
+        TranscriptEntry::Thought {
+            collapsed: true,
+            ..
+        } | TranscriptEntry::Tool {
+            collapsed: true,
+            ..
+        }
+    )
+}
+
+fn render_member_header(
+    entry: &TranscriptEntry,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    match entry {
+        TranscriptEntry::Thought { duration, live, .. } => wrap_plain(
+            &thought_header_text(*live, *duration),
+            width,
+            dim_style(),
+            LineStyle::Plain,
+            None,
+            false,
+        ),
+        TranscriptEntry::Tool {
+            name,
+            summary,
+            status,
+            display,
+            ..
+        } => painted_one_line_tool_header(name, summary, *status, display.as_ref(), width, cwd),
+        _ => Vec::new(),
+    }
+}
+
+fn render_member_body(
+    entry: &TranscriptEntry,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    match entry {
+        TranscriptEntry::Thought {
+            text,
+            duration,
+            live,
+            ..
+        } => painted_thought_body(text.as_deref(), *duration, *live, width),
+        TranscriptEntry::Tool {
+            name,
+            summary,
+            output,
+            output_base_offset,
+            output_truncated,
+            status,
+            display,
+            ..
+        } => paint_tool_output(
+            name,
+            summary,
+            output,
+            *output_base_offset,
+            *output_truncated,
+            *status,
+            display.as_ref(),
+            &[],
+            RenderContext { width, cwd },
+            ToolOutputOptions {
+                frame: ToolFrame::None,
+                clip: false,
+            },
+        ),
+        _ => Vec::new(),
+    }
+}
+
+fn painted_collapsed_tool_header(
+    name: &str,
+    summary: &str,
+    status: ToolStatus,
+    display: Option<&ToolDisplayData>,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    if let Some(edit) = edit_header_display(name, display) {
+        return painted_edit_header(name, edit, status, true, width, cwd);
+    }
+    let header = collapsed_tool_header_text(name, summary, display, cwd);
+    if name == "bash" {
+        return painted_tool_status_header(name, &header, status, true, width);
+    }
+    wrap_plain(
+        &tool_line(name, &header, status, true, width),
+        width,
+        SpanStyle::default(),
+        LineStyle::ToolHeader(status),
+        None,
+        false,
+    )
+}
+
+fn painted_one_line_tool_header(
+    name: &str,
+    summary: &str,
+    status: ToolStatus,
+    display: Option<&ToolDisplayData>,
+    width: usize,
+    cwd: Option<&Path>,
+) -> Vec<PaintedLine> {
+    let header = collapsed_tool_header_text(name, summary, display, cwd);
+    let text = tool_line(name, &header, status, true, width);
+    let text = take_prefix_cols(&text, width).to_string();
+    let mut lines = wrap_plain(
+        &text,
+        width.max(1),
+        SpanStyle::default(),
+        LineStyle::ToolHeader(status),
+        None,
+        false,
+    );
+    lines.truncate(1);
+    lines
+}
+
+fn collapsed_tool_header_text(
+    name: &str,
+    summary: &str,
+    display: Option<&ToolDisplayData>,
+    cwd: Option<&Path>,
+) -> String {
+    let (header, _) = split_tool_header(name, summary, display);
+    if name == "read_file" {
+        read_header(header, display, true, cwd)
+    } else {
+        header.to_string()
+    }
+}
+
+fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
+    let target = match entry {
+        TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. } => {
+            Some(InteractionTarget::Member(entry.id()))
+        }
+        _ => None,
+    };
+    let header = match entry {
+        TranscriptEntry::Tool {
+            name, collapsed, ..
+        } => Some(HeaderPresentation {
+            readonly: is_readonly_tool(name),
+            expanded: !*collapsed,
+            group: false,
+        }),
+        TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
+            readonly: false,
+            expanded: !*collapsed,
+            group: false,
+        }),
+        _ => None,
+    };
+    for line in lines {
+        if line.target.is_none() {
+            line.target = target;
+        }
+        if line.anchor_entry_id.is_none() {
+            line.anchor_entry_id = Some(entry.id());
+        }
+        if line.header.is_none() && header.is_some() && is_card_header_line(entry, line) {
+            line.header = header;
+        }
+    }
+}
+
+fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
+    match entry {
+        TranscriptEntry::Tool { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
+        TranscriptEntry::Thought { .. } => {
+            matches!(line.anchor, AnchorPoint::Header)
+                && !line
+                    .spans
+                    .iter()
+                    .any(|span| span.text.contains("unavailable"))
+        }
+        _ => false,
+    }
+}
+
+fn is_readonly_tool(name: &str) -> bool {
+    matches!(name, "read_file" | "list_dir" | "grep")
 }
 
 fn flatten_painted(line: PaintedLine) -> String {
@@ -315,6 +579,16 @@ fn dim_style() -> SpanStyle {
     }
 }
 
+fn thought_header_text(live: bool, duration: Option<std::time::Duration>) -> String {
+    if live {
+        "◆ Thinking…".to_string()
+    } else if let Some(d) = duration {
+        format!("◆ Thought: {}", format_thought(d))
+    } else {
+        "◆ Thought".to_string()
+    }
+}
+
 fn painted_thought(
     text: Option<&str>,
     duration: Option<std::time::Duration>,
@@ -322,40 +596,40 @@ fn painted_thought(
     collapsed: bool,
     width: usize,
 ) -> Vec<PaintedLine> {
-    let header = if live {
-        "◆ Thinking…".to_string()
-    } else if let Some(d) = duration {
-        format!("◆ Thought: {}", format_thought(d))
-    } else {
-        "◆ Thought".to_string()
-    };
-    let mut lines = wrap_plain(&header, width, dim_style(), LineStyle::Plain, None, false);
+    let mut lines = wrap_plain(
+        &thought_header_text(live, duration),
+        width,
+        dim_style(),
+        LineStyle::Plain,
+        None,
+        false,
+    );
     if collapsed {
         return lines;
     }
+    lines.extend(painted_thought_body(text, duration, live, width));
+    lines
+}
+
+fn painted_thought_body(
+    text: Option<&str>,
+    _duration: Option<std::time::Duration>,
+    _live: bool,
+    width: usize,
+) -> Vec<PaintedLine> {
     match text {
         Some(body) if !body.is_empty() => {
-            lines.extend(wrap_plain(
-                body,
-                width,
-                dim_style(),
-                LineStyle::Plain,
-                Some(0),
-                true,
-            ));
+            wrap_plain(body, width, dim_style(), LineStyle::Plain, Some(0), true)
         }
-        _ => {
-            lines.extend(wrap_plain(
-                "Thought details unavailable",
-                width,
-                dim_style(),
-                LineStyle::Plain,
-                Some(0),
-                false,
-            ));
-        }
+        _ => wrap_plain(
+            "Thought details unavailable",
+            width,
+            dim_style(),
+            LineStyle::Plain,
+            Some(0),
+            false,
+        ),
     }
-    lines
 }
 
 fn wrap_plain(
@@ -425,6 +699,8 @@ fn painted_line(spans: Vec<PaintedSpan>, style: LineStyle) -> PaintedLine {
         selectable: None,
         frame: ToolFrame::None,
         background: None,
+        target: None,
+        header: None,
     }
 }
 
@@ -611,9 +887,7 @@ fn read_display_path(path: &str, collapsed: bool, cwd: Option<&Path>) -> String 
 pub(crate) fn tool_label(name: &str) -> &str {
     match name {
         "read_file" => "Read",
-        "read_file_group" => "Read",
         "list_dir" => "List",
-        "list_dir_group" => "List",
         "grep" => "Search",
         "write_file" => "Write",
         "search_replace" => "Edit",
@@ -922,6 +1196,11 @@ pub(crate) fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<Wra
     }
 }
 
+struct ToolOutputOptions {
+    frame: ToolFrame,
+    clip: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn painted_tool(
     name: &str,
@@ -935,7 +1214,7 @@ fn painted_tool(
     context: RenderContext<'_>,
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
-    let (header, command) = split_tool_header(name, summary, display);
+    let (header, _) = split_tool_header(name, summary, display);
     let header = if name == "read_file" {
         read_header(header, display, false, cwd)
     } else {
@@ -959,9 +1238,49 @@ fn painted_tool(
         )
     };
     apply_frame_to_lines(&mut lines, title_frame);
+    lines.extend(paint_tool_output(
+        name,
+        summary,
+        output,
+        output_base_offset,
+        output_truncated,
+        status,
+        display,
+        members,
+        context,
+        ToolOutputOptions {
+            frame: body_frame,
+            clip: clips_tool_output(name, display),
+        },
+    ));
+    lines
+}
 
+fn clips_tool_output(name: &str, display: Option<&ToolDisplayData>) -> bool {
+    if matches!(display, Some(ToolDisplayData::Edit(edit)) if !edit.hunks.is_empty()) {
+        return false;
+    }
+    !matches!(name, "list_dir" | "read_file" | "grep")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tool_output(
+    name: &str,
+    summary: &str,
+    output: &str,
+    output_base_offset: u64,
+    output_truncated: bool,
+    status: ToolStatus,
+    display: Option<&ToolDisplayData>,
+    members: &[TranscriptEntry],
+    context: RenderContext<'_>,
+    opts: ToolOutputOptions,
+) -> Vec<PaintedLine> {
+    let RenderContext { width, cwd } = context;
+    let (_, command) = split_tool_header(name, summary, display);
+    let body_frame = opts.frame;
     let output_width = width.saturating_sub(body_frame.cols()).max(1);
-    let member_views: Vec<RenderToolMember<'_>> = if name == "read_file" {
+    let member_views: Vec<RenderToolMember<'_>> = if name == "read_file" || members.is_empty() {
         Vec::new()
     } else {
         members.iter().filter_map(render_tool_member).collect()
@@ -978,6 +1297,7 @@ fn painted_tool(
     });
     let logical = &body.lines;
     let owns_command = logical.iter().any(logical_line_has_command_prompt);
+    let mut lines = Vec::new();
     if let Some(command) = command {
         if !owns_command {
             lines.extend(prefixed_command_lines(command, width, status));
@@ -1038,25 +1358,14 @@ fn painted_tool(
             );
         }
     }
-    let visible_lines = if name == "grep" {
-        SEARCH_OUTPUT_VISIBLE_LINES
-    } else {
-        TOOL_OUTPUT_VISIBLE_LINES
-    };
     let mut hidden_marker_offset = None;
-    // Edit hunks already contain bounded context. Generic head/tail clipping can
-    // discard the actual modifications, so retain the structured diff in full.
-    let hidden = if matches!(display, Some(ToolDisplayData::Edit(edit)) if !edit.hunks.is_empty())
-        || matches!(
-            name,
-            "list_dir" | "read_file" | "read_file_group" | "list_dir_group"
-        ) {
+    let hidden = if !opts.clip {
         0
     } else {
-        let hidden = body_rows.len().saturating_sub(visible_lines);
+        let hidden = body_rows.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
         if hidden > 0 {
-            let first = visible_lines / 2;
-            let last = visible_lines.saturating_sub(first);
+            let first = TOOL_OUTPUT_VISIBLE_LINES / 2;
+            let last = TOOL_OUTPUT_VISIBLE_LINES.saturating_sub(first);
             let tail = body_rows.split_off(body_rows.len().saturating_sub(last));
             body_rows.truncate(first);
             body_rows.extend(tail);
@@ -1074,7 +1383,7 @@ fn painted_tool(
         .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true, body_frame))
         .collect::<Vec<_>>();
     if hidden > 0 {
-        let marker_index = visible_lines / 2;
+        let marker_index = TOOL_OUTPUT_VISIBLE_LINES / 2;
         let marker_offset = hidden_marker_offset.unwrap_or(output_base_offset);
         painted_rows.insert(
             marker_index.min(painted_rows.len()),
@@ -1112,7 +1421,9 @@ fn painted_tool(
                 source_offset: source_offset - base,
             };
             if let Some((index, _)) = member {
-                line.anchor_entry_id = Some(members[index].id());
+                if let Some(member) = members.get(index) {
+                    line.anchor_entry_id = Some(member.id());
+                }
                 for span in &mut line.spans {
                     if let Some(range) = &mut span.source_range {
                         range.start -= base;
@@ -1323,9 +1634,7 @@ pub(crate) fn tool_output_spans(name: &str, output: &str, output_base_offset: u6
 fn classify_output_line(name: &str, line: &str, start: u64) -> Vec<MdSpan> {
     match name {
         "grep" => highlight_search_line(line, start),
-        "read_file" | "read_file_group" | "list_dir" | "list_dir_group" => {
-            highlight_path_line(line, start)
-        }
+        "read_file" | "list_dir" => highlight_path_line(line, start),
         _ => vec![md_span(line, SpanRole::Plain, start)],
     }
 }

@@ -5,35 +5,14 @@ use nanobuild_tools::{ReadDisplay, ToolDisplayData};
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
-use crate::tui::tool_display::{RenderToolContext, RenderToolMember, ToolLogicalLine};
+use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
 use crate::tui::{MdSpan, SpanRole, SpanStyle};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
-    if ctx.name == "read_file_group" {
-        if let Some(lines) = render_members(ctx.members) {
-            return lines;
-        }
-    }
     match ctx.display {
         Some(ToolDisplayData::Read(display)) => render_display(display),
         _ => render_generic(ctx),
     }
-}
-
-fn render_members(members: &[RenderToolMember<'_>]) -> Option<Vec<ToolLogicalLine>> {
-    let mut lines = Vec::new();
-    let mut rendered = false;
-    for member in members {
-        let Some(ToolDisplayData::Read(display)) = member.display else {
-            continue;
-        };
-        if rendered {
-            lines.push(group_separator());
-        }
-        lines.extend(render_member_display(display));
-        rendered = true;
-    }
-    rendered.then_some(lines)
 }
 
 fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
@@ -55,25 +34,6 @@ fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
         lines.push(marker_line("… truncated"));
     }
     lines
-}
-
-fn render_member_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
-    let mut lines = vec![path_line(display)];
-    lines.extend(render_display(display));
-    lines
-}
-
-pub(crate) fn path_line(display: &ReadDisplay) -> ToolLogicalLine {
-    ToolLogicalLine {
-        spans: vec![
-            styled(&display.path, SpanRole::ToolPath),
-            plain("  "),
-            styled(&range_text(display), SpanRole::ToolAuxiliary),
-        ],
-        joiner: SelectionJoiner::Boundary,
-        auxiliary: false,
-        hanging_indent: 0,
-    }
 }
 
 pub(crate) fn range_text(display: &ReadDisplay) -> String {
@@ -123,15 +83,6 @@ fn code_line(
         joiner: SelectionJoiner::Newline,
         auxiliary: false,
         hanging_indent: hanging,
-    }
-}
-
-fn group_separator() -> ToolLogicalLine {
-    ToolLogicalLine {
-        spans: Vec::new(),
-        joiner: SelectionJoiner::Boundary,
-        auxiliary: false,
-        hanging_indent: 0,
     }
 }
 
@@ -193,7 +144,7 @@ mod tests {
     use nanobuild_tools::{ReadDisplay, ToolDisplayData};
 
     use super::super::render;
-    use crate::tui::tool_display::{RenderToolContext, RenderToolMember, ToolLogicalLine};
+    use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
     use crate::tui::wrap::{wrap_spans_with_options, WrapOptions};
     use crate::tui::SpanRole;
 
@@ -249,39 +200,6 @@ mod tests {
             cwd: None,
         });
         wrap_code_lines(&logical, width)
-    }
-
-    fn render_grouped_reads(displays: &[ReadDisplay]) -> Vec<ToolLogicalLine> {
-        let data: Vec<ToolDisplayData> = displays
-            .iter()
-            .cloned()
-            .map(ToolDisplayData::Read)
-            .collect();
-        let members: Vec<RenderToolMember<'_>> = data
-            .iter()
-            .map(|display| RenderToolMember {
-                name: "read_file",
-                summary: "read_file",
-                display: Some(display),
-                output: "",
-                output_base_offset: 0,
-                output_truncated: false,
-            })
-            .collect();
-        render(RenderToolContext {
-            name: "read_file_group",
-            display: None,
-            members: &members,
-            output: "1|should-not-render-as-code",
-            output_base_offset: 0,
-            output_truncated: false,
-            width: 80,
-            cwd: None,
-        })
-    }
-
-    fn line_is_group_separator(line: &ToolLogicalLine) -> bool {
-        line.spans.iter().all(|span| span.text.is_empty())
     }
 
     fn render_read(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
@@ -346,23 +264,6 @@ mod tests {
             .style;
 
         assert_eq!(inside_style, comment_style);
-    }
-
-    #[test]
-    fn grouped_read_renders_each_member_display_with_separator() {
-        let lines = render_grouped_reads(&[
-            sample_read("a.rs", 1, "fn a() {}"),
-            sample_read("b.rs", 1, "fn b() {}"),
-        ]);
-        assert!(lines
-            .iter()
-            .any(|line| line.spans.iter().any(|span| span.text.contains("a.rs"))));
-        assert!(lines
-            .iter()
-            .any(|line| line.spans.iter().any(|span| span.text.contains("b.rs"))));
-        assert!(lines
-            .iter()
-            .any(|line| line.auxiliary && line.spans.is_empty() || line_is_group_separator(line)));
     }
 
     #[test]

@@ -2,14 +2,15 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use super::activity::{scan_activity, ActivityRun, ActivityState, ActivityUnit};
+use super::activity_header::ActivityHeader;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
 };
 use super::{
-    render_entry_painted_with_members, EntryId, LineStyle, PaintedLine, ToolFrame, ToolStatus,
-    TranscriptEntry, TranscriptModel,
+    render_activity_group, render_entry_painted_with_members, EntryId, LineStyle, PaintedLine,
+    ToolFrame, ToolStatus, TranscriptEntry, TranscriptModel,
 };
-use nanobuild_tools::ToolDisplayData;
 
 const RENDERER_STYLE_GENERATION: u64 = 1;
 
@@ -62,15 +63,16 @@ struct CachedEntry {
     snapshot: TranscriptEntry,
     member_keys: Vec<MemberCacheKey>,
     style_generation: u64,
+    group_expanded: Option<bool>,
 }
 
 struct DisplayEntry<'a> {
     entry_index: usize,
     member_ids: Vec<EntryId>,
-    member_output_ranges: Vec<MemberOutputRange>,
     snapshot: Cow<'a, TranscriptEntry>,
     members: Vec<&'a TranscriptEntry>,
     gap_after: usize,
+    group_expanded: Option<bool>,
 }
 
 #[cfg(test)]
@@ -98,7 +100,7 @@ impl DisplayEntry<'_> {
                 matches!(
                     member,
                     TranscriptEntry::Tool { name, .. }
-                        if !matches!(name.as_str(), "read_file_group" | "list_dir_group")
+                        if name.as_str() != "activity_group"
                 ) && !std::ptr::eq(*member, self.snapshot.as_ref())
             })
     }
@@ -106,18 +108,7 @@ impl DisplayEntry<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MemberCacheKey {
-    id: EntryId,
-    display: Option<ToolDisplayData>,
-    output: String,
-    output_base_offset: u64,
-    output_truncated: bool,
-}
-
-#[derive(Clone, Copy)]
-struct MemberOutputRange {
-    id: EntryId,
-    start: u64,
-    end: u64,
+    entry: TranscriptEntry,
 }
 
 pub(crate) struct LineHit {
@@ -135,6 +126,8 @@ pub(crate) struct ScrollbackCache {
     total_lines: usize,
     generation: u64,
     render_revision: Option<u64>,
+    activity_revision: Option<u64>,
+    session_epoch: Option<u64>,
     style_generation: u64,
     #[cfg(test)]
     display_builds: usize,
@@ -155,11 +148,15 @@ impl Default for ScrollbackCache {
                 selectable: None,
                 frame: ToolFrame::None,
                 background: None,
+                target: None,
+                header: None,
             },
             last_index: HashMap::new(),
             total_lines: 0,
             generation: 0,
             render_revision: None,
+            activity_revision: None,
+            session_epoch: None,
             style_generation: RENDERER_STYLE_GENERATION,
             #[cfg(test)]
             display_builds: 0,
@@ -183,11 +180,29 @@ impl ScrollbackCache {
         width: usize,
         cwd: Option<&Path>,
     ) {
+        let units = scan_activity(model.entries());
+        self.sync_activity(model, width, cwd, &units, empty_activity_state(), 0);
+    }
+
+    pub(crate) fn sync_activity(
+        &mut self,
+        model: &TranscriptModel,
+        width: usize,
+        cwd: Option<&Path>,
+        units: &[ActivityUnit],
+        state: &ActivityState,
+        session_epoch: u64,
+    ) {
         let width = width.max(1);
         let cwd_changed = self.cwd.as_deref() != cwd;
         let style_changed = self.style_generation != RENDERER_STYLE_GENERATION;
         let width_changed = self.width != width || cwd_changed || style_changed;
-        if !width_changed && self.render_revision == Some(model.render_revision()) {
+        let epoch_changed = self.session_epoch != Some(session_epoch);
+        if !width_changed
+            && !epoch_changed
+            && self.render_revision == Some(model.render_revision())
+            && self.activity_revision == Some(state.revision())
+        {
             return;
         }
         let model_entries = model.entries();
@@ -195,9 +210,9 @@ impl ScrollbackCache {
         {
             self.display_builds = self.display_builds.saturating_add(1);
         }
-        let entries = display_entries(model_entries);
+        let entries = display_entries(model_entries, units, state);
         let cached_len = self.entries.len();
-        if width_changed {
+        if width_changed || epoch_changed {
             self.entries.clear();
             self.width = width;
             self.cwd = cwd.map(Path::to_path_buf);
@@ -211,6 +226,7 @@ impl ScrollbackCache {
             .take_while(|(cached, entry)| {
                 cached.id == entry.snapshot.id()
                     && cached.member_ids == entry.member_ids
+                    && cached.group_expanded == entry.group_expanded
                     && cached.snapshot == *entry.snapshot.as_ref()
                     && cached.member_keys.len() == entry.members.len()
                     && cached
@@ -222,7 +238,8 @@ impl ScrollbackCache {
                     && cached.style_generation == RENDERER_STYLE_GENERATION
             })
             .count();
-        let changed = width_changed || common != cached_len || common != entries.len();
+        let changed =
+            width_changed || epoch_changed || common != cached_len || common != entries.len();
         self.entries.truncate(common);
 
         let mut start_line = self.entries.last().map(cached_entry_end).unwrap_or(0);
@@ -249,11 +266,14 @@ impl ScrollbackCache {
                 snapshot: entry.snapshot.as_ref().clone(),
                 member_keys: member_cache_keys(entry),
                 style_generation: RENDERER_STYLE_GENERATION,
+                group_expanded: entry.group_expanded,
             });
             start_line += len + entry.gap_after;
         }
         self.total_lines = start_line;
         self.render_revision = Some(model.render_revision());
+        self.activity_revision = Some(state.revision());
+        self.session_epoch = Some(session_epoch);
         if changed {
             self.generation = self.generation.saturating_add(1);
         }
@@ -582,28 +602,26 @@ impl ScrollbackCache {
     }
 }
 
-fn display_entries(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
-    let mut display = Vec::with_capacity(entries.len());
-    let mut index = 0usize;
-    while index < entries.len() {
-        let Some(name) = completed_groupable_tool(&entries[index]) else {
-            display.push(single_display_entry(index, &entries[index]));
-            index += 1;
-            continue;
-        };
+fn empty_activity_state() -> &'static ActivityState {
+    static STATE: std::sync::OnceLock<ActivityState> = std::sync::OnceLock::new();
+    STATE.get_or_init(ActivityState::default)
+}
 
-        let mut end = index + 1;
-        while end < entries.len() && completed_groupable_tool(&entries[end]) == Some(name) {
-            end += 1;
+fn display_entries<'a>(
+    entries: &'a [TranscriptEntry],
+    units: &[ActivityUnit],
+    state: &ActivityState,
+) -> Vec<DisplayEntry<'a>> {
+    let mut display = Vec::with_capacity(units.len());
+    for unit in units {
+        match unit {
+            ActivityUnit::Single(index) => {
+                display.push(single_display_entry(*index, &entries[*index]));
+            }
+            ActivityUnit::Group(run) => {
+                display.push(activity_group_entry(entries, run, state));
+            }
         }
-        if end - index == 1 {
-            display.push(single_display_entry(index, &entries[index]));
-            index = end;
-            continue;
-        }
-
-        display.push(grouped_display_entry(index, &entries[index..end], name));
-        index = end;
     }
     for index in 0..display.len() {
         let gap_after = display.get(index + 1).map_or(1, |next| {
@@ -618,10 +636,65 @@ fn single_display_entry<'a>(entry_index: usize, entry: &'a TranscriptEntry) -> D
     DisplayEntry {
         entry_index,
         member_ids: vec![entry.id()],
-        member_output_ranges: Vec::new(),
         snapshot: Cow::Borrowed(entry),
         members: vec![entry],
         gap_after: 0,
+        group_expanded: None,
+    }
+}
+
+fn activity_group_entry<'a>(
+    entries: &'a [TranscriptEntry],
+    run: &ActivityRun,
+    state: &ActivityState,
+) -> DisplayEntry<'a> {
+    let members: Vec<&'a TranscriptEntry> = run
+        .entry_range
+        .clone()
+        .map(|index| &entries[index])
+        .collect();
+    let expanded = state.expanded(run.group_id);
+    let header = ActivityHeader::from_members(&members);
+    let status = group_status(&members);
+    DisplayEntry {
+        entry_index: run.entry_range.start,
+        member_ids: run.members.clone(),
+        snapshot: Cow::Owned(TranscriptEntry::Tool {
+            id: run.group_id,
+            call_id: None,
+            name: "activity_group".to_string(),
+            summary: header.label(),
+            output: String::new(),
+            output_base_offset: 0,
+            output_truncated: false,
+            collapsed: !expanded,
+            status,
+            display: None,
+        }),
+        members,
+        gap_after: 0,
+        group_expanded: Some(expanded),
+    }
+}
+
+fn group_status(members: &[&TranscriptEntry]) -> ToolStatus {
+    let mut running = false;
+    let mut failed = false;
+    for member in members {
+        if let TranscriptEntry::Tool { status, .. } = member {
+            match status {
+                ToolStatus::Failed => failed = true,
+                ToolStatus::Running => running = true,
+                ToolStatus::Ok => {}
+            }
+        }
+    }
+    if failed {
+        ToolStatus::Failed
+    } else if running {
+        ToolStatus::Running
+    } else {
+        ToolStatus::Ok
     }
 }
 
@@ -634,105 +707,21 @@ fn member_cache_keys(entry: &DisplayEntry<'_>) -> Vec<MemberCacheKey> {
 }
 
 fn member_cache_key(entry: &TranscriptEntry) -> MemberCacheKey {
-    match entry {
-        TranscriptEntry::Tool {
-            id,
-            display,
-            output,
-            output_base_offset,
-            output_truncated,
-            ..
-        } => MemberCacheKey {
-            id: *id,
-            display: display.clone(),
-            output: output.clone(),
-            output_base_offset: *output_base_offset,
-            output_truncated: *output_truncated,
-        },
-        other => MemberCacheKey {
-            id: other.id(),
-            display: None,
-            output: String::new(),
-            output_base_offset: 0,
-            output_truncated: false,
-        },
+    MemberCacheKey {
+        entry: entry.clone(),
     }
 }
 
 impl MemberCacheKey {
     fn matches(&self, entry: &TranscriptEntry) -> bool {
-        match entry {
-            TranscriptEntry::Tool {
-                id,
-                display,
-                output,
-                output_base_offset,
-                output_truncated,
-                ..
-            } => {
-                self.id == *id
-                    && self.display.as_ref() == display.as_ref()
-                    && self.output == *output
-                    && self.output_base_offset == *output_base_offset
-                    && self.output_truncated == *output_truncated
-            }
-            other => self.id == other.id() && self.display.is_none() && self.output.is_empty(),
-        }
-    }
-}
-
-fn grouped_display_entry<'a>(
-    entry_index: usize,
-    members: &'a [TranscriptEntry],
-    name: &str,
-) -> DisplayEntry<'a> {
-    let id = members[0].id();
-    let member_ids = members.iter().map(TranscriptEntry::id).collect::<Vec<_>>();
-    let collapsed = members.iter().all(tool_collapsed);
-    let mut summaries = String::new();
-    let mut member_output_ranges = Vec::with_capacity(members.len());
-    for member in members {
-        let TranscriptEntry::Tool { summary, .. } = member else {
-            continue;
-        };
-        if !summaries.is_empty() {
-            summaries.push('\n');
-        }
-        let start = summaries.len() as u64;
-        summaries.push_str(summary);
-        member_output_ranges.push(MemberOutputRange {
-            id: member.id(),
-            start,
-            end: summaries.len() as u64,
-        });
-    }
-    let unit = group_unit(name, members.len());
-    DisplayEntry {
-        entry_index,
-        member_ids,
-        member_output_ranges,
-        snapshot: Cow::Owned(TranscriptEntry::Tool {
-            id,
-            call_id: None,
-            name: match name {
-                "list_dir" => "list_dir_group".to_string(),
-                "read_file" => "read_file_group".to_string(),
-                _ => unreachable!("only groupable tools reach grouped_display_entry"),
-            },
-            summary: format!("{} {unit}", members.len()),
-            output: summaries,
-            output_base_offset: 0,
-            output_truncated: false,
-            collapsed,
-            status: ToolStatus::Ok,
-            display: None,
-        }),
-        members: members.iter().collect(),
-        gap_after: 0,
+        &self.entry == entry
     }
 }
 
 fn collapsed_activity(entry: &DisplayEntry<'_>) -> bool {
+    if let Some(expanded) = entry.group_expanded {
+        return !expanded;
+    }
     matches!(
         entry.snapshot.as_ref(),
         TranscriptEntry::Thought {
@@ -749,115 +738,49 @@ fn cached_entry_end(entry: &CachedEntry) -> usize {
     entry.start_line + entry.lines.len() + entry.gap_after
 }
 
-fn tool_collapsed(entry: &TranscriptEntry) -> bool {
-    matches!(
-        entry,
-        TranscriptEntry::Tool {
-            collapsed: true,
-            ..
-        }
-    )
-}
-
-fn group_unit(name: &str, count: usize) -> &'static str {
-    match (name, count) {
-        ("read_file", 1) => "file",
-        ("read_file", _) => "files",
-        ("list_dir", 1) => "directory",
-        ("list_dir", _) => "directories",
-        _ => unreachable!("only groupable tools reach group_unit"),
-    }
-}
-
-fn completed_groupable_tool(entry: &TranscriptEntry) -> Option<&str> {
-    match entry {
-        TranscriptEntry::Tool {
-            name,
-            status: ToolStatus::Ok,
-            ..
-        } if matches!(name.as_str(), "read_file" | "list_dir") => Some(name),
-        _ => None,
-    }
-}
-
 fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> Vec<CachedLine> {
     let snapshot = entry.snapshot.as_ref();
-    let owned_members: Vec<TranscriptEntry> = if entry.members.len() == 1
-        && entry
-            .members
-            .first()
-            .is_some_and(|member| std::ptr::eq(*member, snapshot))
-    {
-        Vec::new()
+    let painted = if matches!(
+        snapshot,
+        TranscriptEntry::Tool { name, .. } if name == "activity_group"
+    ) {
+        render_activity_group(
+            snapshot.id(),
+            &entry.members,
+            entry.group_expanded.unwrap_or(false),
+            width,
+            cwd,
+        )
     } else {
-        entry
-            .members
-            .iter()
-            .map(|member| (*member).clone())
-            .collect()
+        let owned_members: Vec<TranscriptEntry> = if entry.members.len() == 1
+            && entry
+                .members
+                .first()
+                .is_some_and(|member| std::ptr::eq(*member, snapshot))
+        {
+            Vec::new()
+        } else {
+            entry
+                .members
+                .iter()
+                .map(|member| (*member).clone())
+                .collect()
+        };
+        let members = if owned_members.is_empty() {
+            std::slice::from_ref(snapshot)
+        } else {
+            owned_members.as_slice()
+        };
+        render_entry_painted_with_members(snapshot, members, width, cwd)
     };
-    let members = if owned_members.is_empty() {
-        std::slice::from_ref(snapshot)
-    } else {
-        owned_members.as_slice()
-    };
-    render_entry_painted_with_members(snapshot, members, width, cwd)
+    painted
         .into_iter()
-        .map(|mut painted| {
-            let (anchor_entry_id, source_base) = match (painted.anchor_entry_id, painted.anchor) {
-                (Some(id), _) => (id, 0),
-                (
-                    None,
-                    AnchorPoint::Content {
-                        region: ContentRegion::ToolOutput,
-                        source_offset,
-                    },
-                ) => entry
-                    .member_output_ranges
-                    .iter()
-                    .find(|range| range.start <= source_offset && source_offset < range.end)
-                    .map_or((snapshot.id(), 0), |range| (range.id, range.start)),
-                _ => (snapshot.id(), 0),
-            };
-            if source_base > 0 {
-                if let AnchorPoint::Content {
-                    region,
-                    source_offset,
-                } = painted.anchor
-                {
-                    painted.anchor = AnchorPoint::Content {
-                        region,
-                        source_offset: source_offset.saturating_sub(source_base),
-                    };
-                }
-                for span in &mut painted.spans {
-                    if let Some(range) = span.source_range.as_mut() {
-                        range.start = range.start.saturating_sub(source_base);
-                        range.end = range.end.saturating_sub(source_base);
-                    }
-                }
-            }
-            CachedLine {
-                interactive_header: is_interactive_header(snapshot, &painted),
-                anchor_entry_id,
-                painted,
-            }
+        .map(|painted| CachedLine {
+            interactive_header: painted.header.is_some(),
+            anchor_entry_id: painted.anchor_entry_id.unwrap_or(snapshot.id()),
+            painted,
         })
         .collect()
-}
-
-fn is_interactive_header(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
-    match entry {
-        TranscriptEntry::Tool { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
-        TranscriptEntry::Thought { .. } => {
-            matches!(line.anchor, AnchorPoint::Header)
-                && !line
-                    .spans
-                    .iter()
-                    .any(|span| span.text.contains("unavailable"))
-        }
-        _ => false,
-    }
 }
 
 fn resolve_content_line(
@@ -1127,7 +1050,212 @@ mod tests {
     }
 
     fn display_entries_for_test(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
-        display_entries(entries)
+        let units = scan_activity(entries);
+        display_entries(entries, &units, &ActivityState::default())
+    }
+
+    fn sync_groups(
+        cache: &mut ScrollbackCache,
+        model: &TranscriptModel,
+        width: usize,
+        expand: bool,
+    ) {
+        let units = scan_activity(model.entries());
+        let mut state = ActivityState::default();
+        if expand {
+            for unit in &units {
+                if let ActivityUnit::Group(run) = unit {
+                    state.set_expanded(run.group_id, true);
+                }
+            }
+        }
+        cache.sync_activity(model, width, None, &units, &state, 1);
+    }
+
+    #[test]
+    fn activity_toggle_invalidates_without_model_change() {
+        use crate::tui::activity::{scan_activity, ActivityState, ActivityUnit};
+        let mut model = TranscriptModel::default();
+        finish_tool(&mut model, "a", "read_file", "a.rs");
+        finish_tool(&mut model, "b", "grep", "needle");
+        let units = scan_activity(model.entries());
+        let ActivityUnit::Group(run) = &units[0] else {
+            panic!("group")
+        };
+        let mut state = ActivityState::default();
+        let mut cache = ScrollbackCache::new();
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        let before = cache.total_lines();
+        let revision = model.render_revision();
+        state.set_expanded(run.group_id, true);
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        assert_eq!(revision, model.render_revision());
+        assert!(cache.total_lines() > before);
+        state.set_expanded(run.group_id, false);
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        assert_eq!(cache.total_lines(), before);
+    }
+
+    fn finish_search_with_hits(
+        model: &mut TranscriptModel,
+        call_id: &str,
+        truncated: bool,
+        hits: usize,
+    ) {
+        use nanobuild_tools::{SearchDisplay, SearchGroup, SearchLine, SearchLineKind};
+        let lines = (1..=hits)
+            .map(|n| SearchLine {
+                line_number: n,
+                kind: SearchLineKind::Match,
+                text: format!("hit-{n}"),
+                matched_ranges: Vec::new(),
+            })
+            .collect();
+        let display = Some(ToolDisplayData::Search(SearchDisplay {
+            pattern: "needle".into(),
+            scope: ".".into(),
+            truncated,
+            groups: vec![SearchGroup {
+                path: "a.rs".into(),
+                lines,
+            }],
+        }));
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: call_id.into(),
+                name: "grep".into(),
+                summary: "needle".into(),
+                display: display.clone(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: "grep".into(),
+                ok: true,
+                summary: "needle".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display,
+            },
+            now(),
+            tick(),
+        );
+    }
+
+    #[test]
+    fn search_full_results_match_in_group_and_single_card() {
+        let mut single = TranscriptModel::default();
+        finish_search_with_hits(&mut single, "s1", true, 24);
+        single.set_collapsed(single.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&single, 80);
+        let single_lines: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            single_lines.iter().any(|line| line.contains("hit-1")),
+            "{single_lines:?}"
+        );
+        assert!(
+            single_lines.iter().any(|line| line.contains("hit-24")),
+            "{single_lines:?}"
+        );
+        assert!(
+            !single_lines.iter().any(|line| line.contains("… +")),
+            "search must not clip returned hits: {single_lines:?}"
+        );
+        assert!(
+            single_lines.iter().any(|line| line.contains("… truncated")),
+            "structured truncated marker must remain: {single_lines:?}"
+        );
+
+        let mut grouped = TranscriptModel::default();
+        finish_tool(&mut grouped, "r1", "read_file", "b.rs");
+        finish_search_with_hits(&mut grouped, "s1", true, 24);
+        grouped.set_collapsed(grouped.entries()[1].id(), false);
+        sync_groups(&mut cache, &grouped, 80, true);
+        let group_lines: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            group_lines.iter().any(|line| line.contains("hit-1")),
+            "{group_lines:?}"
+        );
+        assert!(
+            group_lines.iter().any(|line| line.contains("hit-24")),
+            "{group_lines:?}"
+        );
+        assert!(
+            !group_lines.iter().any(|line| line.contains("… +")),
+            "in-group search must not clip returned hits: {group_lines:?}"
+        );
+        assert!(
+            group_lines.iter().any(|line| line.contains("… truncated")),
+            "in-group truncated marker must remain: {group_lines:?}"
+        );
+        assert!(
+            group_lines.iter().all(|line| !line.contains('│')),
+            "in-group search must not use the tool rail: {group_lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_group_keeps_two_read_bodies_and_restores_after_collapse() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "a", "src/a.rs", "fn a() {}");
+        finish_read_with_display(&mut model, "b", "src/b.rs", "fn b() {}");
+        let first = model.entries()[0].id();
+        let second = model.entries()[1].id();
+        model.set_collapsed(first, false);
+        model.set_collapsed(second, false);
+        let units = scan_activity(model.entries());
+        let ActivityUnit::Group(run) = &units[0] else {
+            panic!("group")
+        };
+        let mut state = ActivityState::default();
+        state.set_expanded(run.group_id, true);
+        let mut cache = ScrollbackCache::new();
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        let expanded: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        let path_hits = expanded.iter().filter(|line| line.contains("a.rs")).count();
+        assert_eq!(
+            path_hits, 1,
+            "single Read path must appear once: {expanded:?}"
+        );
+        assert!(expanded.iter().any(|line| line.contains("fn a()")));
+        assert!(expanded.iter().any(|line| line.contains("fn b()")));
+
+        state.set_expanded(run.group_id, false);
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        let collapsed: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(collapsed.iter().all(|line| !line.contains("fn a()")));
+        assert!(collapsed.iter().all(|line| !line.contains("fn b()")));
+
+        state.set_expanded(run.group_id, true);
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        let restored: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(restored.iter().any(|line| line.contains("fn a()")));
+        assert!(restored.iter().any(|line| line.contains("fn b()")));
+        assert_eq!(expanded, restored);
     }
 
     #[test]
@@ -1137,7 +1265,7 @@ mod tests {
         let grouped = [first.clone(), second.clone()];
         let entries = display_entries_for_test(&grouped);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].snapshot_name(), "read_file_group");
+        assert_eq!(entries[0].snapshot_name(), "activity_group");
         assert_eq!(entries[0].member_names(), ["read_file", "read_file"]);
         assert!(entries[0].members_are_original_tools());
     }
@@ -1157,7 +1285,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["◆ Read  3 files", ""]);
+        assert_eq!(lines, ["› Read 3 files", ""]);
     }
 
     #[test]
@@ -1166,10 +1294,8 @@ mod tests {
         finish_tool(&mut model, "c1", "read_file", "src/app.rs");
         finish_tool(&mut model, "c2", "read_file", "src/render.rs");
         finish_tool(&mut model, "c3", "read_file", "src/theme.rs");
-        model.set_collapsed(model.entries()[0].id(), false);
         let mut cache = ScrollbackCache::new();
-
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
 
         let lines = cache
             .visible_painted(0, cache.total_lines())
@@ -1179,12 +1305,16 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "│ ◆ Read  3 files",
-                "│   src/app.rs",
-                "│   src/render.rs",
-                "│   src/theme.rs",
+                "⌄ Read 3 files",
+                "◆ Read  app.rs",
+                "◆ Read  render.rs",
+                "◆ Read  theme.rs",
                 "",
             ]
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains('│')),
+            "activity groups must not use the tool rail: {lines:?}"
         );
     }
 
@@ -1304,13 +1434,15 @@ mod tests {
         let mut model = TranscriptModel::default();
         finish_read_with_display(&mut model, "c1", "a.rs", "fn a() {}");
         finish_read_with_display(&mut model, "c2", "b.rs", "fn b() {}");
-        let id = model.entries()[0].id();
+        let first = model.entries()[0].id();
+        let second = model.entries()[1].id();
+        model.set_collapsed(first, false);
+        model.set_collapsed(second, false);
         let mut cache = ScrollbackCache::new();
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, false);
         let collapsed_height = cache.total_lines();
 
-        model.set_collapsed(id, false);
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
         let lines = cache
             .visible_painted(0, cache.total_lines())
             .into_iter()
@@ -1324,6 +1456,10 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("b.rs")));
         assert!(lines.iter().any(|line| line.contains("fn a")));
         assert!(lines.iter().any(|line| line.contains("fn b")));
+        assert!(
+            lines.iter().all(|line| !line.contains('│')),
+            "grouped reads must not use the tool rail: {lines:?}"
+        );
     }
 
     #[test]
@@ -1347,13 +1483,15 @@ mod tests {
                 depth: 1,
             }],
         );
-        let id = model.entries()[0].id();
+        let first = model.entries()[0].id();
+        let second = model.entries()[1].id();
+        model.set_collapsed(first, false);
+        model.set_collapsed(second, false);
         let mut cache = ScrollbackCache::new();
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, false);
         let collapsed_height = cache.total_lines();
 
-        model.set_collapsed(id, false);
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
         let lines = cache
             .visible_painted(0, cache.total_lines())
             .into_iter()
@@ -1367,6 +1505,10 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("tests")));
         assert!(lines.iter().any(|line| line.contains("a.rs")));
         assert!(lines.iter().any(|line| line.contains("b.rs")));
+        assert!(
+            lines.iter().all(|line| !line.contains('│')),
+            "grouped lists must not use the tool rail: {lines:?}"
+        );
     }
 
     #[test]
@@ -1380,10 +1522,8 @@ mod tests {
                 &format!("src/file-{index}.rs"),
             );
         }
-        model.set_collapsed(model.entries()[0].id(), false);
         let mut cache = ScrollbackCache::new();
-
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
 
         let lines = cache
             .visible_painted(0, cache.total_lines())
@@ -1394,6 +1534,10 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("file-0.rs")));
         assert!(lines.iter().any(|line| line.contains("file-11.rs")));
         assert!(!lines.iter().any(|line| line.contains("… +")));
+        assert!(
+            lines.iter().all(|line| !line.contains('│')),
+            "long read groups must not use the tool rail: {lines:?}"
+        );
     }
 
     #[test]
@@ -1407,10 +1551,8 @@ mod tests {
                 &format!("dir-{index}"),
             );
         }
-        model.set_collapsed(model.entries()[0].id(), false);
         let mut cache = ScrollbackCache::new();
-
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
 
         let lines = cache
             .visible_painted(0, cache.total_lines())
@@ -1421,10 +1563,14 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("dir-0")));
         assert!(lines.iter().any(|line| line.contains("dir-11")));
         assert!(!lines.iter().any(|line| line.contains("… +")));
+        assert!(
+            lines.iter().all(|line| !line.contains('│')),
+            "long list groups must not use the tool rail: {lines:?}"
+        );
     }
 
     #[test]
-    fn read_and_list_runs_form_separate_groups() {
+    fn mixed_read_and_list_form_one_activity_group() {
         let mut model = TranscriptModel::default();
         finish_tool(&mut model, "r1", "read_file", "src/app.rs");
         finish_tool(&mut model, "r2", "read_file", "src/render.rs");
@@ -1439,7 +1585,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["◆ Read  2 files", "◆ List  2 directories", ""]);
+        assert_eq!(lines, ["› Read 2 files, Listed 2 dirs", ""]);
     }
 
     #[test]
@@ -1488,17 +1634,18 @@ mod tests {
             .into_iter()
             .map(|line| flatten(line).trim_end().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(lines.len(), 10, "semantic gaps missing: {lines:?}");
+        assert_eq!(lines.len(), 8, "semantic gaps missing: {lines:?}");
         assert_eq!(lines[0], "first reply");
         assert_eq!(lines[1], "");
-        assert!(lines[2].starts_with("◆ Read"), "{lines:?}");
-        assert!(lines[3].starts_with("◆ Thought"), "{lines:?}");
-        assert!(lines[4].starts_with("◆ List"), "{lines:?}");
+        assert!(
+            lines[2].starts_with("› Read 1 file, Listed 1 dir"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], "second reply");
         assert_eq!(lines[5], "");
-        assert_eq!(lines[6], "second reply");
+        assert!(lines[6].starts_with("Worked "), "{lines:?}");
         assert_eq!(lines[7], "");
-        assert!(lines[8].starts_with("Worked "), "{lines:?}");
-        assert_eq!(lines[9], "");
     }
 
     #[test]
@@ -1532,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_read_breaks_successful_read_groups() {
+    fn failed_read_stays_in_activity_group() {
         let mut model = TranscriptModel::default();
         finish_tool(&mut model, "c1", "read_file", "src/a.rs");
         finish_tool(&mut model, "c2", "read_file", "src/b.rs");
@@ -1548,15 +1695,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(
-            lines,
-            [
-                "◆ Read  2 files",
-                "◆ Read  secret.rs failed",
-                "◆ Read  2 files",
-                "",
-            ]
-        );
+        assert_eq!(lines, ["› Read 5 files · 1 failed", ""]);
     }
 
     #[test]
@@ -1742,6 +1881,7 @@ mod tests {
         );
         model.permission_resolved(false);
         let id = model.entries()[0].id();
+        model.set_collapsed(id, true);
         let mut cache = ScrollbackCache::new();
         cache.sync(&model, 80);
         let collapsed_height = cache.total_lines();
@@ -1941,56 +2081,30 @@ mod tests {
     #[test]
     fn grouped_member_anchor_survives_earlier_tool_completion() {
         let mut model = TranscriptModel::default();
-        let second_summary = "src/components/very-long-directory-name/b.rs";
-        for (call_id, summary) in [
-            ("r1", "src/a.rs"),
-            ("r2", second_summary),
-            ("r3", "src/c.rs"),
-        ] {
-            model.apply_event(
-                &SessionEvent::ToolStarted {
-                    call_id: call_id.into(),
-                    name: "read_file".into(),
-                    summary: summary.into(),
-                    display: None,
-                },
-                now(),
-                tick(),
-            );
-        }
-        for (call_id, summary) in [("r2", second_summary), ("r3", "src/c.rs")] {
-            model.apply_event(
-                &SessionEvent::ToolFinished {
-                    call_id: call_id.into(),
-                    name: "read_file".into(),
-                    ok: true,
-                    summary: summary.into(),
-                    preview: String::new(),
-                    preview_truncated: false,
-                    display: None,
-                },
-                now(),
-                tick(),
-            );
-        }
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                summary: "a.rs".into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        finish_read_with_display(&mut model, "r2", "b.rs", "alpha\nbeta\ngamma");
+        finish_tool(&mut model, "r3", "read_file", "c.rs");
         let second = model.entries()[1].id();
         model.set_collapsed(second, false);
         let mut cache = ScrollbackCache::new();
-        cache.sync(&model, 20);
+        sync_groups(&mut cache, &model, 80, true);
         let second_line = (0..cache.total_lines())
             .find(|&offset| {
                 cache.anchor_at(offset).is_some_and(|anchor| {
                     anchor.entry_id == second
-                        && matches!(
-                            anchor.point,
-                            AnchorPoint::Content {
-                                region: ContentRegion::ToolOutput,
-                                source_offset,
-                            } if source_offset > 0
-                        )
+                        && flatten(cache.visible_painted(offset, 1)[0]).contains("beta")
                 })
             })
-            .expect("wrapped second read summary");
+            .expect("second read body");
         let anchor = cache.anchor_at(second_line).expect("second read anchor");
         assert_eq!(anchor.entry_id, second, "member row must own its anchor");
 
@@ -1999,7 +2113,7 @@ mod tests {
                 call_id: "r1".into(),
                 name: "read_file".into(),
                 ok: true,
-                summary: "src/a.rs".into(),
+                summary: "a.rs".into(),
                 preview: String::new(),
                 preview_truncated: false,
                 display: None,
@@ -2007,20 +2121,11 @@ mod tests {
             now(),
             tick(),
         );
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
         let resolved = cache.resolve(&model, &anchor);
 
         assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second);
-        let AnchorPoint::Content { source_offset, .. } = anchor.point else {
-            panic!("expected member content anchor");
-        };
-        assert!(cache.visible_painted(resolved, 1)[0]
-            .spans
-            .iter()
-            .any(|span| span
-                .source_range
-                .as_ref()
-                .is_some_and(|range| range.start <= source_offset && source_offset < range.end)));
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("beta"));
     }
 
     #[test]
@@ -2825,7 +2930,7 @@ mod tests {
         let second_id = model.entries()[1].id();
         model.set_collapsed(second_id, false);
         let mut cache = ScrollbackCache::new();
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
         let row = cache
             .visible_painted(0, 99)
             .iter()
@@ -2852,11 +2957,11 @@ mod tests {
             now(),
             tick(),
         );
-        cache.sync(&model, 80);
+        sync_groups(&mut cache, &model, 80, true);
         let resolved = cache.resolve(&model, &anchor);
         assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
         assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second_id);
-        cache.sync(&model, 24);
+        sync_groups(&mut cache, &model, 24, true);
         let resolved = cache.resolve(&model, &anchor);
         assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
     }
