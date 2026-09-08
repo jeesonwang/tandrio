@@ -12,7 +12,7 @@ use super::{
     ToolFrame, ToolStatus, TranscriptEntry, TranscriptModel,
 };
 
-const RENDERER_STYLE_GENERATION: u64 = 1;
+const RENDERER_STYLE_GENERATION: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -1919,7 +1919,22 @@ mod tests {
         assert_eq!(
             cache.text_point(tool_start, 0, true),
             None,
-            "tool header is chrome"
+            "tool indicator remains chrome"
+        );
+        let header_label = cache
+            .text_point(tool_start, 4, true)
+            .expect("header label is copyable");
+        assert_eq!(
+            cache
+                .selected_text(TextSelection {
+                    anchor: header_label,
+                    head: cache
+                        .text_point(tool_start, 7, true)
+                        .expect("header label end"),
+                })
+                .as_deref(),
+            Some("Bash"),
+            "header copy omits the indicator"
         );
         assert_eq!(
             cache.text_point(tool_start + 1, 0, true),
@@ -1941,15 +1956,89 @@ mod tests {
                 .as_deref(),
             Some("tool output")
         );
-        assert_eq!(
-            cache
-                .selected_text(TextSelection {
-                    anchor: cache.text_point(0, 0, true).expect("user body"),
-                    head: end,
-                })
-                .as_deref(),
-            Some("prompt\ntool output"),
-            "selection crossing a tool card excludes its header and tree prefix"
+        let copied = cache
+            .selected_text(TextSelection {
+                anchor: cache.text_point(0, 0, true).expect("user body"),
+                head: end,
+            })
+            .expect("cross-card copy");
+        assert!(copied.contains("prompt"), "{copied:?}");
+        assert!(copied.contains("Bash"), "{copied:?}");
+        assert!(copied.contains("tool output"), "{copied:?}");
+        assert!(
+            !copied.contains('◆') && !copied.contains('│'),
+            "copy must omit indicator and rail: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn activity_cross_member_copy_keeps_body_joiners() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "r1", "a.rs", "alpha-one\nalpha-two");
+        finish_read_with_display(&mut model, "r2", "b.rs", "beta-one\nbeta-two");
+        model.set_collapsed(model.entries()[0].id(), false);
+        model.set_collapsed(model.entries()[1].id(), false);
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+        let painted = cache.visible_painted(0, cache.total_lines());
+        let alpha = painted
+            .iter()
+            .position(|line| flatten(line).contains("alpha-one"))
+            .expect("first member body");
+        let beta = painted
+            .iter()
+            .position(|line| flatten(line).contains("beta-two"))
+            .expect("second member body");
+        let start_col = painted[alpha]
+            .selectable
+            .as_ref()
+            .expect("alpha selectable")
+            .display_start;
+        let end_col = painted[beta]
+            .selectable
+            .as_ref()
+            .expect("beta selectable")
+            .display_start
+            .saturating_add(
+                unicode_width::UnicodeWidthStr::width(
+                    painted[beta].selectable.as_ref().unwrap().text.as_str(),
+                )
+                .saturating_sub(1),
+            );
+        let start = cache
+            .text_point(alpha, start_col, true)
+            .expect("alpha body start");
+        let end = cache
+            .text_point(beta, end_col, true)
+            .expect("beta body end");
+        let copied = cache
+            .selected_text(TextSelection {
+                anchor: start,
+                head: end,
+            })
+            .expect("cross-member copy");
+        assert!(
+            copied.contains("alpha-one")
+                && copied.contains("alpha-two")
+                && copied.contains("beta-one")
+                && copied.contains("beta-two"),
+            "{copied:?}"
+        );
+        assert!(
+            copied.contains('\n'),
+            "member bodies keep newline joiners: {copied:?}"
+        );
+        assert!(
+            copied.contains("Read  b.rs"),
+            "crossing members includes the next header label: {copied:?}"
+        );
+        assert!(
+            !copied.contains('◆') && !copied.contains('›') && !copied.contains('⌄'),
+            "copy must omit indicators: {copied:?}"
+        );
+        assert!(
+            !copied.chars().next().is_some_and(|ch| ch.is_ascii_digit()),
+            "read copy must not start at the gutter: {copied:?}"
         );
     }
 

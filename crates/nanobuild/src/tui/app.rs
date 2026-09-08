@@ -42,11 +42,11 @@ use super::text_selection::{
 use super::turn_status::TurnStatus;
 use super::{
     render_footer, render_header, shorten_cwd, slash_matches, tool_label, AnchorPoint, EntryId,
-    Focus, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle,
-    SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel,
-    WordStyle, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
-    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG,
-    TOOL_NUMBER, TOOL_PATH, USER_BG, WRITING,
+    Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
+    SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus,
+    TranscriptEntry, TranscriptModel, WordStyle, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
+    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{
@@ -1664,15 +1664,14 @@ impl TuiView {
             .into_iter()
             .enumerate()
             .map(|(row, line)| {
-                let rendered = paint_entry_line(line.clone(), width, self.animation_tick);
-                let selected = !highlighted
-                    && self.focus == Focus::Scrollback
+                let selected = self.focus == Focus::Scrollback
                     && self.selection.is_some_and(|selected| {
                         self.scrollback
                             .line_hit(offset.saturating_add(row))
                             .is_some_and(|hit| hit.target == selected && hit.interactive_header)
                     });
-                if selected {
+                let rendered = paint_entry_line(line.clone(), width, self.animation_tick, selected);
+                if selected && !highlighted {
                     highlighted = true;
                     highlight_selected_line(rendered, width)
                 } else {
@@ -2793,7 +2792,7 @@ fn permission_body_rows_with_joiners(
                             .map(|span| {
                                 Span::styled(
                                     span.text,
-                                    compose_style(LineStyle::ToolOutput, &span.style),
+                                    compose_style(LineStyle::ToolOutput, &span.style, None, false),
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -2827,7 +2826,74 @@ fn permission_body_rows_with_joiners(
     rows
 }
 
-fn compose_style(line: LineStyle, span: &SpanStyle) -> Style {
+fn compose_style(
+    line: LineStyle,
+    span: &SpanStyle,
+    header: Option<HeaderPresentation>,
+    selected: bool,
+) -> Style {
+    match header {
+        Some(header) => compose_header_style(line, span, header, selected),
+        None => compose_body_style(line, span),
+    }
+}
+
+fn compose_header_style(
+    line: LineStyle,
+    span: &SpanStyle,
+    header: HeaderPresentation,
+    selected: bool,
+) -> Style {
+    if matches!(span.role, SpanRole::ToolFailed) {
+        return compose_status_style(rgb(FAILED), span);
+    }
+    if matches!(span.role, SpanRole::ToolRunning) {
+        return compose_status_style(rgb(RUNNING), span);
+    }
+    if !matches!(line, LineStyle::ToolHeader(_)) {
+        let mut style = compose_body_style(line, span);
+        if span.role == SpanRole::ToolIndicator {
+            style = style.fg(rgb(DIM));
+        }
+        return style;
+    }
+    let bright = selected || (header.group && header.expanded);
+    if !bright {
+        return Style::default().fg(rgb(DIM));
+    }
+    let mut style = compose_body_style(line, span);
+    if span.role == SpanRole::ToolIndicator || (header.group && span.role == SpanRole::Plain) {
+        style = style.fg(rgb(FG)).add_modifier(Modifier::BOLD);
+    } else if span.role == SpanRole::Plain {
+        style = style.fg(rgb(FG));
+        if span.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+    }
+    style
+}
+
+fn compose_status_style(color: Color, span: &SpanStyle) -> Style {
+    let mut style = Style::default().fg(color);
+    if let Some(bg) = span.bg {
+        style = style.bg(terminal_color(bg));
+    }
+    if span.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if span.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if span.underline {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    if span.reverse {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    style.remove_modifier(Modifier::DIM)
+}
+
+fn compose_body_style(line: LineStyle, span: &SpanStyle) -> Style {
     let mut style = match line {
         LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
         LineStyle::Heading => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
@@ -2914,51 +2980,64 @@ fn terminal_color(color: TerminalColor) -> Color {
     }
 }
 
-fn paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64) -> Line<'static> {
+fn paint_entry_line(
+    line: PaintedLine,
+    width: usize,
+    animation_tick: u64,
+    selected: bool,
+) -> Line<'static> {
     let frame = line.frame;
     let background = line.background;
-    let mut painted = match line.style {
-        LineStyle::User => return paint_user_line(line, width),
-        LineStyle::ToolHeader(status) => {
-            // Structured headers carry count colors. Preserve their spans while
-            // retaining the existing status/animation treatment of plain text.
-            Line::from(
-                line.spans
-                    .into_iter()
-                    .flat_map(|span| {
-                        if span.style != SpanStyle::default() {
-                            return vec![Span::styled(
-                                span.text,
-                                compose_style(line.style, &span.style),
-                            )];
-                        }
-                        match status {
-                            ToolStatus::Ok => paint_tool_status(span.text, " ok", rgb(OK)),
-                            ToolStatus::Failed => {
-                                paint_tool_status(span.text, " failed", rgb(FAILED))
-                            }
-                            ToolStatus::Running => paint_running_tool(span.text, animation_tick),
-                        }
-                        .spans
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }
-        line_style => {
-            let mut spans: Vec<Span> = line
-                .spans
-                .into_iter()
-                .map(|span| Span::styled(span.text, compose_style(line_style, &span.style)))
-                .collect();
-            if let Some(ts) = line.timestamp {
-                spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
+    if matches!(line.style, LineStyle::User) {
+        return paint_user_line(line, width);
+    }
+    let header = line.header;
+    let line_style = line.style;
+    let running_wave = selected
+        && header.is_some()
+        && matches!(line_style, LineStyle::ToolHeader(ToolStatus::Running));
+    let mut spans: Vec<Span> = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            let text = if span.style.role == SpanRole::ToolIndicator {
+                selection_indicator_glyph(header, selected).to_string()
+            } else {
+                span.text
+            };
+            let mut style = compose_style(line_style, &span.style, header, selected);
+            if running_wave
+                && span.style.role != SpanRole::ToolFailed
+                && matches!(
+                    span.style.role,
+                    SpanRole::ToolRunning | SpanRole::ToolIndicator
+                )
+            {
+                style = style.fg(running_wave_color(animation_tick));
             }
-            Line::from(spans)
-        }
-    };
+            Span::styled(text, style)
+        })
+        .collect();
+    if let Some(ts) = line.timestamp {
+        spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
+    }
+    let mut painted = Line::from(spans);
     painted.spans = apply_tool_frame(painted.spans, frame, animation_tick);
     painted.spans = apply_line_background(painted.spans, background, frame, width);
     pad_line_to_width(painted, width)
+}
+
+fn selection_indicator_glyph(header: Option<HeaderPresentation>, selected: bool) -> &'static str {
+    match header {
+        Some(header) if header.group || (header.readonly && selected) => {
+            if header.expanded {
+                "⌄"
+            } else {
+                "›"
+            }
+        }
+        _ => "◆",
+    }
 }
 
 fn pad_line_to_width(mut line: Line<'static>, width: usize) -> Line<'static> {
@@ -3119,6 +3198,7 @@ fn permission_text_point_at(
     point_for_column(lines.get(row)?.as_ref()?, row, local_column, false)
 }
 
+#[allow(dead_code)]
 fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
     let color = running_wave_color(animation_tick);
     let (body, suffix) = text
@@ -3174,7 +3254,7 @@ fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
         used += UnicodeWidthStr::width(span.text.as_str());
         spans.push(Span::styled(
             span.text,
-            compose_style(LineStyle::User, &span.style),
+            compose_style(LineStyle::User, &span.style, None, false),
         ));
     }
     if let Some(ts) = line.timestamp {
@@ -3366,7 +3446,7 @@ mod tests {
         };
         let rows = crate::tui::render::render_entry_painted(&entry, 80);
         assert_eq!(rows.len(), 1);
-        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0);
+        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0, true);
         for (text, color) in [("+6", DIFF_INSERT), ("-1", DIFF_DELETE)] {
             let span = line
                 .spans
@@ -3451,9 +3531,11 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn clicking_group_header_and_first_member_are_independent() {
+    #[tokio::test]
+    async fn clicking_group_header_and_first_member_are_independent() {
+        let clipboard = MemoryClipboard::new();
         let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
         finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
         finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
         let first = v.transcript.entries()[0].id();
@@ -3539,6 +3621,136 @@ mod tests {
             v.activity_state.expanded(first),
             expanded,
             "drag selection must not toggle the group"
+        );
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        let copied = clipboard.texts();
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        assert!(
+            copied[0].contains("Read 2 files"),
+            "header copy should keep the visible label: {copied:?}"
+        );
+        assert!(
+            !copied[0].contains('›') && !copied[0].contains('⌄') && !copied[0].contains('◆'),
+            "header copy must omit the indicator: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn activity_focus_from_read_to_search_restores_semantic_colors() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "unique-read.rs (1-3 of 3)");
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "s1".into(),
+            name: "grep".into(),
+            summary: r#""unique-pattern" in crates/src"#.into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "s1".into(),
+            name: "grep".into(),
+            ok: true,
+            summary: r#""unique-pattern" in crates/src (2 matches)"#.into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: None,
+        });
+        let read_id = v.transcript.entries()[0].id();
+        let search_id = v.transcript.entries()[1].id();
+        v.sync_scrollback();
+        v.activity_state.set_expanded(read_id, true);
+        v.sync_scrollback();
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(read_id));
+        v.draw().expect("draw selected read");
+        let read_y = find_row(&v, "unique-read.rs").expect("read member");
+        assert_eq!(
+            fg_of_text(&v, read_y, "unique-read.rs"),
+            rgb(TOOL_PATH),
+            "selected Read path should use TOOL_PATH\n{}",
+            v.test_backend()
+        );
+
+        v.selection = Some(InteractionTarget::Member(search_id));
+        v.draw().expect("draw selected search");
+        let search_y = find_row(&v, "unique-pattern").expect("search member");
+        let read_y = find_row(&v, "unique-read.rs").expect("unselected read");
+        assert_eq!(
+            fg_of_text(&v, search_y, "unique-pattern"),
+            rgb(WRITING),
+            "selected Search pattern should use WRITING\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            fg_of_text(&v, read_y, "unique-read.rs"),
+            rgb(DIM),
+            "unselected Read path should mute to DIM\n{}",
+            v.test_backend()
+        );
+        let header_y = find_row(&v, "Read 1 file").expect("group header");
+        assert_eq!(
+            fg_of_text(&v, header_y, "Read"),
+            rgb(FG),
+            "expanded group header stays bright while a member is selected\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn activity_unselected_tool_output_is_not_dimmed() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "echo body".into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "echo body".into(),
+            preview: "unique-bash-body\n".into(),
+            preview_truncated: false,
+            display: None,
+        });
+        v.draw().expect("draw bash");
+        let title_y = find_row(&v, "Bash").expect("bash title");
+        let body_y = find_row(&v, "unique-bash-body").expect("bash body");
+        assert_eq!(
+            fg_of_text(&v, title_y, "Bash"),
+            rgb(DIM),
+            "unselected bash title is muted\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            fg_of_text(&v, body_y, "unique-bash-body"),
+            rgb(FG),
+            "tool output must keep primary FG\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn activity_selected_readonly_swaps_indicator_without_reflow() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "solo.rs (1-2 of 2)");
+        v.draw().expect("unselected");
+        let y = find_row(&v, "solo.rs").expect("read row");
+        let unselected = buffer_row(&v, y);
+        assert!(unselected.contains('◆'), "{unselected:?}");
+        assert!(!unselected.contains('›'), "{unselected:?}");
+        let body = unselected.split_once('◆').expect("diamond").1.to_string();
+
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(v.transcript.entries()[0].id()));
+        v.draw().expect("selected");
+        let selected = buffer_row(&v, y);
+        assert!(selected.contains('›'), "{selected:?}");
+        assert!(!selected.contains('◆'), "{selected:?}");
+        assert_eq!(
+            selected.split_once('›').expect("chevron").1,
+            body.as_str(),
+            "glyph swap must not reflow the title"
         );
     }
 
@@ -4740,6 +4952,30 @@ mod tests {
         drop(v);
     }
 
+    fn fg_of_text(v: &TuiView, y: u16, needle: &str) -> Color {
+        let buf = v.test_backend().buffer();
+        let mut assembled = String::new();
+        let mut starts = Vec::new();
+        for x in 0..buf.area().width {
+            let symbol = buf[(x, y)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((assembled.len(), x));
+            assembled.push_str(symbol);
+        }
+        let byte_at = assembled.find(needle).unwrap_or_else(|| {
+            panic!("missing {needle:?} in {:?}", buffer_row(v, y));
+        });
+        let x = starts
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= byte_at)
+            .map(|(_, x)| *x)
+            .expect("column for needle");
+        buf[(x, y)].fg
+    }
+
     fn buffer_row(v: &TuiView, y: u16) -> String {
         let buf = v.test_backend().buffer();
         let mut s = String::new();
@@ -5628,8 +5864,135 @@ mod tests {
     }
 
     #[test]
+    fn activity_unselected_status_is_not_dimmed() {
+        let header = Some(HeaderPresentation {
+            readonly: true,
+            expanded: false,
+            group: false,
+        });
+        let path = SpanStyle {
+            role: SpanRole::ToolPath,
+            ..SpanStyle::default()
+        };
+        let failed = SpanStyle {
+            role: SpanRole::ToolFailed,
+            ..SpanStyle::default()
+        };
+        assert_eq!(
+            compose_style(
+                LineStyle::ToolHeader(ToolStatus::Failed),
+                &path,
+                header,
+                false
+            )
+            .fg,
+            Some(rgb(DIM))
+        );
+        assert_eq!(
+            compose_style(
+                LineStyle::ToolHeader(ToolStatus::Failed),
+                &failed,
+                header,
+                false
+            )
+            .fg,
+            Some(rgb(FAILED))
+        );
+        assert_eq!(
+            compose_style(LineStyle::ToolHeader(ToolStatus::Ok), &path, header, true).fg,
+            Some(rgb(TOOL_PATH))
+        );
+    }
+
+    #[test]
+    fn activity_tool_output_body_keeps_semantic_color() {
+        let path = SpanStyle {
+            role: SpanRole::ToolPath,
+            ..SpanStyle::default()
+        };
+        assert_eq!(
+            compose_style(LineStyle::ToolOutput, &path, None, false).fg,
+            Some(rgb(TOOL_PATH))
+        );
+        assert_eq!(
+            compose_style(LineStyle::ToolOutput, &path, None, true).fg,
+            Some(rgb(TOOL_PATH)),
+            "body color must not follow title selection"
+        );
+    }
+
+    #[test]
+    fn activity_expanded_group_header_stays_bright_when_unselected() {
+        let header = Some(HeaderPresentation {
+            readonly: true,
+            expanded: true,
+            group: true,
+        });
+        let label = SpanStyle {
+            role: SpanRole::Plain,
+            ..SpanStyle::default()
+        };
+        let failed = SpanStyle {
+            role: SpanRole::ToolFailed,
+            ..SpanStyle::default()
+        };
+        let style = compose_style(LineStyle::ToolHeader(ToolStatus::Ok), &label, header, false);
+        assert_eq!(style.fg, Some(rgb(FG)));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            compose_style(
+                LineStyle::ToolHeader(ToolStatus::Failed),
+                &failed,
+                header,
+                false
+            )
+            .fg,
+            Some(rgb(FAILED))
+        );
+    }
+
+    #[test]
+    fn activity_running_and_failed_keep_status_colors_together() {
+        let header = Some(HeaderPresentation {
+            readonly: true,
+            expanded: false,
+            group: true,
+        });
+        let running = SpanStyle {
+            role: SpanRole::ToolRunning,
+            ..SpanStyle::default()
+        };
+        let failed = SpanStyle {
+            role: SpanRole::ToolFailed,
+            dim: true,
+            ..SpanStyle::default()
+        };
+        assert_eq!(
+            compose_style(
+                LineStyle::ToolHeader(ToolStatus::Failed),
+                &running,
+                header,
+                false
+            )
+            .fg,
+            Some(rgb(RUNNING))
+        );
+        let failed_style = compose_style(
+            LineStyle::ToolHeader(ToolStatus::Failed),
+            &failed,
+            header,
+            false,
+        );
+        assert_eq!(failed_style.fg, Some(rgb(FAILED)));
+        assert!(
+            !failed_style.add_modifier.contains(Modifier::DIM),
+            "FAILED must not inherit dim"
+        );
+    }
+
+    #[test]
     fn bash_body_plain_span_maps_to_primary_fg() {
-        let body = compose_style(LineStyle::ToolOutput, &SpanStyle::default());
+        let body = compose_style(LineStyle::ToolOutput, &SpanStyle::default(), None, false);
         assert_eq!(
             body.fg,
             Some(rgb(FG)),
@@ -5643,6 +6006,8 @@ mod tests {
                 role: SpanRole::ToolPrompt,
                 ..SpanStyle::default()
             },
+            None,
+            false,
         );
         assert_eq!(prompt.fg, Some(rgb(DIM)), "$ prompt stays ToolPrompt / DIM");
     }
@@ -5655,7 +6020,7 @@ mod tests {
             dim: true,
             ..SpanStyle::default()
         };
-        let style = compose_style(LineStyle::ToolOutput, &span);
+        let style = compose_style(LineStyle::ToolOutput, &span, None, false);
         assert_eq!(style.fg, Some(Color::Indexed(1)));
         assert_ne!(style.fg, Some(ratatui::style::Color::Rgb(0x6A, 0x6A, 0x6A)));
         assert!(style.add_modifier.contains(ratatui::style::Modifier::DIM));
@@ -5673,7 +6038,7 @@ mod tests {
             reverse: true,
             ..SpanStyle::default()
         };
-        let style = compose_style(LineStyle::ToolOutput, &span);
+        let style = compose_style(LineStyle::ToolOutput, &span, None, false);
         assert_eq!(style.fg, Some(Color::Rgb(1, 2, 3)));
         assert_eq!(style.bg, Some(Color::Rgb(4, 5, 6)));
         assert!(style.add_modifier.contains(Modifier::BOLD));
@@ -5690,7 +6055,7 @@ mod tests {
             ..SpanStyle::default()
         };
         assert!(!span.dim);
-        let style = compose_style(LineStyle::ToolOutput, &span);
+        let style = compose_style(LineStyle::ToolOutput, &span, None, false);
         assert_eq!(style.fg, Some(rgb(DIM)));
         assert!(!style.add_modifier.contains(Modifier::DIM));
     }
@@ -5855,7 +6220,7 @@ mod tests {
             target: None,
             header: None,
         };
-        let painted = paint_entry_line(line, 80, 0);
+        let painted = paint_entry_line(line, 80, 0, false);
         assert_eq!(
             painted.width(),
             80,

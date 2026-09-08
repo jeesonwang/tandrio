@@ -340,12 +340,13 @@ fn painted_activity_header_line(
     width: usize,
     status: ToolStatus,
 ) -> PaintedLine {
-    let spans = header
+    let spans: Vec<PaintedSpan> = header
         .spans(expanded, width)
         .into_iter()
         .map(PaintedSpan::from)
         .collect();
     let mut line = painted_line(spans, LineStyle::ToolHeader(status));
+    line.selectable = selectable_from_painted(&line.spans, 0, SelectionJoiner::Boundary);
     line.anchor = AnchorPoint::Header;
     line
 }
@@ -390,13 +391,11 @@ fn render_member_header(
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
     match entry {
-        TranscriptEntry::Thought { duration, live, .. } => wrap_plain(
-            &thought_header_text(*live, *duration),
+        TranscriptEntry::Thought { duration, live, .. } => wrap_span_rows(
+            &thought_header_spans(*live, *duration),
             width,
-            dim_style(),
             LineStyle::Plain,
-            None,
-            false,
+            true,
         ),
         TranscriptEntry::Tool {
             name,
@@ -464,13 +463,10 @@ fn painted_collapsed_tool_header(
     if name == "bash" {
         return painted_tool_status_header(name, &header, status, true, width);
     }
-    wrap_plain(
-        &tool_line(name, &header, status, true, width),
+    painted_single_header(
+        tool_header_spans(name, &header, status, width),
+        status,
         width,
-        SpanStyle::default(),
-        LineStyle::ToolHeader(status),
-        None,
-        false,
     )
 }
 
@@ -482,19 +478,18 @@ fn painted_one_line_tool_header(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
+    if let Some(edit) = edit_header_display(name, display) {
+        return painted_edit_header(name, edit, status, true, width, cwd);
+    }
     let header = collapsed_tool_header_text(name, summary, display, cwd);
-    let text = tool_line(name, &header, status, true, width);
-    let text = take_prefix_cols(&text, width).to_string();
-    let mut lines = wrap_plain(
-        &text,
-        width.max(1),
-        SpanStyle::default(),
-        LineStyle::ToolHeader(status),
-        None,
-        false,
-    );
-    lines.truncate(1);
-    lines
+    if name == "bash" {
+        return painted_tool_status_header(name, &header, status, true, width);
+    }
+    painted_single_header(
+        tool_header_spans(name, &header, status, width),
+        status,
+        width,
+    )
 }
 
 fn collapsed_tool_header_text(
@@ -579,14 +574,261 @@ fn dim_style() -> SpanStyle {
     }
 }
 
-fn thought_header_text(live: bool, duration: Option<std::time::Duration>) -> String {
-    if live {
-        "◆ Thinking…".to_string()
-    } else if let Some(d) = duration {
-        format!("◆ Thought: {}", format_thought(d))
-    } else {
-        "◆ Thought".to_string()
+fn md_role(text: impl Into<String>, role: SpanRole) -> MdSpan {
+    MdSpan {
+        text: text.into(),
+        style: SpanStyle {
+            role,
+            ..SpanStyle::default()
+        },
+        source_range: None,
     }
+}
+
+fn md_plain(text: impl Into<String>) -> MdSpan {
+    md_role(text, SpanRole::Plain)
+}
+
+fn verb_span(name: &str) -> MdSpan {
+    MdSpan {
+        text: tool_label(name).to_string(),
+        style: SpanStyle {
+            role: SpanRole::Plain,
+            bold: true,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    }
+}
+
+fn indicator_span() -> MdSpan {
+    md_role("◆", SpanRole::ToolIndicator)
+}
+
+fn status_suffix_span(status: ToolStatus) -> Option<MdSpan> {
+    match status {
+        ToolStatus::Running => Some(md_role(" running", SpanRole::ToolRunning)),
+        ToolStatus::Failed => Some(md_role(" failed", SpanRole::ToolFailed)),
+        ToolStatus::Ok => None,
+    }
+}
+
+fn is_continuation_joiner(joiner: SelectionJoiner) -> bool {
+    matches!(joiner, SelectionJoiner::Space | SelectionJoiner::Empty)
+}
+
+fn selectable_from_painted(
+    spans: &[PaintedSpan],
+    frame_cols: usize,
+    joiner: SelectionJoiner,
+) -> Option<SelectableLine> {
+    selectable_from_roles(
+        spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style.role)),
+        frame_cols,
+        joiner,
+    )
+}
+
+fn selectable_from_md_spans(
+    spans: &[MdSpan],
+    frame_cols: usize,
+    joiner: SelectionJoiner,
+) -> Option<SelectableLine> {
+    selectable_from_roles(
+        spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style.role)),
+        frame_cols,
+        joiner,
+    )
+}
+
+fn selectable_from_roles<'a>(
+    spans: impl IntoIterator<Item = (&'a str, SpanRole)>,
+    frame_cols: usize,
+    joiner: SelectionJoiner,
+) -> Option<SelectableLine> {
+    let spans: Vec<_> = spans.into_iter().collect();
+    let continuation = is_continuation_joiner(joiner);
+    let mut skip = 0;
+    let mut skip_cols = 0;
+    let mut prev_chrome = false;
+    for (index, (text, role)) in spans.iter().enumerate() {
+        let is_space = !text.is_empty() && text.chars().all(|ch| ch == ' ');
+        let skip_this = *role == SpanRole::ToolIndicator
+            || *role == SpanRole::ToolNumber
+            || (is_space && (prev_chrome || (index == 0 && continuation)));
+        if !skip_this {
+            break;
+        }
+        skip = index + 1;
+        skip_cols += display_cols(text);
+        prev_chrome = matches!(*role, SpanRole::ToolIndicator | SpanRole::ToolNumber);
+    }
+    let text: String = spans[skip..].iter().map(|(text, _)| *text).collect();
+    if text.is_empty() && skip > 0 {
+        return None;
+    }
+    Some(SelectableLine {
+        text,
+        display_start: frame_cols.saturating_add(skip_cols),
+        joiner,
+    })
+}
+
+fn take_prefix_span_cols(spans: Vec<MdSpan>, width: usize) -> Vec<MdSpan> {
+    let mut remaining = width;
+    let mut out = Vec::new();
+    for mut span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let cols = display_cols(&span.text);
+        if cols <= remaining {
+            remaining -= cols;
+            if !span.text.is_empty() {
+                out.push(span);
+            }
+            continue;
+        }
+        span.text = take_prefix_cols(&span.text, remaining).to_string();
+        if !span.text.is_empty() {
+            out.push(span);
+        }
+        break;
+    }
+    out
+}
+
+fn take_header_spans_to_width(mut spans: Vec<MdSpan>, width: usize) -> Vec<MdSpan> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let full_width: usize = spans.iter().map(|span| display_cols(&span.text)).sum();
+    if full_width <= width {
+        return spans;
+    }
+    let mut status = Vec::new();
+    while spans.last().is_some_and(|span| {
+        matches!(
+            span.style.role,
+            SpanRole::ToolRunning | SpanRole::ToolFailed
+        )
+    }) {
+        status.insert(0, spans.pop().unwrap());
+    }
+    let status_width: usize = status.iter().map(|span| display_cols(&span.text)).sum();
+    if status_width > width {
+        let compact = status
+            .into_iter()
+            .filter_map(|span| match span.style.role {
+                SpanRole::ToolFailed => Some(md_role("!", SpanRole::ToolFailed)),
+                SpanRole::ToolRunning => Some(md_role("~", SpanRole::ToolRunning)),
+                _ => None,
+            })
+            .collect();
+        return take_prefix_span_cols(compact, width);
+    }
+    let mut body = take_prefix_span_cols(spans, width.saturating_sub(status_width));
+    body.extend(status);
+    body
+}
+
+fn painted_single_header(spans: Vec<MdSpan>, status: ToolStatus, width: usize) -> Vec<PaintedLine> {
+    let spans = take_header_spans_to_width(spans, width);
+    header_line_from_spans(spans, status, SelectionJoiner::Boundary)
+}
+
+fn header_line_from_spans(
+    spans: Vec<MdSpan>,
+    status: ToolStatus,
+    joiner: SelectionJoiner,
+) -> Vec<PaintedLine> {
+    let painted: Vec<PaintedSpan> = spans.into_iter().map(PaintedSpan::from).collect();
+    let mut line = painted_line(painted, LineStyle::ToolHeader(status));
+    line.selectable = selectable_from_painted(&line.spans, 0, joiner);
+    vec![line]
+}
+
+fn tool_header_spans(name: &str, header: &str, status: ToolStatus, width: usize) -> Vec<MdSpan> {
+    let suffix = status_suffix_span(status);
+    let suffix_cols = suffix
+        .as_ref()
+        .map(|span| display_cols(&span.text))
+        .unwrap_or(0);
+    let mut header = header.to_string();
+    if name == "grep" && !header.is_empty() {
+        let prefix = format!("◆ {}", tool_label(name));
+        let summary_budget = width.saturating_sub(
+            display_cols(&prefix)
+                .saturating_add(2)
+                .saturating_add(suffix_cols),
+        );
+        header = compact_search_summary(&header, summary_budget);
+    }
+    let mut spans = vec![indicator_span(), md_plain(" "), verb_span(name)];
+    if !header.is_empty() {
+        spans.push(md_plain("  "));
+        spans.extend(header_detail_spans(name, &header));
+    }
+    if let Some(suffix) = suffix {
+        spans.push(suffix);
+    }
+    spans
+}
+
+fn header_detail_spans(name: &str, header: &str) -> Vec<MdSpan> {
+    match name {
+        "read_file" | "list_dir" => split_path_and_detail(header),
+        "grep" => split_search_summary(header),
+        _ => vec![md_plain(header)],
+    }
+}
+
+fn split_path_and_detail(header: &str) -> Vec<MdSpan> {
+    if let Some((path, suffix)) = header.rsplit_once(" (") {
+        vec![
+            md_role(path, SpanRole::ToolPath),
+            md_role(format!(" ({suffix}"), SpanRole::ToolAuxiliary),
+        ]
+    } else if header.is_empty() {
+        Vec::new()
+    } else {
+        vec![md_role(header, SpanRole::ToolPath)]
+    }
+}
+
+fn split_search_summary(header: &str) -> Vec<MdSpan> {
+    let (body, result_suffix) = split_match_suffix(header);
+    let mut spans = Vec::new();
+    if let Some((pattern, location)) = body.rsplit_once(" in ") {
+        spans.push(md_role(pattern, SpanRole::ToolString));
+        spans.push(md_plain(" in "));
+        spans.push(md_role(location, SpanRole::ToolPath));
+    } else if !body.is_empty() {
+        spans.push(md_role(body, SpanRole::ToolString));
+    }
+    if !result_suffix.is_empty() {
+        spans.push(md_role(result_suffix, SpanRole::ToolAuxiliary));
+    }
+    spans
+}
+
+fn thought_header_spans(live: bool, duration: Option<std::time::Duration>) -> Vec<MdSpan> {
+    let rest = if live {
+        "Thinking…".to_string()
+    } else if let Some(d) = duration {
+        format!("Thought: {}", format_thought(d))
+    } else {
+        "Thought".to_string()
+    };
+    vec![
+        indicator_span(),
+        md_role(" ", SpanRole::ToolAuxiliary),
+        md_role(rest, SpanRole::ToolAuxiliary),
+    ]
 }
 
 fn painted_thought(
@@ -596,13 +838,11 @@ fn painted_thought(
     collapsed: bool,
     width: usize,
 ) -> Vec<PaintedLine> {
-    let mut lines = wrap_plain(
-        &thought_header_text(live, duration),
+    let mut lines = wrap_span_rows(
+        &thought_header_spans(live, duration),
         width,
-        dim_style(),
         LineStyle::Plain,
-        None,
-        false,
+        true,
     );
     if collapsed {
         return lines;
@@ -673,15 +913,11 @@ fn wrap_span_rows(
     };
     rows.into_iter()
         .map(|row| {
-            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+            let joiner = row.joiner;
             let spans: Vec<PaintedSpan> = row.spans.into_iter().map(PaintedSpan::from).collect();
             let mut line = painted_line(spans, line_style);
             if selectable {
-                line.selectable = Some(SelectableLine {
-                    text,
-                    display_start: 0,
-                    joiner: row.joiner,
-                });
+                line.selectable = selectable_from_painted(&line.spans, 0, joiner);
             }
             line
         })
@@ -751,37 +987,6 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
         },
         _ => AnchorPoint::Header,
     }
-}
-
-fn tool_line(
-    name: &str,
-    summary: &str,
-    status: ToolStatus,
-    _collapsed: bool,
-    width: usize,
-) -> String {
-    let mut summary = summary.to_string();
-    let label = tool_label(name);
-    let suffix = match status {
-        ToolStatus::Running => " running",
-        ToolStatus::Ok => "",
-        ToolStatus::Failed => " failed",
-    };
-    let prefix = format!("◆ {label}");
-    if name == "grep" && !summary.is_empty() {
-        let summary_budget = width.saturating_sub(
-            display_cols(&prefix)
-                .saturating_add(2)
-                .saturating_add(display_cols(suffix)),
-        );
-        summary = compact_search_summary(&summary, summary_budget);
-    }
-    let body = if summary.is_empty() {
-        prefix
-    } else {
-        format!("{prefix}  {summary}")
-    };
-    format!("{body}{suffix}")
 }
 
 fn compact_search_summary(summary: &str, max_cols: usize) -> String {
@@ -941,8 +1146,8 @@ fn painted_edit_header(
         edit.kind == EditKind::Update && edit.preview.is_none() && status == ToolStatus::Ok;
     let added = format!("+{}", edit.additions);
     let deleted = format!("-{}", edit.deletions);
-    let prefix = format!("◆ {} ", tool_label(name));
-    let reserved = display_cols(&prefix)
+    let prefix_cols = display_cols(&format!("◆ {} ", tool_label(name)));
+    let reserved = prefix_cols
         + display_cols(suffix)
         + if counts {
             2 + added.len() + deleted.len()
@@ -954,51 +1159,65 @@ fn painted_edit_header(
     } else {
         path
     };
-    let leading = vec![MdSpan {
-        text: format!("{prefix}{path}"),
-        style: SpanStyle::default(),
-        source_range: None,
-    }];
+    let leading = vec![
+        indicator_span(),
+        md_plain(" "),
+        verb_span(name),
+        md_plain(" "),
+        md_role(path, SpanRole::ToolPath),
+    ];
     let mut trailing = Vec::new();
     if counts {
-        for (text, color) in [
-            (" ".to_string(), None),
-            (added, Some(super::DIFF_INSERT)),
-            ("/".to_string(), None),
-            (deleted, Some(super::DIFF_DELETE)),
-        ] {
-            trailing.push(MdSpan {
-                text,
-                style: SpanStyle {
-                    fg: color.map(|(r, g, b)| super::TerminalColor::Rgb(r, g, b)),
-                    ..SpanStyle::default()
-                },
-                source_range: None,
-            });
-        }
-    }
-    if !suffix.is_empty() {
+        trailing.push(md_plain(" "));
         trailing.push(MdSpan {
-            text: suffix.to_string(),
-            style: SpanStyle::default(),
+            text: added,
+            style: SpanStyle {
+                role: SpanRole::ToolDiffInsert,
+                fg: Some(super::TerminalColor::Rgb(
+                    super::DIFF_INSERT.0,
+                    super::DIFF_INSERT.1,
+                    super::DIFF_INSERT.2,
+                )),
+                ..SpanStyle::default()
+            },
             source_range: None,
         });
+        trailing.push(md_plain("/"));
+        trailing.push(MdSpan {
+            text: deleted,
+            style: SpanStyle {
+                role: SpanRole::ToolDiffDelete,
+                fg: Some(super::TerminalColor::Rgb(
+                    super::DIFF_DELETE.0,
+                    super::DIFF_DELETE.1,
+                    super::DIFF_DELETE.2,
+                )),
+                ..SpanStyle::default()
+            },
+            source_range: None,
+        });
+    }
+    if let Some(status_span) = status_suffix_span(status) {
+        trailing.push(status_span);
     }
     if !collapsed {
         return wrap_header_keeping_trailing(leading, trailing, width, status);
     }
-    // Even a terminal narrower than the fixed label/counts stays single-row.
-    let mut spans: Vec<PaintedSpan> = leading
-        .into_iter()
-        .chain(trailing)
-        .map(PaintedSpan::from)
-        .collect();
-    let mut remaining = width;
-    for span in &mut spans {
-        span.text = take_prefix_cols(&span.text, remaining).to_string();
-        remaining = remaining.saturating_sub(display_cols(&span.text));
+    let spans: Vec<MdSpan> = leading.into_iter().chain(trailing).collect();
+    painted_single_header(spans, status, width)
+}
+
+fn split_trailing_status(mut spans: Vec<MdSpan>) -> (Vec<MdSpan>, Vec<MdSpan>) {
+    let mut trailing = Vec::new();
+    while spans.last().is_some_and(|span| {
+        matches!(
+            span.style.role,
+            SpanRole::ToolRunning | SpanRole::ToolFailed
+        )
+    }) {
+        trailing.insert(0, spans.pop().unwrap());
     }
-    vec![painted_line(spans, LineStyle::ToolHeader(status))]
+    (spans, trailing)
 }
 
 fn wrap_header_keeping_trailing(
@@ -1012,7 +1231,7 @@ fn wrap_header_keeping_trailing(
         .map(|span| display_cols(&span.text))
         .sum::<usize>();
     let wrap_width = width.saturating_sub(reserved).max(1);
-    let mut rows = wrap_span_rows(&leading, wrap_width, LineStyle::ToolHeader(status), false);
+    let mut rows = wrap_span_rows(&leading, wrap_width, LineStyle::ToolHeader(status), true);
     if rows.is_empty() {
         rows.push(painted_line(Vec::new(), LineStyle::ToolHeader(status)));
     }
@@ -1020,6 +1239,12 @@ fn wrap_header_keeping_trailing(
         first
             .spans
             .extend(trailing.into_iter().map(PaintedSpan::from));
+        let joiner = first
+            .selectable
+            .as_ref()
+            .map(|selectable| selectable.joiner)
+            .unwrap_or(SelectionJoiner::Boundary);
+        first.selectable = selectable_from_painted(&first.spans, 0, joiner);
     }
     rows
 }
@@ -1047,32 +1272,15 @@ fn painted_tool_status_header(
     } else {
         header.to_string()
     };
-    let leading = vec![MdSpan {
-        text: format!("{prefix}{body}"),
-        style: SpanStyle::default(),
-        source_range: None,
-    }];
-    let trailing = if suffix.is_empty() {
-        Vec::new()
-    } else {
-        vec![MdSpan {
-            text: suffix.to_string(),
-            style: SpanStyle::default(),
-            source_range: None,
-        }]
-    };
+    let mut leading = vec![indicator_span(), md_plain(" "), verb_span(name)];
+    if !body.is_empty() {
+        leading.push(md_plain("  "));
+        leading.push(md_plain(body));
+    }
+    let trailing = status_suffix_span(status).into_iter().collect::<Vec<_>>();
     if collapsed {
-        let mut spans: Vec<PaintedSpan> = leading
-            .into_iter()
-            .chain(trailing)
-            .map(PaintedSpan::from)
-            .collect();
-        let mut remaining = width;
-        for span in &mut spans {
-            span.text = take_prefix_cols(&span.text, remaining).to_string();
-            remaining = remaining.saturating_sub(display_cols(&span.text));
-        }
-        vec![painted_line(spans, LineStyle::ToolHeader(status))]
+        let spans: Vec<MdSpan> = leading.into_iter().chain(trailing).collect();
+        painted_single_header(spans, status, width)
     } else {
         wrap_header_keeping_trailing(leading, trailing, width, status)
     }
@@ -1228,14 +1436,9 @@ fn painted_tool(
     } else if name == "bash" {
         painted_tool_status_header(name, &header, status, false, title_width)
     } else {
-        wrap_plain(
-            &tool_line(name, &header, status, false, title_width),
-            title_width,
-            SpanStyle::default(),
-            LineStyle::ToolHeader(status),
-            None,
-            false,
-        )
+        let spans = tool_header_spans(name, &header, status, title_width);
+        let (leading, trailing) = split_trailing_status(spans);
+        wrap_header_keeping_trailing(leading, trailing, title_width, status)
     };
     apply_frame_to_lines(&mut lines, title_frame);
     lines.extend(paint_tool_output(
@@ -1448,7 +1651,7 @@ fn apply_frame_to_lines(lines: &mut [PaintedLine], frame: ToolFrame) {
     for line in lines {
         line.frame = frame;
         if let Some(selectable) = line.selectable.as_mut() {
-            selectable.display_start = frame.cols();
+            selectable.display_start = selectable.display_start.saturating_add(frame.cols());
         }
     }
 }
@@ -1461,18 +1664,14 @@ fn framed_tool_body_line(
     frame: ToolFrame,
 ) -> PaintedLine {
     let background = background_for_spans(&spans);
-    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let selectable_line = selectable
+        .then(|| selectable_from_md_spans(&spans, frame.cols(), joiner))
+        .flatten();
     let painted_spans = spans.into_iter().map(PaintedSpan::from).collect();
     let mut line = painted_line(painted_spans, LineStyle::ToolOutput);
     line.frame = frame;
     line.background = background;
-    if selectable {
-        line.selectable = Some(SelectableLine {
-            text,
-            display_start: line.frame.cols(),
-            joiner,
-        });
-    }
+    line.selectable = selectable_line;
     line
 }
 
@@ -3912,6 +4111,111 @@ diff --git a/script.sql b/script.sql
             !copied.contains("extra foo") && !copied.contains("world foo"),
             "wrap continuation must not join the next logical line with a space: {copied:?}"
         );
+        assert!(
+            !copied.chars().any(|ch| ch.is_ascii_digit()),
+            "read copy must omit the gutter: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn activity_header_copy_omits_indicator_and_keeps_visible_label() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                summary: "src/app.rs".into(),
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: "src/app.rs (1-3 of 3)".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let selectable = painted[0]
+            .selectable
+            .as_ref()
+            .expect("header should be copyable");
+        assert!(
+            !selectable.text.contains('◆')
+                && !selectable.text.contains('›')
+                && !selectable.text.contains('⌄'),
+            "{selectable:?}"
+        );
+        assert!(
+            selectable.text.contains("Read") && selectable.text.contains("app.rs"),
+            "{selectable:?}"
+        );
+        assert_eq!(selectable.display_start, 2);
+    }
+
+    #[test]
+    fn cjk_emoji_narrow_titles_copy_only_visible_text() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                summary: "中文目录/👨‍👩‍👧‍👦.rs (1-8 of 8)".into(),
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                ok: true,
+                summary: "中文目录/👨‍👩‍👧‍👦.rs (1-8 of 8)".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let entry = &t.entries()[0];
+        for width in [20, 8, 5, 4, 2, 1] {
+            let painted = render_entry_painted(entry, width);
+            assert_eq!(painted.len(), 1, "title wrapped at width {width}");
+            let visual = painted_text(&painted[0]);
+            assert!(
+                display_cols(&visual) <= width,
+                "width {width} overflowed: {visual:?}"
+            );
+            if let Some(selectable) = painted[0].selectable.as_ref() {
+                assert!(
+                    display_cols(&selectable.text) <= width,
+                    "copy overflowed at {width}: {:?}",
+                    selectable.text
+                );
+                assert!(
+                    visual.ends_with(&selectable.text),
+                    "copy restored hidden text at width {width}: visual={visual:?} copy={:?}",
+                    selectable.text
+                );
+                assert!(
+                    !selectable.text.contains('◆')
+                        && !selectable.text.contains('›')
+                        && !selectable.text.contains('⌄'),
+                    "copy included indicator at {width}: {:?}",
+                    selectable.text
+                );
+            }
+        }
     }
 
     #[test]
@@ -3932,7 +4236,9 @@ diff --git a/script.sql b/script.sql
             let selected: Vec<_> = painted
                 .iter()
                 .enumerate()
-                .filter(|(_, line)| line.selectable.is_some())
+                .filter(|(_, line)| {
+                    line.selectable.is_some() && matches!(line.style, LineStyle::ToolOutput)
+                })
                 .map(|(i, _)| i)
                 .collect();
             assert_eq!(
