@@ -11,6 +11,14 @@ pub(crate) enum InteractionTarget {
     Member(EntryId),
 }
 
+impl InteractionTarget {
+    pub(crate) fn entry_id(self) -> EntryId {
+        match self {
+            Self::GroupHeader(id) | Self::Member(id) => id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActivityRun {
     pub group_id: EntryId,

@@ -25,6 +25,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, permission_digit_index,
     permission_option_line, permission_title, plain_selection_row, plain_selection_row_with_detail,
@@ -38,15 +39,13 @@ use super::text_selection::{
     TextPoint, TextSelection,
 };
 use super::turn_status::TurnStatus;
-#[cfg(test)]
-use super::TranscriptEntry;
 use super::{
-    render_footer, render_header, shorten_cwd, slash_matches, tool_label, EntryId, Focus, InputBox,
-    LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind,
-    TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptModel, WordStyle, BG_RESET, BRANCH,
-    DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED,
-    FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG,
-    WRITING,
+    render_footer, render_header, shorten_cwd, slash_matches, tool_label, AnchorPoint, EntryId,
+    Focus, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SpanRole, SpanStyle,
+    SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel,
+    WordStyle, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
+    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG,
+    TOOL_NUMBER, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{
@@ -196,7 +195,10 @@ pub struct TuiView {
     follow: bool,
     scroll: usize,
     focus: Focus,
-    selection: Option<EntryId>,
+    selection: Option<InteractionTarget>,
+    activity_state: ActivityState,
+    activity_units: Vec<ActivityUnit>,
+    session_epoch: u64,
     anchor: Option<ScrollAnchor>,
     seen_revision: u64,
     new_output: bool,
@@ -209,8 +211,8 @@ pub struct TuiView {
     last_animation_frame: Instant,
     turn_status: TurnStatus,
     scrollback: ScrollbackCache,
-    header_hits: Vec<(EntryId, Rect)>,
-    body_hits: Vec<(EntryId, Rect)>,
+    header_hits: Vec<(InteractionTarget, Rect)>,
+    body_hits: Vec<(InteractionTarget, Rect)>,
     transcript_area: Rect,
     input_area: Rect,
     confirmation_area: Rect,
@@ -227,6 +229,7 @@ pub struct TuiView {
     copy_in_flight: usize,
     text_selection: Option<TextSelectionState>,
     permission_text_selection: Option<PermissionTextSelectionState>,
+    pointer_dragged: bool,
     #[cfg(test)]
     draw_count: usize,
 }
@@ -295,6 +298,9 @@ impl TuiView {
             scroll: 0,
             focus: Focus::Input,
             selection: None,
+            activity_state: ActivityState::default(),
+            activity_units: Vec::new(),
+            session_epoch: 0,
             anchor: None,
             seen_revision: 0,
             new_output: false,
@@ -325,6 +331,7 @@ impl TuiView {
             copy_in_flight: 0,
             text_selection: None,
             permission_text_selection: None,
+            pointer_dragged: false,
             #[cfg(test)]
             draw_count: 0,
         }
@@ -712,12 +719,14 @@ impl TuiView {
                 None
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.pointer_dragged = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
                 self.begin_text_selection(mouse.column, mouse.row);
                 self.handle_click(mouse.column, mouse.row)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.pointer_dragged = true;
                 if self.permission.is_some() {
                     self.permission_press = None;
                     self.last_permission_click = None;
@@ -726,17 +735,29 @@ impl TuiView {
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let dragged = self
+                let transcript_dragged =
+                    self.pointer_dragged || self.text_selection.is_some_and(|state| state.dragging);
+                let permission_dragged = self
                     .permission_text_selection
                     .as_ref()
                     .is_some_and(|state| state.dragging);
                 self.finish_text_selection(mouse.column, mouse.row);
-                if dragged {
-                    self.permission_press = None;
-                    self.last_permission_click = None;
+                self.pointer_dragged = false;
+                if transcript_dragged || permission_dragged {
+                    if permission_dragged {
+                        self.permission_press = None;
+                        self.last_permission_click = None;
+                    }
                     None
                 } else {
-                    self.handle_permission_release(Position::new(mouse.column, mouse.row))
+                    let permission =
+                        self.handle_permission_release(Position::new(mouse.column, mouse.row));
+                    if permission.is_some() {
+                        permission
+                    } else {
+                        self.handle_header_release(mouse.column, mouse.row);
+                        None
+                    }
                 }
             }
             _ => None,
@@ -1567,19 +1588,66 @@ impl TuiView {
     }
 
     fn sync_scrollback(&mut self) {
-        self.scrollback.sync_with_cwd(
-            &self.transcript,
-            self.width.max(1) as usize,
-            Some(&self.cwd),
+        let width = self.width.max(1) as usize;
+        let keep_visible = self
+            .scrollback
+            .keep_visible_members(self.selection, self.anchor.as_ref());
+        let old_targets = self.scrollback.interactive_targets();
+        let units = scan_activity(self.transcript.entries());
+        let mapping = self.activity_state.reconcile(
+            &self.activity_units,
+            &units,
+            self.transcript.entries(),
+            &keep_visible,
         );
+        self.activity_units = units;
+        if let Some(selected) = self.selection {
+            self.selection = Some(mapping.get(&selected).copied().unwrap_or(selected));
+        }
+        if let Some(anchor) = &mut self.anchor {
+            if let Some(mapped) = mapping.get(&anchor.target) {
+                anchor.target = *mapped;
+                anchor.visual = None;
+            } else if let InteractionTarget::Member(id) = anchor.target {
+                if let Some(group_id) = group_id_of(&self.activity_units, id) {
+                    if !self.activity_state.expanded(group_id) {
+                        anchor.target = InteractionTarget::GroupHeader(group_id);
+                        anchor.point = AnchorPoint::Header;
+                        anchor.visual = None;
+                    }
+                }
+            }
+        }
+        self.scrollback.sync_activity(
+            &self.transcript,
+            width,
+            Some(&self.cwd),
+            &self.activity_units,
+            &self.activity_state,
+            self.session_epoch,
+        );
+        let new_targets = self.scrollback.interactive_targets();
+        self.selection = resolved_selection(
+            self.selection,
+            &self.activity_units,
+            &old_targets,
+            &new_targets,
+        );
+        if let Some(anchor) = self.anchor {
+            if !self.follow {
+                let resolved = self.scrollback.resolve(&self.transcript, &anchor);
+                let max = self
+                    .scrollback
+                    .total_lines()
+                    .saturating_sub(self.page.max(1) as usize);
+                self.scroll = resolved.min(max);
+            }
+        }
         if self
             .text_selection
             .is_some_and(|state| state.generation != self.scrollback.generation())
         {
             self.text_selection = None;
-        }
-        if let Some(selected) = self.selection {
-            self.selection = self.scrollback.representative_id(selected);
         }
         self.last_total = self.scrollback.total_lines();
     }
@@ -1598,7 +1666,7 @@ impl TuiView {
                     && self.selection.is_some_and(|selected| {
                         self.scrollback
                             .line_hit(offset.saturating_add(row))
-                            .is_some_and(|hit| hit.id == selected && hit.interactive_header)
+                            .is_some_and(|hit| hit.target == selected && hit.interactive_header)
                     });
                 if selected {
                     highlighted = true;
@@ -1661,9 +1729,9 @@ impl TuiView {
                 height: 1,
             };
             if hit.interactive_header {
-                self.header_hits.push((hit.id, rect));
+                self.header_hits.push((hit.target, rect));
             } else {
-                self.body_hits.push((hit.id, rect));
+                self.body_hits.push((hit.target, rect));
             }
         }
     }
@@ -1722,18 +1790,39 @@ impl TuiView {
             self.focus = Focus::Input;
             return None;
         }
-        if let Some(&(id, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
+        if let Some(&(target, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
             self.focus = Focus::Scrollback;
-            self.selection = Some(id);
-            self.toggle_selected_collapsed();
+            self.selection = Some(target);
+            self.dirty = true;
             return None;
         }
-        if let Some(&(id, _)) = self.body_hits.iter().find(|(_, rect)| rect.contains(pos)) {
+        if let Some(&(target, _)) = self.body_hits.iter().find(|(_, rect)| rect.contains(pos)) {
             self.focus = Focus::Scrollback;
-            self.selection = Some(id);
+            self.selection = Some(target);
             self.dirty = true;
         }
         None
+    }
+
+    fn handle_header_release(&mut self, col: u16, row: u16) {
+        let pos = Position::new(col, row);
+        if self.permission.is_some()
+            || self.session_picker.is_some()
+            || self.slash_card_open()
+            || self.rewind.is_some()
+            || self.confirmation_area.contains(pos)
+            || (self.cue_area.height > 0 && self.cue_area.contains(pos))
+            || self.input_area.contains(pos)
+        {
+            return;
+        }
+        let Some(&(target, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos))
+        else {
+            return;
+        };
+        self.focus = Focus::Scrollback;
+        self.selection = Some(target);
+        self.toggle_selected_collapsed();
     }
 
     fn tool_animation_active(&self) -> bool {
@@ -1903,11 +1992,11 @@ impl TuiView {
                 None
             }
             KeyCode::Right => {
-                self.set_selected_collapsed(false);
+                self.handle_selected_right();
                 None
             }
             KeyCode::Left => {
-                self.set_selected_collapsed(true);
+                self.handle_selected_left();
                 None
             }
             KeyCode::Home => {
@@ -1939,27 +2028,106 @@ impl TuiView {
 
     fn toggle_selected_collapsed(&mut self) {
         self.sync_scrollback();
-        let Some(id) = self.selection else {
+        let Some(target) = self.selection else {
             return;
         };
-        let Some(collapsed) = self.scrollback.collapsed(id) else {
-            return;
-        };
-        self.set_selected_collapsed(!collapsed);
+        self.with_header_anchor(target, |view| match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                let expanded = view.activity_state.expanded(group_id);
+                view.activity_state.set_expanded(group_id, !expanded);
+            }
+            InteractionTarget::Member(id) => {
+                view.transcript.toggle_collapsed(id);
+            }
+        });
     }
 
-    fn set_selected_collapsed(&mut self, collapsed: bool) {
+    fn handle_selected_right(&mut self) {
         self.sync_scrollback();
-        let Some(id) = self.selection else {
+        let Some(target) = self.selection else {
             return;
         };
-        let Some(members) = self.scrollback.member_ids(id).map(<[_]>::to_vec) else {
-            return;
-        };
-        for member in members {
-            self.transcript.set_collapsed(member, collapsed);
+        match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                if self.activity_state.expanded(group_id) {
+                    if let Some(first) = first_member_of(&self.activity_units, group_id) {
+                        let next = InteractionTarget::Member(first);
+                        self.selection = Some(next);
+                        self.reveal(next);
+                    }
+                } else {
+                    self.with_header_anchor(target, |view| {
+                        view.activity_state.set_expanded(group_id, true);
+                    });
+                }
+            }
+            InteractionTarget::Member(id) => {
+                if self.member_collapsed(id) == Some(true) {
+                    self.with_header_anchor(target, |view| {
+                        view.transcript.set_collapsed(id, false);
+                    });
+                }
+            }
         }
+    }
+
+    fn handle_selected_left(&mut self) {
+        self.sync_scrollback();
+        let Some(target) = self.selection else {
+            return;
+        };
+        match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                if self.activity_state.expanded(group_id) {
+                    self.with_header_anchor(target, |view| {
+                        view.activity_state.set_expanded(group_id, false);
+                    });
+                }
+            }
+            InteractionTarget::Member(id) => {
+                if self.member_collapsed(id) == Some(false) {
+                    self.with_header_anchor(target, |view| {
+                        view.transcript.set_collapsed(id, true);
+                    });
+                } else if let Some(group_id) = group_id_of(&self.activity_units, id) {
+                    let header = InteractionTarget::GroupHeader(group_id);
+                    self.with_header_anchor(header, |view| {
+                        view.activity_state.set_expanded(group_id, false);
+                        view.selection = Some(header);
+                    });
+                }
+            }
+        }
+    }
+
+    fn member_collapsed(&self, id: EntryId) -> Option<bool> {
+        match self.transcript.entry(id) {
+            Some(TranscriptEntry::Thought { collapsed, .. })
+            | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
+            _ => None,
+        }
+    }
+
+    fn with_header_anchor(&mut self, target: InteractionTarget, action: impl FnOnce(&mut Self)) {
+        let page = self.page.max(1) as usize;
+        let visible = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        let screen_row = self.scrollback.target_span(target).and_then(|(start, _)| {
+            (start >= visible && start < visible.saturating_add(page)).then_some(start - visible)
+        });
+        action(self);
         self.dirty = true;
+        self.sync_scrollback();
+        let restore = self.selection.unwrap_or(target);
+        let scroll = match (screen_row, self.scrollback.target_span(restore)) {
+            (Some(row), Some((start, _))) => start.saturating_sub(row),
+            (_, Some((start, _))) => start.min(visible),
+            _ => visible,
+        };
+        self.leave_bottom_at(scroll);
     }
 
     fn spawn_copy(&mut self, kind: CopyKind, text: String) {
@@ -2004,7 +2172,7 @@ impl TuiView {
 
     fn move_selection(&mut self, dir: i32) {
         self.sync_scrollback();
-        let ids = self.scrollback.interactive_ids();
+        let ids = self.scrollback.interactive_targets();
         if ids.is_empty() {
             self.selection = None;
             return;
@@ -2024,15 +2192,20 @@ impl TuiView {
         self.reveal(next);
     }
 
-    fn reveal(&mut self, id: EntryId) {
+    fn reveal(&mut self, target: InteractionTarget) {
         self.sync_scrollback();
-        let Some((start, _)) = self.scrollback.entry_span(id) else {
+        let Some((start, _)) = self.scrollback.target_span(target) else {
             return;
         };
         let page = self.page.max(1) as usize;
-        if start < self.scroll {
+        let visible = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        if start < visible {
             self.leave_bottom_at(start);
-        } else if start >= self.scroll.saturating_add(page) {
+        } else if start >= visible.saturating_add(page) {
             self.leave_bottom_at(start.saturating_add(1).saturating_sub(page));
         }
     }
@@ -2272,10 +2445,15 @@ impl SessionView for TuiView {
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.transcript.replace_items(items);
+        self.activity_state.clear();
+        self.activity_units.clear();
+        self.session_epoch = self.session_epoch.saturating_add(1);
         self.return_to_bottom();
         self.selection = None;
+        self.text_selection = None;
         self.header_hits.clear();
         self.body_hits.clear();
+        self.anchor = None;
         self.dirty = true;
     }
 
@@ -3033,6 +3211,67 @@ fn truncate_cols(text: &str, max_cols: usize) -> String {
     out
 }
 
+fn group_id_of(units: &[ActivityUnit], member: EntryId) -> Option<EntryId> {
+    units.iter().find_map(|unit| match unit {
+        ActivityUnit::Group(run) if run.members.contains(&member) => Some(run.group_id),
+        _ => None,
+    })
+}
+
+fn first_member_of(units: &[ActivityUnit], group_id: EntryId) -> Option<EntryId> {
+    units.iter().find_map(|unit| match unit {
+        ActivityUnit::Group(run) if run.group_id == group_id => run.members.first().copied(),
+        _ => None,
+    })
+}
+
+fn resolved_selection(
+    selected: Option<InteractionTarget>,
+    units: &[ActivityUnit],
+    old_targets: &[InteractionTarget],
+    new_targets: &[InteractionTarget],
+) -> Option<InteractionTarget> {
+    let target = selected?;
+    if new_targets.contains(&target) {
+        return Some(target);
+    }
+    if let InteractionTarget::Member(id) = target {
+        if let Some(group_id) = group_id_of(units, id) {
+            let header = InteractionTarget::GroupHeader(group_id);
+            if new_targets.contains(&header) {
+                return Some(header);
+            }
+        }
+    }
+    nearest_surviving_target(target, old_targets, new_targets)
+}
+
+fn nearest_surviving_target(
+    lost: InteractionTarget,
+    old_targets: &[InteractionTarget],
+    new_targets: &[InteractionTarget],
+) -> Option<InteractionTarget> {
+    let old_idx = old_targets.iter().position(|target| *target == lost)?;
+    let mut best: Option<(usize, bool, InteractionTarget)> = None;
+    for (index, target) in old_targets.iter().enumerate() {
+        if *target == lost || !new_targets.contains(target) {
+            continue;
+        }
+        let dist = index.abs_diff(old_idx);
+        let later = index > old_idx;
+        let better = match best {
+            None => true,
+            Some((best_dist, best_later, _)) => {
+                dist < best_dist || (dist == best_dist && later && !best_later)
+            }
+        };
+        if better {
+            best = Some((dist, later, *target));
+        }
+    }
+    best.map(|(_, _, target)| target)
+}
+
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -3147,15 +3386,15 @@ mod tests {
         let read_group = v.transcript.entries()[0].id();
         let bash = v.transcript.entries()[2].id();
         v.focus = Focus::Scrollback;
-        v.selection = Some(read_group);
+        v.selection = Some(InteractionTarget::GroupHeader(read_group));
 
         v.move_selection(1);
 
-        assert_eq!(v.selection, Some(bash));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(bash)));
     }
 
     #[test]
-    fn collapsing_read_group_collapses_every_member() {
+    fn collapsing_group_header_does_not_collapse_members() {
         let mut v = TuiView::headless_for_test(80, 24);
         finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
         finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
@@ -3163,11 +3402,86 @@ mod tests {
         let second = v.transcript.entries()[1].id();
         v.transcript.set_collapsed(second, false);
         v.sync_scrollback();
+        v.activity_state.set_expanded(first, true);
+        v.sync_scrollback();
         v.focus = Focus::Scrollback;
-        v.selection = Some(first);
+        v.selection = Some(InteractionTarget::GroupHeader(first));
 
         v.handle_scrollback_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
 
+        assert!(!v.activity_state.expanded(first));
+        assert!(matches!(
+            v.transcript.entry(second),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn clicking_group_header_and_first_member_are_independent() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+        let first = v.transcript.entries()[0].id();
+        let second = v.transcript.entries()[1].id();
+        v.transcript.set_collapsed(first, false);
+        v.transcript.set_collapsed(second, false);
+        let _ = v.draw();
+        assert!(
+            v.activity_state.expanded(first),
+            "expanded members keep the new group open"
+        );
+
+        let header_y = find_row(&v, "Read 2 files").expect("group header");
+        let member_y = find_row(&v, "app.rs").expect("first member");
+        assert_ne!(
+            header_y, member_y,
+            "header and first member are distinct rows"
+        );
+
+        let expanded = v.activity_state.expanded(first);
+        assert!(v.handle_crossterm(mouse_down(2, header_y)).is_none());
+        assert_eq!(v.selection, Some(InteractionTarget::GroupHeader(first)));
+        assert_eq!(
+            v.activity_state.expanded(first),
+            expanded,
+            "mouse-down must not toggle the group"
+        );
+        assert!(v.handle_crossterm(mouse_up(2, header_y)).is_none());
+        assert!(!v.activity_state.expanded(first));
+        assert!(matches!(
+            v.transcript.entry(first),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            v.transcript.entry(second),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+
+        let _ = v.draw();
+        let header_y = find_row(&v, "Read 2 files").expect("collapsed group header");
+        assert!(v.handle_crossterm(mouse_down(2, header_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(2, header_y)).is_none());
+        assert!(v.activity_state.expanded(first));
+
+        let _ = v.draw();
+        let member_y = find_row(&v, "app.rs").expect("first member after expand");
+        assert!(v.handle_crossterm(mouse_down(2, member_y)).is_none());
+        assert_eq!(v.selection, Some(InteractionTarget::Member(first)));
+        assert!(v.activity_state.expanded(first));
+        assert!(v.handle_crossterm(mouse_up(2, member_y)).is_none());
+        assert!(
+            v.activity_state.expanded(first),
+            "member click must not fold the group"
+        );
         assert!(matches!(
             v.transcript.entry(first),
             Some(TranscriptEntry::Tool {
@@ -3178,35 +3492,82 @@ mod tests {
         assert!(matches!(
             v.transcript.entry(second),
             Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+
+        let _ = v.draw();
+        let header_y = find_row(&v, "Read 2 files").expect("header after member click");
+        let expanded = v.activity_state.expanded(first);
+        assert!(v.handle_crossterm(mouse_down(2, header_y)).is_none());
+        assert!(v.handle_crossterm(mouse_drag(18, header_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(18, header_y)).is_none());
+        assert_eq!(
+            v.activity_state.expanded(first),
+            expanded,
+            "drag selection must not toggle the group"
+        );
+    }
+
+    #[test]
+    fn activity_group_keyboard_navigates_header_and_members() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+        finish_view_tool(&mut v, "b1", "bash", "cargo test");
+        let first = v.transcript.entries()[0].id();
+        let second = v.transcript.entries()[1].id();
+        let bash = v.transcript.entries()[2].id();
+        v.sync_scrollback();
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::GroupHeader(first));
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(v.activity_state.expanded(first));
+        assert_eq!(v.selection, Some(InteractionTarget::GroupHeader(first)));
+        assert!(matches!(
+            v.transcript.entry(first),
+            Some(TranscriptEntry::Tool {
                 collapsed: true,
                 ..
             })
         ));
-    }
 
-    #[test]
-    fn clicking_expanded_read_group_collapses_every_member() {
-        let mut v = TuiView::headless_for_test(80, 24);
-        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
-        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
-        let first = v.transcript.entries()[0].id();
-        let second = v.transcript.entries()[1].id();
-        v.transcript.set_collapsed(first, false);
-        v.transcript.set_collapsed(second, false);
-        v.sync_scrollback();
-        v.header_hits = vec![(first, Rect::new(0, 0, 80, 1))];
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(first)));
 
-        v.handle_click(1, 0);
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!v.activity_state.expanded(first));
+        assert_eq!(v.selection, Some(InteractionTarget::GroupHeader(first)));
+        assert!(matches!(
+            v.transcript.entry(first),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            })
+        ));
 
-        for id in [first, second] {
-            assert!(matches!(
-                v.transcript.entry(id),
-                Some(TranscriptEntry::Tool {
-                    collapsed: true,
-                    ..
-                })
-            ));
-        }
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(bash)));
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(v.selection, Some(InteractionTarget::GroupHeader(first)));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(v.activity_state.expanded(first));
+        assert_eq!(v.selection, Some(InteractionTarget::GroupHeader(first)));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(first)));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(second)));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(bash)));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(bash)),
+            "down does not wrap"
+        );
     }
 
     #[test]
@@ -3707,7 +4068,7 @@ mod tests {
             entry,
             TranscriptEntry::Tool {
                 status: ToolStatus::Failed,
-                collapsed: true,
+                collapsed: false,
                 ..
             }
         )));
@@ -3763,25 +4124,25 @@ mod tests {
 
         v.permission_resolved(false);
         v.draw().unwrap();
-        let collapsed = buffer_text(&v);
+        let cancelled = buffer_text(&v);
         assert!(
-            collapsed.contains("CHANGELOG.md") && collapsed.contains("failed"),
-            "cancelled edit collapses to filename + failed:\n{collapsed}"
+            cancelled.contains("CHANGELOG.md") && cancelled.contains("failed"),
+            "cancelled edit keeps the filename + failed:\n{cancelled}"
         );
         assert!(
-            !collapsed.contains("new_value") && !collapsed.contains("old_value"),
-            "collapsed cancelled edit must hide the diff:\n{collapsed}"
-        );
-        assert!(
-            !collapsed.contains("+1") && !collapsed.contains("-1"),
-            "cancelled collapsed header must not show diffstat:\n{collapsed}"
-        );
-        assert!(
-            !collapsed.contains("+++ "),
-            "must not dump unified diff:\n{collapsed}"
+            cancelled.contains("new_value") && cancelled.contains("old_value"),
+            "denied Edit must keep the unused preview:\n{cancelled}"
         );
 
         v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_enter());
+        v.draw().unwrap();
+        let collapsed = buffer_text(&v);
+        assert!(
+            !collapsed.contains("new_value") && collapsed.contains("failed"),
+            "keyboard collapse must hide the body:\n{collapsed}"
+        );
+
         v.handle_crossterm(key_enter());
         v.draw().unwrap();
         let expanded = buffer_text(&v);
@@ -3808,13 +4169,16 @@ mod tests {
 
         let y = find_row(&v, "Edit").expect("collapsed header");
         v.handle_crossterm(mouse_down(2, y));
+        v.handle_crossterm(mouse_up(2, y));
         v.draw().unwrap();
         let mouse_expanded = buffer_text(&v);
         assert!(
             mouse_expanded.contains("new_value"),
             "clicking the header must expand:\n{mouse_expanded}"
         );
+        let y = find_row(&v, "Edit").expect("expanded header");
         v.handle_crossterm(mouse_down(2, y));
+        v.handle_crossterm(mouse_up(2, y));
         v.draw().unwrap();
         let mouse_folded = buffer_text(&v);
         assert!(
@@ -6151,7 +6515,7 @@ Untracked files:
         v.apply_event(&SessionEvent::TextDelta {
             text: "fourth".into(),
         });
-        v.selection = Some(v.transcript.entries()[0].id());
+        v.selection = Some(InteractionTarget::Member(v.transcript.entries()[0].id()));
         v.replace_items(&[]);
         assert!(v.follow);
         assert!(!v.new_output);
@@ -6834,7 +7198,7 @@ Untracked files:
         let page = v.page.max(1) as usize;
         let stale_ids = v.scrollback.interactive_in_view(stale, page);
         assert!(
-            !stale_ids.contains(&bottom_thought),
+            !stale_ids.contains(&InteractionTarget::Member(bottom_thought)),
             "page-up viewport must not include the bottom thought"
         );
 
@@ -6846,10 +7210,10 @@ Untracked files:
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(
             v.selection,
-            Some(bottom_thought),
+            Some(InteractionTarget::Member(bottom_thought)),
             "follow viewport should select the bottom thought, not the stale window"
         );
-        assert_ne!(v.selection, Some(top_tool));
+        assert_ne!(v.selection, Some(InteractionTarget::Member(top_tool)));
     }
 
     #[test]
@@ -6884,7 +7248,11 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Tab));
 
         assert_eq!(v.focus, Focus::Scrollback);
-        assert_eq!(v.selection, Some(ids[1]), "lowest interactive in viewport");
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(ids[1])),
+            "lowest interactive in viewport"
+        );
         assert_eq!(v.input.buffer(), "hello");
         assert_eq!(v.input.cursor(), cursor);
     }
@@ -7093,7 +7461,11 @@ Untracked files:
         let cursor = v.input.cursor();
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
-        assert_eq!(v.selection, Some(ids[1]), "lowest interactive in viewport");
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(ids[1])),
+            "lowest interactive in viewport"
+        );
         assert_eq!(v.input.buffer(), "hello");
         assert_eq!(v.input.cursor(), cursor);
 
@@ -7138,13 +7510,13 @@ Untracked files:
         )));
 
         v.handle_crossterm(key_code(KeyCode::Tab));
-        assert_eq!(v.selection, Some(tool));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
         v.handle_crossterm(key_code(KeyCode::Up));
-        assert_eq!(v.selection, Some(thought));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
         v.handle_crossterm(key_code(KeyCode::Down));
-        assert_eq!(v.selection, Some(tool));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
         v.handle_crossterm(key_code(KeyCode::Up));
-        assert_eq!(v.selection, Some(thought));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
 
         v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
@@ -7240,7 +7612,15 @@ Untracked files:
         let header_y = find_row(&v, "Bash").expect("tool header");
         v.handle_crossterm(mouse_down(2, header_y));
         assert_eq!(v.focus, Focus::Scrollback);
-        assert_eq!(v.selection, Some(id));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            }
+        )));
+        v.handle_crossterm(mouse_up(2, header_y));
         assert!(v.transcript.entry(id).is_some_and(|e| matches!(
             e,
             TranscriptEntry::Tool {
@@ -7253,7 +7633,7 @@ Untracked files:
         let _ = v.draw();
         let body_y = find_row(&v, "tool-body-line").expect("tool body");
         v.handle_crossterm(mouse_down(4, body_y));
-        assert_eq!(v.selection, Some(id));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
         assert!(v.transcript.entry(id).is_some_and(|e| matches!(
             e,
             TranscriptEntry::Tool {
@@ -7783,6 +8163,35 @@ Untracked files:
         );
         assert!(!transcript_blob(&v).contains("Copied selection"));
         assert!(buffer_has(&v, "after-replace"));
+        assert!(v.text_selection.is_none());
+
+        finish_view_tool(&mut v, "n1", "read_file", "a.rs");
+        finish_view_tool(&mut v, "n2", "read_file", "b.rs");
+        let _ = v.draw();
+        let new_first = v
+            .transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool { id, name, .. } if name == "read_file" => Some(*id),
+                _ => None,
+            })
+            .expect("replacement reads");
+        assert!(
+            !v.activity_state.expanded(old_id.entry_id()),
+            "old group state must not leak across sessions"
+        );
+        assert!(
+            !v.activity_state.expanded(new_first),
+            "replacement group must start collapsed"
+        );
+        v.selection = Some(old_id);
+        v.sync_scrollback();
+        assert_ne!(
+            v.selection,
+            Some(old_id),
+            "same numeric id must not restore the previous session target"
+        );
     }
 
     #[test]
@@ -7804,7 +8213,7 @@ Untracked files:
             }
         )));
         v.handle_crossterm(key_code(KeyCode::Tab));
-        assert_eq!(v.selection, Some(thought));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
         v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
             e,

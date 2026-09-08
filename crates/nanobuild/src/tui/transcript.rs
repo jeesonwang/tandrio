@@ -179,7 +179,6 @@ impl TranscriptModel {
         }
     }
 
-    #[cfg(test)]
     pub fn toggle_collapsed(&mut self, id: EntryId) {
         let changed = match self.entry_mut(id) {
             Some(TranscriptEntry::Thought { collapsed, .. })

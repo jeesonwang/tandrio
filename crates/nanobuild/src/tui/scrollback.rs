@@ -1,8 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::activity::{scan_activity, ActivityRun, ActivityState, ActivityUnit};
+use super::activity::{scan_activity, ActivityRun, ActivityState, ActivityUnit, InteractionTarget};
 use super::activity_header::ActivityHeader;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
@@ -41,10 +41,16 @@ pub enum AnchorPoint {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollAnchor {
-    pub entry_id: EntryId,
+    pub target: InteractionTarget,
     pub point: AnchorPoint,
     // Exact screen row is authoritative until the cached layout changes.
-    visual: Option<(u64, usize)>,
+    pub(crate) visual: Option<(u64, usize)>,
+}
+
+impl ScrollAnchor {
+    pub(crate) fn entry_id(self) -> EntryId {
+        self.target.entry_id()
+    }
 }
 
 struct CachedLine {
@@ -112,7 +118,7 @@ struct MemberCacheKey {
 }
 
 pub(crate) struct LineHit {
-    pub id: EntryId,
+    pub target: InteractionTarget,
     pub interactive: bool,
     pub interactive_header: bool,
 }
@@ -335,8 +341,17 @@ impl ScrollbackCache {
     pub(crate) fn anchor_at(&self, offset: usize) -> Option<ScrollAnchor> {
         let (entry, relative) = self.entry_at(offset)?;
         let line = entry.lines.get(relative);
+        let target = if let Some(line) = line {
+            line.painted
+                .target
+                .unwrap_or(InteractionTarget::Member(line.anchor_entry_id))
+        } else if entry.group_expanded.is_some() {
+            InteractionTarget::GroupHeader(entry.id)
+        } else {
+            InteractionTarget::Member(entry.id)
+        };
         Some(ScrollAnchor {
-            entry_id: line.map_or(entry.id, |line| line.anchor_entry_id),
+            target,
             point: line.map_or(AnchorPoint::After, |line| line.painted.anchor),
             visual: Some((self.generation, offset)),
         })
@@ -348,12 +363,20 @@ impl ScrollbackCache {
                 return offset;
             }
         }
-        if model.entry(anchor.entry_id).is_some() {
+        if model.entry(anchor.entry_id()).is_some() {
             return self.resolve_existing(model, anchor);
         }
-        let lost = self.last_index.get(&anchor.entry_id).copied().unwrap_or(0);
+        let lost = self
+            .last_index
+            .get(&anchor.entry_id())
+            .copied()
+            .unwrap_or(0);
         match nearest_surviving(model.entries(), lost) {
-            Some(id) => self.entry_span(id).map(|(start, _)| start).unwrap_or(0),
+            Some(id) => self
+                .target_span(InteractionTarget::Member(id))
+                .or_else(|| self.entry_span(id))
+                .map(|(start, _)| start)
+                .unwrap_or(0),
             None => 0,
         }
     }
@@ -367,14 +390,100 @@ impl ScrollbackCache {
 
     pub(crate) fn line_hit(&self, offset: usize) -> Option<LineHit> {
         let (entry, line) = self.line_at(offset)?;
+        let target = line
+            .painted
+            .target
+            .unwrap_or(InteractionTarget::Member(entry.id));
         Some(LineHit {
-            id: entry.id,
+            target,
             interactive: matches!(
                 entry.snapshot,
                 TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
             ),
             interactive_header: line.interactive_header,
         })
+    }
+
+    pub(crate) fn interactive_targets(&self) -> Vec<InteractionTarget> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            match entry.group_expanded {
+                Some(false) => out.push(InteractionTarget::GroupHeader(entry.id)),
+                Some(true) => {
+                    out.push(InteractionTarget::GroupHeader(entry.id));
+                    out.extend(
+                        entry
+                            .member_ids
+                            .iter()
+                            .copied()
+                            .map(InteractionTarget::Member),
+                    );
+                }
+                None => {
+                    if matches!(
+                        entry.snapshot,
+                        TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+                    ) {
+                        out.push(InteractionTarget::Member(entry.id));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn target_span(&self, target: InteractionTarget) -> Option<(usize, usize)> {
+        let mut start = None;
+        let mut end = None;
+        for entry in &self.entries {
+            for (i, line) in entry.lines.iter().enumerate() {
+                if line.painted.target != Some(target) {
+                    continue;
+                }
+                let offset = entry.start_line + i;
+                if start.is_none() {
+                    start = Some(offset);
+                }
+                end = Some(offset + 1);
+            }
+            if let (Some(start), Some(end)) = (start, end) {
+                return Some((start, end - start));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn keep_visible_members(
+        &self,
+        selection: Option<InteractionTarget>,
+        anchor: Option<&ScrollAnchor>,
+    ) -> HashSet<EntryId> {
+        let focus = match selection {
+            Some(InteractionTarget::Member(id)) => Some(id),
+            _ => None,
+        };
+        let pinned = match anchor.map(|anchor| anchor.target) {
+            Some(InteractionTarget::Member(id)) => Some(id),
+            _ => None,
+        };
+        let mut keep = HashSet::new();
+        for entry in &self.entries {
+            if entry.group_expanded == Some(false) {
+                continue;
+            }
+            for key in &entry.member_keys {
+                let id = key.entry.id();
+                let body_open = match &key.entry {
+                    TranscriptEntry::Thought { collapsed, .. }
+                    | TranscriptEntry::Tool { collapsed, .. } => !*collapsed,
+                    _ => false,
+                };
+                if body_open || focus == Some(id) || pinned == Some(id) {
+                    keep.insert(id);
+                }
+            }
+        }
+        keep
     }
 
     pub(crate) fn text_point(
@@ -469,115 +578,152 @@ impl ScrollbackCache {
             .collect()
     }
 
-    pub(crate) fn interactive_in_view(&self, offset: usize, height: usize) -> Vec<EntryId> {
+    pub(crate) fn interactive_in_view(
+        &self,
+        offset: usize,
+        height: usize,
+    ) -> Vec<InteractionTarget> {
         let visible_end = offset.saturating_add(height);
-        let mut ids = Vec::new();
-        for entry in &self.entries {
-            let end = entry.start_line + entry.lines.len();
-            if end <= offset || entry.start_line >= visible_end {
-                continue;
-            }
-            if matches!(
-                entry.snapshot,
-                TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
-            ) {
-                ids.push(entry.id);
-            }
-        }
-        ids
-    }
-
-    pub(crate) fn interactive_ids(&self) -> Vec<EntryId> {
-        self.entries
-            .iter()
-            .filter_map(|entry| {
-                matches!(
-                    entry.snapshot,
-                    TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
-                )
-                .then_some(entry.id)
+        self.interactive_targets()
+            .into_iter()
+            .filter(|target| {
+                self.target_span(*target).is_some_and(|(start, len)| {
+                    let end = start.saturating_add(len);
+                    end > offset && start < visible_end
+                })
             })
             .collect()
     }
 
-    pub(crate) fn representative_id(&self, id: EntryId) -> Option<EntryId> {
-        self.entries
-            .iter()
-            .find(|entry| entry.member_ids.contains(&id))
-            .map(|entry| entry.id)
-    }
-
-    pub(crate) fn member_ids(&self, id: EntryId) -> Option<&[EntryId]> {
-        self.entries
-            .iter()
-            .find(|entry| entry.member_ids.contains(&id))
-            .map(|entry| entry.member_ids.as_slice())
-    }
-
-    pub(crate) fn collapsed(&self, id: EntryId) -> Option<bool> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.member_ids.contains(&id))?;
-        match entry.snapshot {
-            TranscriptEntry::Thought { collapsed, .. }
-            | TranscriptEntry::Tool { collapsed, .. } => Some(collapsed),
-            _ => None,
-        }
-    }
-
     fn resolve_existing(&self, model: &TranscriptModel, anchor: &ScrollAnchor) -> usize {
-        let Some(entry) = model.entry(anchor.entry_id) else {
-            return 0;
-        };
-        let Some(cached) = self
-            .entries
-            .iter()
-            .find(|item| item.member_ids.contains(&anchor.entry_id))
-        else {
-            return 0;
-        };
         match anchor.point {
-            AnchorPoint::Header => cached.start_line,
-            AnchorPoint::BeforeOutput => {
-                cached.start_line
-                    + cached
-                        .lines
-                        .iter()
-                        .position(|line| line.painted.anchor == AnchorPoint::BeforeOutput)
-                        .unwrap_or(0)
-            }
-            AnchorPoint::After => {
-                cached.start_line
-                    + if cached.gap_after > 0 {
-                        cached.lines.len()
-                    } else {
-                        cached.lines.len().saturating_sub(1)
-                    }
-            }
+            AnchorPoint::Header => self
+                .header_line(anchor.target)
+                .or_else(|| self.target_span(anchor.target).map(|(start, _)| start))
+                .unwrap_or_else(|| self.hidden_member_header(anchor.target)),
+            AnchorPoint::BeforeOutput => self
+                .find_target_line(anchor.target, |line| {
+                    line.painted.anchor == AnchorPoint::BeforeOutput
+                })
+                .or_else(|| self.header_line(anchor.target))
+                .unwrap_or_else(|| self.hidden_member_header(anchor.target)),
+            AnchorPoint::After => self
+                .after_line(anchor.target)
+                .or_else(|| self.header_line(anchor.target))
+                .unwrap_or(0),
             AnchorPoint::Content {
                 region,
                 source_offset,
             } => {
                 let mut offset = source_offset;
-                if region == ContentRegion::ToolOutput && cached.member_ids.len() == 1 {
-                    if let TranscriptEntry::Tool {
+                if region == ContentRegion::ToolOutput {
+                    if let Some(TranscriptEntry::Tool {
                         output_base_offset,
                         output,
                         ..
-                    } = entry
+                    }) = model.entry(anchor.entry_id())
                     {
                         if output.is_empty() {
-                            return cached.start_line;
+                            return self
+                                .header_line(anchor.target)
+                                .unwrap_or_else(|| self.hidden_member_header(anchor.target));
                         }
                         if offset < *output_base_offset {
                             offset = *output_base_offset;
                         }
                     }
                 }
-                resolve_content_line(cached, anchor.entry_id, region, offset)
+                self.resolve_content(anchor.target, region, offset)
+                    .or_else(|| self.header_line(anchor.target))
+                    .unwrap_or_else(|| self.hidden_member_header(anchor.target))
             }
         }
+    }
+
+    fn find_target_line(
+        &self,
+        target: InteractionTarget,
+        pred: impl Fn(&CachedLine) -> bool,
+    ) -> Option<usize> {
+        for entry in &self.entries {
+            for (i, line) in entry.lines.iter().enumerate() {
+                if line.painted.target == Some(target) && pred(line) {
+                    return Some(entry.start_line + i);
+                }
+            }
+        }
+        None
+    }
+
+    fn header_line(&self, target: InteractionTarget) -> Option<usize> {
+        self.find_target_line(target, |line| line.painted.anchor == AnchorPoint::Header)
+    }
+
+    fn hidden_member_header(&self, target: InteractionTarget) -> usize {
+        let InteractionTarget::Member(id) = target else {
+            return self
+                .entries
+                .iter()
+                .find(|entry| entry.id == target.entry_id() && entry.group_expanded.is_some())
+                .map(|entry| entry.start_line)
+                .unwrap_or(0);
+        };
+        self.entries
+            .iter()
+            .find(|entry| entry.member_ids.contains(&id) && entry.group_expanded == Some(false))
+            .and_then(|entry| self.header_line(InteractionTarget::GroupHeader(entry.id)))
+            .unwrap_or(0)
+    }
+
+    fn after_line(&self, target: InteractionTarget) -> Option<usize> {
+        let cached = self.cached_for_target(target)?;
+        Some(
+            cached.start_line
+                + if cached.gap_after > 0 {
+                    cached.lines.len()
+                } else {
+                    cached.lines.len().saturating_sub(1)
+                },
+        )
+    }
+
+    fn cached_for_target(&self, target: InteractionTarget) -> Option<&CachedEntry> {
+        let id = target.entry_id();
+        self.entries.iter().find(|entry| match target {
+            InteractionTarget::GroupHeader(_) => entry.id == id && entry.group_expanded.is_some(),
+            InteractionTarget::Member(_) => entry.member_ids.contains(&id),
+        })
+    }
+
+    fn resolve_content(
+        &self,
+        target: InteractionTarget,
+        region: ContentRegion,
+        offset: u64,
+    ) -> Option<usize> {
+        let cached = self.cached_for_target(target)?;
+        let mut last = None;
+        for (i, line) in cached.lines.iter().enumerate() {
+            if line.painted.target != Some(target) {
+                continue;
+            }
+            if !anchor_region_matches(line.painted.anchor, region) {
+                continue;
+            }
+            let start = content_start(&line.painted).unwrap_or(0);
+            let end = content_end(&line.painted).unwrap_or(start);
+            if start <= offset && offset < end {
+                return Some(cached.start_line + i);
+            }
+            if start == end && start == offset {
+                return Some(cached.start_line + i);
+            }
+            if start > offset {
+                return Some(cached.start_line + i);
+            }
+            last = Some(i);
+        }
+        last.map(|i| cached.start_line + i)
     }
 
     fn line_at(&self, offset: usize) -> Option<(&CachedEntry, &CachedLine)> {
@@ -775,45 +921,18 @@ fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> V
     };
     painted
         .into_iter()
-        .map(|painted| CachedLine {
-            interactive_header: painted.header.is_some(),
-            anchor_entry_id: painted.anchor_entry_id.unwrap_or(snapshot.id()),
-            painted,
+        .map(|mut painted| {
+            let anchor_entry_id = painted.anchor_entry_id.unwrap_or(snapshot.id());
+            if painted.target.is_none() {
+                painted.target = Some(InteractionTarget::Member(anchor_entry_id));
+            }
+            CachedLine {
+                interactive_header: painted.header.is_some(),
+                anchor_entry_id,
+                painted,
+            }
         })
         .collect()
-}
-
-fn resolve_content_line(
-    cached: &CachedEntry,
-    entry_id: EntryId,
-    region: ContentRegion,
-    offset: u64,
-) -> usize {
-    let mut last = None;
-    for (i, line) in cached.lines.iter().enumerate() {
-        if line.anchor_entry_id != entry_id {
-            continue;
-        }
-        if !anchor_region_matches(line.painted.anchor, region) {
-            continue;
-        }
-        let start = content_start(&line.painted).unwrap_or(0);
-        let end = content_end(&line.painted).unwrap_or(start);
-        if start <= offset && offset < end {
-            return cached.start_line + i;
-        }
-        if start == end && start == offset {
-            return cached.start_line + i;
-        }
-        if start > offset {
-            return cached.start_line + i;
-        }
-        last = Some(i);
-    }
-    match last {
-        Some(i) => cached.start_line + i,
-        None => cached.start_line,
-    }
 }
 
 fn anchor_region_matches(point: AnchorPoint, region: ContentRegion) -> bool {
@@ -1091,6 +1210,19 @@ mod tests {
         cache.sync_activity(&model, 80, None, &units, &state, 1);
         assert_eq!(revision, model.render_revision());
         assert!(cache.total_lines() > before);
+        // 置于 Task 4 的组创建和展开测试中，展开同步完成后：
+        let expected: Vec<_> = std::iter::once(InteractionTarget::GroupHeader(run.group_id))
+            .chain(run.members.iter().copied().map(InteractionTarget::Member))
+            .collect();
+        assert_eq!(cache.interactive_targets(), expected);
+        assert_ne!(
+            cache.target_span(expected[0]),
+            cache.target_span(expected[1])
+        );
+        let (head, _) = cache.target_span(expected[0]).unwrap();
+        let (member, _) = cache.target_span(expected[1]).unwrap();
+        assert_eq!(cache.line_hit(head).unwrap().target, expected[0]);
+        assert_eq!(cache.line_hit(member).unwrap().target, expected[1]);
         state.set_expanded(run.group_id, false);
         cache.sync_activity(&model, 80, None, &units, &state, 1);
         assert_eq!(cache.total_lines(), before);
@@ -1672,8 +1804,8 @@ mod tests {
             "gap must not select text"
         );
         assert_eq!(
-            cache.anchor_at(1).map(|anchor| anchor.entry_id),
-            Some(assistant_id),
+            cache.anchor_at(1).map(|anchor| anchor.target),
+            Some(InteractionTarget::Member(assistant_id)),
             "a gap belongs to the preceding block for scroll anchoring"
         );
     }
@@ -2067,7 +2199,7 @@ mod tests {
             match &anchor.point {
                 AnchorPoint::Header => {
                     let (start, _) = cache
-                        .entry_span(anchor.entry_id)
+                        .entry_span(anchor.entry_id())
                         .expect("header entry must remain in cache");
                     assert_eq!(resolved, start, "header roundtrip at {offset}");
                 }
@@ -2100,13 +2232,17 @@ mod tests {
         let second_line = (0..cache.total_lines())
             .find(|&offset| {
                 cache.anchor_at(offset).is_some_and(|anchor| {
-                    anchor.entry_id == second
+                    anchor.target == InteractionTarget::Member(second)
                         && flatten(cache.visible_painted(offset, 1)[0]).contains("beta")
                 })
             })
             .expect("second read body");
         let anchor = cache.anchor_at(second_line).expect("second read anchor");
-        assert_eq!(anchor.entry_id, second, "member row must own its anchor");
+        assert_eq!(
+            anchor.target,
+            InteractionTarget::Member(second),
+            "member row must own its anchor"
+        );
 
         model.apply_event(
             &SessionEvent::ToolFinished {
@@ -2124,7 +2260,10 @@ mod tests {
         sync_groups(&mut cache, &model, 80, true);
         let resolved = cache.resolve(&model, &anchor);
 
-        assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second);
+        assert_eq!(
+            cache.anchor_at(resolved).unwrap().target,
+            InteractionTarget::Member(second)
+        );
         assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("beta"));
     }
 
@@ -2191,7 +2330,7 @@ mod tests {
         let body_offset = (0..cache.total_lines())
             .find(|&i| {
                 cache.anchor_at(i).is_some_and(|a| {
-                    a.entry_id == id
+                    a.entry_id() == id
                         && matches!(
                             a.point,
                             AnchorPoint::Content {
@@ -2276,7 +2415,7 @@ mod tests {
         model.echo_user("another update", now());
         cache.sync(&model, 24);
         assert_eq!(cache.resolve(&model, &command_anchor), 2);
-        model.set_collapsed(anchors[0].1.entry_id, true);
+        model.set_collapsed(anchors[0].1.entry_id(), true);
         cache.sync(&model, 24);
         assert_eq!(cache.resolve(&model, &first_output), 0);
     }
@@ -2421,7 +2560,7 @@ mod tests {
         let via_base = cache.resolve(
             &model,
             &ScrollAnchor {
-                entry_id: id,
+                target: InteractionTarget::Member(id),
                 visual: None,
                 point: AnchorPoint::Content {
                     region: ContentRegion::ToolOutput,
@@ -2431,7 +2570,7 @@ mod tests {
         );
         assert_eq!(via_old, via_base);
         let resolved_anchor = cache.anchor_at(via_old).unwrap();
-        assert_eq!(resolved_anchor.entry_id, id);
+        assert_eq!(resolved_anchor.entry_id(), id);
         match resolved_anchor.point {
             AnchorPoint::Content {
                 region: ContentRegion::ToolOutput,
@@ -2509,7 +2648,7 @@ mod tests {
         assert_ne!(notice, start, "notice sits under the tool header");
 
         let anchor = cache.anchor_at(notice).unwrap();
-        assert_eq!(anchor.entry_id, id);
+        assert_eq!(anchor.entry_id(), id);
         assert_eq!(
             anchor.point,
             AnchorPoint::Content {
@@ -2626,7 +2765,9 @@ mod tests {
         );
 
         for (offset, anchor) in &blanks {
-            let (start, _) = cache.entry_span(anchor.entry_id).expect("blank line entry");
+            let (start, _) = cache
+                .entry_span(anchor.entry_id())
+                .expect("blank line entry");
             assert_ne!(
                 *offset, start,
                 "blank line at {offset} must not be the entry start"
@@ -2647,13 +2788,13 @@ mod tests {
                 "blank at {offset} must roundtrip to itself, not the entry first line"
             );
         }
-        assert!(blanks.iter().any(|(_, a)| a.entry_id == user_id));
-        assert!(blanks.iter().any(|(_, a)| a.entry_id == assistant_id));
+        assert!(blanks.iter().any(|(_, a)| a.entry_id() == user_id));
+        assert!(blanks.iter().any(|(_, a)| a.entry_id() == assistant_id));
 
         cache.sync(&model, 20);
         for (offset, anchor) in &blanks {
             let resolved = cache.resolve(&model, anchor);
-            let (start, _) = cache.entry_span(anchor.entry_id).unwrap();
+            let (start, _) = cache.entry_span(anchor.entry_id()).unwrap();
             assert_ne!(
                 resolved, start,
                 "resize from blank {offset} must not jump to the entry first line"
@@ -2688,7 +2829,7 @@ mod tests {
         let mut cache = ScrollbackCache::new();
         cache.sync(&old, 40);
         let anchor = ScrollAnchor {
-            entry_id: lost,
+            target: InteractionTarget::Member(lost),
             point: AnchorPoint::Header,
             visual: None,
         };
@@ -2937,7 +3078,7 @@ mod tests {
             .position(|line| flatten(line).contains("2  second"))
             .unwrap();
         let anchor = cache.anchor_at(row).unwrap();
-        assert_eq!(anchor.entry_id, second_id);
+        assert_eq!(anchor.target, InteractionTarget::Member(second_id));
         model.apply_event(
             &SessionEvent::ToolFinished {
                 call_id: "r1".into(),
@@ -2960,7 +3101,10 @@ mod tests {
         sync_groups(&mut cache, &model, 80, true);
         let resolved = cache.resolve(&model, &anchor);
         assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
-        assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second_id);
+        assert_eq!(
+            cache.anchor_at(resolved).unwrap().target,
+            InteractionTarget::Member(second_id)
+        );
         sync_groups(&mut cache, &model, 24, true);
         let resolved = cache.resolve(&model, &anchor);
         assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
