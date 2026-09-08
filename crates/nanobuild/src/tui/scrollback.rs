@@ -597,11 +597,7 @@ fn display_entries(entries: &[TranscriptEntry]) -> Vec<DisplayEntry<'_>> {
             end += 1;
         }
         if end - index == 1 {
-            if name == "read_file" && !tool_collapsed(&entries[index]) {
-                display.push(grouped_display_entry(index, &entries[index..end], name));
-            } else {
-                display.push(single_display_entry(index, &entries[index]));
-            }
+            display.push(single_display_entry(index, &entries[index]));
             index = end;
             continue;
         }
@@ -1193,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_single_read_lists_path_like_a_group() {
+    fn expanded_single_read_uses_path_header_without_group_chrome() {
         let mut model = TranscriptModel::default();
         finish_tool(
             &mut model,
@@ -1218,13 +1214,88 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
+        assert_eq!(lines, ["◆ Read  src/tui/render.rs (1-1000 of 1422)", ""]);
+        assert!(
+            lines.iter().all(|line| !line.starts_with('│')),
+            "single-file read must not use the tool rail: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_single_read_shows_guttered_code_without_path_row() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(
+            &mut model,
+            "c1",
+            "src/tui/input_box.rs",
+            "use std::collections::VecDeque;\n\nuse unicode_width::UnicodeWidthChar;",
+        );
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let collapsed = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert_eq!(collapsed, ["◆ Read  input_box.rs (1-3 of 3)", ""]);
+
+        model.set_collapsed(id, false);
+        cache.sync(&model, 80);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
         assert_eq!(
             lines,
             [
-                "│ ◆ Read  1 file",
-                "│   src/tui/render.rs (1-1000 of 1422)",
+                "◆ Read  src/tui/input_box.rs (1-3 of 3)",
+                "1  use std::collections::VecDeque;",
+                "2  ",
+                "3  use unicode_width::UnicodeWidthChar;",
                 "",
             ]
+        );
+        assert!(
+            lines.iter().all(|line| !line.starts_with('│')),
+            "single-file read must not use the tool rail: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("src/tui/input_box.rs") && !line.contains("◆ Read")),
+            "path must not repeat in the body: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_single_read_keeps_every_line() {
+        let content = (1..=12)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "c1", "src/long.rs", &content);
+        model.set_collapsed(model.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert!(
+            lines.iter().any(|line| line.contains("line-1")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("line-12")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("… +")),
+            "single-file reads must not clip body lines: {lines:?}"
         );
     }
 
@@ -2588,13 +2659,13 @@ mod tests {
         let row = cache
             .visible_painted(0, 99)
             .iter()
-            .position(|line| flatten(line).contains("2 second"))
+            .position(|line| flatten(line).contains("2  second"))
             .unwrap();
         let anchor = cache.anchor_at(row).unwrap();
         assert_eq!(cache.resolve(&model, &anchor), row);
         cache.sync(&model, 24);
         let resolved = cache.resolve(&model, &anchor);
-        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2 second"));
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
     }
 
     #[test]
@@ -2758,7 +2829,7 @@ mod tests {
         let row = cache
             .visible_painted(0, 99)
             .iter()
-            .position(|line| flatten(line).contains("2 second"))
+            .position(|line| flatten(line).contains("2  second"))
             .unwrap();
         let anchor = cache.anchor_at(row).unwrap();
         assert_eq!(anchor.entry_id, second_id);
@@ -2783,11 +2854,11 @@ mod tests {
         );
         cache.sync(&model, 80);
         let resolved = cache.resolve(&model, &anchor);
-        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2 second"));
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
         assert_eq!(cache.anchor_at(resolved).unwrap().entry_id, second_id);
         cache.sync(&model, 24);
         let resolved = cache.resolve(&model, &anchor);
-        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2 second"));
+        assert!(flatten(cache.visible_painted(resolved, 1)[0]).contains("2  second"));
     }
 
     #[test]

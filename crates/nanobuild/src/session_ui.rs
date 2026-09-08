@@ -856,7 +856,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             }, if compact_rx.is_some() => {
                 compact_rx = None;
                 match compact {
-                    Some(Ok(Ok(true))) => view.system("compacted", SystemKind::Info),
+                    Some(Ok(Ok(true))) => {}
                     Some(Ok(Ok(false))) => view.system("nothing to compact", SystemKind::Info),
                     Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
                     Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),

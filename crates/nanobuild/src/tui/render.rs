@@ -245,11 +245,16 @@ pub(crate) fn render_entry_painted_with_members(
                     return painted_edit_header(name, edit, *status, true, width, cwd);
                 }
                 let (header, _) = split_tool_header(name, summary, display.as_ref());
+                let header = if name == "read_file" {
+                    read_header(header, display.as_ref(), true, cwd)
+                } else {
+                    header.to_string()
+                };
                 if name == "bash" {
-                    return painted_tool_status_header(name, header, *status, true, width);
+                    return painted_tool_status_header(name, &header, *status, true, width);
                 }
                 wrap_plain(
-                    &tool_line(name, header, *status, true, width),
+                    &tool_line(name, &header, *status, true, width),
                     width,
                     SpanStyle::default(),
                     LineStyle::ToolHeader(*status),
@@ -476,14 +481,10 @@ fn tool_line(
     name: &str,
     summary: &str,
     status: ToolStatus,
-    collapsed: bool,
+    _collapsed: bool,
     width: usize,
 ) -> String {
-    let mut summary = if collapsed && name == "read_file" {
-        collapsed_read_summary(summary)
-    } else {
-        summary.to_string()
-    };
+    let mut summary = summary.to_string();
     let label = tool_label(name);
     let suffix = match status {
         ToolStatus::Running => " running",
@@ -571,19 +572,39 @@ fn split_match_suffix(summary: &str) -> (&str, &str) {
     }
 }
 
-fn collapsed_read_summary(summary: &str) -> String {
+fn read_header(
+    summary: &str,
+    display: Option<&ToolDisplayData>,
+    collapsed: bool,
+    cwd: Option<&Path>,
+) -> String {
+    if let Some(ToolDisplayData::Read(read)) = display {
+        return format!(
+            "{} {}",
+            read_display_path(&read.path, collapsed, cwd),
+            super::tool_renderers::read_range_text(read)
+        );
+    }
     let (path, suffix) = summary
         .rsplit_once(" (")
         .map_or((summary, ""), |(path, suffix)| (path, suffix));
-    let basename = path
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path);
+    let path = read_display_path(path, collapsed, cwd);
     if suffix.is_empty() {
-        basename.to_string()
+        path
     } else {
-        format!("{basename} ({suffix}")
+        format!("{path} ({suffix}")
+    }
+}
+
+fn read_display_path(path: &str, collapsed: bool, cwd: Option<&Path>) -> String {
+    if collapsed {
+        path.rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(path)
+            .to_string()
+    } else {
+        cwd.map_or_else(|| path.to_string(), |cwd| workspace_display_path(cwd, path))
     }
 }
 
@@ -915,16 +936,21 @@ fn painted_tool(
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
     let (header, command) = split_tool_header(name, summary, display);
-    let title_width = width
-        .saturating_sub(ToolFrame::rail(status, TOOL_TITLE_INDENT).cols())
-        .max(1);
+    let header = if name == "read_file" {
+        read_header(header, display, false, cwd)
+    } else {
+        header.to_string()
+    };
+    let title_frame = tool_frame(name, status, TOOL_TITLE_INDENT);
+    let body_frame = tool_frame(name, status, TOOL_BODY_INDENT);
+    let title_width = width.saturating_sub(title_frame.cols()).max(1);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
         painted_edit_header(name, edit, status, false, title_width, cwd)
     } else if name == "bash" {
-        painted_tool_status_header(name, header, status, false, title_width)
+        painted_tool_status_header(name, &header, status, false, title_width)
     } else {
         wrap_plain(
-            &tool_line(name, header, status, false, title_width),
+            &tool_line(name, &header, status, false, title_width),
             title_width,
             SpanStyle::default(),
             LineStyle::ToolHeader(status),
@@ -932,12 +958,14 @@ fn painted_tool(
             false,
         )
     };
-    apply_frame_to_lines(&mut lines, status, TOOL_TITLE_INDENT);
+    apply_frame_to_lines(&mut lines, title_frame);
 
-    let body_frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
     let output_width = width.saturating_sub(body_frame.cols()).max(1);
-    let member_views: Vec<RenderToolMember<'_>> =
-        members.iter().filter_map(render_tool_member).collect();
+    let member_views: Vec<RenderToolMember<'_>> = if name == "read_file" {
+        Vec::new()
+    } else {
+        members.iter().filter_map(render_tool_member).collect()
+    };
     let body = render_tool_body(RenderToolContext {
         name,
         display,
@@ -978,17 +1006,22 @@ fn painted_tool(
     let prelude_has_blank = prelude
         .iter()
         .any(|line| logical_line_is_framed_blank(line));
+    let spacer_frame = if matches!(body_frame, ToolFrame::None) {
+        ToolFrame::None
+    } else {
+        ToolFrame::rail(status, 0)
+    };
     if command.is_some() && !owns_command && !prelude_has_blank && !body_rows.is_empty() {
         let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
         spacer.anchor = AnchorPoint::BeforeOutput;
-        spacer.frame = ToolFrame::rail(status, 0);
+        spacer.frame = spacer_frame;
         lines.push(spacer);
     }
     for line in prelude {
         if logical_line_is_framed_blank(line) {
             let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
             spacer.anchor = AnchorPoint::BeforeOutput;
-            spacer.frame = ToolFrame::rail(status, 0);
+            spacer.frame = spacer_frame;
             lines.push(spacer);
         } else {
             let mut command = ToolLogicalLine {
@@ -1001,7 +1034,7 @@ fn painted_tool(
             lines.extend(
                 wrap_logical_line(&command, output_width)
                     .into_iter()
-                    .map(|row| framed_command_line(row.spans, row.joiner, status)),
+                    .map(|row| framed_command_line(row.spans, row.joiner, status, body_frame)),
             );
         }
     }
@@ -1014,8 +1047,10 @@ fn painted_tool(
     // Edit hunks already contain bounded context. Generic head/tail clipping can
     // discard the actual modifications, so retain the structured diff in full.
     let hidden = if matches!(display, Some(ToolDisplayData::Edit(edit)) if !edit.hunks.is_empty())
-        || matches!(name, "list_dir" | "read_file_group" | "list_dir_group")
-    {
+        || matches!(
+            name,
+            "list_dir" | "read_file" | "read_file_group" | "list_dir_group"
+        ) {
         0
     } else {
         let hidden = body_rows.len().saturating_sub(visible_lines);
@@ -1036,7 +1071,7 @@ fn painted_tool(
     };
     let mut painted_rows = body_rows
         .into_iter()
-        .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true))
+        .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true, body_frame))
         .collect::<Vec<_>>();
     if hidden > 0 {
         let marker_index = visible_lines / 2;
@@ -1047,12 +1082,13 @@ fn painted_tool(
                 format!("… +{hidden} lines"),
                 status,
                 Some(marker_offset..marker_offset),
+                body_frame,
             ),
         );
     }
     let mut aux_painted = aux_rows
         .into_iter()
-        .map(|row| framed_auxiliary_line(row.spans, status))
+        .map(|row| framed_auxiliary_line(row.spans, status, body_frame))
         .collect::<Vec<_>>();
     aux_painted.append(&mut painted_rows);
     lines.extend(aux_painted);
@@ -1089,8 +1125,15 @@ fn painted_tool(
     lines
 }
 
-fn apply_frame_to_lines(lines: &mut [PaintedLine], status: ToolStatus, indent: u8) {
-    let frame = ToolFrame::rail(status, indent);
+fn tool_frame(name: &str, status: ToolStatus, indent: u8) -> ToolFrame {
+    if name == "read_file" {
+        ToolFrame::None
+    } else {
+        ToolFrame::rail(status, indent)
+    }
+}
+
+fn apply_frame_to_lines(lines: &mut [PaintedLine], frame: ToolFrame) {
     for line in lines {
         line.frame = frame;
         if let Some(selectable) = line.selectable.as_mut() {
@@ -1102,14 +1145,15 @@ fn apply_frame_to_lines(lines: &mut [PaintedLine], status: ToolStatus, indent: u
 fn framed_tool_body_line(
     spans: Vec<MdSpan>,
     joiner: SelectionJoiner,
-    status: ToolStatus,
+    _status: ToolStatus,
     selectable: bool,
+    frame: ToolFrame,
 ) -> PaintedLine {
     let background = background_for_spans(&spans);
     let text: String = spans.iter().map(|span| span.text.as_str()).collect();
     let painted_spans = spans.into_iter().map(PaintedSpan::from).collect();
     let mut line = painted_line(painted_spans, LineStyle::ToolOutput);
-    line.frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
+    line.frame = frame;
     line.background = background;
     if selectable {
         line.selectable = Some(SelectableLine {
@@ -1121,16 +1165,17 @@ fn framed_tool_body_line(
     line
 }
 
-fn framed_auxiliary_line(spans: Vec<MdSpan>, status: ToolStatus) -> PaintedLine {
+fn framed_auxiliary_line(spans: Vec<MdSpan>, status: ToolStatus, frame: ToolFrame) -> PaintedLine {
     let text: String = spans.iter().map(|span| span.text.as_str()).collect();
     let source_range = spans.iter().find_map(|span| span.source_range.clone());
-    framed_tool_marker(text, status, source_range)
+    framed_tool_marker(text, status, source_range, frame)
 }
 
 fn framed_tool_marker(
     text: String,
-    status: ToolStatus,
+    _status: ToolStatus,
     source_range: Option<Range<u64>>,
+    frame: ToolFrame,
 ) -> PaintedLine {
     let mut line = painted_line(
         vec![PaintedSpan {
@@ -1140,7 +1185,7 @@ fn framed_tool_marker(
         }],
         LineStyle::ToolOutput,
     );
-    line.frame = ToolFrame::rail(status, TOOL_BODY_INDENT);
+    line.frame = frame;
     line
 }
 
@@ -1168,7 +1213,14 @@ fn prefixed_command_lines(command: &str, width: usize, status: ToolStatus) -> Ve
     project_command_sources(&mut logical.spans);
     wrap_logical_line(&logical, output_width)
         .into_iter()
-        .map(|row| framed_command_line(row.spans, row.joiner, status))
+        .map(|row| {
+            framed_command_line(
+                row.spans,
+                row.joiner,
+                status,
+                ToolFrame::rail(status, TOOL_BODY_INDENT),
+            )
+        })
         .collect()
 }
 
@@ -1185,8 +1237,9 @@ fn framed_command_line(
     spans: Vec<MdSpan>,
     joiner: SelectionJoiner,
     status: ToolStatus,
+    frame: ToolFrame,
 ) -> PaintedLine {
-    let mut line = framed_tool_body_line(spans, joiner, status, true);
+    let mut line = framed_tool_body_line(spans, joiner, status, true, frame);
     if let AnchorPoint::Content { source_offset, .. } = line.anchor {
         line.anchor = AnchorPoint::Content {
             region: ContentRegion::ToolCommand,

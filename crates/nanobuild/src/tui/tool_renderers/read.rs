@@ -9,8 +9,10 @@ use crate::tui::tool_display::{RenderToolContext, RenderToolMember, ToolLogicalL
 use crate::tui::{MdSpan, SpanRole, SpanStyle};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
-    if let Some(lines) = render_members(ctx.members) {
-        return lines;
+    if ctx.name == "read_file_group" {
+        if let Some(lines) = render_members(ctx.members) {
+            return lines;
+        }
     }
     match ctx.display {
         Some(ToolDisplayData::Read(display)) => render_display(display),
@@ -28,18 +30,18 @@ fn render_members(members: &[RenderToolMember<'_>]) -> Option<Vec<ToolLogicalLin
         if rendered {
             lines.push(group_separator());
         }
-        lines.extend(render_display(display));
+        lines.extend(render_member_display(display));
         rendered = true;
     }
     rendered.then_some(lines)
 }
 
 fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
-    let mut lines = vec![details_line(display)];
+    let mut lines = Vec::new();
     let rows = content_rows(display);
     let highlighted_rows = highlight_file_lines(Path::new(&display.path), &rows);
     let width = gutter_width(display);
-    let hanging = width + 1;
+    let hanging = width + 2;
     for (index, (text, highlighted)) in rows.iter().zip(highlighted_rows).enumerate() {
         lines.push(code_line(
             display.start_line + index,
@@ -55,7 +57,13 @@ fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
     lines
 }
 
-fn details_line(display: &ReadDisplay) -> ToolLogicalLine {
+fn render_member_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
+    let mut lines = vec![path_line(display)];
+    lines.extend(render_display(display));
+    lines
+}
+
+pub(crate) fn path_line(display: &ReadDisplay) -> ToolLogicalLine {
     ToolLogicalLine {
         spans: vec![
             styled(&display.path, SpanRole::ToolPath),
@@ -68,7 +76,7 @@ fn details_line(display: &ReadDisplay) -> ToolLogicalLine {
     }
 }
 
-fn range_text(display: &ReadDisplay) -> String {
+pub(crate) fn range_text(display: &ReadDisplay) -> String {
     let count = content_rows(display).len();
     if count == 0 {
         format!("(0 of {})", display.total_lines)
@@ -101,7 +109,7 @@ fn code_line(
     width: usize,
     hanging: usize,
 ) -> ToolLogicalLine {
-    let mut spans = vec![gutter_span(number, width), plain(" ")];
+    let mut spans = vec![gutter_span(number, width), plain("  ")];
     for span in &mut content {
         span.source_range = None;
     }
@@ -312,6 +320,7 @@ mod tests {
             .spans
             .iter()
             .any(|span| span.text.contains("2") && span.style.role == SpanRole::ToolNumber));
+        assert!(first.spans.iter().any(|span| span.text == "  "));
         assert_eq!(cont.hanging_indent, first.hanging_indent);
         assert!(!cont
             .spans
@@ -323,13 +332,13 @@ mod tests {
     fn read_highlight_preserves_multiline_comment_state() {
         let display = sample_read("file.rs", 1, "/* open\ninside\n*/");
         let lines = super::render_display(&display);
-        let comment_style = lines[1]
+        let comment_style = lines[0]
             .spans
             .iter()
             .find(|span| span.text.contains("open"))
             .expect("opening comment span")
             .style;
-        let inside_style = lines[2]
+        let inside_style = lines[1]
             .spans
             .iter()
             .find(|span| span.text.contains("inside"))
@@ -367,12 +376,13 @@ mod tests {
         };
         let lines = render_read(&display);
         assert!(
-            line_text(&lines[0]).contains("(1-2 of 2)"),
-            "{}",
+            !line_text(&lines[0]).contains("file.rs"),
+            "single-file body must not repeat the path: {}",
             line_text(&lines[0])
         );
         assert_eq!(gutter_numbers(&lines), ["1", "2"]);
-        assert_eq!(line_text(&lines[2]).trim(), "2");
+        assert_eq!(line_text(&lines[0]), "1  fn x() {}");
+        assert_eq!(line_text(&lines[1]).trim(), "2");
     }
 
     #[test]
@@ -385,11 +395,7 @@ mod tests {
             truncated: false,
         };
         let blank_lines = render_read(&blank);
-        assert!(
-            line_text(&blank_lines[0]).contains("(4-4 of 10)"),
-            "{}",
-            line_text(&blank_lines[0])
-        );
+        assert_eq!(line_text(&blank_lines[0]).trim(), "4");
         assert_eq!(gutter_numbers(&blank_lines), ["4"]);
 
         let empty = ReadDisplay {
@@ -400,11 +406,7 @@ mod tests {
             truncated: false,
         };
         let empty_lines = render_read(&empty);
-        assert!(
-            line_text(&empty_lines[0]).contains("(0 of 10)"),
-            "{}",
-            line_text(&empty_lines[0])
-        );
+        assert!(empty_lines.is_empty(), "{}", line_text(&empty_lines[0]));
         assert!(gutter_numbers(&empty_lines).is_empty());
     }
 
@@ -419,9 +421,9 @@ mod tests {
         };
         let lines = render_read(&display);
         assert!(
-            line_text(&lines[0]).contains("(0 of 3)"),
-            "{}",
-            line_text(&lines[0])
+            lines.is_empty(),
+            "empty slices have no body rows: {:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
         );
         assert!(gutter_numbers(&lines).is_empty());
     }
@@ -436,12 +438,7 @@ mod tests {
             truncated: false,
         };
         let lines = render_read(&display);
-        assert!(
-            line_text(&lines[0]).contains("(3-3 of 3)"),
-            "{}",
-            line_text(&lines[0])
-        );
         assert_eq!(gutter_numbers(&lines), ["3"]);
-        assert_eq!(line_text(&lines[1]).trim(), "3");
+        assert_eq!(line_text(&lines[0]).trim(), "3");
     }
 }

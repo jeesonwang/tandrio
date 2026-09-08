@@ -881,6 +881,17 @@ async fn context_overflow_compacts_once_then_resamples() {
     assert!(events
         .iter()
         .any(|event| matches!(event, SessionEvent::TextDelta { text } if text == "after compact")));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::CompactionCompleted {
+                before_tokens,
+                after_tokens,
+                ..
+            } if *before_tokens > 0 && *after_tokens > 0
+        )),
+        "automatic compaction must emit its completion summary: {events:?}"
+    );
     let items = chat.items().await.unwrap();
     assert!(matches!(items.first(), Some(ConversationItem::System(_))));
     assert!(matches!(

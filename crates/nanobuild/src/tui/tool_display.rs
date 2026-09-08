@@ -101,6 +101,11 @@ pub fn render_tool_body(ctx: RenderToolContext<'_>) -> RenderedToolBody {
                 hanging_indent: 0,
             });
             project_display_sources(&mut member_lines, &mut offset);
+            // Path headers are chrome: insert after offset assignment so a
+            // single-file read can join a group without shifting code anchors.
+            if let Some(ToolDisplayData::Read(display)) = member.display {
+                member_lines.insert(0, tool_renderers::read_path_line(display));
+            }
             member_ranges.push(start..offset);
             lines.extend(member_lines);
         }

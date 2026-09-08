@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nanobuild_tools::ToolDisplayData;
 use tokio::sync::mpsc;
@@ -76,6 +77,11 @@ pub enum SessionEvent {
     },
     OperationFinished {
         operation: SessionOperation,
+    },
+    CompactionCompleted {
+        elapsed: Duration,
+        before_tokens: u64,
+        after_tokens: u64,
     },
 }
 

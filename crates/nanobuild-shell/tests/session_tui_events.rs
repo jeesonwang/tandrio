@@ -124,7 +124,7 @@ async fn get_items_answers_while_turn_hangs() {
 }
 
 #[tokio::test]
-async fn compact_success_emits_usage() {
+async fn compact_success_emits_usage_and_summary() {
     let scripts = vec![
         completed_text("a"),
         completed_text("b"),
@@ -133,7 +133,8 @@ async fn compact_success_emits_usage() {
     ];
     let handle = spawn_session(scripts).await;
     let mut ev = handle.subscribe().unwrap();
-    let _ = prompt(&handle, "1", "one").await;
+    let dropped_context = "one ".repeat(2_000);
+    let _ = prompt(&handle, "1", &dropped_context).await;
     let _ = prompt(&handle, "2", "two").await;
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}
@@ -144,14 +145,30 @@ async fn compact_success_emits_usage() {
         compacted,
         "3 user turns with KEEP=2 must compact the middle"
     );
-    let mut saw = false;
+    let mut saw_usage = false;
+    let mut summary = None;
     while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
-        if matches!(event, SessionEvent::Usage { .. }) {
-            saw = true;
-            break;
+        match event {
+            SessionEvent::Usage { .. } => saw_usage = true,
+            SessionEvent::CompactionCompleted {
+                elapsed,
+                before_tokens,
+                after_tokens,
+            } => {
+                summary = Some((elapsed, before_tokens, after_tokens));
+                break;
+            }
+            _ => {}
         }
     }
-    assert!(saw, "compact success must emit Usage");
+    assert!(saw_usage, "compact success must emit Usage");
+    let (elapsed, before_tokens, after_tokens) =
+        summary.expect("compact success must emit CompactionCompleted");
+    assert!(elapsed <= Duration::from_secs(2));
+    assert!(
+        before_tokens > after_tokens,
+        "compaction must report a smaller context: {before_tokens} -> {after_tokens}"
+    );
 }
 
 #[tokio::test]

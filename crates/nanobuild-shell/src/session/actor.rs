@@ -213,7 +213,7 @@ impl SessionActor {
         };
 
         let command_result = match result {
-            Ok(CompactOutcome::Compacted) => Ok(true),
+            Ok(CompactOutcome::Compacted { .. }) => Ok(true),
             Ok(CompactOutcome::NothingToCompact) => Ok(false),
             Ok(CompactOutcome::Cancelled) => Err("compact cancelled".into()),
             Err(error) => Err(error.to_string()),

@@ -1,4 +1,7 @@
+use std::time::Instant;
+
 use nanobuild_chat::{split_for_compact, ChatError, CompactSplit};
+use nanobuild_sampler::estimate_request_token_budget;
 use nanobuild_types::{ConversationItem, ConversationRequest};
 use tokio_util::sync::CancellationToken;
 
@@ -35,7 +38,10 @@ const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
 const COMPACT_SUMMARIZER: &str = "Summarize the dropped conversation for a coding assistant. Keep file paths, decisions, and unfinished work. Be concise.";
 
 pub(crate) enum CompactOutcome {
-    Compacted,
+    Compacted {
+        before_tokens: u64,
+        after_tokens: u64,
+    },
     NothingToCompact,
     Cancelled,
 }
@@ -49,16 +55,41 @@ pub async fn compact_chat(
         Some(split) => split,
         None => return Ok(CompactOutcome::NothingToCompact),
     };
+    let started_at = Instant::now();
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
-    let result = compact_after_split(ctx, cancel, split).await;
+    let before_tokens = estimated_context_tokens(ctx).await?;
+    let result = compact_after_split(ctx, cancel, split, before_tokens).await;
     drop(guard);
+    if let Ok(CompactOutcome::Compacted {
+        before_tokens,
+        after_tokens,
+    }) = &result
+    {
+        let _ = ctx.events.send(SessionEvent::CompactionCompleted {
+            elapsed: started_at.elapsed(),
+            before_tokens: *before_tokens,
+            after_tokens: *after_tokens,
+        });
+    }
     result
+}
+
+async fn estimated_context_tokens(ctx: &TurnCtx) -> Result<u64, ChatError> {
+    let chat_request = ctx
+        .chat
+        .build_request(ctx.bridge.tool_definitions(), ctx.provider_scope.clone())
+        .await?;
+    let estimate = estimate_request_token_budget(&chat_request.request);
+    Ok(chat_request
+        .ledger
+        .effective_input_tokens(estimate.input_tokens()))
 }
 
 async fn compact_after_split(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     split: CompactSplit,
+    before_tokens: u64,
 ) -> Result<CompactOutcome, ChatError> {
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
@@ -118,7 +149,11 @@ async fn compact_after_split(
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
     ctx.emit_usage().await;
-    Ok(CompactOutcome::Compacted)
+    let after_tokens = estimated_context_tokens(ctx).await?;
+    Ok(CompactOutcome::Compacted {
+        before_tokens,
+        after_tokens,
+    })
 }
 
 fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {

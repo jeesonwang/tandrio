@@ -147,7 +147,7 @@ pub async fn process_conversation_turn(
             )
         {
             match super::compact::compact_chat(&ctx, &cancel).await {
-                Ok(super::compact::CompactOutcome::Compacted) => {
+                Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                     compacted = true;
                     continue;
                 }
@@ -182,7 +182,7 @@ pub async fn process_conversation_turn(
                     return sample_error(&ctx.events, error).into_outcome();
                 }
                 match super::compact::compact_chat(&ctx, &cancel).await {
-                    Ok(super::compact::CompactOutcome::Compacted) => {
+                    Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                         compacted = true;
                         continue;
                     }

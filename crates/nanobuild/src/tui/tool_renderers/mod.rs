@@ -3,6 +3,7 @@ mod execute;
 pub(crate) use execute::command_line;
 mod list;
 mod read;
+pub(crate) use read::{path_line as read_path_line, range_text as read_range_text};
 mod search;
 mod task;
 

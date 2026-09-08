@@ -257,6 +257,21 @@ impl TranscriptModel {
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. } => {}
+            SessionEvent::CompactionCompleted {
+                elapsed,
+                before_tokens,
+                after_tokens,
+            } => {
+                self.system(
+                    &format!(
+                        "Compaction completed in {}s.\n\nContext compacted: {} → {} tokens",
+                        elapsed.as_secs(),
+                        format_token_count(*before_tokens),
+                        format_token_count(*after_tokens),
+                    ),
+                    SystemKind::Info,
+                );
+            }
             SessionEvent::Error { message } => {
                 self.system(message, SystemKind::Error);
             }
@@ -787,6 +802,14 @@ impl TranscriptModel {
             }
             TurnOutcome::Error { .. } => {}
         }
+    }
+}
+
+fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -2073,6 +2096,29 @@ mod tests {
             tick(),
         );
         assert!(t.entries().is_empty());
+    }
+
+    #[test]
+    fn compaction_completed_adds_elapsed_and_token_summary() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::CompactionCompleted {
+                elapsed: Duration::from_secs(42),
+                before_tokens: 249_200,
+                after_tokens: 12_600,
+            },
+            now(),
+            tick(),
+        );
+
+        assert!(matches!(
+            t.entries(),
+            [TranscriptEntry::System {
+                text,
+                kind: SystemKind::Info,
+                ..
+            }] if text == "Compaction completed in 42s.\n\nContext compacted: 249.2k → 12.6k tokens"
+        ));
     }
 
     #[test]
