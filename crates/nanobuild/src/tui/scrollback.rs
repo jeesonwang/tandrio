@@ -180,6 +180,7 @@ impl ScrollbackCache {
         self.sync_with_cwd(model, width, None);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn sync_with_cwd(
         &mut self,
         model: &TranscriptModel,
@@ -752,6 +753,7 @@ impl ScrollbackCache {
     }
 }
 
+#[allow(dead_code)]
 fn empty_activity_state() -> &'static ActivityState {
     static STATE: std::sync::OnceLock<ActivityState> = std::sync::OnceLock::new();
     STATE.get_or_init(ActivityState::default)
@@ -2039,6 +2041,153 @@ mod tests {
         assert!(
             !copied.chars().next().is_some_and(|ch| ch.is_ascii_digit()),
             "read copy must not start at the gutter: {copied:?}"
+        );
+    }
+
+    fn copy_line_containing(cache: &ScrollbackCache, needle: &str) -> String {
+        let painted = cache.visible_painted(0, cache.total_lines());
+        let index = painted
+            .iter()
+            .position(|line| flatten(line).contains(needle))
+            .unwrap_or_else(|| {
+                let lines: Vec<_> = painted.iter().map(|line| flatten(line)).collect();
+                panic!("missing {needle:?} in {lines:?}")
+            });
+        let selectable = painted[index].selectable.as_ref().unwrap_or_else(|| {
+            let lines: Vec<_> = painted
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    format!(
+                        "{i}: selectable={} {:?}",
+                        line.selectable.is_some(),
+                        flatten(line)
+                    )
+                })
+                .collect();
+            panic!("line {index} is not copyable for {needle:?}: {lines:?}")
+        });
+        let start = cache
+            .text_point(index, selectable.display_start, true)
+            .expect("copy start");
+        let end_col = selectable.display_start.saturating_add(
+            unicode_width::UnicodeWidthStr::width(selectable.text.as_str()).saturating_sub(1),
+        );
+        let end = cache.text_point(index, end_col, true).expect("copy end");
+        cache
+            .selected_text(TextSelection {
+                anchor: start,
+                head: end,
+            })
+            .expect("selected text")
+    }
+
+    #[test]
+    fn interactive_in_view_keeps_middle_search_when_header_is_offscreen() {
+        let mut model = TranscriptModel::default();
+        let long = (1..=30)
+            .map(|n| format!("body-line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        finish_read_with_display(&mut model, "r1", "src/long.rs", &long);
+        finish_search_with_hits(&mut model, "s1", false, 3);
+        finish_read_with_display(&mut model, "r2", "src/tail.rs", "tail");
+        let first = model.entries()[0].id();
+        let search = model.entries()[1].id();
+        model.set_collapsed(first, false);
+        let units = scan_activity(model.entries());
+        let ActivityUnit::Group(run) = &units[0] else {
+            panic!("group")
+        };
+        let mut state = ActivityState::default();
+        state.set_expanded(run.group_id, true);
+        let mut cache = ScrollbackCache::new();
+        cache.sync_activity(&model, 80, None, &units, &state, 1);
+        let (header_start, _) = cache
+            .target_span(InteractionTarget::GroupHeader(run.group_id))
+            .expect("header");
+        let (search_start, search_len) = cache
+            .target_span(InteractionTarget::Member(search))
+            .expect("search");
+        assert!(search_start > header_start);
+        let in_view = cache.interactive_in_view(search_start, search_len.max(1));
+        assert!(
+            in_view.contains(&InteractionTarget::Member(search)),
+            "{in_view:?}"
+        );
+        assert!(
+            !in_view.contains(&InteractionTarget::GroupHeader(run.group_id)),
+            "header must not be treated as visible: {in_view:?}"
+        );
+        assert_eq!(
+            cache.line_hit(search_start).map(|hit| hit.target),
+            Some(InteractionTarget::Member(search))
+        );
+    }
+
+    #[test]
+    fn activity_copy_omits_read_gutter_and_keeps_error_and_cancel_text() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "r1", "src/copy.rs", "fn unique_copy_body() {}");
+        finish_read_with_display(&mut model, "r2", "src/other.rs", "fn other() {}");
+        model.set_collapsed(model.entries()[0].id(), false);
+        model.system("unique-e2e-error: boom", crate::tui::SystemKind::Error);
+        model.set_permission_preview(
+            "search_replace",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "edit-1".into(),
+                summary: "docs/CHANGELOG.md".into(),
+                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                    path: "docs/CHANGELOG.md".into(),
+                    kind: nanobuild_tools::EditKind::Update,
+                    hunks: vec![nanobuild_tools::DiffHunk {
+                        header: "@@ -1 +1 @@".into(),
+                        lines: vec![nanobuild_tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: nanobuild_tools::DiffLineKind::Insert,
+                            text: "unused-preview".into(),
+                        }],
+                    }],
+                    additions: 1,
+                    deletions: 0,
+                    line_count: None,
+                    preview: None,
+                })),
+            },
+        );
+        model.permission_resolved(false);
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+
+        let header = copy_line_containing(&cache, "Read 2 files");
+        assert!(header.contains("Read 2 files"), "{header:?}");
+        assert!(
+            !header.contains('›') && !header.contains('⌄') && !header.contains('◆'),
+            "{header:?}"
+        );
+
+        let body = copy_line_containing(&cache, "unique_copy_body");
+        assert_eq!(body, "fn unique_copy_body() {}");
+        assert!(!body.contains("1  "));
+
+        let lines: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("unique-e2e-error: boom")),
+            "system error must stay readable: {lines:?}"
+        );
+
+        let cancel = copy_line_containing(&cache, "cancelled");
+        assert!(cancel.contains("cancelled"), "{cancel:?}");
+        assert!(
+            !cancel.contains('│'),
+            "cancel copy must omit the rail: {cancel:?}"
         );
     }
 

@@ -1577,7 +1577,7 @@ impl TuiView {
         };
         self.card_layout = card_layout;
         self.rebuild_hits(offset, page as usize);
-        if page > 0 && self.scroll >= follow_off && !(self.selection.is_some() && !self.follow) {
+        if page > 0 && self.scroll >= follow_off && (self.follow || self.selection.is_none()) {
             self.follow = true;
             self.new_output = false;
             self.anchor = None;
@@ -3270,6 +3270,7 @@ fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+#[allow(dead_code)]
 fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> {
     let (body, status) = text
         .strip_suffix(suffix)
@@ -3486,6 +3487,183 @@ mod tests {
             preview_truncated: false,
             display: None,
         });
+    }
+
+    fn view_read_display(path: &str, content: &str) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Read(nanobuild_tools::ReadDisplay {
+            path: path.into(),
+            start_line: 1,
+            total_lines: content.lines().count().max(1),
+            content: content.into(),
+            truncated: false,
+        })
+    }
+
+    fn view_search_display(pattern: &str, hit: &str) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Search(nanobuild_tools::SearchDisplay {
+            pattern: pattern.into(),
+            scope: "src".into(),
+            truncated: false,
+            groups: vec![nanobuild_tools::SearchGroup {
+                path: "src/e2e.rs".into(),
+                lines: vec![nanobuild_tools::SearchLine {
+                    line_number: 1,
+                    kind: nanobuild_tools::SearchLineKind::Match,
+                    text: hit.into(),
+                    matched_ranges: Vec::new(),
+                }],
+            }],
+        })
+    }
+
+    fn view_edit_display(path: &str, inserted: &str) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+            path: path.into(),
+            kind: nanobuild_tools::EditKind::Update,
+            hunks: vec![nanobuild_tools::DiffHunk {
+                header: "@@ -1 +1 @@".into(),
+                lines: vec![
+                    nanobuild_tools::DiffLine {
+                        old_line: Some(1),
+                        new_line: None,
+                        kind: nanobuild_tools::DiffLineKind::Delete,
+                        text: "old-edit-body".into(),
+                    },
+                    nanobuild_tools::DiffLine {
+                        old_line: None,
+                        new_line: Some(1),
+                        kind: nanobuild_tools::DiffLineKind::Insert,
+                        text: inserted.into(),
+                    },
+                ],
+            }],
+            additions: 1,
+            deletions: 1,
+            line_count: None,
+            preview: None,
+        })
+    }
+
+    fn start_view_read(v: &mut TuiView, call_id: &str, path: &str, content: &str) {
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: call_id.into(),
+            name: "read_file".into(),
+            summary: path.into(),
+            display: Some(view_read_display(path, content)),
+        });
+    }
+
+    fn finish_view_read(v: &mut TuiView, call_id: &str, path: &str, content: &str) {
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: call_id.into(),
+            name: "read_file".into(),
+            ok: true,
+            summary: path.into(),
+            preview: content.into(),
+            preview_truncated: false,
+            display: Some(view_read_display(path, content)),
+        });
+    }
+
+    fn start_view_search(v: &mut TuiView, call_id: &str, pattern: &str, hit: &str) {
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: call_id.into(),
+            name: "grep".into(),
+            summary: pattern.into(),
+            display: Some(view_search_display(pattern, hit)),
+        });
+    }
+
+    fn finish_view_search(v: &mut TuiView, call_id: &str, pattern: &str, hit: &str) {
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: call_id.into(),
+            name: "grep".into(),
+            ok: true,
+            summary: pattern.into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: Some(view_search_display(pattern, hit)),
+        });
+    }
+
+    fn painted_texts(v: &TuiView) -> Vec<String> {
+        v.scrollback
+            .visible_painted(0, v.scrollback.total_lines())
+            .into_iter()
+            .map(|line| line.visual_text())
+            .collect()
+    }
+
+    fn painted_has(v: &TuiView, needle: &str) -> bool {
+        painted_texts(v).iter().any(|line| line.contains(needle))
+    }
+
+    fn tool_id(v: &TuiView, call_id: &str) -> EntryId {
+        v.transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool {
+                    id,
+                    call_id: Some(id_text),
+                    ..
+                } if id_text == call_id => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing tool {call_id}"))
+    }
+
+    fn thought_id(v: &TuiView) -> EntryId {
+        v.transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Thought { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("thought")
+    }
+
+    fn copy_painted_needle(v: &TuiView, needle: &str) -> String {
+        let painted = v.scrollback.visible_painted(0, v.scrollback.total_lines());
+        let index = painted
+            .iter()
+            .position(|line| line.visual_text().contains(needle))
+            .unwrap_or_else(|| {
+                let lines: Vec<_> = painted.iter().map(|line| line.visual_text()).collect();
+                panic!("missing {needle:?} in {lines:?}")
+            });
+        let selectable = painted[index].selectable.as_ref().unwrap_or_else(|| {
+            let lines: Vec<_> = painted
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    format!(
+                        "{i}: selectable={} {:?}",
+                        line.selectable.is_some(),
+                        line.visual_text()
+                    )
+                })
+                .collect();
+            panic!("line {index} is not copyable for {needle:?}: {lines:?}")
+        });
+        let start = v
+            .scrollback
+            .text_point(index, selectable.display_start, true)
+            .expect("copy start");
+        let end_col = selectable
+            .display_start
+            .saturating_add(UnicodeWidthStr::width(selectable.text.as_str()).saturating_sub(1));
+        let end = v
+            .scrollback
+            .text_point(index, end_col, true)
+            .expect("copy end");
+        v.scrollback
+            .selected_text(TextSelection {
+                anchor: start,
+                head: end,
+            })
+            .expect("selected text")
     }
 
     #[test]
@@ -3811,6 +3989,433 @@ mod tests {
             v.selection,
             Some(InteractionTarget::Member(bash)),
             "down does not wrap"
+        );
+    }
+
+    #[test]
+    fn activity_e2e_session_events_keep_targets_body_revision_and_anchors() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        start_view_read(&mut v, "r1", "src/e2e.rs", "fn e2e_read_body() {}");
+        let _ = v.draw();
+        let read_id = tool_id(&v, "r1");
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![InteractionTarget::Member(read_id)]
+        );
+        assert_eq!(v.activity_state.revision(), 0);
+        assert!(!painted_has(&v, "fn e2e_read_body() {}"));
+
+        assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(read_id)));
+        assert!(!v.follow);
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        let _ = v.draw();
+        assert!(matches!(
+            v.transcript.entry(read_id),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+        assert!(painted_has(&v, "fn e2e_read_body() {}"));
+        let revision_after_read = v.activity_state.revision();
+
+        start_view_search(&mut v, "s1", "e2e-search-needle", "e2e-search-hit");
+        let _ = v.draw();
+        let search_id = tool_id(&v, "s1");
+        assert!(
+            v.activity_state.expanded(read_id),
+            "expanded Read must keep the upgraded group open"
+        );
+        assert_eq!(v.selection, Some(InteractionTarget::Member(read_id)));
+        assert!(painted_has(&v, "fn e2e_read_body() {}"));
+        assert!(!painted_has(&v, "e2e-search-hit"));
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![
+                InteractionTarget::GroupHeader(read_id),
+                InteractionTarget::Member(read_id),
+                InteractionTarget::Member(search_id),
+            ]
+        );
+        assert!(v.activity_state.revision() > revision_after_read);
+        if let Some(anchor) = v.anchor {
+            assert_eq!(anchor.target, InteractionTarget::Member(read_id));
+        }
+        let revision_grouped = v.activity_state.revision();
+
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "e2e-thought-plan".into(),
+        });
+        let _ = v.draw();
+        let thought = thought_id(&v);
+        assert!(painted_has(&v, "Thinking"));
+        assert!(v.activity_state.expanded(read_id));
+        assert!(painted_has(&v, "fn e2e_read_body() {}"));
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![
+                InteractionTarget::GroupHeader(read_id),
+                InteractionTarget::Member(read_id),
+                InteractionTarget::Member(search_id),
+                InteractionTarget::Member(thought),
+            ]
+        );
+        assert_eq!(v.activity_state.revision(), revision_grouped);
+
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(thought));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = v.draw();
+        assert!(painted_has(&v, "e2e-thought-plan"));
+        assert!(matches!(
+            v.transcript.entry(thought),
+            Some(TranscriptEntry::Thought {
+                live: true,
+                collapsed: false,
+                ..
+            })
+        ));
+        assert_eq!(v.activity_state.revision(), revision_grouped);
+        if let Some(anchor) = v.anchor {
+            assert_eq!(anchor.target, InteractionTarget::Member(thought));
+        }
+
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "l1".into(),
+            name: "list_dir".into(),
+            summary: "src".into(),
+            display: None,
+        });
+        let _ = v.draw();
+        let list_id = tool_id(&v, "l1");
+        assert!(
+            v.activity_state.expanded(read_id),
+            "completed Thought must merge into the open group"
+        );
+        assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
+        assert!(painted_has(&v, "fn e2e_read_body() {}"));
+        assert!(painted_has(&v, "e2e-thought-plan"));
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![
+                InteractionTarget::GroupHeader(read_id),
+                InteractionTarget::Member(read_id),
+                InteractionTarget::Member(search_id),
+                InteractionTarget::Member(thought),
+                InteractionTarget::Member(list_id),
+            ]
+        );
+        assert!(matches!(
+            v.transcript.entry(thought),
+            Some(TranscriptEntry::Thought {
+                live: false,
+                collapsed: false,
+                ..
+            })
+        ));
+        assert_eq!(v.activity_state.revision(), revision_grouped);
+        if let Some(anchor) = v.anchor {
+            assert_eq!(anchor.target, InteractionTarget::Member(thought));
+        }
+
+        v.selection = Some(InteractionTarget::GroupHeader(read_id));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = v.draw();
+        assert!(!v.activity_state.expanded(read_id));
+        assert!(!painted_has(&v, "fn e2e_read_body() {}"));
+        assert!(!painted_has(&v, "e2e-thought-plan"));
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![InteractionTarget::GroupHeader(read_id)]
+        );
+        assert!(matches!(
+            v.transcript.entry(read_id),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            v.transcript.entry(thought),
+            Some(TranscriptEntry::Thought {
+                collapsed: false,
+                ..
+            })
+        ));
+        let revision_collapsed = v.activity_state.revision();
+        assert!(revision_collapsed > revision_grouped);
+        if let Some(anchor) = v.anchor {
+            assert_eq!(anchor.target, InteractionTarget::GroupHeader(read_id));
+        }
+
+        finish_view_search(&mut v, "s1", "e2e-search-needle", "e2e-search-hit");
+        let _ = v.draw();
+        assert!(
+            !v.activity_state.expanded(read_id),
+            "output updates must not reopen a user-collapsed group"
+        );
+        assert_eq!(v.activity_state.revision(), revision_collapsed);
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![InteractionTarget::GroupHeader(read_id)]
+        );
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = v.draw();
+        assert!(v.activity_state.expanded(read_id));
+        assert!(v.activity_state.revision() > revision_collapsed);
+        assert!(painted_has(&v, "fn e2e_read_body() {}"));
+        assert!(painted_has(&v, "e2e-thought-plan"));
+        assert!(!painted_has(&v, "e2e-search-hit"));
+        assert_eq!(
+            v.scrollback.interactive_targets(),
+            vec![
+                InteractionTarget::GroupHeader(read_id),
+                InteractionTarget::Member(read_id),
+                InteractionTarget::Member(search_id),
+                InteractionTarget::Member(thought),
+                InteractionTarget::Member(list_id),
+            ]
+        );
+    }
+
+    fn assert_default_cards_and_two_level(width: u16, height: u16) {
+        let mut bash = TuiView::headless_for_test(width, height);
+        bash.apply_event(&SessionEvent::ToolStarted {
+            call_id: "b1".into(),
+            name: "bash".into(),
+            summary: "echo unique-bash-body".into(),
+            display: None,
+        });
+        bash.apply_event(&SessionEvent::ToolFinished {
+            call_id: "b1".into(),
+            name: "bash".into(),
+            ok: true,
+            summary: "echo unique-bash-body".into(),
+            preview: "unique-bash-body\n".into(),
+            preview_truncated: false,
+            display: None,
+        });
+        let _ = bash.draw();
+        assert!(
+            painted_has(&bash, "unique-bash-body"),
+            "default Bash must include body at {width}x{height}: {:?}",
+            painted_texts(&bash)
+        );
+
+        let mut edit = TuiView::headless_for_test(width, height);
+        let display = Some(view_edit_display("src/edit.rs", "unique-edit-body"));
+        edit.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            summary: "src/edit.rs".into(),
+            display: display.clone(),
+        });
+        edit.apply_event(&SessionEvent::ToolFinished {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            ok: true,
+            summary: "src/edit.rs".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display,
+        });
+        let _ = edit.draw();
+        assert!(
+            painted_has(&edit, "unique-edit-body"),
+            "default Edit must include body at {width}x{height}: {:?}",
+            painted_texts(&edit)
+        );
+
+        let mut group = TuiView::headless_for_test(width, height);
+        start_view_read(&mut group, "r1", "unique-a.rs", "unique-a-body");
+        finish_view_read(&mut group, "r1", "unique-a.rs", "unique-a-body");
+        start_view_read(&mut group, "r2", "unique-b.rs", "unique-b-body");
+        finish_view_read(&mut group, "r2", "unique-b.rs", "unique-b-body");
+        let _ = group.draw();
+        let first = tool_id(&group, "r1");
+        let second = tool_id(&group, "r2");
+        assert!(!group.activity_state.expanded(first));
+        assert_eq!(
+            group.scrollback.interactive_targets(),
+            vec![InteractionTarget::GroupHeader(first)]
+        );
+        let collapsed = painted_texts(&group);
+        assert!(
+            collapsed.iter().any(|line| line.contains("Read 2 files")),
+            "{collapsed:?}"
+        );
+        assert!(
+            collapsed
+                .iter()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+                == 1,
+            "default readonly group is one line: {collapsed:?}"
+        );
+        assert!(collapsed.iter().all(|line| !line.contains("unique-a-body")));
+        assert!(collapsed.iter().all(|line| !line.contains("unique-b.rs")));
+
+        group.focus = Focus::Scrollback;
+        group.selection = Some(InteractionTarget::GroupHeader(first));
+        group.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = group.draw();
+        let members = painted_texts(&group);
+        assert!(members.iter().any(|line| line.contains("unique-a.rs")));
+        assert!(members.iter().any(|line| line.contains("unique-b.rs")));
+        assert!(members.iter().all(|line| !line.contains("unique-a-body")));
+        assert!(members.iter().all(|line| !line.contains("unique-b-body")));
+        let member_lines = members.len();
+
+        group.selection = Some(InteractionTarget::Member(first));
+        group.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = group.draw();
+        let one_body = painted_texts(&group);
+        assert!(one_body.iter().any(|line| line.contains("unique-a-body")));
+        assert!(one_body.iter().all(|line| !line.contains("unique-b-body")));
+        assert!(
+            one_body.len() > member_lines,
+            "opening one member should only add that body: {one_body:?}"
+        );
+        assert!(matches!(
+            group.transcript.entry(second),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn activity_default_cards_and_two_level_expand_draw_at_80x24_and_40x12() {
+        assert_default_cards_and_two_level(80, 24);
+        assert_default_cards_and_two_level(40, 12);
+    }
+
+    #[test]
+    fn activity_middle_search_stays_selectable_when_group_header_scrolls_away() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let long_read = (1..=40)
+            .map(|n| format!("unique-long-read-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        start_view_read(&mut v, "r1", "src/long.rs", &long_read);
+        finish_view_read(&mut v, "r1", "src/long.rs", &long_read);
+        start_view_search(&mut v, "s1", "middle-search-needle", "middle-search-hit");
+        finish_view_search(&mut v, "s1", "middle-search-needle", "middle-search-hit");
+        start_view_read(&mut v, "r2", "src/tail.rs", "unique-tail-body");
+        finish_view_read(&mut v, "r2", "src/tail.rs", "unique-tail-body");
+        let group_id = tool_id(&v, "r1");
+        let read_id = tool_id(&v, "r1");
+        let search_id = tool_id(&v, "s1");
+        v.transcript.set_collapsed(read_id, false);
+        v.sync_scrollback();
+        v.activity_state.set_expanded(group_id, true);
+        v.follow = false;
+        let _ = v.draw();
+
+        let (search_start, _) = v
+            .scrollback
+            .target_span(InteractionTarget::Member(search_id))
+            .expect("search span");
+        v.scroll = search_start;
+        v.anchor = v.scrollback.anchor_at(search_start);
+        let _ = v.draw();
+
+        let page = v.page.max(1) as usize;
+        let in_view = v.scrollback.interactive_in_view(v.scroll, page);
+        assert!(
+            in_view.contains(&InteractionTarget::Member(search_id)),
+            "visible Search must stay selectable: {in_view:?}"
+        );
+        assert!(
+            !in_view.contains(&InteractionTarget::GroupHeader(group_id)),
+            "scrolled-away group header must leave the view list: {in_view:?}"
+        );
+        assert_eq!(
+            v.scrollback.line_hit(search_start).map(|hit| hit.target),
+            Some(InteractionTarget::Member(search_id))
+        );
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(search_id));
+        v.sync_scrollback();
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(search_id)),
+            "ordinary sync must not remap a visible member to the group header"
+        );
+        assert!(
+            buffer_has(&v, "middle-search-needle") || painted_has(&v, "middle-search-needle"),
+            "Search title should remain available\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "Read 2 files"),
+            "group header should be offscreen\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn activity_copy_omits_gutter_and_keeps_error_reasons() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        start_view_read(&mut v, "r1", "src/copy.rs", "fn unique_copy_body() {}");
+        finish_view_read(&mut v, "r1", "src/copy.rs", "fn unique_copy_body() {}");
+        start_view_read(&mut v, "r2", "src/other.rs", "fn other() {}");
+        finish_view_read(&mut v, "r2", "src/other.rs", "fn other() {}");
+        let group_id = tool_id(&v, "r1");
+        let read_id = tool_id(&v, "r1");
+        v.transcript.set_collapsed(read_id, false);
+        v.sync_scrollback();
+        v.activity_state.set_expanded(group_id, true);
+        v.system("unique-e2e-error: boom", SystemKind::Error);
+        let display = Some(view_edit_display("docs/CHANGELOG.md", "unused-preview"));
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            summary: "docs/CHANGELOG.md".into(),
+            display: display.clone(),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            ok: false,
+            summary: "docs/CHANGELOG.md".into(),
+            preview: "cancelled by user".into(),
+            preview_truncated: false,
+            display,
+        });
+        let _ = v.draw();
+
+        let header = copy_painted_needle(&v, "Read 2 files");
+        assert!(header.contains("Read 2 files"), "{header:?}");
+        assert!(
+            !header.contains('›') && !header.contains('⌄') && !header.contains('◆'),
+            "titles must omit indicators: {header:?}"
+        );
+
+        let body = copy_painted_needle(&v, "unique_copy_body");
+        assert_eq!(body, "fn unique_copy_body() {}");
+        assert!(!body.chars().any(|ch| ch.is_ascii_digit()));
+
+        assert!(
+            painted_has(&v, "unique-e2e-error: boom"),
+            "system error must stay readable: {:?}",
+            painted_texts(&v)
+        );
+        assert!(
+            buffer_has(&v, "unique-e2e-error: boom"),
+            "system error must remain on screen\n{}",
+            v.test_backend()
+        );
+
+        let cancelled = copy_painted_needle(&v, "cancelled by user");
+        assert!(cancelled.contains("cancelled by user"), "{cancelled:?}");
+        assert!(
+            !cancelled.contains('│'),
+            "cancel copy must omit the rail: {cancelled:?}"
         );
     }
 
