@@ -3995,7 +3995,14 @@ mod tests {
     #[test]
     fn activity_e2e_session_events_keep_targets_body_revision_and_anchors() {
         let mut v = TuiView::headless_for_test(80, 24);
-        start_view_read(&mut v, "r1", "src/e2e.rs", "fn e2e_read_body() {}");
+        let read_body = format!(
+            "fn e2e_read_body() {{}}\n{}",
+            (1..=40)
+                .map(|n| format!("e2e-read-pad-{n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        start_view_read(&mut v, "r1", "src/e2e.rs", &read_body);
         let _ = v.draw();
         let read_id = tool_id(&v, "r1");
         assert_eq!(
@@ -4019,6 +4026,11 @@ mod tests {
             })
         ));
         assert!(painted_has(&v, "fn e2e_read_body() {}"));
+        assert!(!v.follow, "expanding Read must keep a manual viewport");
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::Member(read_id))
+        );
         let revision_after_read = v.activity_state.revision();
 
         start_view_search(&mut v, "s1", "e2e-search-needle", "e2e-search-hit");
@@ -4040,13 +4052,21 @@ mod tests {
             ]
         );
         assert!(v.activity_state.revision() > revision_after_read);
-        if let Some(anchor) = v.anchor {
-            assert_eq!(anchor.target, InteractionTarget::Member(read_id));
-        }
+        assert!(!v.follow, "Read→Grep merge must keep the manual viewport");
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::Member(read_id))
+        );
         let revision_grouped = v.activity_state.revision();
 
         v.apply_event(&SessionEvent::ReasoningDelta {
-            text: "e2e-thought-plan".into(),
+            text: format!(
+                "e2e-thought-plan\n{}",
+                (1..=40)
+                    .map(|n| format!("e2e-thought-pad-{n}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
         });
         let _ = v.draw();
         let thought = thought_id(&v);
@@ -4067,6 +4087,7 @@ mod tests {
         v.focus = Focus::Scrollback;
         v.selection = Some(InteractionTarget::Member(thought));
         v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        pin_viewport_to(&mut v, InteractionTarget::Member(thought));
         let _ = v.draw();
         assert!(painted_has(&v, "e2e-thought-plan"));
         assert!(matches!(
@@ -4078,9 +4099,11 @@ mod tests {
             })
         ));
         assert_eq!(v.activity_state.revision(), revision_grouped);
-        if let Some(anchor) = v.anchor {
-            assert_eq!(anchor.target, InteractionTarget::Member(thought));
-        }
+        assert!(!v.follow, "opening Thought must keep a manual viewport");
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::Member(thought))
+        );
 
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "l1".into(),
@@ -4116,11 +4139,19 @@ mod tests {
             })
         ));
         assert_eq!(v.activity_state.revision(), revision_grouped);
-        if let Some(anchor) = v.anchor {
-            assert_eq!(anchor.target, InteractionTarget::Member(thought));
-        }
+        assert!(!v.follow, "Thought merge must keep the manual viewport");
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::Member(thought))
+        );
 
+        for i in 0..40 {
+            v.transcript
+                .echo_user(&format!("e2e-tail {i}"), Local::now());
+        }
+        v.dirty = true;
         v.selection = Some(InteractionTarget::GroupHeader(read_id));
+        pin_viewport_to(&mut v, InteractionTarget::GroupHeader(read_id));
         v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let _ = v.draw();
         assert!(!v.activity_state.expanded(read_id));
@@ -4146,9 +4177,14 @@ mod tests {
         ));
         let revision_collapsed = v.activity_state.revision();
         assert!(revision_collapsed > revision_grouped);
-        if let Some(anchor) = v.anchor {
-            assert_eq!(anchor.target, InteractionTarget::GroupHeader(read_id));
-        }
+        assert!(
+            !v.follow,
+            "collapsing the group must keep a manual viewport"
+        );
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::GroupHeader(read_id))
+        );
 
         finish_view_search(&mut v, "s1", "e2e-search-needle", "e2e-search-hit");
         let _ = v.draw();
@@ -4178,6 +4214,14 @@ mod tests {
                 InteractionTarget::Member(thought),
                 InteractionTarget::Member(list_id),
             ]
+        );
+        assert!(
+            !v.follow,
+            "re-expanding the group must keep a manual viewport"
+        );
+        assert_eq!(
+            v.anchor.as_ref().map(|a| a.target),
+            Some(InteractionTarget::GroupHeader(read_id))
         );
     }
 
@@ -4294,17 +4338,16 @@ mod tests {
         assert_default_cards_and_two_level(40, 12);
     }
 
-    #[test]
-    fn activity_middle_search_stays_selectable_when_group_header_scrolls_away() {
-        let mut v = TuiView::headless_for_test(80, 24);
+    fn assert_middle_search_stays_selectable(width: u16, height: u16) {
+        let mut v = TuiView::headless_for_test(width, height);
         let long_read = (1..=40)
             .map(|n| format!("unique-long-read-{n}"))
             .collect::<Vec<_>>()
             .join("\n");
         start_view_read(&mut v, "r1", "src/long.rs", &long_read);
         finish_view_read(&mut v, "r1", "src/long.rs", &long_read);
-        start_view_search(&mut v, "s1", "middle-search-needle", "middle-search-hit");
-        finish_view_search(&mut v, "s1", "middle-search-needle", "middle-search-hit");
+        start_view_search(&mut v, "s1", "e2eMid", "e2eMidHit");
+        finish_view_search(&mut v, "s1", "e2eMid", "e2eMidHit");
         start_view_read(&mut v, "r2", "src/tail.rs", "unique-tail-body");
         finish_view_read(&mut v, "r2", "src/tail.rs", "unique-tail-body");
         let group_id = tool_id(&v, "r1");
@@ -4328,11 +4371,11 @@ mod tests {
         let in_view = v.scrollback.interactive_in_view(v.scroll, page);
         assert!(
             in_view.contains(&InteractionTarget::Member(search_id)),
-            "visible Search must stay selectable: {in_view:?}"
+            "visible Search must stay selectable at {width}x{height}: {in_view:?}"
         );
         assert!(
             !in_view.contains(&InteractionTarget::GroupHeader(group_id)),
-            "scrolled-away group header must leave the view list: {in_view:?}"
+            "scrolled-away group header must leave the view list at {width}x{height}: {in_view:?}"
         );
         assert_eq!(
             v.scrollback.line_hit(search_start).map(|hit| hit.target),
@@ -4344,18 +4387,24 @@ mod tests {
         assert_eq!(
             v.selection,
             Some(InteractionTarget::Member(search_id)),
-            "ordinary sync must not remap a visible member to the group header"
+            "ordinary sync must not remap a visible member to the group header at {width}x{height}"
         );
         assert!(
-            buffer_has(&v, "middle-search-needle") || painted_has(&v, "middle-search-needle"),
-            "Search title should remain available\n{}",
+            buffer_has(&v, "e2eMid"),
+            "Search title should remain visible at {width}x{height}\n{}",
             v.test_backend()
         );
         assert!(
             !buffer_has(&v, "Read 2 files"),
-            "group header should be offscreen\n{}",
+            "group header should be offscreen at {width}x{height}\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn activity_middle_search_stays_selectable_when_group_header_scrolls_away() {
+        assert_middle_search_stays_selectable(80, 24);
+        assert_middle_search_stays_selectable(40, 12);
     }
 
     #[test]
@@ -7300,6 +7349,17 @@ Untracked files:
         for i in 0..n {
             v.echo_user(&format!("line {i}"));
         }
+    }
+
+    fn pin_viewport_to(v: &mut TuiView, target: InteractionTarget) {
+        v.sync_scrollback();
+        let (start, _) = v
+            .scrollback
+            .target_span(target)
+            .expect("pinned target span");
+        v.follow = false;
+        v.scroll = start;
+        v.anchor = v.scrollback.anchor_at(start);
     }
 
     fn buffer_has(v: &TuiView, needle: &str) -> bool {
