@@ -14,6 +14,7 @@ pub use parse::parse_skill;
 pub use template::expand_template;
 pub use types::{
     InvocationSource, LoadedSkill, SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo,
-    MAX_SKILLS, MAX_SKILL_ARGS_BYTES, MAX_SKILL_DEPTH, MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES, MAX_SKILL_NAME_LEN,
+    MAX_MODEL_LISTING_BYTES, MAX_SKILLS, MAX_SKILL_ARGS_BYTES, MAX_SKILL_DEPTH,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES,
+    MAX_SKILL_NAME_LEN,
 };

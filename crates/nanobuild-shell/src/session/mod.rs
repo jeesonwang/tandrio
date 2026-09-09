@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
+use nanobuild_skills::SkillCatalog;
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
 use tokio::sync::{oneshot, Notify};
@@ -111,6 +112,7 @@ pub struct ExtensionSnapshot {
 
 struct ExtensionOpsInner {
     runtime: Option<Arc<McpRuntime>>,
+    skills: Mutex<Arc<SkillCatalog>>,
     has_enabled_mcp: bool,
     hang_initialize: bool,
     hang_refresh: bool,
@@ -193,6 +195,7 @@ impl ExtensionOps {
         Self {
             inner: Arc::new(ExtensionOpsInner {
                 runtime,
+                skills: Mutex::new(Arc::new(SkillCatalog::default())),
                 has_enabled_mcp,
                 hang_initialize,
                 hang_refresh,
@@ -381,6 +384,25 @@ impl ExtensionOps {
         self.inner.in_flight_refresh.store(true, Ordering::SeqCst);
         self.inner.refresh_started.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    pub fn skills(&self) -> Arc<SkillCatalog> {
+        self.inner.skills.lock().expect("skills").clone()
+    }
+
+    pub fn replace_skills(&self, catalog: Arc<SkillCatalog>) {
+        *self.inner.skills.lock().expect("skills") = catalog;
+    }
+
+    pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {
+        let tools = bridge.snapshot();
+        let skills = self.skills();
+        let extension_context = crate::skill_extension_context(&skills);
+        crate::ExtensionTurnSnapshot {
+            tools,
+            skills,
+            extension_context,
+        }
     }
 
     pub fn apply_mcp_tools(&self, bridge: &ToolBridge) {

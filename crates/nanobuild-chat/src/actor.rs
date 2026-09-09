@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use nanobuild_types::{ConversationItem, TokenUsage};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
@@ -107,17 +108,19 @@ pub(crate) async fn run(
             ChatCommand::BuildRequest {
                 tools,
                 provider_scope,
+                extension_context,
                 reply,
             } => {
                 let _ = reply.send(
                     repair_and_build(
                         &mut persistence,
                         &mut items,
-                        &ledger,
+                        &mut ledger,
                         &mut failed,
                         &rewind_pause,
                         tools,
                         provider_scope,
+                        extension_context,
                     )
                     .await,
                 );
@@ -346,14 +349,16 @@ fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn repair_and_build(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
-    ledger: &TokenLedger,
+    ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     tools: Vec<nanobuild_types::ToolSpec>,
     provider_scope: nanobuild_types::ProviderScope,
+    extension_context: String,
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -364,10 +369,36 @@ async fn repair_and_build(
             return Err(err);
         }
     }
+    let mut request_items = items.clone();
+    attach_extension_context(&mut request_items, &extension_context);
+    ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     Ok(ChatRequest {
-        request: nanobuild_types::ConversationRequest::new(provider_scope, items.clone(), tools),
+        request: nanobuild_types::ConversationRequest::new(provider_scope, request_items, tools),
         ledger: ledger.clone(),
     })
+}
+
+fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_context: &str) {
+    if extension_context.is_empty() {
+        return;
+    }
+    match items.first_mut() {
+        Some(ConversationItem::System(system)) => {
+            if !system.content.is_empty() {
+                system.content.push_str("\n\n");
+            }
+            system.content.push_str(extension_context);
+        }
+        _ => items.insert(0, ConversationItem::system(extension_context.to_string())),
+    }
+}
+
+fn extension_generation(context: &str) -> u64 {
+    if context.is_empty() {
+        return 0;
+    }
+    let digest = Sha256::digest(context.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
 }
 
 #[allow(clippy::too_many_arguments)]

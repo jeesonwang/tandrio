@@ -203,11 +203,22 @@ impl ChatStateHandle {
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,
     ) -> ChatResult<ChatRequest> {
+        self.build_request_with_extension_context(tools, provider_scope, String::new())
+            .await
+    }
+
+    pub async fn build_request_with_extension_context(
+        &self,
+        tools: Vec<ToolSpec>,
+        provider_scope: ProviderScope,
+        extension_context: String,
+    ) -> ChatResult<ChatRequest> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::BuildRequest {
                 tools,
                 provider_scope,
+                extension_context,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;

@@ -26,6 +26,7 @@ pub(crate) enum ChatCommand {
     BuildRequest {
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,
+        extension_context: String,
         reply: oneshot::Sender<ChatResult<ChatRequest>>,
     },
     Items {

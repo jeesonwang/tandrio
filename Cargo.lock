@@ -1338,6 +1338,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "nanobuild-skills",
  "nanobuild-tools",
  "nanobuild-types",
  "tempfile",
@@ -1415,6 +1416,7 @@ dependencies = [
  "nanobuild-chat",
  "nanobuild-mcp",
  "nanobuild-sampler",
+ "nanobuild-skills",
  "nanobuild-tools",
  "nanobuild-types",
  "schemars",

@@ -398,8 +398,8 @@ impl SessionActor {
     ) -> bool {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
-        let tools = ctx.bridge.snapshot();
-        let work = compact_chat(&ctx, &cancel, &tools);
+        let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+        let work = compact_chat(&ctx, &cancel, &snapshot.tools, &snapshot.extension_context);
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
         let mut shutting_down = false;

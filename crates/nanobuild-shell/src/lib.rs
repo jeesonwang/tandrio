@@ -2,7 +2,7 @@ mod extensions;
 mod host;
 pub mod session;
 
-pub use extensions::ExtensionRuntime;
+pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot};
 pub use host::{AgentHost, HostError, SessionWiring};
 pub use nanobuild_mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use nanobuild_sampler::SamplerConfig;

@@ -94,7 +94,11 @@ fn finish_session(
     let extensions = {
         let runtime = ExtensionRuntime::new(wiring.mcp_servers, cwd.clone());
         match runtime.mcp {
-            Some(runtime) => ExtensionOps::from_runtime(runtime),
+            Some(mcp) => {
+                let ops = ExtensionOps::from_runtime(mcp);
+                ops.replace_skills(runtime.skills);
+                ops
+            }
             None => wiring.extension_ops,
         }
     };

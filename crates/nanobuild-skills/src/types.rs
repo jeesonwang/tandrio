@@ -7,6 +7,7 @@ pub const MAX_SKILLS: usize = 256;
 pub const MAX_SKILL_NAME_LEN: usize = 64;
 pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 512;
 pub const MAX_SKILL_ARGS_BYTES: usize = 8 * 1024;
+pub const MAX_MODEL_LISTING_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvocationSource {

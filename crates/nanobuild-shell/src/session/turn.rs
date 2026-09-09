@@ -135,6 +135,7 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
 ///   sampler, tools, permissions, model configuration, and event reporting.
 pub(crate) struct TurnExecution {
     tools: nanobuild_tools::ToolSnapshot,
+    extension_context: String,
 }
 
 pub(crate) async fn process_conversation_turn(
@@ -188,7 +189,11 @@ pub(crate) async fn process_conversation_turn(
         let tools = exec.tools.definitions();
         let chat_request = match ctx
             .chat
-            .build_request(tools, ctx.provider_scope.clone())
+            .build_request_with_extension_context(
+                tools,
+                ctx.provider_scope.clone(),
+                exec.extension_context.clone(),
+            )
             .await
         {
             Ok(chat_request) => chat_request,
@@ -206,7 +211,9 @@ pub(crate) async fn process_conversation_turn(
                 ctx.sampler.auto_compact_threshold_percent(),
             )
         {
-            match super::compact::compact_chat(&ctx, &cancel, &exec.tools).await {
+            match super::compact::compact_chat(&ctx, &cancel, &exec.tools, &exec.extension_context)
+                .await
+            {
                 Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                     compacted = true;
                     continue;
@@ -241,7 +248,14 @@ pub(crate) async fn process_conversation_turn(
                 if !should_compact {
                     return sample_error(&ctx.events, error).into_outcome();
                 }
-                match super::compact::compact_chat(&ctx, &cancel, &exec.tools).await {
+                match super::compact::compact_chat(
+                    &ctx,
+                    &cancel,
+                    &exec.tools,
+                    &exec.extension_context,
+                )
+                .await
+                {
                     Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                         compacted = true;
                         continue;
@@ -467,8 +481,10 @@ pub(crate) fn spawn_turn_supervisor(
             PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
             PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
         }
+        let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
         let exec = TurnExecution {
-            tools: ctx.bridge.snapshot(),
+            tools: snapshot.tools,
+            extension_context: snapshot.extension_context,
         };
         process_conversation_turn(text, cancel, ctx, exec).await
     });

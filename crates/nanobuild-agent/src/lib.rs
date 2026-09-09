@@ -7,5 +7,6 @@ pub use agent::Agent;
 pub use builder::AgentBuilder;
 pub use config::{AgentDefinition, PermissionMode, PromptMode};
 pub use prompt::{
-    collect_agents_md, collect_agents_md_with_user_dir, nanobuild_user_dir, render_system_prompt,
+    collect_agents_md, collect_agents_md_with_user_dir, nanobuild_user_dir, render_skill_catalog,
+    render_system_prompt, SKILL_CATALOG_BEGIN, SKILL_CATALOG_END,
 };
