@@ -173,13 +173,26 @@ impl McpRuntime {
         self.inner.configs.values().any(|config| config.enabled)
     }
 
-    pub fn mark_connecting(&self) {
+    pub fn mark_connecting(&self, server: Option<&str>) {
         let mut state = self.inner.lock_state();
-        for (name, config) in &self.inner.configs {
-            if !config.enabled {
-                continue;
-            }
-            if let Some(slot) = state.servers.get_mut(name) {
+        let names: Vec<String> = match server {
+            Some(name) => self
+                .inner
+                .configs
+                .get(name)
+                .filter(|config| config.enabled)
+                .map(|_| vec![name.to_string()])
+                .unwrap_or_default(),
+            None => self
+                .inner
+                .configs
+                .iter()
+                .filter(|(_, config)| config.enabled)
+                .map(|(name, _)| name.clone())
+                .collect(),
+        };
+        for name in names {
+            if let Some(slot) = state.servers.get_mut(&name) {
                 if slot.status != McpServerStatus::Disabled {
                     slot.status = McpServerStatus::Connecting;
                     slot.last_error = None;
@@ -300,7 +313,7 @@ impl McpRuntime {
                                 }
                                 Err(err) => {
                                     late.push(client);
-                                    fail_slot(&mut state, &name, err);
+                                    fail_slot(&mut state, &name, &err);
                                 }
                             }
                         }
@@ -387,7 +400,7 @@ impl McpRuntime {
                 }
             }
             for (name, err, client) in failed {
-                fail_slot(&mut state, &name, err);
+                fail_slot(&mut state, &name, &err);
                 state.dirty.remove(&name);
                 late.push(client);
             }
@@ -458,13 +471,13 @@ impl McpRuntime {
                 }
                 Err(err) => {
                     let _ = client.shutdown().await;
-                    self.fail(server, err);
-                    Err(McpError::Transport("reconnect catalog failed".into()))
+                    self.fail(server, &err);
+                    Err(err)
                 }
             },
             Err(err) => {
-                self.fail(server, err);
-                Err(McpError::Transport(format!("reconnect '{server}' failed")))
+                self.fail(server, &err);
+                Err(err)
             }
         }
     }
@@ -501,7 +514,7 @@ impl McpRuntime {
         set_status(&mut state, server, status, registrations);
     }
 
-    fn fail(&self, server: &str, err: McpError) {
+    fn fail(&self, server: &str, err: &McpError) {
         let mut state = self.inner.lock_state();
         fail_slot(&mut state, server, err);
         state.generation = state.generation.saturating_add(1);
@@ -605,8 +618,8 @@ fn set_status(
     }
 }
 
-fn fail_slot(state: &mut RuntimeState, name: &str, err: McpError) {
-    let status = status_from_error(&err);
+fn fail_slot(state: &mut RuntimeState, name: &str, err: &McpError) {
+    let status = status_from_error(err);
     if let Some(slot) = state.servers.get_mut(name) {
         slot.status = status;
         slot.registrations.clear();
@@ -615,7 +628,7 @@ fn fail_slot(state: &mut RuntimeState, name: &str, err: McpError) {
     }
 }
 
-fn redact_status_error(text: &str) -> String {
+pub fn redact_status_error(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(scheme) = rest.find("://") {

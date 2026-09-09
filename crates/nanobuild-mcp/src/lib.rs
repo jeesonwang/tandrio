@@ -18,7 +18,9 @@ pub use config::{
 };
 pub use names::qualified_name;
 pub use output::render_result;
-pub use runtime::{McpRuntime, McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
+pub use runtime::{
+    redact_status_error, McpRuntime, McpRuntimeSnapshot, McpServerInfo, McpServerStatus,
+};
 
 use std::path::{Path, PathBuf};
 

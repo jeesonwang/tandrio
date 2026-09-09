@@ -233,9 +233,12 @@ impl SessionActor {
             kind,
             ExtensionOperationKind::Initialize | ExtensionOperationKind::Reconnect
         );
-        self.turn_ctx
-            .extensions
-            .begin_operation(&operation_id, kind, connecting);
+        self.turn_ctx.extensions.begin_operation(
+            &operation_id,
+            kind,
+            connecting,
+            server.as_deref(),
+        );
         let _ = self
             .turn_ctx
             .events
@@ -352,6 +355,7 @@ impl SessionActor {
         self.turn_ctx
             .extensions
             .commit_completion(status, next_generation);
+        let result = result.map_err(|error| nanobuild_mcp::redact_status_error(&error));
         let error = result.as_ref().err().cloned();
         if let Some(tx) = op.respond_to {
             let _ = tx.send(result);

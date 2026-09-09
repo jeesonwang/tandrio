@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
 use nanobuild_sampler::{
     scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
@@ -73,12 +75,66 @@ async fn spawn_hanging() -> Spawned {
 }
 
 async fn wait_until(pred: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    wait_until_secs(pred, 2).await;
+}
+
+async fn wait_until_secs(pred: impl Fn() -> bool, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
     while !pred() {
         if Instant::now() >= deadline {
             panic!("timed out waiting for fixture condition");
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn stdio(name: &str) -> McpServerConfig {
+    let mut config =
+        McpServerConfig::stdio(name, fixture_server_bin().to_string_lossy().into_owned());
+    config.startup_timeout_sec = 5;
+    config.tool_timeout_sec = 5;
+    config
+}
+
+fn mcp_servers(
+    configs: impl IntoIterator<Item = McpServerConfig>,
+) -> BTreeMap<String, McpServerConfig> {
+    configs
+        .into_iter()
+        .map(|config| (config.name.clone(), config))
+        .collect()
+}
+
+fn status_of(handle: &SessionHandle, name: &str) -> Option<McpServerStatus> {
+    handle
+        .mcp_status()
+        .into_iter()
+        .find(|server| server.name == name)
+        .map(|server| server.status)
+}
+
+async fn spawn_mcp(configs: impl IntoIterator<Item = McpServerConfig>) -> Spawned {
+    let (sampler, probe) = scripted_handle(vec![completed_text("unused")]);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring().with_mcp_servers(mcp_servers(configs)),
+    );
+    let events = handle.subscribe().unwrap();
+    Spawned {
+        handle,
+        ops: ExtensionOps::disabled(),
+        probe,
+        events,
     }
 }
 
@@ -622,6 +678,150 @@ async fn stale_generation_completion_does_not_commit_or_clear_current_op() {
         .expect("cancel ack dropped");
     wait_until(|| spawned.ops.snapshot().in_flight.is_none()).await;
     assert_ne!(spawned.ops.snapshot().status, ExtensionServerStatus::Ready);
+}
+
+#[tokio::test]
+async fn reconnect_named_server_does_not_mark_sibling_connecting() {
+    let mut docs = stdio("docs");
+    docs.env.insert("LIST_DELAY_MS".into(), "800".into());
+    let spawned = spawn_mcp([docs, stdio("files")]).await;
+    wait_until_secs(
+        || {
+            status_of(&spawned.handle, "docs") == Some(McpServerStatus::Ready)
+                && status_of(&spawned.handle, "files") == Some(McpServerStatus::Ready)
+        },
+        8,
+    )
+    .await;
+
+    let files_before = status_of(&spawned.handle, "files");
+    let submitted = spawned.handle.submit_mcp_reconnect("docs".into());
+    wait_until_secs(
+        || status_of(&spawned.handle, "docs") == Some(McpServerStatus::Connecting),
+        2,
+    )
+    .await;
+    let files_during = status_of(&spawned.handle, "files");
+    assert_eq!(
+        files_during, files_before,
+        "reconnect docs must leave files at {files_before:?}, got {files_during:?}"
+    );
+    assert_ne!(
+        files_during,
+        Some(McpServerStatus::Connecting),
+        "sibling files must not flip to Connecting"
+    );
+
+    let result = timeout(Duration::from_secs(8), submitted.completion)
+        .await
+        .expect("reconnect completion timed out")
+        .expect("reconnect completion dropped");
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        status_of(&spawned.handle, "files"),
+        Some(McpServerStatus::Ready)
+    );
+    spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn reconnect_unknown_server_does_not_mark_siblings_connecting() {
+    let spawned = spawn_mcp([stdio("docs"), stdio("files")]).await;
+    wait_until_secs(
+        || {
+            status_of(&spawned.handle, "docs") == Some(McpServerStatus::Ready)
+                && status_of(&spawned.handle, "files") == Some(McpServerStatus::Ready)
+        },
+        8,
+    )
+    .await;
+
+    let submitted = spawned.handle.submit_mcp_reconnect("unknown".into());
+    let result = timeout(Duration::from_secs(5), submitted.completion)
+        .await
+        .expect("reconnect completion timed out")
+        .expect("reconnect completion dropped");
+    assert!(
+        result.is_err(),
+        "unknown server reconnect must fail: {result:?}"
+    );
+    assert_eq!(
+        status_of(&spawned.handle, "docs"),
+        Some(McpServerStatus::Ready)
+    );
+    assert_eq!(
+        status_of(&spawned.handle, "files"),
+        Some(McpServerStatus::Ready)
+    );
+    spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
+    const SECRET: &str = "SUPERSECRETTOKEN";
+    let mut docs = McpServerConfig::http("docs", format!("http://127.0.0.1:1/mcp?token={SECRET}"));
+    docs.startup_timeout_sec = 1;
+    docs.tool_timeout_sec = 1;
+    let mut spawned = spawn_mcp([docs]).await;
+    wait_until_secs(
+        || {
+            spawned.handle.mcp_status().iter().any(|server| {
+                server.name == "docs"
+                    && matches!(
+                        server.status,
+                        McpServerStatus::Failed
+                            | McpServerStatus::Stopped
+                            | McpServerStatus::AuthRequired
+                    )
+            })
+        },
+        8,
+    )
+    .await;
+
+    let submitted = spawned.handle.submit_mcp_reconnect("docs".into());
+    let result = timeout(Duration::from_secs(8), submitted.completion)
+        .await
+        .expect("reconnect completion timed out")
+        .expect("reconnect completion dropped");
+    let err = result.expect_err("reconnect to a closed HTTP port must fail");
+    assert!(
+        !err.contains(SECRET),
+        "reconnect receipt leaked secret: {err}"
+    );
+    assert!(
+        err.contains("?…"),
+        "reconnect receipt must redact URL query tokens, got {err}"
+    );
+
+    let event = recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::ExtensionOperationUpdated {
+                kind: ExtensionOperationKind::Reconnect,
+                in_flight: false,
+                error: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    match event {
+        SessionEvent::ExtensionOperationUpdated {
+            error: Some(error), ..
+        } => {
+            assert!(
+                !error.contains(SECRET),
+                "ExtensionOperationUpdated leaked secret: {error}"
+            );
+            assert!(
+                error.contains("?…"),
+                "ExtensionOperationUpdated must redact URL query tokens, got {error}"
+            );
+        }
+        other => panic!("expected reconnect error event, got {other:?}"),
+    }
+    spawned.handle.send(SessionCommand::Shutdown);
 }
 
 #[allow(dead_code)]

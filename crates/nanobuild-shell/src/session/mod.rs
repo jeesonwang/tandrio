@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nanobuild_chat::ChatStateHandle;
-use nanobuild_mcp::{McpRuntime, McpServerStatus};
+use nanobuild_mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
@@ -335,6 +335,7 @@ impl ExtensionOps {
         operation_id: &str,
         kind: ExtensionOperationKind,
         connecting: bool,
+        server: Option<&str>,
     ) {
         *self.inner.operation_id.lock().expect("operation_id") = Some(operation_id.to_string());
         *self.inner.in_flight_kind.lock().expect("in_flight_kind") = Some(kind);
@@ -346,7 +347,7 @@ impl ExtensionOps {
         }
         if connecting {
             if let Some(runtime) = &self.inner.runtime {
-                runtime.mark_connecting();
+                runtime.mark_connecting(server);
             }
             *self.inner.status.lock().expect("status") = ExtensionServerStatus::Connecting;
         }
@@ -459,7 +460,7 @@ impl ExtensionOps {
             return runtime
                 .initialize(cancel.clone())
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| redact_status_error(&error.to_string()));
         }
         let cancelled = if self.inner.hang_initialize {
             tokio::select! {
@@ -488,7 +489,7 @@ impl ExtensionOps {
                 biased;
                 _ = cancel.cancelled() => Err("cancelled".into()),
                 _ = self.inner.lifetime.cancelled() => Err("cancelled".into()),
-                result = runtime.refresh_dirty() => result.map_err(|error| error.to_string()),
+                result = runtime.refresh_dirty() => result.map_err(|error| redact_status_error(&error.to_string())),
             };
             self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
             if runtime.snapshot().generation > bridge.snapshot().generation {
@@ -567,7 +568,7 @@ impl ExtensionOps {
                     runtime
                         .reconnect(&name)
                         .await
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| redact_status_error(&error.to_string()))?;
                 }
                 Ok(())
             }
