@@ -8,7 +8,10 @@ mod rewind_txn;
 mod session_id;
 pub mod usage;
 
-pub use compact::{split_for_compact, CompactSplit};
+pub use compact::{
+    assemble_compacted_history, is_compactable, last_user_index, split_for_compact,
+    CompactAssembleError, CompactSplit, CONTINUATION_PREFIX,
+};
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use nanobuild_types::UsageCompleteness;
 pub use persist::{ensure_private_session_dir, validate_jsonl_items};
