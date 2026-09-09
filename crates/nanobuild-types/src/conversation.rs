@@ -30,6 +30,38 @@ pub struct SystemItem {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationPhase {
+    Preparing,
+    AwaitingPermission,
+    WaitingForExecution,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationOutcome {
+    Succeeded,
+    Denied,
+    Cancelled,
+    TimedOut,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillInvocationDisplay {
+    pub version: u32,
+    pub name: String,
+    pub source: String,
+    pub base_directory: String,
+    pub original_input: String,
+    pub args_preview: String,
+    pub body_preview: String,
+    pub body_truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserItem {
     pub content: String,
@@ -37,6 +69,8 @@ pub struct UserItem {
     pub images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_invocation: Option<SkillInvocationDisplay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +89,8 @@ pub struct ToolResultItem {
     pub ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<InvocationOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -456,6 +492,7 @@ impl ConversationItem {
             content: content.into(),
             images: Vec::new(),
             prompt_index: None,
+            skill_invocation: None,
         })
     }
     pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
@@ -463,6 +500,7 @@ impl ConversationItem {
             content: content.into(),
             images: Vec::new(),
             prompt_index: Some(prompt_index),
+            skill_invocation: None,
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -477,6 +515,7 @@ impl ConversationItem {
             tool_call_id: tool_call_id.into(),
             content: content.into(),
             display: None,
+            outcome: None,
         })
     }
     pub fn system_reminder(content: impl Into<String>) -> Self {
@@ -523,6 +562,7 @@ mod tests {
                 tool_call_id: "c1".into(),
                 content: "fn main() {}".into(),
                 display: None,
+                outcome: None,
             }),
             ConversationItem::SystemReminder(SystemReminderItem {
                 content: "stop looping".into(),

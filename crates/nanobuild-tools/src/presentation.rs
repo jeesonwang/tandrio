@@ -1,6 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MAX_DISPLAY_BYTES: usize = 16 * 1024;
+pub const TOOL_DISPLAY_VERSION: u32 = 1;
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -13,6 +14,20 @@ pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
+fn deserialize_supported_display_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = u32::deserialize(deserializer)?;
+    if version == TOOL_DISPLAY_VERSION {
+        Ok(version)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "unsupported tool display version {version}"
+        )))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ToolDisplayData {
@@ -22,6 +37,33 @@ pub enum ToolDisplayData {
     Search(SearchDisplay),
     List(ListDisplay),
     Task(TaskDisplay),
+    Mcp(McpDisplay),
+    Skill(SkillDisplay),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct McpDisplay {
+    #[serde(deserialize_with = "deserialize_supported_display_version")]
+    pub version: u32,
+    pub server: String,
+    pub tool: String,
+    pub arguments_preview: String,
+    pub arguments_truncated: bool,
+    pub result_preview: String,
+    pub result_truncated: bool,
+    pub result_unknown: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SkillDisplay {
+    #[serde(deserialize_with = "deserialize_supported_display_version")]
+    pub version: u32,
+    pub name: String,
+    pub source: String,
+    pub base_directory: String,
+    pub args_preview: String,
+    pub body_preview: String,
+    pub body_truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -308,5 +350,85 @@ mod tests {
             started_display("read_file", &serde_json::json!({"offset": 2})),
             None
         );
+    }
+
+    fn sample_mcp_display(version: u32) -> serde_json::Value {
+        serde_json::json!({
+            "type": "mcp",
+            "data": {
+                "version": version,
+                "server": "docs",
+                "tool": "search",
+                "arguments_preview": "{\"q\":\"rust\"}",
+                "arguments_truncated": false,
+                "result_preview": "ok",
+                "result_truncated": false,
+                "result_unknown": false
+            }
+        })
+    }
+
+    fn sample_skill_display(version: u32) -> serde_json::Value {
+        serde_json::json!({
+            "type": "skill",
+            "data": {
+                "version": version,
+                "name": "review",
+                "source": "project",
+                "base_directory": "/repo/.agents/skills/review",
+                "args_preview": "--strict",
+                "body_preview": "# Review",
+                "body_truncated": false
+            }
+        })
+    }
+
+    #[test]
+    fn mcp_and_skill_display_roundtrip_at_supported_version() {
+        let mcp: ToolDisplayData = serde_json::from_value(sample_mcp_display(1)).unwrap();
+        assert_eq!(
+            mcp,
+            ToolDisplayData::Mcp(McpDisplay {
+                version: 1,
+                server: "docs".into(),
+                tool: "search".into(),
+                arguments_preview: "{\"q\":\"rust\"}".into(),
+                arguments_truncated: false,
+                result_preview: "ok".into(),
+                result_truncated: false,
+                result_unknown: false,
+            })
+        );
+        assert_eq!(serde_json::to_value(&mcp).unwrap(), sample_mcp_display(1));
+
+        let skill: ToolDisplayData = serde_json::from_value(sample_skill_display(1)).unwrap();
+        assert_eq!(
+            skill,
+            ToolDisplayData::Skill(SkillDisplay {
+                version: 1,
+                name: "review".into(),
+                source: "project".into(),
+                base_directory: "/repo/.agents/skills/review".into(),
+                args_preview: "--strict".into(),
+                body_preview: "# Review".into(),
+                body_truncated: false,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&skill).unwrap(),
+            sample_skill_display(1)
+        );
+    }
+
+    #[test]
+    fn unknown_display_type_or_version_fails_parse_for_generic_fallback() {
+        let unknown_type = serde_json::json!({
+            "type": "future_tool",
+            "data": { "version": 1 }
+        });
+        assert!(serde_json::from_value::<ToolDisplayData>(unknown_type).is_err());
+
+        assert!(serde_json::from_value::<ToolDisplayData>(sample_mcp_display(2)).is_err());
+        assert!(serde_json::from_value::<ToolDisplayData>(sample_skill_display(99)).is_err());
     }
 }

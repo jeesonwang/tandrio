@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
+use nanobuild_types::InvocationOutcome;
+
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
@@ -181,6 +183,7 @@ pub struct ToolRunResult {
     pub prompt_text: String,
     pub summary: String,
     pub display: Option<ToolDisplayData>,
+    pub outcome: InvocationOutcome,
 }
 
 impl ToolRunResult {
@@ -190,6 +193,25 @@ impl ToolRunResult {
             prompt_text: prompt_text.into(),
             summary: summary.into(),
             display: None,
+            outcome: if ok {
+                InvocationOutcome::Succeeded
+            } else {
+                InvocationOutcome::Failed
+            },
+        }
+    }
+
+    pub fn from_outcome(
+        outcome: InvocationOutcome,
+        prompt_text: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: outcome == InvocationOutcome::Succeeded,
+            prompt_text: prompt_text.into(),
+            summary: summary.into(),
+            display: None,
+            outcome,
         }
     }
 
@@ -215,4 +237,49 @@ pub fn permission_denied(reason: &str) -> ToolRunResult {
         format!("permission denied: {reason}")
     };
     ToolRunResult::new(false, prompt_text, "permission denied")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_derives_outcome_from_ok() {
+        let ok = ToolRunResult::new(true, "done", "ok");
+        assert!(ok.ok);
+        assert_eq!(ok.outcome, InvocationOutcome::Succeeded);
+
+        let failed = ToolRunResult::new(false, "boom", "failed");
+        assert!(!failed.ok);
+        assert_eq!(failed.outcome, InvocationOutcome::Failed);
+    }
+
+    #[test]
+    fn from_outcome_derives_ok_from_terminal_state() {
+        let denied = ToolRunResult::from_outcome(InvocationOutcome::Denied, "no", "denied");
+        assert!(!denied.ok);
+        assert_eq!(denied.outcome, InvocationOutcome::Denied);
+
+        let succeeded = ToolRunResult::from_outcome(InvocationOutcome::Succeeded, "done", "ok");
+        assert!(succeeded.ok);
+        assert_eq!(succeeded.outcome, InvocationOutcome::Succeeded);
+
+        for outcome in [
+            InvocationOutcome::Cancelled,
+            InvocationOutcome::TimedOut,
+            InvocationOutcome::Failed,
+            InvocationOutcome::Skipped,
+        ] {
+            let result = ToolRunResult::from_outcome(outcome, "x", "y");
+            assert!(!result.ok);
+            assert_eq!(result.outcome, outcome);
+        }
+    }
+
+    #[test]
+    fn permission_denied_uses_failed_outcome_via_new() {
+        let denied = permission_denied("path");
+        assert!(!denied.ok);
+        assert_eq!(denied.outcome, InvocationOutcome::Failed);
+    }
 }

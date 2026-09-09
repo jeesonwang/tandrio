@@ -452,6 +452,7 @@ mod tests {
             tool_call_id: "c".into(),
             content: "x".repeat(400),
             display: None,
+            outcome: None,
         })
         .await
         .unwrap();
@@ -539,6 +540,7 @@ mod tests {
             tool_call_id: "c".into(),
             content: "x".repeat(400),
             display: None,
+            outcome: None,
         })
         .await
         .unwrap();

@@ -35,8 +35,9 @@ pub use permission::{
 };
 pub use presentation::{
     clamp_display_text, started_display, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
-    ExecuteDisplay, ListDisplay, ListRow, ReadDisplay, SearchDisplay, SearchGroup, SearchLine,
-    SearchLineKind, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus, MAX_DISPLAY_BYTES,
+    ExecuteDisplay, ListDisplay, ListRow, McpDisplay, ReadDisplay, SearchDisplay, SearchGroup,
+    SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
+    ToolDisplayStatus, MAX_DISPLAY_BYTES, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
     history_summary, permission_preview, plain_text_preview, preview_summary, tool_argument_summary,
