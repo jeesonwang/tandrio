@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -15,8 +16,10 @@ use tokio_util::sync::CancellationToken;
 use crate::adapter::McpToolAdapter;
 use crate::catalog::{list_server_tools, CatalogEntry};
 use crate::config::{
-    config_fingerprint, resolve_env_vars, McpError, McpServerConfig, ResolvedSecrets,
+    config_fingerprint, resolve_env_vars, resolve_http_config, McpError, McpServerConfig,
+    ResolvedHttpConfig, ResolvedSecrets,
 };
+use crate::http::{classify_http_init, http_transport};
 use crate::names::qualified_name;
 use crate::stdio::{classify_transport, spawn_stdio, ProcessGuard, StderrTail};
 
@@ -55,7 +58,8 @@ pub struct McpClient {
     exceeded: Arc<AtomicBool>,
     stderr: Arc<StderrTail>,
     pid: u32,
-    guard: Arc<ProcessGuard>,
+    guard: Option<Arc<ProcessGuard>>,
+    transport_kind: &'static str,
 }
 
 impl fmt::Debug for McpClient {
@@ -77,10 +81,13 @@ impl McpClient {
     ) -> Result<Arc<Self>, McpError> {
         config.validate()?;
         if config.url.is_some() {
-            return Err(McpError::Config(format!(
-                "server '{}' streamable HTTP is not implemented",
-                config.name
-            )));
+            let resolved = resolve_http_config(&config, |key| std::env::var(key).ok())?;
+            let secrets = ResolvedSecrets {
+                env_vars_resolved: BTreeMap::new(),
+                bearer_value: resolved.bearer_value().map(str::to_owned),
+            };
+            let fingerprint = config_fingerprint(&config, &secrets);
+            return connect_http(config, lifetime, resolved, fingerprint).await;
         }
         let resolved = resolve_env_vars(&config)?;
         let fingerprint = config_fingerprint(&config, &resolved);
@@ -142,7 +149,9 @@ impl McpClient {
 
     pub async fn shutdown(&self) -> Result<(), McpError> {
         self.lifetime.cancel();
-        self.guard.reap().await;
+        if let Some(guard) = &self.guard {
+            guard.reap().await;
+        }
         if let Some(mut service) = self.service.lock().await.take() {
             let _ = service
                 .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
@@ -156,7 +165,12 @@ impl McpClient {
     }
 
     pub fn status_summary(&self) -> String {
-        format!("mcp {} stdio tools={}", self.name, self.tools.len())
+        format!(
+            "mcp {} {} tools={}",
+            self.name,
+            self.transport_kind,
+            self.tools.len()
+        )
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -238,7 +252,73 @@ async fn connect_stdio(
         exceeded: exceeded_flag,
         stderr,
         pid,
-        guard,
+        guard: Some(guard),
+        transport_kind: "stdio",
+    }))
+}
+
+async fn connect_http(
+    config: McpServerConfig,
+    lifetime: CancellationToken,
+    resolved: ResolvedHttpConfig,
+    fingerprint: String,
+) -> Result<Arc<McpClient>, McpError> {
+    let exceeded_flag = Arc::new(AtomicBool::new(false));
+    let transport = http_transport(&resolved, Arc::clone(&exceeded_flag))?;
+    let (list_changed, _) = watch::channel(0u64);
+    let handler = ListChangedHandler {
+        tx: list_changed.clone(),
+    };
+    let startup = Duration::from_secs(resolved.startup_timeout_sec());
+    let deadline = Instant::now() + startup;
+    let serve = handler.serve_with_ct(transport, lifetime.clone());
+    let service = tokio::select! {
+        biased;
+        _ = lifetime.cancelled() => return Err(McpError::Cancelled),
+        result = tokio::time::timeout(startup, serve) => {
+            match result {
+                Ok(Ok(service)) => service,
+                Ok(Err(err)) => {
+                    return Err(classify_http_init(
+                        exceeded_flag.load(Ordering::SeqCst),
+                        err,
+                    ));
+                }
+                Err(_) => return Err(McpError::Timeout),
+            }
+        }
+    };
+
+    let tools = match list_server_tools(&config.name, service.peer(), deadline).await {
+        Ok(tools) => tools,
+        Err(err) => {
+            let mut service = service;
+            let _ = service
+                .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
+                .await;
+            return Err(if exceeded_flag.load(Ordering::SeqCst) {
+                McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into())
+            } else {
+                err
+            });
+        }
+    };
+
+    Ok(Arc::new(McpClient {
+        name: config.name,
+        fingerprint,
+        enabled: config.enabled,
+        peer: service.peer().clone(),
+        service: Mutex::new(Some(service)),
+        list_changed,
+        tools,
+        tool_timeout: Duration::from_secs(resolved.tool_timeout_sec()),
+        lifetime,
+        exceeded: exceeded_flag,
+        stderr: StderrTail::new(),
+        pid: 0,
+        guard: None,
+        transport_kind: "http",
     }))
 }
 
@@ -249,6 +329,25 @@ fn map_service_error(exceeded: bool, err: ServiceError) -> McpError {
     match err {
         ServiceError::Timeout { .. } => McpError::Timeout,
         ServiceError::Cancelled { .. } => McpError::Cancelled,
+        ServiceError::TransportSend(transport)
+            if auth_required_in_source(transport.error.as_ref()) =>
+        {
+            McpError::AuthRequired(transport.to_string())
+        }
         other => McpError::Transport(other.to_string()),
     }
+}
+
+fn auth_required_in_source(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<rmcp::transport::streamable_http_client::AuthRequiredError>()
+            .is_some()
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
 }

@@ -2,6 +2,7 @@ mod adapter;
 mod catalog;
 mod client;
 mod config;
+mod http;
 mod names;
 mod output;
 mod stdio;
@@ -9,7 +10,10 @@ mod stdio;
 pub use adapter::McpToolAdapter;
 pub use catalog::normalize_input_schema;
 pub use client::McpClient;
-pub use config::{config_fingerprint, McpError, McpServerConfig, ResolvedSecrets};
+pub use config::{
+    config_fingerprint, resolve_http_config, McpError, McpServerConfig, ResolvedHttpConfig,
+    ResolvedSecrets,
+};
 pub use names::qualified_name;
 pub use output::render_result;
 

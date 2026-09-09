@@ -108,6 +108,23 @@ impl McpServerConfig {
         }
     }
 
+    pub fn http(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            env_vars: Vec::new(),
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+            bearer_token_env_var: None,
+            startup_timeout_sec: DEFAULT_STARTUP_TIMEOUT_SEC,
+            tool_timeout_sec: DEFAULT_TOOL_TIMEOUT_SEC,
+        }
+    }
+
     pub fn transport_kind(&self) -> &'static str {
         if self.url.is_some() {
             "http"
@@ -221,6 +238,144 @@ pub fn config_fingerprint(config: &McpServerConfig, resolved: &ResolvedSecrets) 
     let encoded = serde_json::Value::Object(map).to_string();
     let digest = Sha256::digest(encoded.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub struct ResolvedHttpConfig {
+    name: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    bearer_value: Option<String>,
+    startup_timeout_sec: u64,
+    tool_timeout_sec: u64,
+}
+
+impl fmt::Debug for ResolvedHttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedHttpConfig")
+            .field("transport", &"http")
+            .field("name", &self.name)
+            .field(
+                "credentials_configured",
+                &(self.bearer_value.is_some() || !self.headers.is_empty()),
+            )
+            .finish()
+    }
+}
+
+impl ResolvedHttpConfig {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(crate) fn headers(&self) -> &BTreeMap<String, String> {
+        &self.headers
+    }
+
+    pub(crate) fn bearer_value(&self) -> Option<&str> {
+        self.bearer_value.as_deref()
+    }
+
+    pub(crate) fn startup_timeout_sec(&self) -> u64 {
+        self.startup_timeout_sec
+    }
+
+    pub(crate) fn tool_timeout_sec(&self) -> u64 {
+        self.tool_timeout_sec
+    }
+}
+
+pub fn resolve_http_config(
+    config: &McpServerConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedHttpConfig, McpError> {
+    let raw_url = config
+        .url
+        .as_ref()
+        .map(|url| url.trim())
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            McpError::Config(format!(
+                "server '{}' is missing a streamable HTTP url",
+                config.name
+            ))
+        })?;
+    let url = validate_http_url(&config.name, raw_url)?;
+    for (name, value) in &config.headers {
+        http::HeaderName::try_from(name.as_str()).map_err(|_| {
+            McpError::Config(format!(
+                "server '{}' has invalid HTTP header name '{name}'",
+                config.name
+            ))
+        })?;
+        http::HeaderValue::try_from(value.as_str()).map_err(|_| {
+            McpError::Config(format!(
+                "server '{}' has invalid HTTP header value for '{name}'",
+                config.name
+            ))
+        })?;
+    }
+    let bearer_value = match &config.bearer_token_env_var {
+        Some(key) if !key.is_empty() => Some(lookup(key).ok_or_else(|| {
+            McpError::Config(format!(
+                "server '{}' missing bearer env var '{key}'",
+                config.name
+            ))
+        })?),
+        _ => None,
+    };
+    Ok(ResolvedHttpConfig {
+        name: config.name.clone(),
+        url,
+        headers: config.headers.clone(),
+        bearer_value,
+        startup_timeout_sec: config.startup_timeout_sec,
+        tool_timeout_sec: config.tool_timeout_sec,
+    })
+}
+
+fn validate_http_url(server: &str, raw: &str) -> Result<String, McpError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| McpError::Config(format!("server '{server}' has invalid HTTP url")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(McpError::Config(format!(
+            "server '{server}' HTTP url must not contain userinfo"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_url(&parsed) => {}
+        "http" => {
+            return Err(McpError::Config(format!(
+                "server '{server}' HTTP url must use https except for loopback"
+            )));
+        }
+        _ => {
+            return Err(McpError::Config(format!(
+                "server '{server}' HTTP url must use http or https"
+            )));
+        }
+    }
+    if parsed.host().is_none() {
+        return Err(McpError::Config(format!(
+            "server '{server}' HTTP url is missing a host"
+        )));
+    }
+    Ok(parsed.to_string())
+}
+
+fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.")
+        }
+        None => false,
+    }
 }
 
 pub fn resolve_env_vars(config: &McpServerConfig) -> Result<ResolvedSecrets, McpError> {
