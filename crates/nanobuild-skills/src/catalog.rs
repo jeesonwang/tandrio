@@ -37,6 +37,17 @@ impl SkillCatalog {
         self.skills.is_empty()
     }
 
+    pub fn has_model_invocable(&self) -> bool {
+        self.skills
+            .values()
+            .any(|skill| skill.enabled && !skill.disable_model_invocation)
+    }
+
+    pub fn user_invocable(&self, name: &str) -> Option<&SkillInfo> {
+        self.get(name)
+            .filter(|skill| skill.enabled && skill.user_invocable)
+    }
+
     pub fn model_listing(&self) -> Result<String, SkillError> {
         let mut out = String::new();
         for skill in self.skills.values() {
@@ -122,6 +133,10 @@ mod tests {
         assert!(!listing.contains("off"));
         assert!(!listing.contains("silent"));
         assert!(!listing.contains("SECRET_BODY"));
+        assert!(catalog.has_model_invocable());
+        assert!(catalog.user_invocable("review").is_some());
+        assert!(catalog.user_invocable("silent").is_some());
+        assert!(catalog.user_invocable("off").is_none());
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub use config::{
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
+pub use nanobuild_skills::SkillsConfig;
 pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
@@ -49,7 +50,8 @@ pub fn session_wiring_from_app_config(
     let policy = session_policy_from_app_config(cfg, cwd)?;
     Ok(SessionWiring::new(provider_scope)
         .with_policy(policy)
-        .with_mcp_servers(cfg.mcp_servers.clone()))
+        .with_mcp_servers(cfg.mcp_servers.clone())
+        .with_skills(cfg.skills.clone()))
 }
 
 fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
@@ -120,7 +122,14 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
             }
         };
     let wiring = match session_wiring_from_app_config(&cfg, &cwd, provider_scope.clone()) {
-        Ok(wiring) => wiring,
+        Ok(wiring) => {
+            let skill_home = home.clone().or_else(dirs::home_dir);
+            let skill_user_dir = match std::env::var_os("NANOBUILD_HOME") {
+                Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
+                _ => skill_home.as_ref().map(|dir| dir.join(".nanobuild")),
+            };
+            wiring.with_skill_roots(skill_user_dir, skill_home)
+        }
         Err(err) => {
             print_config_error(&err);
             return 2;

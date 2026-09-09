@@ -1,4 +1,5 @@
 use nanobuild_mcp::{McpServerInfo, McpServerStatus};
+use nanobuild_skills::{SkillDiagnostic, SkillInfo};
 
 pub fn format_mcp_status(servers: &[McpServerInfo]) -> Vec<String> {
     if servers.is_empty() {
@@ -20,6 +21,42 @@ pub fn format_mcp_status(servers: &[McpServerInfo]) -> Vec<String> {
             line
         })
         .collect()
+}
+
+pub fn format_skills_status(skills: &[SkillInfo], diagnostics: &[SkillDiagnostic]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if skills.is_empty() {
+        lines.push("no skills found".into());
+    } else {
+        for skill in skills {
+            let mut eligibility = Vec::new();
+            if skill.enabled && skill.user_invocable {
+                eligibility.push("user");
+            }
+            if skill.enabled && !skill.disable_model_invocation {
+                eligibility.push("model");
+            }
+            let eligibility = if eligibility.is_empty() {
+                "none".to_string()
+            } else {
+                eligibility.join("/")
+            };
+            let enabled = if skill.enabled { "enabled" } else { "disabled" };
+            lines.push(format!(
+                "{}  {}  {}  {enabled}  {eligibility}",
+                skill.name, skill.description, skill.source
+            ));
+        }
+    }
+    for diagnostic in diagnostics {
+        lines.push(format!(
+            "{}  {:?}  {}",
+            diagnostic.path.display(),
+            diagnostic.kind,
+            diagnostic.message
+        ));
+    }
+    lines
 }
 
 fn status_label(status: McpServerStatus) -> &'static str {
@@ -67,6 +104,14 @@ mod tests {
         assert_eq!(
             lines,
             vec!["broken  failed  0 tools  must set command or url".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_skills_explains_none_found() {
+        assert_eq!(
+            format_skills_status(&[], &[]),
+            vec!["no skills found".to_string()]
         );
     }
 }

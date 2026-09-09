@@ -10,14 +10,14 @@ use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, RewindReport, RunningTurn, SessionCommand,
-    SessionEvent, SessionOperation, TurnCtx, TurnOutcome,
+    SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
 };
 
 const EXTENSION_BUSY: &str = "busy";
 
 struct QueuedPrompt {
     prompt_id: String,
-    text: String,
+    request: TurnRequest,
     respond_to: oneshot::Sender<TurnOutcome>,
 }
 
@@ -94,14 +94,14 @@ impl SessionActor {
     fn start_turn(
         &mut self,
         prompt_id: String,
-        text: String,
+        request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
         let cancel = CancellationToken::new();
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             prompt_id.clone(),
-            text,
+            request,
             cancel.clone(),
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
@@ -121,24 +121,27 @@ impl SessionActor {
 
     fn start_next_queued(&mut self) {
         if let Some(next) = self.queued.pop_front() {
-            self.start_turn(next.prompt_id, next.text, next.respond_to);
+            self.start_turn(next.prompt_id, next.request, next.respond_to);
         }
     }
 
     fn enqueue_prompt(
         &mut self,
         prompt_id: String,
-        text: String,
+        request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
-        let preview = first_line_truncated(&text, 80);
+        let preview = match &request {
+            TurnRequest::Prompt { text } => first_line_truncated(text, 80),
+            TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
+        };
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
             prompt_id: prompt_id.clone(),
             preview,
         });
         self.queued.push_back(QueuedPrompt {
             prompt_id,
-            text,
+            request,
             respond_to,
         });
         self.publish_queue_state();
@@ -392,6 +395,25 @@ impl SessionActor {
         self.start_extension_op(kind, Some(operation_id), Some(respond_to), server);
     }
 
+    fn run_skills_reload(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
+        if self.running.is_some() || self.extension_op.is_some() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        match self.turn_ctx.extensions.reload_skills() {
+            Ok(catalog) => {
+                self.turn_ctx.extensions.replace_skills(catalog);
+                self.turn_ctx
+                    .extensions
+                    .publish_skills(&self.turn_ctx.bridge);
+                let _ = respond_to.send(Ok(()));
+            }
+            Err(error) => {
+                let _ = respond_to.send(Err(error));
+            }
+        }
+    }
+
     async fn run_manual_compact(
         &mut self,
         respond_to: oneshot::Sender<Result<bool, String>>,
@@ -423,7 +445,24 @@ impl SessionActor {
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::Prompt { prompt_id, text, respond_to }) => {
-                        self.enqueue_prompt(prompt_id, text, respond_to);
+                        self.enqueue_prompt(prompt_id, TurnRequest::Prompt { text }, respond_to);
+                    }
+                    Some(SessionCommand::SkillPrompt {
+                        prompt_id,
+                        name,
+                        args,
+                        original_input,
+                        respond_to,
+                    }) => {
+                        self.enqueue_prompt(
+                            prompt_id,
+                            TurnRequest::Skill {
+                                name,
+                                args,
+                                original_input,
+                            },
+                            respond_to,
+                        );
                     }
                     Some(SessionCommand::Compact { respond_to }) => {
                         let _ = respond_to.send(Err("compact is already running".into()));
@@ -443,7 +482,8 @@ impl SessionActor {
                         cancel.cancel();
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
-                    | Some(SessionCommand::Reload { respond_to, .. }) => {
+                    | Some(SessionCommand::Reload { respond_to, .. })
+                    | Some(SessionCommand::SkillsReload { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::ExtensionCompleted {
@@ -512,11 +552,31 @@ impl SessionActor {
                         text,
                         respond_to,
                     }) => {
+                        let request = TurnRequest::Prompt { text };
                         if self.running.is_some() {
-                            self.enqueue_prompt(prompt_id, text, respond_to);
+                            self.enqueue_prompt(prompt_id, request, respond_to);
                             continue;
                         }
-                        self.start_turn(prompt_id, text, respond_to);
+                        self.start_turn(prompt_id, request, respond_to);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::SkillPrompt {
+                        prompt_id,
+                        name,
+                        args,
+                        original_input,
+                        respond_to,
+                    }) => {
+                        let request = TurnRequest::Skill {
+                            name,
+                            args,
+                            original_input,
+                        };
+                        if self.running.is_some() {
+                            self.enqueue_prompt(prompt_id, request, respond_to);
+                            continue;
+                        }
+                        self.start_turn(prompt_id, request, respond_to);
                         self.publish_queue_state();
                     }
                     Some(SessionCommand::Compact { respond_to }) => {
@@ -598,6 +658,12 @@ impl SessionActor {
                             respond_to,
                             None,
                         );
+                    }
+                    Some(SessionCommand::SkillsReload {
+                        respond_to,
+                        ..
+                    }) => {
+                        self.run_skills_reload(respond_to);
                     }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,

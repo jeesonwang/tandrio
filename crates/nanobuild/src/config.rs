@@ -9,6 +9,7 @@ use nanobuild_sampler::{
     validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
+use nanobuild_skills::SkillsConfig;
 use nanobuild_tools::{
     canonicalize_nearest_existing, default_sensitive_rules, BashEnforcement, PermissionPolicy,
     PermissionRule, SessionPolicy,
@@ -46,6 +47,7 @@ pub struct AppConfig {
     pub bash_requires_sandbox: bool,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub mcp_diagnostics: Vec<ConfigDiagnostic>,
+    pub skills: SkillsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,8 @@ struct FileConfig {
     workspace: WorkspaceFileConfig,
     #[serde(default)]
     mcp_servers: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    skills: SkillsConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -297,6 +301,7 @@ pub fn load_config_with_dir(
         bash_requires_sandbox: file.workspace.bash_requires_sandbox,
         mcp_servers,
         mcp_diagnostics,
+        skills: file.skills,
     })
 }
 

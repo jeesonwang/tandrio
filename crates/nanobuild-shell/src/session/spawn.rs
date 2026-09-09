@@ -23,6 +23,7 @@ pub(crate) fn spawn(
     let permission = turn_ctx.permission.clone();
     let policy = turn_ctx.policy.clone();
     let extensions = turn_ctx.extensions.clone();
+    let bridge = turn_ctx.bridge.clone();
     tokio::spawn(
         SessionActor::new(
             agent,
@@ -37,4 +38,5 @@ pub(crate) fn spawn(
     SessionHandle::from_parts(cmd_tx, event_rx, session_id, cwd, session_path, permission)
         .with_session_policy(policy)
         .with_extensions(extensions)
+        .with_bridge(bridge)
 }

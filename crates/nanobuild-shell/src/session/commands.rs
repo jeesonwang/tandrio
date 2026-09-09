@@ -19,10 +19,28 @@ pub enum TurnPreparation {
     LoadUserSkill,
 }
 
+pub enum TurnRequest {
+    Prompt {
+        text: String,
+    },
+    Skill {
+        name: String,
+        args: String,
+        original_input: String,
+    },
+}
+
 pub enum SessionCommand {
     Prompt {
         prompt_id: String,
         text: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    SkillPrompt {
+        prompt_id: String,
+        name: String,
+        args: String,
+        original_input: String,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
     Cancel {
@@ -47,6 +65,10 @@ pub enum SessionCommand {
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     Reload {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SkillsReload {
         operation_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },

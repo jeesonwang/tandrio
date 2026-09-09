@@ -281,6 +281,20 @@ impl ToolSnapshot {
             tools,
         })
     }
+
+    pub(crate) fn clear_skill_loader(&self) -> Self {
+        let mut tools = self.tools.clone();
+        if tools
+            .get("load_skill")
+            .is_some_and(|registered| matches!(registered.origin, ToolOrigin::SkillLoader))
+        {
+            tools.remove("load_skill");
+        }
+        Self {
+            generation: self.generation,
+            tools,
+        }
+    }
 }
 
 fn is_name_segment(s: &str) -> bool {
@@ -408,6 +422,19 @@ mod tests {
         assert!(cleared.get("load_skill").is_some());
         assert!(cleared.get("a__echo").is_none());
         assert_eq!(cleared.generation, 2);
+    }
+
+    #[test]
+    fn clear_skill_loader_removes_only_the_loader() {
+        let snap = ToolSnapshot::default()
+            .insert_host(host("read_file", ToolOrigin::Builtin))
+            .unwrap()
+            .insert_host(host("load_skill", ToolOrigin::SkillLoader))
+            .unwrap();
+        let cleared = snap.clear_skill_loader();
+        assert!(cleared.get("read_file").is_some());
+        assert!(cleared.get("load_skill").is_none());
+        assert_eq!(cleared.generation, snap.generation);
     }
 
     #[test]

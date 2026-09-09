@@ -306,6 +306,11 @@ fn spawn_latched_handle_at(
                     prompt_id,
                     respond_to,
                     ..
+                }
+                | SessionCommand::SkillPrompt {
+                    prompt_id,
+                    respond_to,
+                    ..
                 } => {
                     if emit_queued {
                         let _ = event_tx.send(SessionEvent::PromptQueueState {
@@ -325,7 +330,8 @@ fn spawn_latched_handle_at(
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -466,8 +472,29 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::McpReconnect(ref s)) if s == "docs"
     ));
     assert!(matches!(
+        parse_input("/skills"),
+        ParsedInput::Slash(SlashCommand::SkillsList)
+    ));
+    assert!(matches!(
+        parse_input("/skills reload"),
+        ParsedInput::Slash(SlashCommand::SkillsReload)
+    ));
+    assert!(matches!(
+        parse_input("/skill review a  \"b c\""),
+        ParsedInput::Slash(SlashCommand::SkillInvoke { ref name, ref args })
+            if name == "review" && args == "a  \"b c\""
+    ));
+    assert!(matches!(
+        parse_input("/help"),
+        ParsedInput::Slash(SlashCommand::Help)
+    ));
+    assert!(matches!(
         parse_input("/yes"),
-        ParsedInput::Slash(SlashCommand::Unknown(_))
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/yes"
+    ));
+    assert!(matches!(
+        parse_input("/review a  \"b c\""),
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/review a  \"b c\""
     ));
     assert!(matches!(
         parse_input(" /always-approve"),
@@ -1206,7 +1233,8 @@ fn spawn_latched_compact_handle(
                     drop(compact_respond.take());
                     let _ = respond_to.send(());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     prompt_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
@@ -1221,7 +1249,8 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -1443,7 +1472,8 @@ fn spawn_latched_rewind_handle_at(
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     prompt_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
@@ -1462,7 +1492,8 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2100,7 +2131,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     prompt_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
@@ -2124,7 +2156,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2172,7 +2205,8 @@ fn spawn_latched_counted_handle(
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -2186,7 +2220,8 @@ fn spawn_latched_counted_handle(
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2228,7 +2263,8 @@ fn spawn_gated_delete_handle(
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -2245,7 +2281,8 @@ fn spawn_gated_delete_handle(
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2276,7 +2313,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::Cancel { respond_to } => {
                     let _ = respond_to.send(());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -2292,7 +2330,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2326,7 +2365,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::Cancel { respond_to } => {
                     let _ = respond_to.send(());
                 }
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -2343,7 +2383,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2673,7 +2714,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -2696,7 +2738,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. } => {}
@@ -2810,7 +2853,8 @@ fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<A
         let mut held = None;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { respond_to, .. } => {
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Completed {
                         final_text: "ok".into(),
                     });
@@ -2833,7 +2877,8 @@ fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<A
                     break;
                 }
                 SessionCommand::Reconnect { respond_to, .. }
-                | SessionCommand::Reload { respond_to, .. } => {
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
                     reconnect_count.fetch_add(1, Ordering::SeqCst);
                     held = Some(respond_to);
                 }

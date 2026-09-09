@@ -6,9 +6,11 @@ pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSna
 pub use host::{AgentHost, HostError, SessionWiring};
 pub use nanobuild_mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use nanobuild_sampler::SamplerConfig;
+pub use nanobuild_skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use session::{
     session_event_channel, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
     ExtensionSnapshot, RewindReport, RewindState, RunningTurn, SessionCommand, SessionEvent,
     SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation, SharedSamplerEvents,
     SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnOutcome, TurnPreparation,
+    TurnRequest,
 };

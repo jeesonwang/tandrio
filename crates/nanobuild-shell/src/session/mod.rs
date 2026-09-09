@@ -11,7 +11,7 @@ pub mod tool_calls;
 pub mod turn;
 
 pub use commands::{
-    ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation,
+    ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use events::{
     session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender,
@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
-use nanobuild_skills::SkillCatalog;
+use nanobuild_skills::{discover, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
 use tokio::sync::{oneshot, Notify};
@@ -116,6 +116,8 @@ pub struct ExtensionSnapshot {
 struct ExtensionOpsInner {
     runtime: Option<Arc<McpRuntime>>,
     skills: Mutex<Arc<SkillCatalog>>,
+    skills_config: Mutex<SkillsConfig>,
+    skill_roots: Mutex<DiscoveryRoots>,
     has_enabled_mcp: bool,
     hang_initialize: bool,
     hang_refresh: bool,
@@ -199,6 +201,8 @@ impl ExtensionOps {
             inner: Arc::new(ExtensionOpsInner {
                 runtime,
                 skills: Mutex::new(Arc::new(SkillCatalog::default())),
+                skills_config: Mutex::new(SkillsConfig::default()),
+                skill_roots: Mutex::new(DiscoveryRoots::default()),
                 has_enabled_mcp,
                 hang_initialize,
                 hang_refresh,
@@ -395,6 +399,53 @@ impl ExtensionOps {
 
     pub fn replace_skills(&self, catalog: Arc<SkillCatalog>) {
         *self.inner.skills.lock().expect("skills") = catalog;
+    }
+
+    pub fn configure_skills(
+        &self,
+        config: SkillsConfig,
+        roots: DiscoveryRoots,
+        catalog: Arc<SkillCatalog>,
+    ) {
+        *self.inner.skills_config.lock().expect("skills_config") = config;
+        *self.inner.skill_roots.lock().expect("skill_roots") = roots;
+        self.replace_skills(catalog);
+    }
+
+    pub fn skills_status(&self) -> Vec<SkillInfo> {
+        self.skills().skills().cloned().collect()
+    }
+
+    pub fn skills_diagnostics(&self) -> Vec<nanobuild_skills::SkillDiagnostic> {
+        self.skills().diagnostics().to_vec()
+    }
+
+    pub fn reload_skills(&self) -> Result<Arc<SkillCatalog>, String> {
+        let config = self
+            .inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .clone();
+        let roots = self.inner.skill_roots.lock().expect("skill_roots").clone();
+        discover(&roots, &config)
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn publish_skills(&self, bridge: &ToolBridge) {
+        let catalog = self.skills();
+        let enabled = self
+            .inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .enabled;
+        if enabled && catalog.has_model_invocable() {
+            bridge.set_skill_loader(Some(catalog));
+        } else {
+            bridge.set_skill_loader(None);
+        }
     }
 
     pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {

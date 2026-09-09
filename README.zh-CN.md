@@ -10,8 +10,9 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
-- 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）
+- 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）。仅当目录里至少有一条模型可调用 Skill 时才加入 `load_skill`
 - 从个人 `~/.nanobuild/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcp` 列出状态，`/mcp reconnect <server>` 在空闲时重连）
+- 本地 Skill：`.nanobuild/skills`、`.agents/skills`、`~/.nanobuild/skills`、`~/.agents/skills`（`/skills` 列表，`/skills reload` 空闲时重扫，`/skill <name> [args]` 或 `/<name>` 调用）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
@@ -68,7 +69,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact`、`/rewind`、`/mcp`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact`、`/rewind`、`/mcp`、`/skills`、`/skill`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
 
 ## 配置
 
@@ -166,6 +167,42 @@ MCP 服务器只在个人 `~/.nanobuild/config.toml` 声明。本版本不会自
 
 首期限制：无 OAuth / 浏览器登录、无 legacy SSE、无 MCP resources/prompts、无多媒体原生转发。HTTP 只支持 Streamable HTTP（`http`/`https`；除 loopback 外必须 https；禁止 URL userinfo；不跟随重定向；不复用 sampler 的 headers/cookies/API key）。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。远端 MCP 副作用不能由 `/rewind` 撤销。
 
+### Skill
+
+Skill 是含 `SKILL.md` 的目录。会话启动和 `/skills reload` 时发现。较近层覆盖较远层；同层 `.nanobuild/skills` 优先于 `.agents/skills`。扫描顺序：cwd（沿祖先到 git root）、`NANOBUILD_HOME/skills`（未设则为 `~/.nanobuild/skills`）、`~/.agents/skills`，然后是配置里的 `paths`。显式路径相对个人配置目录，`~/` 展开为用户 home。
+
+```toml
+# ~/.nanobuild/config.toml
+[skills]
+enabled = true
+paths = ["~/team-skills"]
+ignore = ["/absolute/path/team-skills/legacy"]
+disabled = ["deploy"]
+```
+
+`enabled = false` 时不发现：没有目录、不注册 `load_skill`、斜杠短命令仍为未知。`disabled` 保留列表中的胜者，但用户和模型调用都会被拒绝。`ignore` 是合并前的路径前缀过滤。
+
+最小 `review/SKILL.md` 示例：
+
+```markdown
+---
+name: review
+description: 根据当前 diff 审核代码问题。
+user-invocable: true
+disable-model-invocation: false
+---
+阅读 $ARGUMENTS 中的 diff。
+如有 ${SKILL_DIR}/references/checklist.md 可参考。
+```
+
+加载只通过现有 Read 策略读取该 `SKILL.md`（显式 Deny 始终有效，Ask 仍会提问）。不执行脚本、不切换模型、不额外赋权。`$ARGUMENTS` 与 `${SKILL_DIR}` 只替换一次；命令替换保持原文。
+
+`/skills` 列出名称、描述、来源、enabled、用户/模型资格和诊断，不开启模型 turn。`/skills reload` 仅在空闲时重扫，并按模型可调用条目 0↔N 原子增删 `load_skill`；运行中返回 `busy`。`/skill <name> [args]` 是显式入口（与 `/help` 同名的 Skill 只能这样调用）。`/<name> [args]` 仅在内置命令未命中且该名称用户可调用时生效。`/help` 始终是帮助。
+
+用户 slash 把键入的命令原样存为 `original_input`，把展开正文作为一条 User 消息发给模型。加载失败不消耗模型请求、不保存未加载正文；终态通知绑定该 prompt_id。本版本失败通知不写入 JSONL。`/clear` 会重建 catalog；`/resume` 使用当前目录做新加载，但不改写历史正文。
+
+首期未应用的字段（`allowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`paths`）会记入诊断，绝不会赋权、换模型或执行。没有 Skill 市场、文件监听或位置/vendor 参数。
+
 ## 仓库目录
 
 ```text
@@ -179,6 +216,7 @@ nanobuild/
 │   ├── nanobuild-sampler/
 │   ├── nanobuild-tools/
 │   ├── nanobuild-mcp/
+│   ├── nanobuild-skills/
 │   ├── nanobuild-agent/
 │   ├── nanobuild-chat/
 │   ├── nanobuild-shell/

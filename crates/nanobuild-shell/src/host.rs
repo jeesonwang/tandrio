@@ -10,6 +10,7 @@ use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_mcp::McpServerConfig;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
+use nanobuild_skills::SkillsConfig;
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
 
@@ -29,6 +30,9 @@ pub struct SessionWiring {
     pub policy: SessionPolicy,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub extension_ops: ExtensionOps,
+    pub skills: SkillsConfig,
+    pub skill_user_dir: Option<PathBuf>,
+    pub skill_home: Option<PathBuf>,
 }
 
 impl SessionWiring {
@@ -38,6 +42,9 @@ impl SessionWiring {
             policy: SessionPolicy::default(),
             mcp_servers: BTreeMap::new(),
             extension_ops: ExtensionOps::disabled(),
+            skills: SkillsConfig::default(),
+            skill_user_dir: None,
+            skill_home: None,
         }
     }
 
@@ -53,6 +60,21 @@ impl SessionWiring {
 
     pub fn with_extension_ops(mut self, extension_ops: ExtensionOps) -> Self {
         self.extension_ops = extension_ops;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: SkillsConfig) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_skill_roots(
+        mut self,
+        skill_user_dir: Option<PathBuf>,
+        skill_home: Option<PathBuf>,
+    ) -> Self {
+        self.skill_user_dir = skill_user_dir;
+        self.skill_home = skill_home;
         self
     }
 }
@@ -92,15 +114,24 @@ fn finish_session(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
     let extensions = {
-        let runtime = ExtensionRuntime::new(wiring.mcp_servers, cwd.clone());
-        match runtime.mcp {
-            Some(mcp) => {
-                let ops = ExtensionOps::from_runtime(mcp);
-                ops.replace_skills(runtime.skills);
-                ops
-            }
+        let runtime = ExtensionRuntime::new(
+            wiring.mcp_servers,
+            cwd.clone(),
+            wiring.skills,
+            wiring.skill_user_dir,
+            wiring.skill_home,
+        );
+        let ops = match runtime.mcp {
+            Some(mcp) => ExtensionOps::from_runtime(mcp),
             None => wiring.extension_ops,
-        }
+        };
+        ops.configure_skills(
+            runtime.skills_config,
+            runtime.discovery_roots,
+            Arc::clone(&runtime.skills),
+        );
+        ops.publish_skills(&built.bridge);
+        ops
     };
     let turn_ctx = TurnCtx {
         sampler,

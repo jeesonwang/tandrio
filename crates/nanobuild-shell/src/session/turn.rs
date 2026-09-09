@@ -4,7 +4,17 @@ use nanobuild_chat::{rewind::CheckpointTaint, ChatError};
 use nanobuild_sampler::{
     estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent,
 };
-use nanobuild_types::{validate_provider_state_limits, ConversationResponse};
+use nanobuild_skills::{
+    load_prepared, prepare_skill_call, InvocationSource, LoadedSkill, PreparedSkillCall, SkillError,
+};
+use nanobuild_tools::{
+    bounded_display_text, sanitize_display_text, PermissionDecision, PolicyVerdict, ToolAccess,
+    TOOL_DISPLAY_VERSION,
+};
+use nanobuild_types::{
+    validate_provider_state_limits, ConversationItem, ConversationResponse, InvocationOutcome,
+    InvocationPhase, SkillInvocationDisplay, UserItem,
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +25,7 @@ use super::stationarity::{
 use super::tool_calls::{execute_tool_calls, ToolBatch};
 use super::{
     RewindState, SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnOutcome,
-    TurnPreparation,
+    TurnPreparation, TurnRequest,
 };
 
 pub(crate) struct TurnFinished {
@@ -112,6 +122,246 @@ async fn prepare_turn(
     }
 }
 
+fn emit_skill_update(
+    ctx: &TurnCtx,
+    prompt_id: &str,
+    phase: Option<InvocationPhase>,
+    outcome: Option<InvocationOutcome>,
+    display: Option<SkillInvocationDisplay>,
+    error: Option<String>,
+) {
+    let _ = ctx.events.send(SessionEvent::SkillInvocationUpdated {
+        prompt_id: prompt_id.to_string(),
+        phase,
+        outcome,
+        display,
+        error,
+    });
+}
+
+fn skill_invocation_display(
+    loaded: &LoadedSkill,
+    args: &str,
+    original_input: &str,
+) -> SkillInvocationDisplay {
+    let (args_preview, _) = bounded_display_text(args);
+    let (body_preview, body_truncated) = bounded_display_text(&loaded.content);
+    SkillInvocationDisplay {
+        version: TOOL_DISPLAY_VERSION,
+        name: sanitize_display_text(&loaded.name),
+        source: sanitize_display_text(&loaded.source),
+        base_directory: sanitize_display_text(&loaded.base_directory.to_string_lossy()),
+        original_input: original_input.to_string(),
+        args_preview,
+        body_preview,
+        body_truncated,
+    }
+}
+
+fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
+    let mut content = format!(
+        "Skill: {}\nSource: {}\nBase directory: {}",
+        loaded.name,
+        loaded.source,
+        loaded.base_directory.display()
+    );
+    if !args.is_empty() {
+        content.push_str("\nArguments: ");
+        content.push_str(args);
+    }
+    content.push_str("\n\n");
+    content.push_str(&loaded.content);
+    content
+}
+
+fn skill_error_outcome(err: SkillError) -> (InvocationOutcome, String) {
+    let message = err.to_string();
+    let outcome = match err {
+        SkillError::InvocationDenied(_) | SkillError::Disabled(_) => InvocationOutcome::Denied,
+        _ => InvocationOutcome::Failed,
+    };
+    (outcome, message)
+}
+
+async fn authorize_skill_read(
+    ctx: &TurnCtx,
+    prompt_id: &str,
+    prepared: &PreparedSkillCall,
+    cancel: &CancellationToken,
+) -> Result<(), TurnOutcome> {
+    let accesses = vec![ToolAccess::Read(Some(prepared.path.clone()))];
+    let evaluated = ctx.policy.policy.evaluate_all(&accesses, &ctx.cwd);
+    match evaluated.verdict {
+        Some(PolicyVerdict::Deny(reason)) => {
+            let message = format!("permission denied: {reason}");
+            emit_skill_update(
+                ctx,
+                prompt_id,
+                None,
+                Some(InvocationOutcome::Denied),
+                None,
+                Some(message.clone()),
+            );
+            Err(TurnOutcome::Error { message })
+        }
+        Some(PolicyVerdict::Ask(_)) if !ctx.permission.bypass() => {
+            emit_skill_update(
+                ctx,
+                prompt_id,
+                Some(InvocationPhase::AwaitingPermission),
+                None,
+                None,
+                None,
+            );
+            let summary = format!("Read skill {}", prepared.name);
+            let decision = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => PermissionDecision::Cancelled,
+                decision = ctx.permission.request("load_skill", &summary, None) => decision,
+            };
+            match decision {
+                PermissionDecision::Allow => Ok(()),
+                PermissionDecision::Deny => {
+                    let message = "permission denied".to_string();
+                    emit_skill_update(
+                        ctx,
+                        prompt_id,
+                        None,
+                        Some(InvocationOutcome::Denied),
+                        None,
+                        Some(message.clone()),
+                    );
+                    Err(TurnOutcome::Error { message })
+                }
+                PermissionDecision::Cancelled => {
+                    emit_skill_update(
+                        ctx,
+                        prompt_id,
+                        None,
+                        Some(InvocationOutcome::Cancelled),
+                        None,
+                        Some("cancelled".into()),
+                    );
+                    Err(TurnOutcome::Cancelled)
+                }
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn load_user_skill(
+    prompt_id: &str,
+    name: &str,
+    args: &str,
+    original_input: &str,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+) -> Result<PreparedTurnInput, TurnOutcome> {
+    let _ = ctx.events.send(SessionEvent::TurnPreparing {
+        prompt_id: prompt_id.to_string(),
+        step: TurnPreparation::LoadUserSkill,
+    });
+    emit_skill_update(
+        ctx,
+        prompt_id,
+        Some(InvocationPhase::Preparing),
+        None,
+        None,
+        None,
+    );
+    if cancel.is_cancelled() {
+        emit_skill_update(
+            ctx,
+            prompt_id,
+            None,
+            Some(InvocationOutcome::Cancelled),
+            None,
+            Some("cancelled".into()),
+        );
+        return Err(TurnOutcome::Cancelled);
+    }
+    let catalog = ctx.extensions.skills();
+    let prepared = match prepare_skill_call(catalog, name, args, InvocationSource::User) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            let (outcome, message) = skill_error_outcome(err);
+            emit_skill_update(
+                ctx,
+                prompt_id,
+                None,
+                Some(outcome),
+                None,
+                Some(message.clone()),
+            );
+            return Err(TurnOutcome::Error { message });
+        }
+    };
+    authorize_skill_read(ctx, prompt_id, &prepared, cancel).await?;
+    if cancel.is_cancelled() {
+        emit_skill_update(
+            ctx,
+            prompt_id,
+            None,
+            Some(InvocationOutcome::Cancelled),
+            None,
+            Some("cancelled".into()),
+        );
+        return Err(TurnOutcome::Cancelled);
+    }
+    let loaded = match tokio::task::spawn_blocking(move || load_prepared(&prepared)).await {
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err(err)) => {
+            let (outcome, message) = skill_error_outcome(err);
+            emit_skill_update(
+                ctx,
+                prompt_id,
+                None,
+                Some(outcome),
+                None,
+                Some(message.clone()),
+            );
+            return Err(TurnOutcome::Error { message });
+        }
+        Err(err) => {
+            let message = format!("skill load failed: {err}");
+            emit_skill_update(
+                ctx,
+                prompt_id,
+                None,
+                Some(InvocationOutcome::Failed),
+                None,
+                Some(message.clone()),
+            );
+            return Err(TurnOutcome::Error { message });
+        }
+    };
+    if cancel.is_cancelled() {
+        emit_skill_update(
+            ctx,
+            prompt_id,
+            None,
+            Some(InvocationOutcome::Cancelled),
+            None,
+            Some("cancelled".into()),
+        );
+        return Err(TurnOutcome::Cancelled);
+    }
+    let display = skill_invocation_display(&loaded, args, original_input);
+    emit_skill_update(
+        ctx,
+        prompt_id,
+        None,
+        Some(InvocationOutcome::Succeeded),
+        Some(display.clone()),
+        None,
+    );
+    Ok(PreparedTurnInput {
+        content: skill_user_content(&loaded, args),
+        skill_invocation: Some(display),
+    })
+}
+
 pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError) -> TurnOutcome {
     let message = error.to_string();
     let _ = events.send(SessionEvent::Error {
@@ -138,8 +388,13 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
+pub(crate) struct PreparedTurnInput {
+    content: String,
+    skill_invocation: Option<SkillInvocationDisplay>,
+}
+
 pub(crate) async fn process_conversation_turn(
-    user_text: String,
+    input: PreparedTurnInput,
     cancel: CancellationToken,
     ctx: TurnCtx,
     exec: TurnExecution,
@@ -151,7 +406,12 @@ pub(crate) async fn process_conversation_turn(
     ctx.rewind.begin_prompt(prompt_index);
     if let Err(error) = ctx
         .chat
-        .push_indexed_user_message(user_text, prompt_index)
+        .push_item(ConversationItem::User(UserItem {
+            content: input.content,
+            images: Vec::new(),
+            prompt_index: Some(prompt_index),
+            skill_invocation: input.skill_invocation,
+        }))
         .await
     {
         ctx.rewind
@@ -460,7 +720,7 @@ impl Drop for FinishGuard {
 
 pub(crate) fn spawn_turn_supervisor(
     prompt_id: String,
-    text: String,
+    request: TurnRequest,
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
@@ -473,7 +733,7 @@ pub(crate) fn spawn_turn_supervisor(
             return TurnOutcome::Cancelled;
         }
         #[cfg(test)]
-        if text == "__panic__" {
+        if matches!(&request, TurnRequest::Prompt { text } if text == "__panic__") {
             panic!("test panic");
         }
         match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
@@ -481,12 +741,40 @@ pub(crate) fn spawn_turn_supervisor(
             PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
             PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
         }
+        let input = match request {
+            TurnRequest::Prompt { text } => PreparedTurnInput {
+                content: text,
+                skill_invocation: None,
+            },
+            TurnRequest::Skill {
+                name,
+                args,
+                original_input,
+            } => {
+                match load_user_skill(
+                    &worker_prompt_id,
+                    &name,
+                    &args,
+                    &original_input,
+                    &ctx,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(input) => input,
+                    Err(outcome) => return outcome,
+                }
+            }
+        };
+        if cancel.is_cancelled() {
+            return TurnOutcome::Cancelled;
+        }
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
         let exec = TurnExecution {
             tools: snapshot.tools,
             extension_context: snapshot.extension_context,
         };
-        process_conversation_turn(text, cancel, ctx, exec).await
+        process_conversation_turn(input, cancel, ctx, exec).await
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {

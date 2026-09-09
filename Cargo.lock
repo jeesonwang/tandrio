@@ -1315,6 +1315,7 @@ dependencies = [
  "nanobuild-mcp",
  "nanobuild-sampler",
  "nanobuild-shell",
+ "nanobuild-skills",
  "nanobuild-tools",
  "nanobuild-types",
  "ratatui",

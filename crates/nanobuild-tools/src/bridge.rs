@@ -175,10 +175,23 @@ impl ToolBridge {
     }
 
     pub fn replace_skill_loader(&self, catalog: Arc<SkillCatalog>) {
+        self.set_skill_loader(Some(catalog));
+    }
+
+    pub fn set_skill_loader(&self, catalog: Option<Arc<SkillCatalog>>) {
         let mut registry = self.registry.write().expect("tool registry");
-        let next = registry
-            .replace_skill_loader(skill_loader_registration(catalog))
-            .expect("replace skill loader");
+        let next = match catalog {
+            Some(catalog) => {
+                let registered = skill_loader_registration(catalog);
+                if registry.contains("load_skill") {
+                    registry.replace_skill_loader(registered)
+                } else {
+                    registry.insert_host(registered)
+                }
+            }
+            None => Ok(registry.clear_skill_loader()),
+        }
+        .expect("set skill loader");
         *registry = next;
     }
 
