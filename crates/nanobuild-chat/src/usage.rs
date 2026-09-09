@@ -99,6 +99,33 @@ impl TokenLedger {
     }
 }
 
+pub fn estimate_items_tokens_with_extension_context(
+    items: &[ConversationItem],
+    extension_context: &str,
+) -> u64 {
+    if extension_context.is_empty() {
+        return estimate_items_tokens(items);
+    }
+    let mut items = items.to_vec();
+    attach_extension_context(&mut items, extension_context);
+    estimate_items_tokens(&items)
+}
+
+pub(crate) fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_context: &str) {
+    if extension_context.is_empty() {
+        return;
+    }
+    match items.first_mut() {
+        Some(ConversationItem::System(system)) => {
+            if !system.content.is_empty() {
+                system.content.push_str("\n\n");
+            }
+            system.content.push_str(extension_context);
+        }
+        _ => items.insert(0, ConversationItem::system(extension_context.to_string())),
+    }
+}
+
 pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
     let mut bytes = 0usize;
     for item in items {

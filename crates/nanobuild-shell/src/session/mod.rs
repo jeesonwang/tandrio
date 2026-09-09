@@ -85,7 +85,10 @@ impl TurnCtx {
         let Ok(ledger) = self.chat.usage_snapshot().await else {
             return;
         };
-        let used = ledger.effective_input_tokens(nanobuild_chat::estimate_items_tokens(&items));
+        let context = crate::skill_extension_context(&self.extensions.skills());
+        let estimate =
+            nanobuild_chat::estimate_items_tokens_with_extension_context(&items, &context);
+        let used = ledger.effective_input_tokens(estimate);
         let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
     }
 }

@@ -131,3 +131,60 @@ async fn larger_catalog_after_usage_raises_effective_input_estimate() {
         "effective={grown_effective} same={same_effective} full={grown_estimate}"
     );
 }
+
+#[tokio::test]
+async fn compact_same_generation_keeps_listing_in_effective_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+    chat.push_user_message("dropped-history".repeat(5_000))
+        .await
+        .unwrap();
+    chat.push_user_message("keep".into()).await.unwrap();
+
+    let listing = format!(
+        "name: review\ndescription: {}\nsource: project",
+        "L".repeat(8_000)
+    );
+    let before = chat
+        .build_request_with_extension_context(vec![], scope(), listing.clone())
+        .await
+        .unwrap();
+    let before_full = estimate_items_tokens(&before.request.items);
+    chat.record_usage(Some(TokenUsage {
+        total_tokens: Some(before_full),
+        completeness: UsageCompleteness::Complete,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+
+    let items = chat.items().await.unwrap();
+    let compacted = vec![items[0].clone(), items[2].clone()];
+    chat.replace_items(compacted.clone()).await.unwrap();
+    chat.reseed_after_compaction(&compacted).await.unwrap();
+
+    let after = chat
+        .build_request_with_extension_context(vec![], scope(), listing)
+        .await
+        .unwrap();
+    let after_full = estimate_items_tokens(&after.request.items);
+    let after_effective = after.ledger.effective_input_tokens(after_full);
+    let disk_only = estimate_items_tokens(&chat.items().await.unwrap());
+    let listing_tokens = after_full.saturating_sub(disk_only);
+
+    assert_eq!(
+        after.ledger.extension_generation,
+        before.ledger.extension_generation
+    );
+    assert!(
+        after.ledger.authoritative_total.is_some(),
+        "same generation must keep the compact baseline: {:?}",
+        after.ledger
+    );
+    assert!(
+        after_full.saturating_sub(after_effective) < listing_tokens / 2,
+        "effective={after_effective} full={after_full} disk={disk_only} listing={listing_tokens} ledger={:?}",
+        after.ledger
+    );
+}
