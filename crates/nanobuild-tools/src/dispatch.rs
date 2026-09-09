@@ -4,7 +4,7 @@ use nanobuild_types::ToolSpec;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 #[async_trait]
-pub trait ErasedTool: Send + Sync {
+pub trait ErasedTool: Send + Sync + 'static {
     fn id(&self) -> &str;
     fn definition(&self) -> ToolSpec;
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult;

@@ -1,0 +1,324 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use nanobuild_types::ToolSpec;
+
+use crate::dispatch::ErasedTool;
+use crate::tool::{ToolContext, ToolRunResult};
+
+const MAX_TOOL_NAME_LEN: usize = 64;
+
+/// Host-assigned identity. MCP fingerprints are for in-memory grant matching only.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ToolOrigin {
+    Builtin,
+    Mcp {
+        server: String,
+        tool: String,
+        config_fingerprint: String,
+    },
+    SkillLoader,
+}
+
+impl fmt::Debug for ToolOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Builtin => write!(f, "Builtin"),
+            Self::SkillLoader => write!(f, "SkillLoader"),
+            Self::Mcp { server, tool, .. } => f
+                .debug_struct("Mcp")
+                .field("server", server)
+                .field("tool", tool)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl fmt::Display for ToolOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Builtin => write!(f, "builtin"),
+            Self::SkillLoader => write!(f, "skill_loader"),
+            Self::Mcp { server, tool, .. } => write!(f, "{server}__{tool}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistrationAccess {
+    Builtin,
+    Mcp,
+}
+
+#[derive(Clone)]
+pub struct RegisteredTool {
+    pub tool: Arc<dyn ErasedTool>,
+    pub origin: ToolOrigin,
+    pub access: RegistrationAccess,
+}
+
+impl fmt::Debug for RegisteredTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisteredTool")
+            .field("id", &self.tool.id())
+            .field("origin", &self.origin)
+            .field("access", &self.access)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RegistrationError {
+    #[error("duplicate tool name: {name}")]
+    DuplicateName { name: String },
+    #[error("invalid tool name: {name}")]
+    InvalidName { name: String },
+    #[error("invalid tool origin: {name}")]
+    InvalidOrigin { name: String },
+    #[error("stale tool catalog generation: current {current}, attempted {attempted}")]
+    StaleGeneration { current: u64, attempted: u64 },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolSnapshot {
+    pub generation: u64,
+    tools: BTreeMap<String, RegisteredTool>,
+}
+
+impl ToolSnapshot {
+    pub fn definitions(&self) -> Vec<ToolSpec> {
+        self.tools
+            .values()
+            .map(|registered| registered.tool.definition())
+            .collect()
+    }
+
+    pub fn get(&self, name: &str) -> Option<RegisteredTool> {
+        self.tools.get(name).cloned()
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub async fn call(
+        &self,
+        ctx: ToolContext,
+        name: &str,
+        args: serde_json::Value,
+    ) -> ToolRunResult {
+        let Some(registered) = self.tools.get(name) else {
+            return ToolRunResult::new(
+                false,
+                format!("unknown tool: {name}"),
+                format!("unknown tool: {name}"),
+            );
+        };
+        let tool = Arc::clone(&registered.tool);
+        tool.call(ctx, args).await
+    }
+
+    pub(crate) fn insert_host(
+        &self,
+        registered: RegisteredTool,
+    ) -> Result<Self, RegistrationError> {
+        if matches!(registered.origin, ToolOrigin::Mcp { .. }) {
+            return Err(RegistrationError::InvalidOrigin {
+                name: registered.tool.id().to_string(),
+            });
+        }
+        let name = validate_registered(&registered)?;
+        if self.tools.contains_key(&name) {
+            return Err(RegistrationError::DuplicateName { name });
+        }
+        let mut tools = self.tools.clone();
+        tools.insert(name, registered);
+        Ok(Self {
+            generation: self.generation,
+            tools,
+        })
+    }
+
+    pub(crate) fn replace_mcp(
+        &self,
+        generation: u64,
+        tools: Vec<RegisteredTool>,
+    ) -> Result<Self, RegistrationError> {
+        if generation <= self.generation {
+            return Err(RegistrationError::StaleGeneration {
+                current: self.generation,
+                attempted: generation,
+            });
+        }
+
+        let mut preserved = BTreeMap::new();
+        for (name, registered) in &self.tools {
+            if !matches!(registered.origin, ToolOrigin::Mcp { .. }) {
+                preserved.insert(name.clone(), registered.clone());
+            }
+        }
+
+        let mut incoming = BTreeMap::new();
+        for registered in tools {
+            let name = registered.tool.id().to_string();
+            if incoming.contains_key(&name) || preserved.contains_key(&name) {
+                return Err(RegistrationError::DuplicateName { name });
+            }
+            if !matches!(registered.origin, ToolOrigin::Mcp { .. }) {
+                return Err(RegistrationError::InvalidOrigin { name });
+            }
+            validate_registered(&registered)?;
+            incoming.insert(name, registered);
+        }
+
+        preserved.append(&mut incoming);
+        Ok(Self {
+            generation,
+            tools: preserved,
+        })
+    }
+}
+
+fn is_name_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_host_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_LEN
+        && !name.contains("__")
+        && is_name_segment(name)
+}
+
+fn split_qualified_name(name: &str) -> Option<(&str, &str)> {
+    if name.len() > MAX_TOOL_NAME_LEN {
+        return None;
+    }
+    let (server, tool) = name.split_once("__")?;
+    if !is_name_segment(server) || !is_name_segment(tool) || tool.contains("__") {
+        return None;
+    }
+    Some((server, tool))
+}
+
+fn validate_registered(registered: &RegisteredTool) -> Result<String, RegistrationError> {
+    let name = registered.tool.id().to_string();
+    if registered.tool.definition().name != name {
+        return Err(RegistrationError::InvalidName { name });
+    }
+    match (&registered.origin, &registered.access) {
+        (ToolOrigin::Builtin, RegistrationAccess::Builtin)
+        | (ToolOrigin::SkillLoader, RegistrationAccess::Builtin) => {
+            if !is_host_tool_name(&name) {
+                return Err(RegistrationError::InvalidName { name });
+            }
+            Ok(name)
+        }
+        (ToolOrigin::Mcp { server, tool, .. }, RegistrationAccess::Mcp) => {
+            let Some((name_server, name_tool)) = split_qualified_name(&name) else {
+                return Err(RegistrationError::InvalidName { name });
+            };
+            if name_server != server.as_str() || name_tool != tool.as_str() {
+                return Err(RegistrationError::InvalidOrigin { name });
+            }
+            Ok(name)
+        }
+        _ => Err(RegistrationError::InvalidOrigin { name }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stub(&'static str);
+
+    #[async_trait::async_trait]
+    impl ErasedTool for Stub {
+        fn id(&self) -> &str {
+            self.0
+        }
+
+        fn definition(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.to_string(),
+                description: "stub".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+
+        async fn call(&self, _: ToolContext, args: serde_json::Value) -> ToolRunResult {
+            ToolRunResult::new(true, args.to_string(), "stub")
+        }
+    }
+
+    fn host(name: &'static str, origin: ToolOrigin) -> RegisteredTool {
+        RegisteredTool {
+            tool: Arc::new(Stub(name)),
+            origin,
+            access: RegistrationAccess::Builtin,
+        }
+    }
+
+    fn mcp(qualified: &'static str, server: &str, tool: &str) -> RegisteredTool {
+        RegisteredTool {
+            tool: Arc::new(Stub(qualified)),
+            origin: ToolOrigin::Mcp {
+                server: server.to_string(),
+                tool: tool.to_string(),
+                config_fingerprint: "fp".into(),
+            },
+            access: RegistrationAccess::Mcp,
+        }
+    }
+
+    #[test]
+    fn replace_mcp_keeps_builtin_and_skill_loader() {
+        let snap = ToolSnapshot::default()
+            .insert_host(host("read_file", ToolOrigin::Builtin))
+            .unwrap()
+            .insert_host(host("load_skill", ToolOrigin::SkillLoader))
+            .unwrap();
+        let next = snap
+            .replace_mcp(1, vec![mcp("a__echo", "a", "echo")])
+            .unwrap();
+        assert!(next.get("read_file").is_some());
+        assert!(next.get("load_skill").is_some());
+        assert!(next.get("a__echo").is_some());
+
+        let cleared = next.replace_mcp(2, vec![]).unwrap();
+        assert!(cleared.get("read_file").is_some());
+        assert!(cleared.get("load_skill").is_some());
+        assert!(cleared.get("a__echo").is_none());
+        assert_eq!(cleared.generation, 2);
+    }
+
+    #[test]
+    fn origin_must_match_qualified_name() {
+        let err = ToolSnapshot::default()
+            .replace_mcp(1, vec![mcp("a__echo", "b", "echo")])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistrationError::InvalidOrigin {
+                name: "a__echo".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_qualified_name_is_rejected() {
+        let err = ToolSnapshot::default()
+            .replace_mcp(1, vec![mcp("not-qualified", "not-qualified", "x")])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistrationError::InvalidName {
+                name: "not-qualified".into(),
+            }
+        );
+    }
+}

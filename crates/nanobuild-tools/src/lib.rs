@@ -8,6 +8,7 @@ mod paths;
 mod permission;
 mod presentation;
 mod preview;
+mod registry;
 pub mod rules;
 mod schema;
 mod serde_lenient;
@@ -41,6 +42,9 @@ pub use presentation::{
 };
 pub use preview::{
     history_summary, permission_preview, plain_text_preview, preview_summary, tool_argument_summary,
+};
+pub use registry::{
+    RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
 };
 pub use rules::{
     accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,

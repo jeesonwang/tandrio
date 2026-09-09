@@ -1,14 +1,16 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use nanobuild_types::ToolSpec;
 
 use ignore::gitignore::Gitignore;
 
 use crate::agents_md::AgentsMdTracker;
-use crate::dispatch::{ErasedTool, ToolAdapter};
+use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
+use crate::registry::{
+    RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
+};
 use crate::shell_state::ShellState;
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
@@ -48,7 +50,7 @@ impl BashRegistry {
 }
 
 pub struct ToolBridge {
-    tools: HashMap<String, Arc<dyn ErasedTool>>,
+    registry: RwLock<ToolSnapshot>,
     pub bash: Arc<BashRegistry>,
     pub tasks: Arc<TaskRegistry>,
     shell_state: Arc<Mutex<ShellState>>,
@@ -59,7 +61,7 @@ pub struct ToolBridge {
 impl ToolBridge {
     pub fn new() -> Self {
         Self {
-            tools: HashMap::new(),
+            registry: RwLock::new(ToolSnapshot::default()),
             bash: Arc::new(BashRegistry::new()),
             tasks: Arc::new(TaskRegistry::new()),
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
@@ -149,17 +151,39 @@ impl ToolBridge {
     }
 
     pub fn register<T: Tool>(&mut self, tool: T) {
-        let adapter = ToolAdapter(tool);
-        self.tools
-            .insert(adapter.id().to_string(), Arc::new(adapter));
+        let registered = RegisteredTool {
+            tool: Arc::new(ToolAdapter(tool)),
+            origin: ToolOrigin::Builtin,
+            access: RegistrationAccess::Builtin,
+        };
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry
+            .insert_host(registered)
+            .expect("register builtin tool");
+        *registry = next;
+    }
+
+    pub fn snapshot(&self) -> ToolSnapshot {
+        self.registry.read().expect("tool registry").clone()
+    }
+
+    pub fn replace_mcp_tools(
+        &self,
+        generation: u64,
+        tools: Vec<RegisteredTool>,
+    ) -> Result<(), RegistrationError> {
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry.replace_mcp(generation, tools)?;
+        *registry = next;
+        Ok(())
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|tool| tool.definition()).collect()
+        self.registry.read().expect("tool registry").definitions()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.registry.read().expect("tool registry").contains(name)
     }
 
     pub async fn call(
@@ -169,14 +193,7 @@ impl ToolBridge {
         args_json: serde_json::Value,
         _call_id: &str,
     ) -> ToolRunResult {
-        match self.tools.get(name) {
-            Some(tool) => tool.call(ctx, args_json).await,
-            None => ToolRunResult::new(
-                false,
-                format!("unknown tool: {name}"),
-                format!("unknown tool: {name}"),
-            ),
-        }
+        self.snapshot().call(ctx, name, args_json).await
     }
 
     pub fn kill_foreground_bash(&self) {
