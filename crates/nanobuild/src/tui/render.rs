@@ -363,10 +363,10 @@ fn group_tool_status(members: &[&TranscriptEntry]) -> ToolStatus {
             }
         }
     }
-    if failed {
-        ToolStatus::Failed
-    } else if running {
+    if running {
         ToolStatus::Running
+    } else if failed {
+        ToolStatus::Failed
     } else {
         ToolStatus::Ok
     }

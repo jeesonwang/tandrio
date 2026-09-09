@@ -563,13 +563,11 @@ impl ScrollbackCache {
 
     pub(crate) fn running_tool_in_view(&self, offset: usize, height: usize) -> bool {
         self.entries_in_view(offset, height).iter().any(|entry| {
-            matches!(
-                entry.snapshot,
-                TranscriptEntry::Tool {
-                    status: ToolStatus::Running,
-                    ..
-                }
-            )
+            tool_is_running(&entry.snapshot)
+                || entry
+                    .member_keys
+                    .iter()
+                    .any(|key| tool_is_running(&key.entry))
         })
     }
 
@@ -841,13 +839,23 @@ fn group_status(members: &[&TranscriptEntry]) -> ToolStatus {
             }
         }
     }
-    if failed {
-        ToolStatus::Failed
-    } else if running {
+    if running {
         ToolStatus::Running
+    } else if failed {
+        ToolStatus::Failed
     } else {
         ToolStatus::Ok
     }
+}
+
+fn tool_is_running(entry: &TranscriptEntry) -> bool {
+    matches!(
+        entry,
+        TranscriptEntry::Tool {
+            status: ToolStatus::Running,
+            ..
+        }
+    )
 }
 
 fn member_cache_keys(entry: &DisplayEntry<'_>) -> Vec<MemberCacheKey> {
@@ -1834,6 +1842,40 @@ mod tests {
             .map(flatten)
             .collect::<Vec<_>>();
         assert_eq!(lines, ["› Read 5 files · 1 failed", ""]);
+    }
+
+    #[test]
+    fn mixed_running_and_failed_group_still_runs_in_view() {
+        let mut model = TranscriptModel::default();
+        finish_tool_with_status(&mut model, "r1", "read_file", "src/secret.rs", false);
+        model.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "s1".into(),
+                name: "grep".into(),
+                summary: "needle".into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("running") && line.contains("failed")),
+            "header must show both statuses: {lines:?}"
+        );
+        assert!(
+            cache.running_tool_in_view(0, cache.total_lines()),
+            "a Running member must keep the group in the running tick path: {lines:?}"
+        );
     }
 
     #[test]

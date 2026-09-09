@@ -2128,7 +2128,10 @@ impl TuiView {
             (_, Some((start, _))) => start.min(visible),
             _ => visible,
         };
-        self.leave_bottom_at(scroll);
+        self.leave_follow_for_selection();
+        let max = self.last_total.saturating_sub(self.page.max(1) as usize);
+        self.scroll = scroll.min(max);
+        self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
     fn spawn_copy(&mut self, kind: CopyKind, text: String) {
@@ -2197,11 +2200,8 @@ impl TuiView {
     }
 
     fn select_target(&mut self, target: InteractionTarget) {
-        let changed = self.selection != Some(target);
         self.selection = Some(target);
-        if changed {
-            self.leave_follow_for_selection();
-        }
+        self.leave_follow_for_selection();
         self.reveal(target);
     }
 
@@ -8331,6 +8331,116 @@ Untracked files:
     }
 
     #[test]
+    fn expanding_group_on_short_transcript_leaves_follow() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+        finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+        let first = v.transcript.entries()[0].id();
+        let _ = v.draw();
+        assert!(
+            v.scrollback.total_lines() <= v.page.max(1) as usize,
+            "fixture must fit on one page"
+        );
+        assert!(v.follow);
+        assert!(!v.activity_state.expanded(first));
+
+        let y = find_row(&v, "Read 2 files").expect("group header");
+        assert!(v.handle_crossterm(mouse_down(2, y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(2, y)).is_none());
+        assert!(v.activity_state.expanded(first));
+        assert!(
+            !v.follow,
+            "explicit expand must leave follow even when content fits on one page"
+        );
+
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::GroupHeader(first));
+        v.follow = true;
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!v.activity_state.expanded(first));
+        assert!(
+            !v.follow,
+            "explicit collapse must leave follow even when content fits on one page"
+        );
+
+        v.follow = true;
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(v.activity_state.expanded(first));
+        assert!(!v.follow);
+
+        let scroll_before = v.scroll;
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "streamed-output\n".repeat(40),
+        });
+        let _ = v.draw();
+        assert!(
+            !v.follow,
+            "streaming must not resume follow after explicit expand"
+        );
+        assert_eq!(
+            v.scroll, scroll_before,
+            "streaming must not yank the viewport to the bottom"
+        );
+        assert!(
+            buffer_has(&v, "Read 2 files") || buffer_has(&v, "app.rs"),
+            "expanded group must stay in view\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn tab_into_already_selected_last_item_leaves_follow() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        finish_view_tool(&mut v, "t1", "bash", "last-cmd");
+        let _ = v.draw();
+        assert!(v.follow);
+        let last = InteractionTarget::Member(
+            *v.transcript
+                .interactive_ids()
+                .last()
+                .expect("last interactive"),
+        );
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(last));
+        v.handle_crossterm(key_code(KeyCode::End));
+        assert!(v.follow, "End must restore follow");
+        assert_eq!(v.selection, Some(last));
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Input);
+        assert!(v.follow, "Tab into the input box must keep follow");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(last));
+        assert!(
+            !v.follow,
+            "Tab into the already-selected last item must leave follow"
+        );
+
+        let scroll_before = v.scroll;
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "streamed-output\n".repeat(40),
+        });
+        let _ = v.draw();
+        assert!(
+            !v.follow,
+            "streaming must not resume follow after same-target Tab"
+        );
+        assert_eq!(
+            v.scroll, scroll_before,
+            "streaming must not yank the viewport back to the bottom"
+        );
+        assert!(
+            buffer_has(&v, "last-cmd"),
+            "selected title must remain visible after streaming\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
     fn enter_scrollback_after_echo_user_uses_follow_viewport() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::ToolStarted {
@@ -8890,6 +9000,55 @@ Untracked files:
 
         assert!(v.text_selection.is_none());
         assert!(clipboard.texts().is_empty());
+    }
+
+    #[test]
+    fn mixed_running_and_failed_group_keeps_running_animation() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "r1".into(),
+            name: "read_file".into(),
+            summary: "src/secret.rs".into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "r1".into(),
+            name: "read_file".into(),
+            ok: false,
+            summary: "src/secret.rs".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: None,
+        });
+        start_view_search(&mut v, "s1", "needle", "hit");
+        let group_id = v.transcript.entries()[0].id();
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::GroupHeader(group_id));
+        v.animation_tick = 0;
+        let _ = v.draw();
+
+        let header = find_row(&v, "1 running").expect("mixed group header");
+        let row = buffer_row(&v, header);
+        assert!(
+            row.contains("running") && row.contains("failed"),
+            "header must keep both statuses: {row:?}"
+        );
+        assert!(
+            v.tool_animation_active(),
+            "a visible Running member must keep the running tick"
+        );
+        assert_eq!(
+            fg_of_text(&v, header, "failed"),
+            rgb(FAILED),
+            "failed fragment must keep FAILED under the running wave\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            fg_of_text(&v, header, "running"),
+            rgb(DIM),
+            "running fragment must take the wave at tick 0\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]
