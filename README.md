@@ -16,7 +16,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - Permission prompt: `y` once / `a` this session / `n` deny
 - Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
-- `/compact`; token-budgeted auto-compaction before the window fills, plus one compact-and-resample recovery on prompt overflow
+- `/compact [focus]`; full-replace compaction keeps the system prompt, the latest user message, and a continuation summary (tool output is dropped). Auto-compacts at 85% of the context window, plus one compact-and-resample recovery on prompt overflow
 - `/rewind` opens a turn picker (latest selected); `/rewind [N]` confirms that prompt index; workspace files stay unchanged
 - `--resume` resumes the latest JSONL session for the current working directory
 - macOS / Linux (Windows is not a first-class target)
@@ -67,7 +67,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact`, `/rewind`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. The header shows used / window tokens once usage arrives.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. The header shows used / window tokens once usage arrives.
 
 ## Configuration
 

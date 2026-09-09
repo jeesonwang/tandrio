@@ -1,0 +1,275 @@
+# nanobuild 压缩改为 full-replace
+
+日期：2026-09-09  
+状态：已审阅，已实现  
+范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。  
+取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。  
+参考：grok-build `xai-grok-compaction::code_compaction`；Codex `codex-rs/core/src/compact.rs`。
+
+## 背景
+
+现行压缩用 `split_for_compact(items, keep_user_turns=2)`：从末尾数 2 个 `User`，只摘要更早的 prefix。prefix 空则 `nothing to compact`。因此：
+
+- 至少要 3 条用户提问才会压
+- 一轮里再长的工具输出也不算可压内容
+- `/compact` 在「1 轮很长的编码会话」上对用户表现为空操作
+
+grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的模型上下文里 **不保留 assistant / tool 原文**。grok-build 留下 system + 最后一条真用户问题 + continuation 摘要；Codex local 留下截断后的用户原文列表 + 摘要。nanobuild 窗口更小、本地/兼容模型更常见，采用 grok-build 的骨架（只留最后一条 User），不采用 Codex 的「最多 20k tokens 用户原文」。
+
+## 目标
+
+1. 有可丢掉的模型上下文（旧 User、assistant、tool、reasoning）时，手动 `/compact` 真正压缩，包括 **只有 1 个 User 但后面有一串工具** 的会话。
+2. 压缩成功后的 live history 固定为 `[System, 最后一条真实 User, SystemReminder(continuation 摘要)]`。不保留 tool 对、不保留 working tail。
+3. 手动、85% 自动、采样超限三条入口共用这一套组装。
+4. 摘要失败不把 stub 写进历史冒充成功。
+5. summarizer 自己超窗时有降级阶梯，且不拆 tool 对。
+
+## 非目标
+
+- 远端 `/v1/responses/compact`、Codex v2 `CompactionTrigger`、token-budget「只换窗不摘要」
+- Grok chat 的 intra/inter 双管线、50% tail-keep、chunk DnC
+- two-pass prefire、`compaction/segment_*.md`、compaction checkpoint 文件、跨 compact 的 rewind replay
+- 专用 compaction 模型；summarizer 携带会话 tools 做 KV cache
+- 改变 TUI transcript 回放（压缩仍只改模型上下文，滚动区不删旧卡片）
+- 改变 rewind 协议：被压掉的旧 User 仍从 live history 消失，target 缺失则拒绝
+- 改变自动阈值百分比（仍是 85%）和「每条 Prompt 最多 compact 一次」
+
+## 关键决策
+
+| 决策 | 选择 | 理由 |
+| --- | --- | --- |
+| 替换策略 | full-replace，丢掉全部 assistant / tool / reasoning / 旧 User | grok-build 与 Codex 都丢掉 tool 原文；nanobuild 的痛点是单轮 tool dump，留 tail 压不下去 |
+| 骨架 | `[System, last User, SystemReminder]` | grok-build 的 `last_user_query + summary`；nanobuild 没有独立 user_info item，AGENTS.md 仍走 `on_agents_md_compaction()` 下一轮再注入 |
+| 摘要载体 | 继续 `SystemReminder`，加 continuation 前缀 | 不学 Codex 把摘要伪装成 user；与 stationarity nudge 同一 item 类型 |
+| 可压判定 | 存在 droppable item，而不是 User 条数 ≥ 3 | 一轮 tool 会话必须能压；已是骨架则 `nothing to compact` |
+| Droppable | 非最后一条的 `User`，以及任何 `Assistant` / `ToolResult` / `Reasoning` / `BackendToolCall` | 单独的旧摘要 / AGENTS / stationarity reminder 不构成「有东西可压」，避免对骨架反复摘要 |
+| 无最后 User | 骨架为 `[System, SystemReminder]` | 罕见（turn 总从 User 起）；与 grok-build `last_user_query: None` 一致 |
+| `/compact [焦点]` | `/compact` 后的剩余行作为可选焦点，拼进 summarizer 的 **system** prompt | grok-build / Codex 都支持；空则无焦点。焦点是指令不是对话，不放进展平后的 user 文本 |
+| Summarizer | 当前会话模型，**无工具** | 不抄 grok-build 为 cache 带 tools；本地模型更稳 |
+| Prompt | 精简版 grok-build 结构化 5 节 | 编码续做需要文件路径和全部用户消息；不要求几千字 dump |
+| 失败 | 清洗后 &lt; 500 字当瞬时失败，最多 3 次；仍失败不写历史 | 取代 2026-08-19 的 stub 成功路径 |
+| 超限 | 每条 Prompt 最多成功 compact **1** 次再采样 | 保持现合同，防止死循环。不学 Codex「采样超窗直接失败」 |
+| 自动失败抑制 | 确定性失败后本轮不再 auto；手动不受限 | grok-build suppress；避免 85% 门槛上反复打满失败的 summarizer |
+| 输入降级 | stub 大 tool → 缩预算 → lossy 全 stub tool I/O | Codex 先削 tool，grok-build 再 fitted/lossy；切点不拆 tool 对 |
+| transcript | 不回放、不删滚动区 | 与现行 TUI 合同一致 |
+| token | 成功后 `reseed_after_compaction` | 已有，保持 |
+
+## 行为合同
+
+### 可压判定
+
+纯函数，放在 `nanobuild-chat`（取代 `split_for_compact`）：
+
+```rust
+pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
+    items.iter().rposition(|item| matches!(item, ConversationItem::User(_)))
+}
+
+pub fn is_compactable(items: &[ConversationItem]) -> bool {
+    let last_user = last_user_index(items);
+    items.iter().enumerate().any(|(i, item)| match item {
+        ConversationItem::User(_) => last_user != Some(i),
+        ConversationItem::Assistant(_)
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::System(_) | ConversationItem::SystemReminder(_) => false,
+    })
+}
+```
+
+| 历史 | 结果 |
+| --- | --- |
+| 空 / 只有 System | `nothing to compact` |
+| System + 一条 User | `nothing to compact` |
+| System + User + Assistant/Tool/Reasoning | **压**（即使只有 1 个 User） |
+| System + User1 + … + User2 + Assistant/Tool | **压**，骨架只留 User2 |
+| System + last User + 仅 SystemReminder（已是骨架） | `nothing to compact` |
+| 已是骨架后又有新 User + 工具 | **压**，旧摘要进入 summarizer 输入，骨架只留最新 User |
+
+`is_compactable == false` 时手动路径打 `nothing to compact`，且 **不发** `OperationStarted`（与现测试 `NothingToCompact must not emit operation events` 一致）。自动 / overflow 路径把 `NothingToCompact` 当「这次没压成」：auto 继续采样；overflow 退回原来的超限错误。
+
+### 替换后形状
+
+`assemble_compacted_history(items, summary_text) -> Vec<ConversationItem>`：
+
+1. `items[0]` 必须是 `System`，否则 compact 返回错误（不静默编造）。
+2. 若存在最后一条 `User`，原样 clone（含 `prompt_index`）。
+3. 追加一条 `SystemReminder`，正文为 continuation 前缀 + 清洗后的摘要。
+4. 不保留任何其它 item。
+
+Continuation 前缀（英文，与 grok-build 载体同语义）：
+
+```
+This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
+
+```
+
+成功提交顺序（与现在相同，只是 items 变了）：
+
+1. `chat.replace_items(new_items)`
+2. `chat.reseed_after_compaction(&compacted_items)`
+3. `bridge.on_agents_md_compaction()`
+4. `emit_usage`
+5. `SessionEvent::CompactionCompleted { elapsed, before_tokens, after_tokens }`
+
+TUI 仍把 `CompactionCompleted` 渲染成 `Context compacted: X → Y tokens`。手动成功不另打 `compacted` 一行（现状已是事件那一行）。
+
+### 入口
+
+**手动。** idle（无 running turn、队列空、无 in-flight compact/rewind）才接受。busy 拒绝文案不变。
+
+```
+/compact
+/compact 关注 auth 流程
+```
+
+解析：行以 `/compact` 开头（后接空白或结束）。剩余 trim 后的文本为 `focus: Option<String>`；空则 `None`。`/compacted` 仍是 unknown command。
+
+```rust
+// SlashCommand::Compact { focus: Option<String> }
+// SessionCommand::Compact { focus: Option<String>, respond_to }
+```
+
+斜杠浮层 help 改为 `Compact conversation [focus]`，tab 仍 `/compact`。`/help` 写明可选焦点会进入摘要指令。
+
+**自动。** turn loop 在每次采样前，若本 Prompt 尚未成功 compact，且 `should_auto_compact(estimated_input, window, 85)`，则跑同一 `compact_chat`。`NothingToCompact` 不置 `compacted` 标志。确定性失败置本轮 `auto_compact_suppressed`，本 Prompt 内不再因 85% 触发；overflow 恢复不受这张票限制（仍受「每 Prompt 一次成功 compact」限制）。
+
+**Overflow。** `SamplingError` 且 `is_context_overflow_hint()`，且本 Prompt 尚未成功 compact：跑一次；成功则 `continue` 再采样；`NothingToCompact` / 摘要失败则返回原来的超限错误。
+
+每条 Prompt 最多 **成功** compact 一次。取消（`CompactOutcome::Cancelled`）结束 turn，不消耗「成功」票，也不 suppress。
+
+Ctrl-C 在 compact 进行中：现有 mailbox `Cancel` → cancel token → `compact cancelled`。不 suppress。
+
+### 摘要生成
+
+一次无工具 `ConversationRequest`：
+
+- system = 下面结构化 prompt（焦点非空时追加焦点段）
+- user = 展平后的对话文本（含旧摘要、全部 User、assistant、tool）
+- tools = `[]`
+
+结构化 prompt（固定字符串，实现里用常量，测试可断言关键节标题）：
+
+```
+Your task is to produce a faithful, concise summary of the conversation so far so that a successor assistant can continue the work after earlier turns are discarded. The successor will see the user's latest query plus this summary; it will not see tool calls or tool outputs.
+
+If earlier turns include a prior compaction summary, treat it as authoritative for the early history and carry still-relevant information forward.
+
+Do NOT emit a separate analysis block. Do NOT call tools. Output the final summary inside a single <summary>...</summary> block. Include every section heading; write "None" if a section is empty. Prefer a few hundred to ~1500 words. Do not dump raw tool output.
+
+1. Primary Request and Intent: the user's explicit requests, constraints, and preferences.
+2. Files and Code: files examined or changed, with full paths and the key snippets still needed to continue.
+3. Errors and Fixes: failures encountered and how they were resolved.
+4. All User Messages: every real user message in order. Do not include this summarization instruction.
+5. Current Work and Next Step: what was in progress and the single next step that continues the latest explicit request.
+
+{optional focus section}
+```
+
+焦点段（仅 `focus` 非空时）：
+
+```
+**User-provided context for this compaction:**
+{focus}
+
+Incorporate this context into the relevant sections.
+```
+
+展平规则：复用并扩展现有 `format_item`（`System:` / `User:` / `Assistant:` + tool calls / `Tool result` / `Reminder:` / `[reasoning]`）。`BackendToolCall` 继续用 summary 否则 name。不把 encrypted reasoning 放进文本。
+
+### 输入降级
+
+`SUMMARY_BUDGET_RESERVE_TOKENS = 32_768` 保留。基预算 = `context_window.saturating_sub(reserve).max(1)`。
+
+展平文本的 token 预算按现有 `format_prefix`：`max_tokens.saturating_mul(4)` 字节。Summarizer 采样若 `is_context_overflow_hint()`，按阶梯重建 **同一请求的 user 文本** 再试，不换模型：
+
+1. **Stub 大 tool 结果**（Codex）：从最旧的 `ToolResult` 起，把 `content` 换成 `Output truncated for compaction`，直到展平字节 ≤ 基预算对应字节。不删 item，不拆对。
+2. **缩预算**（现 `[1, 2, 4]`）：用 `base_budget / divisor` 从 **最近** 往回截展平片段；若截点落在 `Tool result` 行，向前跳过直到非 tool-result（与现 `format_prefix` 孤儿 tool 规则相同）。
+3. **Lossy**：所有 `ToolResult` / assistant 内 tool call arguments 换成 stub，只保留 User、Assistant 文本、System、Reminder。再按基预算的 70% 截。
+
+每个阶梯内，瞬时错误（空流、5xx、timeout）和退化摘要最多 `max_attempts = 3`，间隔 3s（`cfg!(test)` 为 0）。overflow **不计入** attempt，只换下一阶梯并重置该阶梯计数。三阶都 overflow：确定性失败。最坏采样次数 3 阶 × 3 次。
+
+`cfg!(test)` 只作用于 `cargo test --lib`。`tests/*.rs` 集成测试编译 shell crate 时没有 `cfg(test)`，禁止用「短摘要 / Transport 错误 × 3」做集成用例（会实睡或 scripted 脚本耗尽后 `HangUntilCancel`）。三次退化做成 lib 单测；集成失败用例用阶梯 overflow。
+
+### 清洗与退化
+
+对齐 grok-build `format_compact_summary` 的最小集：
+
+1. 丢掉 leading `<analysis>…</analysis>`
+2. 将 `<summary>…</summary>` 的 inner 取出（用 `rfind` 配外层闭合）
+3. 中和残留 `<summary>` / `<analysis>` / `<summary_request>` 标签，避免下一轮再当控制标签
+4. 压缩 3+ 连续空行为 2 行，trim
+
+清洗后字符数 `< 500`（`MIN_SUMMARY_SEED_CHARS`）视为瞬时失败，重试。三次仍退化或空：
+
+- 手动：`respond_to` 回 `Err`，TUI `SystemKind::Error`，历史不变
+- auto：历史不变，本轮 suppress auto，继续用未压缩历史采样
+- overflow：历史不变，返回原来的超限错误
+
+删除 `COMPACT_STUB`。禁止把 `"Earlier turns were dropped after a context overflow."` 写进 history。
+
+### Rewind 与 AGENTS.md
+
+- compact 成功后 live JSONL 里只剩最后一条 User（若有）。`/rewind` 到已被丢掉的 `prompt_index` 仍在确认前拒绝，文案不变。
+- 现测试 `parity_matrix::rewind_target_uses_prompt_index_not_user_ordinal`：三轮 `u1/u2/u3` compact 后 `user_indices == [3]`（不再是 `[2, 3]`）。对该仍存在的 `3` 做 rewind：截到该 User **之前**，live history 只剩 `System`（摘要也随 target 之后一起丢掉）。rewind `1` 或 `2` 在 compact 后必须拒绝。不放宽「缺失 target 拒绝」。
+- `on_agents_md_compaction()` 仍调用，让 tracker 在下一轮重新注入 discovery reminder。不要把 AGENTS.md 正文写进骨架。
+
+### UI 与文案
+
+| 情况 | 文案 |
+| --- | --- |
+| 无可压内容 | `nothing to compact`（Info） |
+| 成功 | `CompactionCompleted` → `Context compacted: X → Y tokens` |
+| 取消 | `compact cancelled`（Error，与现在一致） |
+| 摘要/采样失败 | 错误字符串（Error），历史不变 |
+| busy | 现有 `compact is already running` / wait 文案 |
+
+自动 compact 进行中继续发 `OperationStarted { Compacting }`，状态行已有 Compacting。不新增 pager 专有文案。
+
+## 实现落点
+
+| 文件 | 变化 |
+| --- | --- |
+| `crates/nanobuild-chat/src/compact.rs` | 删除 `split_for_compact` / `CompactSplit`；新增 `is_compactable`、`last_user_index`、`assemble_compacted_history` |
+| `crates/nanobuild-chat/src/lib.rs` | 导出新符号，去掉旧导出 |
+| `crates/nanobuild-shell/src/session/compact.rs` | full-replace 编排、结构化 prompt、清洗、阶梯、去掉 `COMPACT_KEEP_USER_TURNS` 与 `COMPACT_STUB`；`compact_chat` 接受 `focus: Option<&str>` |
+| `crates/nanobuild-shell/src/session/commands.rs` | `Compact { focus: Option<String>, respond_to }` |
+| `crates/nanobuild-shell/src/session/actor.rs` | 传入 focus；busy 时第二次 Compact 仍拒 |
+| `crates/nanobuild-shell/src/session/turn.rs` | auto/overflow 调 `compact_chat(..., None)`；确定性 auto 失败 suppress |
+| `crates/nanobuild/src/input.rs` | `SlashCommand::Compact { focus: Option<String> }` |
+| `crates/nanobuild/src/session_ui.rs` | 把 focus 送进 command |
+| `crates/nanobuild/src/tui/slash.rs` | help 文案 |
+| README / README.zh-CN | `/compact` 语义改为 full-replace，可带焦点 |
+| 上表所列测试 | 按新骨架改断言 |
+
+`nanobuild-chat` 保持纯函数、无 I/O。LLM 调用仍只在 shell `compact.rs`。
+
+## 测试合同
+
+必须有、且先于实现改测试（TDD）：
+
+1. `is_compactable`：上表每一行一条单测。
+2. `assemble_compacted_history`：输入 System + U1 + Asst + tool + U2 + Asst + tool → 输出恰好 3 项，User 是 U2（prompt_index 不变），无 ToolResult。
+3. 无 User 时输出 `[System, Reminder]`。
+4. 手动：1 User + 工具 → `Ok(true)`，items 为骨架。
+5. 手动：仅 System+User → `Ok(false)`，无 `OperationStarted`。
+6. 手动：已是骨架 → `Ok(false)`。
+7. `/compact 关注 auth`：发给 summarizer 的 **system** 含 `关注 auth`，展平后的 user 对话文本不含这段指令包装。
+8. 清洗：带 `<summary>` 与 leading `<analysis>` 的模型输出，写入 reminder 的是 inner，且含 continuation 前缀。
+9. 退化：三次返回 `"ok"`（&lt; 500 字）→ 手动 `Err`，JSONL 仍是压缩前 items。此条做成 `--lib` 单测（需 3 阶 × 3 attempt = 9 次短响应）。成功 compact 的 scripted 摘要清洗后必须 ≥ 500 字。
+10. overflow：第一次采样超限，compact 成功，第二次采样成功；同一 Prompt 不得 compact 两次。overflow 后 summarizer 也失败：用三阶 overflow（不要单条 Transport），历史不变，退回原超限错误。
+11. auto 85%：用量跨过阈值且可压则 compact；骨架且仍超阈值则不 compact、不报错。auto Failed 后本 Prompt 抑制再 auto，改用未压缩历史采样。
+12. rewind：三轮后 compact，live `prompt_index` 只剩 `3`；rewind `3` 成功且之后无 User；rewind `2` 拒绝。
+
+现有依赖 `keep_user_turns=2` / `COMPACT_STUB` / prefix 非空 的测试一并改掉，不要留双语义。
+
+## 落地顺序
+
+1. chat 纯函数 + 单测（判定 / 组装）
+2. shell compact helpers（清洗 / prompt / 阶梯，先不接线）
+3. 重写 `compact_chat` + turn auto/overflow/suppress + 全部 skeleton / fixture 测试（含 rewind 断言）
+4. 斜杠 `/compact [焦点]` 管道
+5. README 与规格状态
+
+每步可单独审阅。不把远端 compact 或 checkpoint replay 塞进任一步。
