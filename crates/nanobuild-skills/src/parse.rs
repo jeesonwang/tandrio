@@ -1,0 +1,281 @@
+use std::path::Path;
+
+use serde_yaml_ng::{Mapping, Value};
+use sha2::{Digest, Sha256};
+
+use crate::types::{
+    SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILL_NAME_LEN,
+};
+
+const KNOWN_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "user-invocable",
+    "disable-model-invocation",
+    "argument-hint",
+];
+
+const EXECUTION_FIELDS: &[&str] = &[
+    "allowed-tools",
+    "model",
+    "effort",
+    "context",
+    "agent",
+    "hooks",
+    "paths",
+];
+
+pub fn parse_skill(path: &Path, text: &str) -> Result<SkillInfo, SkillError> {
+    Ok(parse_skill_with_diagnostics(path, text, hash_bytes(text.as_bytes()))?.0)
+}
+
+pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(crate) fn parse_skill_with_diagnostics(
+    path: &Path,
+    text: &str,
+    hash: String,
+) -> Result<(SkillInfo, Vec<SkillDiagnostic>), SkillError> {
+    let normalized = normalize_text(text);
+    let (frontmatter, body) = split_frontmatter(&normalized)?;
+    let mut diagnostics = Vec::new();
+    let mut name = None;
+    let mut description = None;
+    let mut user_invocable = true;
+    let mut disable_model_invocation = false;
+    let mut argument_hint = None;
+
+    if let Some(yaml) = frontmatter {
+        let mapping = parse_mapping(path, &yaml)?;
+        diagnostics.extend(field_diagnostics(path, &mapping));
+        if mapping_get(&mapping, "name").is_some() {
+            let value = optional_string(&mapping, "name")?.unwrap_or_default();
+            if value.is_empty() {
+                return Err(SkillError::InvalidName("empty skill name".into()));
+            }
+            validate_name(&value)?;
+            name = Some(value);
+        }
+        match optional_string(&mapping, "description")? {
+            None => {}
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(SkillError::InvalidMetadata("empty description".into()));
+                }
+                description = Some(truncate_description(trimmed));
+            }
+        }
+        if let Some(value) = optional_bool(&mapping, "user-invocable")? {
+            user_invocable = value;
+        }
+        if let Some(value) = optional_bool(&mapping, "disable-model-invocation")? {
+            disable_model_invocation = value;
+        }
+        argument_hint = optional_string(&mapping, "argument-hint")?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+
+    let name = match name {
+        Some(name) => name,
+        None => fallback_name(path)?,
+    };
+    let description = match description {
+        Some(description) => description,
+        None => {
+            let paragraph = first_paragraph(&body);
+            if paragraph.is_empty() {
+                return Err(SkillError::InvalidMetadata("empty description".into()));
+            }
+            truncate_description(&paragraph)
+        }
+    };
+
+    let base_directory = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.to_path_buf());
+    Ok((
+        SkillInfo {
+            name,
+            description,
+            path: path.to_path_buf(),
+            base_directory,
+            source: String::new(),
+            hash,
+            enabled: true,
+            user_invocable,
+            disable_model_invocation,
+            argument_hint,
+        },
+        diagnostics,
+    ))
+}
+
+fn normalize_text(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn split_frontmatter(text: &str) -> Result<(Option<String>, String), SkillError> {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return Ok((None, String::new()));
+    };
+    if first.trim() != "---" {
+        return Ok((None, text.to_string()));
+    }
+    let mut yaml = String::new();
+    let mut closed = false;
+    for line in &mut lines {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    if !closed {
+        return Err(SkillError::InvalidMetadata(
+            "unclosed YAML frontmatter".into(),
+        ));
+    }
+    let body: Vec<&str> = lines.collect();
+    Ok((Some(yaml), body.join("\n")))
+}
+
+fn parse_mapping(path: &Path, yaml: &str) -> Result<Mapping, SkillError> {
+    if yaml.trim().is_empty() {
+        return Ok(Mapping::new());
+    }
+    let value: Value = serde_yaml_ng::from_str(yaml).map_err(|err| {
+        SkillError::InvalidMetadata(format!(
+            "{}: invalid YAML frontmatter: {err}",
+            path.display()
+        ))
+    })?;
+    match value {
+        Value::Mapping(mapping) => Ok(mapping),
+        Value::Null => Ok(Mapping::new()),
+        _ => Err(SkillError::InvalidMetadata(format!(
+            "{}: frontmatter must be a YAML mapping",
+            path.display()
+        ))),
+    }
+}
+
+fn field_diagnostics(path: &Path, mapping: &Mapping) -> Vec<SkillDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for key in mapping.keys() {
+        let Some(name) = key.as_str() else {
+            continue;
+        };
+        if KNOWN_FIELDS.contains(&name) {
+            continue;
+        }
+        if EXECUTION_FIELDS.contains(&name) {
+            diagnostics.push(SkillDiagnostic {
+                path: path.to_path_buf(),
+                kind: SkillDiagnosticKind::UnsupportedExecution,
+                message: format!("execution field '{name}' is not applied in this release"),
+            });
+        } else {
+            diagnostics.push(SkillDiagnostic {
+                path: path.to_path_buf(),
+                kind: SkillDiagnosticKind::UnknownField,
+                message: format!("unknown field '{name}'"),
+            });
+        }
+    }
+    diagnostics
+}
+
+fn mapping_get<'a>(mapping: &'a Mapping, key: &str) -> Option<&'a Value> {
+    mapping.get(Value::String(key.to_string()))
+}
+
+fn optional_string(mapping: &Mapping, key: &str) -> Result<Option<String>, SkillError> {
+    match mapping_get(mapping, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(SkillError::InvalidMetadata(format!(
+            "field '{key}' must be a string"
+        ))),
+    }
+}
+
+fn optional_bool(mapping: &Mapping, key: &str) -> Result<Option<bool>, SkillError> {
+    match mapping_get(mapping, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(SkillError::InvalidMetadata(format!(
+            "field '{key}' must be a boolean"
+        ))),
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), SkillError> {
+    if is_valid_skill_name(name) {
+        Ok(())
+    } else {
+        Err(SkillError::InvalidName(format!(
+            "invalid skill name '{name}'"
+        )))
+    }
+}
+
+fn is_valid_skill_name(name: &str) -> bool {
+    let len = name.len();
+    (1..=MAX_SKILL_NAME_LEN).contains(&len)
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn fallback_name(path: &Path) -> Result<String, SkillError> {
+    let name = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            SkillError::InvalidName("skill name is missing and path has no directory".into())
+        })?;
+    validate_name(name)?;
+    Ok(name.to_string())
+}
+
+fn first_paragraph(body: &str) -> String {
+    let mut lines = Vec::new();
+    let mut started = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !started {
+            if trimmed.is_empty() || is_atx_heading(trimmed) {
+                continue;
+            }
+            started = true;
+            lines.push(trimmed);
+            continue;
+        }
+        if trimmed.is_empty() || is_atx_heading(trimmed) {
+            break;
+        }
+        lines.push(trimmed);
+    }
+    lines.join("\n")
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn truncate_description(text: &str) -> String {
+    text.chars().take(MAX_SKILL_DESCRIPTION_CHARS).collect()
+}

@@ -1,0 +1,438 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use crate::catalog::SkillCatalog;
+use crate::config::SkillsConfig;
+use crate::parse::{hash_bytes, parse_skill_with_diagnostics};
+use crate::types::{
+    SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_SKILLS, MAX_SKILL_DEPTH,
+    MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES,
+};
+
+const SKILL_FILE: &str = "SKILL.md";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveryRoots {
+    pub cwd: PathBuf,
+    pub git_root: Option<PathBuf>,
+    pub user_dir: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+struct ScanRoot {
+    path: PathBuf,
+    source: String,
+    priority: u32,
+}
+
+struct Candidate {
+    info: SkillInfo,
+    canonical: PathBuf,
+    relative: String,
+    priority: u32,
+}
+
+pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCatalog, SkillError> {
+    if !config.enabled {
+        return Ok(SkillCatalog::default());
+    }
+
+    let scan_roots = collect_scan_roots(roots, config)?;
+    let ignore = resolve_ignore(config, roots)?;
+    let mut candidates = Vec::new();
+    let mut diagnostics = Vec::new();
+    for root in &scan_roots {
+        collect_from_root(root, &mut candidates, &mut diagnostics)?;
+    }
+    resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
+}
+
+fn collect_scan_roots(
+    roots: &DiscoveryRoots,
+    config: &SkillsConfig,
+) -> Result<Vec<ScanRoot>, SkillError> {
+    let mut out = Vec::new();
+    let mut priority = 0u32;
+    for layer in project_layers(&roots.cwd, roots.git_root.as_deref()) {
+        push_root(
+            &mut out,
+            layer.join(".nanobuild").join("skills"),
+            &mut priority,
+        );
+        push_root(
+            &mut out,
+            layer.join(".agents").join("skills"),
+            &mut priority,
+        );
+    }
+    if let Some(user_dir) = &roots.user_dir {
+        push_root(&mut out, user_dir.join("skills"), &mut priority);
+    }
+    if let Some(home) = &roots.home {
+        push_root(&mut out, home.join(".agents").join("skills"), &mut priority);
+    }
+    let base = roots.user_dir.as_deref().unwrap_or(roots.cwd.as_path());
+    for raw in &config.paths {
+        let path = expand_path(raw, roots.home.as_deref(), base)?;
+        push_root(&mut out, path, &mut priority);
+    }
+    Ok(out)
+}
+
+fn push_root(out: &mut Vec<ScanRoot>, path: PathBuf, priority: &mut u32) {
+    out.push(ScanRoot {
+        source: path.display().to_string(),
+        path,
+        priority: *priority,
+    });
+    *priority += 1;
+}
+
+fn project_layers(cwd: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
+    let cwd = normalize_existing(cwd);
+    let mut layers = vec![cwd.clone()];
+    let Some(git_root) = git_root else {
+        return layers;
+    };
+    let git_root = normalize_existing(git_root);
+    if !cwd.starts_with(&git_root) {
+        return layers;
+    }
+    let mut current = cwd;
+    while current != git_root {
+        match current.parent() {
+            Some(parent) => {
+                current = parent.to_path_buf();
+                layers.push(current.clone());
+            }
+            None => break,
+        }
+    }
+    layers
+}
+
+fn normalize_existing(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn expand_path(raw: &str, home: Option<&Path>, base: &Path) -> Result<PathBuf, SkillError> {
+    if raw == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .ok_or_else(|| SkillError::Io("cannot expand ~ without an injected home".into()));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home =
+            home.ok_or_else(|| SkillError::Io("cannot expand ~/ without an injected home".into()))?;
+        return Ok(home.join(rest));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(base.join(path))
+    }
+}
+
+fn resolve_ignore(
+    config: &SkillsConfig,
+    roots: &DiscoveryRoots,
+) -> Result<Vec<PathBuf>, SkillError> {
+    let base = roots.user_dir.as_deref().unwrap_or(roots.cwd.as_path());
+    let mut out = Vec::new();
+    for raw in &config.ignore {
+        let path = expand_path(raw, roots.home.as_deref(), base)?;
+        out.push(fs::canonicalize(&path).unwrap_or(path));
+    }
+    Ok(out)
+}
+
+fn is_ignored(canonical: &Path, ignore: &[PathBuf]) -> bool {
+    ignore
+        .iter()
+        .any(|prefix| canonical == prefix || canonical.starts_with(prefix))
+}
+
+fn collect_from_root(
+    root: &ScanRoot,
+    candidates: &mut Vec<Candidate>,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) -> Result<(), SkillError> {
+    match fs::symlink_metadata(&root.path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(&root.source, err)),
+    }
+    let followed = match fs::metadata(&root.path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(&root.source, err)),
+    };
+
+    if followed.is_file() {
+        if root.path.file_name().and_then(|name| name.to_str()) != Some(SKILL_FILE) {
+            return Ok(());
+        }
+        let canonical = match fs::canonicalize(&root.path) {
+            Ok(path) => path,
+            Err(err) => {
+                diagnostics.push(io_diagnostic(&root.path, err));
+                return Ok(());
+            }
+        };
+        let trust_root = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| canonical.clone());
+        ingest_file(&canonical, &trust_root, root, candidates, diagnostics)?;
+        return Ok(());
+    }
+
+    if !followed.is_dir() {
+        return Ok(());
+    }
+
+    let trust_root = fs::canonicalize(&root.path).map_err(|err| io_error(&root.source, err))?;
+    for file in walk_skill_files(&trust_root, &root.source)? {
+        ingest_file(&file, &trust_root, root, candidates, diagnostics)?;
+    }
+    Ok(())
+}
+
+fn walk_skill_files(root: &Path, source: &str) -> Result<Vec<PathBuf>, SkillError> {
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut entries = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let reader = fs::read_dir(&dir).map_err(|err| io_error(source, err))?;
+        for entry in reader {
+            let entry = entry.map_err(|err| io_error(source, err))?;
+            entries += 1;
+            if entries > MAX_SKILL_ENTRIES_PER_ROOT {
+                return Err(SkillError::Limit(format!(
+                    "{source}: exceeds {MAX_SKILL_ENTRIES_PER_ROOT} directory entries"
+                )));
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|err| io_error(source, err))?;
+            let is_skill = entry.file_name() == SKILL_FILE;
+            if file_type.is_symlink() {
+                if is_skill {
+                    files.push(path);
+                }
+                continue;
+            }
+            if file_type.is_dir() {
+                if depth >= MAX_SKILL_DEPTH {
+                    return Err(SkillError::Limit(format!(
+                        "{source}: exceeds depth {MAX_SKILL_DEPTH}"
+                    )));
+                }
+                stack.push((path, depth + 1));
+            } else if file_type.is_file() && is_skill {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn ingest_file(
+    path: &Path,
+    trust_root: &Path,
+    root: &ScanRoot,
+    candidates: &mut Vec<Candidate>,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) -> Result<(), SkillError> {
+    let canonical = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(err) => {
+            diagnostics.push(io_diagnostic(path, err));
+            return Ok(());
+        }
+    };
+    if !canonical.starts_with(trust_root) {
+        diagnostics.push(SkillDiagnostic {
+            path: path.to_path_buf(),
+            kind: SkillDiagnosticKind::OutsideRoot,
+            message: format!(
+                "{} is outside skill root {}",
+                canonical.display(),
+                trust_root.display()
+            ),
+        });
+        return Ok(());
+    }
+
+    let bytes = read_bounded(&canonical, &root.source)?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            diagnostics.push(SkillDiagnostic {
+                path: canonical,
+                kind: SkillDiagnosticKind::NotUtf8,
+                message: "SKILL.md is not valid UTF-8".into(),
+            });
+            return Ok(());
+        }
+    };
+
+    match parse_skill_with_diagnostics(&canonical, text, hash_bytes(&bytes)) {
+        Ok((mut info, mut parsed_diagnostics)) => {
+            info.source = root.source.clone();
+            info.path = canonical.clone();
+            info.base_directory = canonical
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| canonical.clone());
+            let relative = canonical
+                .strip_prefix(trust_root)
+                .map(path_to_unix)
+                .unwrap_or_else(|_| path_to_unix(&canonical));
+            diagnostics.append(&mut parsed_diagnostics);
+            candidates.push(Candidate {
+                info,
+                canonical,
+                relative,
+                priority: root.priority,
+            });
+        }
+        Err(SkillError::InvalidMetadata(message)) => {
+            diagnostics.push(SkillDiagnostic {
+                path: canonical,
+                kind: SkillDiagnosticKind::InvalidMetadata,
+                message,
+            });
+        }
+        Err(SkillError::InvalidName(message)) => {
+            diagnostics.push(SkillDiagnostic {
+                path: canonical,
+                kind: SkillDiagnosticKind::InvalidName,
+                message,
+            });
+        }
+        Err(other) => return Err(other),
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &Path, source: &str) -> Result<Vec<u8>, SkillError> {
+    let file = File::open(path).map_err(|err| io_error(source, err))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SKILL_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| io_error(source, err))?;
+    if buf.len() > MAX_SKILL_FILE_BYTES {
+        return Err(SkillError::Limit(format!(
+            "{source}: file {} exceeds {MAX_SKILL_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn resolve_catalog(
+    candidates: Vec<Candidate>,
+    mut diagnostics: Vec<SkillDiagnostic>,
+    ignore: &[PathBuf],
+    disabled: &[String],
+) -> Result<SkillCatalog, SkillError> {
+    let mut by_canon: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
+    for candidate in candidates {
+        match by_canon.get(&candidate.canonical) {
+            Some(existing)
+                if existing.priority < candidate.priority
+                    || (existing.priority == candidate.priority
+                        && existing.relative <= candidate.relative) => {}
+            _ => {
+                by_canon.insert(candidate.canonical.clone(), candidate);
+            }
+        }
+    }
+
+    let mut kept = Vec::new();
+    for candidate in by_canon.into_values() {
+        if is_ignored(&candidate.canonical, ignore) {
+            diagnostics.push(SkillDiagnostic {
+                path: candidate.canonical.clone(),
+                kind: SkillDiagnosticKind::Ignored,
+                message: format!("ignored '{}'", candidate.info.name),
+            });
+            continue;
+        }
+        kept.push(candidate);
+    }
+
+    kept.sort_by(|left, right| {
+        left.info
+            .name
+            .cmp(&right.info.name)
+            .then(left.priority.cmp(&right.priority))
+            .then(left.relative.cmp(&right.relative))
+    });
+
+    let mut winners: BTreeMap<String, Candidate> = BTreeMap::new();
+    for candidate in kept {
+        match winners.get(&candidate.info.name) {
+            None => {
+                winners.insert(candidate.info.name.clone(), candidate);
+            }
+            Some(existing) => {
+                let kind = if existing.priority == candidate.priority {
+                    SkillDiagnosticKind::Conflict
+                } else {
+                    SkillDiagnosticKind::Overridden
+                };
+                diagnostics.push(SkillDiagnostic {
+                    path: candidate.canonical.clone(),
+                    kind,
+                    message: format!(
+                        "skill '{}' from {} overridden by {}",
+                        candidate.info.name, candidate.info.source, existing.info.source
+                    ),
+                });
+            }
+        }
+    }
+
+    if winners.len() > MAX_SKILLS {
+        return Err(SkillError::Limit(format!(
+            "catalog exceeds {MAX_SKILLS} skills"
+        )));
+    }
+
+    let disabled: HashSet<&str> = disabled.iter().map(String::as_str).collect();
+    let mut skills = BTreeMap::new();
+    for (name, mut candidate) in winners {
+        if disabled.contains(name.as_str()) {
+            candidate.info.enabled = false;
+        }
+        skills.insert(name, candidate.info);
+    }
+
+    Ok(SkillCatalog {
+        skills,
+        diagnostics,
+    })
+}
+
+fn path_to_unix(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn io_error(source: &str, err: io::Error) -> SkillError {
+    SkillError::Io(format!("{source}: {err}"))
+}
+
+fn io_diagnostic(path: &Path, err: io::Error) -> SkillDiagnostic {
+    SkillDiagnostic {
+        path: path.to_path_buf(),
+        kind: SkillDiagnosticKind::Io,
+        message: err.to_string(),
+    }
+}

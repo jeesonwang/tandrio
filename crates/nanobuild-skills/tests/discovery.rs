@@ -1,0 +1,613 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use nanobuild_skills::{
+    discover, DiscoveryRoots, SkillDiagnosticKind, SkillError, SkillsConfig, MAX_SKILLS,
+    MAX_SKILL_DEPTH, MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES,
+};
+use sha2::{Digest, Sha256};
+
+fn write_skill(dir: &Path, name: &str, description: &str) -> PathBuf {
+    let skill_dir = dir.join(name);
+    fs::create_dir_all(&skill_dir).unwrap();
+    let path = skill_dir.join("SKILL.md");
+    fs::write(
+        &path,
+        format!("---\nname: {name}\ndescription: {description}\n---\nBody for {name}.\n"),
+    )
+    .unwrap();
+    path
+}
+
+fn write_named_skill(dir: &Path, folder: &str, name: &str, description: &str) -> PathBuf {
+    let skill_dir = dir.join(folder);
+    fs::create_dir_all(&skill_dir).unwrap();
+    let path = skill_dir.join("SKILL.md");
+    fs::write(
+        &path,
+        format!("---\nname: {name}\ndescription: {description}\n---\nBody for {name}.\n"),
+    )
+    .unwrap();
+    path
+}
+
+fn roots_for(
+    cwd: &Path,
+    git_root: Option<&Path>,
+    user_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> DiscoveryRoots {
+    DiscoveryRoots {
+        cwd: cwd.to_path_buf(),
+        git_root: git_root.map(Path::to_path_buf),
+        user_dir: user_dir.map(Path::to_path_buf),
+        home: home.map(Path::to_path_buf),
+    }
+}
+
+fn fixture_tree() -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cwd = repo.join("sub");
+    let user_dir = tmp.path().join("user");
+    let home = tmp.path().join("home");
+    let extra = tmp.path().join("extra");
+    fs::create_dir_all(cwd.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    write_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "review",
+        "far-native",
+    );
+    write_skill(&repo.join(".agents").join("skills"), "review", "far-extra");
+    write_skill(
+        &cwd.join(".nanobuild").join("skills"),
+        "review",
+        "near-native",
+    );
+    write_skill(&cwd.join(".agents").join("skills"), "review", "near-extra");
+    write_skill(&user_dir.join("skills"), "review", "user");
+    write_skill(&home.join(".agents").join("skills"), "review", "home");
+    write_skill(&extra, "review", "explicit");
+    (tmp, repo, cwd, user_dir, home, extra)
+}
+
+fn desc(catalog: &nanobuild_skills::SkillCatalog, name: &str) -> String {
+    catalog.get(name).unwrap().description.clone()
+}
+
+#[test]
+fn nearer_layer_wins_over_farther_and_user_home_extra() {
+    let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), Some(&user_dir), Some(&home)),
+        &SkillsConfig {
+            paths: vec![extra.to_string_lossy().into_owned()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "near-native");
+    let path = catalog.resolve("review").unwrap().path.clone();
+    assert!(path.ends_with(Path::new(".nanobuild/skills/review/SKILL.md")));
+    assert!(path.components().any(|c| c.as_os_str() == "sub"));
+}
+
+#[test]
+fn native_directory_wins_over_extra_at_same_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "review",
+        "root-native",
+    );
+    write_skill(&repo.join(".agents").join("skills"), "review", "root-extra");
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "root-native");
+}
+
+#[test]
+fn nearer_extra_wins_over_farther_native() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cwd = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "review",
+        "far-native",
+    );
+    write_skill(&cwd.join(".agents").join("skills"), "review", "near-extra");
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "near-extra");
+}
+
+#[test]
+fn explicit_roots_are_lowest_priority() {
+    let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
+    fs::remove_dir_all(cwd.join(".nanobuild")).unwrap();
+    fs::remove_dir_all(cwd.join(".agents")).unwrap();
+    fs::remove_dir_all(repo.join(".nanobuild")).unwrap();
+    fs::remove_dir_all(repo.join(".agents")).unwrap();
+    fs::remove_dir_all(user_dir.join("skills")).unwrap();
+    fs::remove_dir_all(home.join(".agents")).unwrap();
+    write_skill(&cwd.join(".nanobuild").join("skills"), "other", "cwd-other");
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), Some(&user_dir), Some(&home)),
+        &SkillsConfig {
+            paths: vec![extra.to_string_lossy().into_owned()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "explicit");
+    assert_eq!(desc(&catalog, "other"), "cwd-other");
+}
+
+#[test]
+fn ignore_allows_lower_priority_fallback() {
+    let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
+    let ignore = cwd
+        .join(".nanobuild")
+        .join("skills")
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), Some(&user_dir), Some(&home)),
+        &SkillsConfig {
+            paths: vec![extra.to_string_lossy().into_owned()],
+            ignore: vec![ignore],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "near-extra");
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::Ignored));
+}
+
+#[test]
+fn disabled_does_not_fallback() {
+    let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), Some(&user_dir), Some(&home)),
+        &SkillsConfig {
+            paths: vec![extra.to_string_lossy().into_owned()],
+            disabled: vec!["review".into()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "near-native");
+    assert!(!catalog.get("review").unwrap().enabled);
+    assert!(matches!(
+        catalog.resolve("review"),
+        Err(SkillError::Disabled(_))
+    ));
+}
+
+#[test]
+fn canonical_path_is_deduplicated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skill = write_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "review",
+        "only-once",
+    );
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig {
+            paths: vec![skill.parent().unwrap().to_string_lossy().into_owned()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(desc(&catalog, "review"), "only-once");
+    assert!(!catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::Conflict));
+}
+
+#[test]
+fn same_level_conflict_picks_lexicographic_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills");
+    write_named_skill(&skills, "zzz", "clash", "from-zzz");
+    write_named_skill(&skills, "aaa", "clash", "from-aaa");
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "clash"), "from-aaa");
+    assert!(catalog
+        .resolve("clash")
+        .unwrap()
+        .path
+        .ends_with("aaa/SKILL.md"));
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::Conflict));
+}
+
+#[test]
+fn without_git_root_only_cwd_is_scanned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cwd = repo.join("sub");
+    write_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "review",
+        "parent-native",
+    );
+    write_skill(&cwd.join(".nanobuild").join("skills"), "local", "cwd-only");
+    let catalog = discover(&roots_for(&cwd, None, None, None), &SkillsConfig::default()).unwrap();
+    assert!(catalog.get("review").is_none());
+    assert_eq!(desc(&catalog, "local"), "cwd-only");
+}
+
+#[test]
+fn does_not_follow_in_tree_directory_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills");
+    write_skill(&skills, "review", "real");
+    let outside = tmp.path().join("outside");
+    write_skill(&outside, "escaped", "from-outside");
+    symlink(&outside, skills.join("link-out")).unwrap();
+    symlink(skills.join("review"), skills.join("loop")).unwrap();
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert!(catalog.get("escaped").is_none());
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(desc(&catalog, "review"), "real");
+}
+
+#[test]
+fn file_symlink_outside_root_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills").join("review");
+    fs::create_dir_all(&skills).unwrap();
+    let outside = tmp.path().join("outside.md");
+    fs::write(
+        &outside,
+        "---\nname: review\ndescription: escaped\n---\nBody.\n",
+    )
+    .unwrap();
+    symlink(&outside, skills.join("SKILL.md")).unwrap();
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert!(catalog.get("review").is_none());
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::OutsideRoot));
+}
+
+#[test]
+fn depth_limit_fails_the_root_without_partial_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let mut dir = repo.join(".nanobuild").join("skills");
+    write_skill(&dir, "ok", "shallow");
+    for i in 0..=MAX_SKILL_DEPTH {
+        dir = dir.join(format!("d{i}"));
+    }
+    write_skill(&dir, "deep", "too-deep");
+    let err = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap_err();
+    match err {
+        SkillError::Limit(message) => {
+            assert!(message.contains("depth"), "{message}");
+            assert!(message.contains(".nanobuild/skills"), "{message}");
+        }
+        other => panic!("expected Limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn skill_at_max_depth_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let mut dir = repo.join(".nanobuild").join("skills");
+    for i in 0..MAX_SKILL_DEPTH {
+        dir = dir.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: edge\ndescription: at-limit\n---\nBody.\n",
+    )
+    .unwrap();
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "edge"), "at-limit");
+}
+
+#[test]
+fn entry_limit_fails_the_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    for i in 0..=MAX_SKILL_ENTRIES_PER_ROOT {
+        fs::write(skills.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    let err = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap_err();
+    match err {
+        SkillError::Limit(message) => {
+            assert!(message.contains("entries"), "{message}");
+            assert!(message.contains(".nanobuild/skills"), "{message}");
+        }
+        other => panic!("expected Limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn oversized_file_fails_the_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skill_dir = repo.join(".nanobuild").join("skills").join("review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let mut body = String::from("---\nname: review\ndescription: big\n---\n");
+    body.extend(std::iter::repeat_n('x', MAX_SKILL_FILE_BYTES));
+    fs::write(skill_dir.join("SKILL.md"), body).unwrap();
+    let err = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap_err();
+    match err {
+        SkillError::Limit(message) => {
+            assert!(
+                message.contains("bytes") || message.contains("size"),
+                "{message}"
+            );
+            assert!(message.contains(".nanobuild/skills"), "{message}");
+        }
+        other => panic!("expected Limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn skill_count_limit_fails_without_truncating() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills");
+    for i in 0..=MAX_SKILLS {
+        write_skill(&skills, &format!("s{i:03}"), "n");
+    }
+    let err = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap_err();
+    match err {
+        SkillError::Limit(message) => {
+            assert!(
+                message.contains("256") || message.to_lowercase().contains("skill"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn non_utf8_and_bad_yaml_are_diagnostics_not_winners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills");
+    write_skill(&skills, "ok", "good");
+    let bad_yaml = skills.join("bad").join("SKILL.md");
+    fs::create_dir_all(bad_yaml.parent().unwrap()).unwrap();
+    fs::write(&bad_yaml, "---\nname: [broken\n---\nBody.\n").unwrap();
+    let binary = skills.join("bin").join("SKILL.md");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, [0xff, 0xfe, b'-', b'-', b'-']).unwrap();
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(desc(&catalog, "ok"), "good");
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::InvalidMetadata));
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::NotUtf8));
+}
+
+#[test]
+fn empty_description_and_illegal_name_are_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skills = repo.join(".nanobuild").join("skills");
+    let empty = skills.join("empty").join("SKILL.md");
+    fs::create_dir_all(empty.parent().unwrap()).unwrap();
+    fs::write(&empty, "---\nname: empty\n---\n# heading only\n").unwrap();
+    let illegal = skills.join("Illegal").join("SKILL.md");
+    fs::create_dir_all(illegal.parent().unwrap()).unwrap();
+    fs::write(&illegal, "Just a body with no name.\n").unwrap();
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert!(catalog.is_empty());
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::InvalidMetadata));
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::InvalidName));
+}
+
+#[test]
+fn unknown_execution_fields_are_diagnosed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skill_dir = repo.join(".nanobuild").join("skills").join("review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: ok\nallowed-tools: [bash]\nmodel: grok\neffort: high\ncontext: fork\nagent: helper\nhooks: {}\npaths: [src]\ncolor: blue\n---\nBody.\n",
+    )
+    .unwrap();
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "ok");
+    let exec = catalog
+        .diagnostics()
+        .iter()
+        .filter(|d| d.kind == SkillDiagnosticKind::UnsupportedExecution)
+        .count();
+    assert_eq!(exec, 7, "{:?}", catalog.diagnostics());
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::UnknownField && d.message.contains("color")));
+}
+
+#[test]
+fn hash_uses_complete_bounded_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let path = write_skill(&repo.join(".nanobuild").join("skills"), "review", "hashed");
+    let bytes = fs::read(&path).unwrap();
+    let expected = format!("{:x}", Sha256::digest(&bytes));
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(catalog.resolve("review").unwrap().hash, expected);
+}
+
+#[test]
+fn home_tilde_paths_use_injected_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_skill(&home.join("team-skills"), "review", "from-tilde");
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, Some(&home)),
+        &SkillsConfig {
+            paths: vec!["~/team-skills".into()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "from-tilde");
+}
+
+#[test]
+fn disabled_config_does_not_scan() {
+    let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), Some(&user_dir), Some(&home)),
+        &SkillsConfig {
+            enabled: false,
+            paths: vec![extra.to_string_lossy().into_owned()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(catalog.is_empty());
+}
+
+#[test]
+fn overridden_skill_is_diagnosed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cwd = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "review",
+        "far-native",
+    );
+    write_skill(
+        &cwd.join(".nanobuild").join("skills"),
+        "review",
+        "near-native",
+    );
+    let catalog = discover(
+        &roots_for(&cwd, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "near-native");
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == SkillDiagnosticKind::Overridden));
+}
