@@ -32,10 +32,23 @@ impl Drop for SessionOperationGuard {
 
 pub const COMPACT_KEEP_USER_TURNS: usize = 2;
 pub const COMPACT_STUB: &str = "Earlier turns were dropped after a context overflow.";
+pub(crate) const MIN_SUMMARY_SEED_CHARS: usize = 500;
+pub(crate) const TOOL_OUTPUT_STUB: &str = "Output truncated for compaction";
 const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
 
 const COMPACT_SUMMARIZER: &str = "Summarize the dropped conversation for a coding assistant. Keep file paths, decisions, and unfinished work. Be concise.";
+const SUMMARIZER_SYSTEM: &str = r#"Your task is to produce a faithful, concise summary of the conversation so far so that a successor assistant can continue the work after earlier turns are discarded. The successor will see the user's latest query plus this summary; it will not see tool calls or tool outputs.
+
+If earlier turns include a prior compaction summary, treat it as authoritative for the early history and carry still-relevant information forward.
+
+Do NOT emit a separate analysis block. Do NOT call tools. Output the final summary inside a single <summary>...</summary> block. Include every section heading; write "None" if a section is empty. Prefer a few hundred to ~1500 words. Do not dump raw tool output.
+
+1. Primary Request and Intent: the user's explicit requests, constraints, and preferences.
+2. Files and Code: files examined or changed, with full paths and the key snippets still needed to continue.
+3. Errors and Fixes: failures encountered and how they were resolved.
+4. All User Messages: every real user message in order. Do not include this summarization instruction.
+5. Current Work and Next Step: what was in progress and the single next step that continues the latest explicit request."#;
 
 pub(crate) enum CompactOutcome {
     Compacted {
@@ -256,6 +269,108 @@ fn format_item(item: &ConversationItem) -> String {
     }
 }
 
+pub(crate) fn build_summarizer_system(focus: Option<&str>) -> String {
+    match focus {
+        Some(focus) if !focus.is_empty() => format!(
+            "{SUMMARIZER_SYSTEM}\n\n**User-provided context for this compaction:**\n{focus}\n\nIncorporate this context into the relevant sections."
+        ),
+        _ => SUMMARIZER_SYSTEM.to_string(),
+    }
+}
+
+pub(crate) fn format_compact_summary(raw: &str) -> String {
+    let mut result = raw.to_string();
+    while let Some(start) = result.find("<analysis>") {
+        let is_leading = match result.find("<summary>") {
+            Some(summary_at) => {
+                start < summary_at
+                    || result[summary_at + "<summary>".len()..start]
+                        .trim()
+                        .is_empty()
+            }
+            None => result[..start].trim().is_empty(),
+        };
+        if !is_leading {
+            break;
+        }
+        match result[start..].find("</analysis>") {
+            Some(rel) => {
+                let end = start + rel + "</analysis>".len();
+                result.replace_range(start..end, "");
+            }
+            None => break,
+        }
+    }
+
+    if let Some(start) = result.find("<summary>") {
+        if let Some(end) = result.rfind("</summary>") {
+            if end > start {
+                result = result[start + "<summary>".len()..end].to_string();
+            }
+        }
+    }
+
+    result = result
+        .replace("</summary>", "<\u{200b}/summary>")
+        .replace("<summary>", "<\u{200b}summary>")
+        .replace("</analysis>", "<\u{200b}/analysis>")
+        .replace("<analysis>", "<\u{200b}analysis>")
+        .replace("</summary_request>", "<\u{200b}/summary_request>")
+        .replace("<summary_request>", "<\u{200b}summary_request>");
+
+    while result.contains("\n\n\n") {
+        result = result.replace("\n\n\n", "\n\n");
+    }
+    result.trim().to_string()
+}
+
+pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
+    format_compact_summary(raw).chars().count() < MIN_SUMMARY_SEED_CHARS
+}
+
+fn flattened_text(items: &[ConversationItem]) -> String {
+    items.iter().map(format_item).collect::<Vec<_>>().join("\n")
+}
+
+fn stub_oldest_tool_results(items: &mut [ConversationItem], max_bytes: usize) {
+    loop {
+        if flattened_text(items).len() <= max_bytes {
+            return;
+        }
+        match items.iter().position(|item| {
+            matches!(
+                item,
+                ConversationItem::ToolResult(result) if result.content != TOOL_OUTPUT_STUB
+            )
+        }) {
+            Some(index) => {
+                if let ConversationItem::ToolResult(result) = &mut items[index] {
+                    result.content = TOOL_OUTPUT_STUB.to_string();
+                }
+            }
+            None => return,
+        }
+    }
+}
+
+fn lossy_copy(items: &[ConversationItem]) -> Vec<ConversationItem> {
+    let mut copied = items.to_vec();
+    for item in &mut copied {
+        match item {
+            ConversationItem::ToolResult(result) => {
+                result.content = TOOL_OUTPUT_STUB.to_string();
+            }
+            ConversationItem::Assistant(assistant) => {
+                for call in &mut assistant.tool_calls {
+                    call.arguments = "{}".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    copied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +504,94 @@ mod tests {
             summary: None,
         });
         assert_eq!(format_item(&name_only), "web_search_call");
+    }
+
+    #[test]
+    fn summarizer_system_contains_five_sections_and_optional_focus() {
+        let base = build_summarizer_system(None);
+        assert!(base.contains("1. Primary Request and Intent"));
+        assert!(base.contains("4. All User Messages"));
+        assert!(!base.contains("User-provided context for this compaction"));
+        let focused = build_summarizer_system(Some("关注 auth"));
+        assert!(focused.contains("关注 auth"));
+        assert!(focused.contains("**User-provided context for this compaction:**"));
+    }
+
+    #[test]
+    fn format_compact_summary_strips_analysis_and_unwraps_summary() {
+        let raw = "<analysis>scratch</analysis>\n<summary>\n1. Primary Request and Intent: ship it\n</summary>";
+        let cleaned = format_compact_summary(raw);
+        assert!(!cleaned.contains("<analysis>"));
+        assert!(!cleaned.contains("<summary>"));
+        assert!(cleaned.contains("1. Primary Request and Intent: ship it"));
+    }
+
+    #[test]
+    fn short_summary_is_degenerate() {
+        assert!(is_degenerate_summary("ok"));
+        assert!(is_degenerate_summary(&"<summary>ok</summary>".to_string()));
+        let long = "x".repeat(MIN_SUMMARY_SEED_CHARS);
+        assert!(!is_degenerate_summary(&long));
+    }
+
+    #[test]
+    fn stub_oldest_tools_shrinks_from_the_front() {
+        let mut items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u"),
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "old".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("old", "Y".repeat(200)),
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "new".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("new", "Z".repeat(200)),
+        ];
+        let before = flattened_text(&items).len();
+        stub_oldest_tool_results(&mut items, before / 2);
+        assert!(matches!(
+            &items[3],
+            ConversationItem::ToolResult(t) if t.content == TOOL_OUTPUT_STUB
+        ));
+        assert!(flattened_text(&items).len() < before);
+    }
+
+    #[test]
+    fn lossy_copy_stubs_all_tool_io_and_keeps_user_text() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("keep me"),
+            ConversationItem::assistant(
+                "said",
+                vec![nanobuild_types::ToolCall {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    arguments: "{\"cmd\":\"secret\"}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c", "huge output"),
+        ];
+        let lossy = lossy_copy(&items);
+        assert!(matches!(&lossy[1], ConversationItem::User(u) if u.content == "keep me"));
+        assert!(matches!(
+            &lossy[2],
+            ConversationItem::Assistant(a)
+                if a.content == "said" && a.tool_calls[0].arguments == "{}"
+        ));
+        assert!(matches!(
+            &lossy[3],
+            ConversationItem::ToolResult(t) if t.content == TOOL_OUTPUT_STUB
+        ));
     }
 }
