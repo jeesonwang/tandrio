@@ -27,6 +27,10 @@ pub use anchored::{
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
+pub use implementations::load_skill::LoadSkillTool;
+pub use nanobuild_skills::{
+    InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError,
+};
 pub use paths::{
     canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
 };

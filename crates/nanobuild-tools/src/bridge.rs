@@ -6,8 +6,11 @@ use nanobuild_types::ToolSpec;
 use ignore::gitignore::Gitignore;
 
 use crate::agents_md::AgentsMdTracker;
+use nanobuild_skills::SkillCatalog;
+
 use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
+use crate::implementations::load_skill::LoadSkillTool;
 use crate::registry::{
     RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
 };
@@ -163,6 +166,22 @@ impl ToolBridge {
         *registry = next;
     }
 
+    pub fn register_skill_loader(&mut self, catalog: Arc<SkillCatalog>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry
+            .insert_host(skill_loader_registration(catalog))
+            .expect("register skill loader");
+        *registry = next;
+    }
+
+    pub fn replace_skill_loader(&self, catalog: Arc<SkillCatalog>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry
+            .replace_skill_loader(skill_loader_registration(catalog))
+            .expect("replace skill loader");
+        *registry = next;
+    }
+
     pub fn snapshot(&self) -> ToolSnapshot {
         self.registry.read().expect("tool registry").clone()
     }
@@ -208,5 +227,13 @@ impl ToolBridge {
 impl Default for ToolBridge {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn skill_loader_registration(catalog: Arc<SkillCatalog>) -> RegisteredTool {
+    RegisteredTool {
+        tool: Arc::new(ToolAdapter(LoadSkillTool::new(Arc::clone(&catalog)))),
+        origin: ToolOrigin::SkillLoader,
+        access: RegistrationAccess::Skill { catalog },
     }
 }

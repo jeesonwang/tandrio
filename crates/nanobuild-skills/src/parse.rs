@@ -30,6 +30,11 @@ pub fn parse_skill(path: &Path, text: &str) -> Result<SkillInfo, SkillError> {
     Ok(parse_skill_with_diagnostics(path, text, hash_bytes(text.as_bytes()))?.0)
 }
 
+pub(crate) fn skill_markdown_body(text: &str) -> Result<String, SkillError> {
+    let normalized = normalize_text(text);
+    Ok(split_frontmatter(&normalized)?.1)
+}
+
 pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

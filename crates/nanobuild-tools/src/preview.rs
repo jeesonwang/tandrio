@@ -87,6 +87,12 @@ pub fn tool_argument_summary(cwd: &std::path::Path, name: &str, args: &Value) ->
         "read_file" => Some(path_argument_summary(cwd, args, "target_file")),
         "list_dir" => Some(path_argument_summary(cwd, args, "target_directory")),
         "grep" => Some(grep_summary(cwd, args)),
+        "load_skill" => Some(
+            args.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
         _ => None,
     }
 }

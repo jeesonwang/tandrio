@@ -15,6 +15,7 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "grep",
     "get_task_output",
     "kill_task",
+    "load_skill",
 ];
 
 pub fn is_auto_allow(name: &str) -> bool {

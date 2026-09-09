@@ -1432,6 +1432,7 @@ dependencies = [
 name = "nanobuild-skills"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_yaml_ng",
  "sha2",
@@ -1447,6 +1448,7 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
+ "nanobuild-skills",
  "nanobuild-types",
  "regex",
  "schemars",

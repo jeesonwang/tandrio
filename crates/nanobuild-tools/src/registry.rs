@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use nanobuild_skills::{prepare_skill_call, InvocationSource, PreparedSkillCall, SkillCatalog};
 use nanobuild_types::ToolSpec;
 
 use crate::dispatch::ErasedTool;
@@ -15,11 +16,14 @@ pub enum PrepareError {
     InvalidArguments { message: String },
     #[error("unsupported access metadata: {message}")]
     UnsupportedAccess { message: String },
+    #[error("{0}")]
+    Skill(#[from] nanobuild_skills::SkillError),
 }
 
 #[derive(Debug, Clone)]
 pub enum PreparedInvocation {
     ToolArgs(serde_json::Value),
+    Skill(PreparedSkillCall),
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +74,7 @@ impl fmt::Display for ToolOrigin {
 pub enum RegistrationAccess {
     Builtin,
     Mcp,
+    Skill { catalog: Arc<SkillCatalog> },
 }
 
 #[derive(Clone)]
@@ -95,20 +100,57 @@ impl RegisteredTool {
         cwd: &Path,
         args: serde_json::Value,
     ) -> Result<PreparedAccess, PrepareError> {
-        let accesses = match &self.origin {
-            ToolOrigin::Mcp { server, tool, .. } => vec![ToolAccess::Mcp {
-                server: server.clone(),
-                tool: tool.clone(),
-            }],
-            ToolOrigin::Builtin | ToolOrigin::SkillLoader => {
-                accesses_for(cwd, self.tool.id(), &args)
+        match (&self.origin, &self.access) {
+            (ToolOrigin::Mcp { server, tool, .. }, RegistrationAccess::Mcp) => Ok(PreparedAccess {
+                accesses: vec![ToolAccess::Mcp {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                }],
+                invocation: PreparedInvocation::ToolArgs(args),
+            }),
+            (ToolOrigin::Builtin, RegistrationAccess::Builtin) => Ok(PreparedAccess {
+                accesses: accesses_for(cwd, self.tool.id(), &args),
+                invocation: PreparedInvocation::ToolArgs(args),
+            }),
+            (ToolOrigin::SkillLoader, RegistrationAccess::Skill { catalog }) => {
+                prepare_skill_access(catalog, args)
             }
-        };
-        Ok(PreparedAccess {
-            accesses,
-            invocation: PreparedInvocation::ToolArgs(args),
-        })
+            _ => Err(PrepareError::UnsupportedAccess {
+                message: format!("origin/access mismatch for {}", self.tool.id()),
+            }),
+        }
     }
+}
+
+fn prepare_skill_access(
+    catalog: &Arc<SkillCatalog>,
+    args: serde_json::Value,
+) -> Result<PreparedAccess, PrepareError> {
+    let name = args
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| PrepareError::InvalidArguments {
+            message: "missing skill name".into(),
+        })?;
+    let skill_args = match args.get("args") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(value)) => value.as_str(),
+        Some(_) => {
+            return Err(PrepareError::InvalidArguments {
+                message: "args must be a string".into(),
+            });
+        }
+    };
+    let prepared = prepare_skill_call(
+        Arc::clone(catalog),
+        name,
+        skill_args,
+        InvocationSource::Model,
+    )?;
+    Ok(PreparedAccess {
+        accesses: vec![ToolAccess::Read(Some(prepared.path.clone()))],
+        invocation: PreparedInvocation::Skill(prepared),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -221,6 +263,24 @@ impl ToolSnapshot {
             tools: preserved,
         })
     }
+
+    pub(crate) fn replace_skill_loader(
+        &self,
+        registered: RegisteredTool,
+    ) -> Result<Self, RegistrationError> {
+        if !matches!(registered.origin, ToolOrigin::SkillLoader) {
+            return Err(RegistrationError::InvalidOrigin {
+                name: registered.tool.id().to_string(),
+            });
+        }
+        let name = validate_registered(&registered)?;
+        let mut tools = self.tools.clone();
+        tools.insert(name, registered);
+        Ok(Self {
+            generation: self.generation,
+            tools,
+        })
+    }
 }
 
 fn is_name_segment(s: &str) -> bool {
@@ -253,8 +313,13 @@ fn validate_registered(registered: &RegisteredTool) -> Result<String, Registrati
         return Err(RegistrationError::InvalidName { name });
     }
     match (&registered.origin, &registered.access) {
-        (ToolOrigin::Builtin, RegistrationAccess::Builtin)
-        | (ToolOrigin::SkillLoader, RegistrationAccess::Builtin) => {
+        (ToolOrigin::Builtin, RegistrationAccess::Builtin) => {
+            if !is_host_tool_name(&name) {
+                return Err(RegistrationError::InvalidName { name });
+            }
+            Ok(name)
+        }
+        (ToolOrigin::SkillLoader, RegistrationAccess::Skill { .. }) => {
             if !is_host_tool_name(&name) {
                 return Err(RegistrationError::InvalidName { name });
             }
@@ -299,10 +364,16 @@ mod tests {
     }
 
     fn host(name: &'static str, origin: ToolOrigin) -> RegisteredTool {
+        let access = match origin {
+            ToolOrigin::SkillLoader => RegistrationAccess::Skill {
+                catalog: Arc::new(SkillCatalog::default()),
+            },
+            _ => RegistrationAccess::Builtin,
+        };
         RegisteredTool {
             tool: Arc::new(Stub(name)),
             origin,
-            access: RegistrationAccess::Builtin,
+            access,
         }
     }
 

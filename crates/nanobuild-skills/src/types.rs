@@ -6,6 +6,21 @@ pub const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_SKILLS: usize = 256;
 pub const MAX_SKILL_NAME_LEN: usize = 64;
 pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 512;
+pub const MAX_SKILL_ARGS_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationSource {
+    User,
+    Model,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkill {
+    pub name: String,
+    pub source: String,
+    pub base_directory: PathBuf,
+    pub content: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInfo {

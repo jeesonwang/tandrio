@@ -2,7 +2,7 @@ use nanobuild_tools::{
     format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
     parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, started_display,
-    started_display_for, within_write_boundary, ApprovedAccessSet, McpResultPreview,
+    started_display_for, within_write_boundary, ApprovedAccessSet, LoadSkillTool, McpResultPreview,
     PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
     ReadPathGuard, RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
     ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MCP_STATUS_RUNNING,
@@ -55,6 +55,7 @@ struct PreparedCall {
     evaluated: PolicyEvaluation,
     lock_key: MutationLockKey,
     origin: ToolOrigin,
+    invocation: PreparedInvocation,
 }
 
 struct ExecutedCall {
@@ -573,7 +574,11 @@ async fn preflight_one(
             );
         }
     };
-    let PreparedInvocation::ToolArgs(args) = prepared.invocation;
+    let invocation = prepared.invocation;
+    let args = match &invocation {
+        PreparedInvocation::ToolArgs(value) => value.clone(),
+        PreparedInvocation::Skill(_) => args,
+    };
     let accesses = prepared.accesses;
     let enforceability = (call.name == "bash")
         .then(|| ctx.policy.bash_verdict())
@@ -644,6 +649,7 @@ async fn preflight_one(
             summary,
             evaluated,
             origin: registered.origin.clone(),
+            invocation,
         })),
         PermissionDecision::Deny => Preflight::Rejected {
             tool_name: call.name.clone(),
@@ -730,9 +736,10 @@ async fn execute_prepared(
         Some(out_tx.clone()),
         ReadGuardPhase::Execute(approved),
     );
-    let result = tools
-        .call(tool_ctx, &prepared.call.name, prepared.args.clone())
-        .await;
+    let result = match prepared.invocation {
+        PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &prepared.call.name, args).await,
+        PreparedInvocation::Skill(skill) => LoadSkillTool::run_prepared(&tool_ctx, skill).await,
+    };
     drop(out_tx);
     match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
         Some(id) => {
