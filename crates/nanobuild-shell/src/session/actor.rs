@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use nanobuild_agent::Agent;
+use nanobuild_skills::SkillCatalog;
+use nanobuild_types::InvocationOutcome;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +34,15 @@ struct InFlightExtension {
     respond_to: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+struct InFlightSkillsReload {
+    operation_id: String,
+    epoch: u64,
+    cancel: CancellationToken,
+    #[allow(dead_code)]
+    join: JoinHandle<()>,
+    respond_to: oneshot::Sender<Result<(), String>>,
+}
+
 pub(crate) struct SessionActor {
     #[allow(dead_code)]
     // Agent definition and tool configuration owned by this session.
@@ -51,6 +63,7 @@ pub(crate) struct SessionActor {
     finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
     epoch: u64,
     extension_op: Option<InFlightExtension>,
+    skills_reload: Option<InFlightSkillsReload>,
 }
 
 impl SessionActor {
@@ -73,6 +86,7 @@ impl SessionActor {
             finished_rx,
             epoch: 1,
             extension_op: None,
+            skills_reload: None,
         };
         actor.prime_initialize();
         actor
@@ -87,6 +101,26 @@ impl SessionActor {
 
     fn fail_queue(&mut self, outcome: TurnOutcome) {
         for queued in self.queued.drain(..) {
+            if let TurnRequest::Skill { .. } = &queued.request {
+                let invocation = match &outcome {
+                    TurnOutcome::Cancelled => InvocationOutcome::Cancelled,
+                    _ => InvocationOutcome::Failed,
+                };
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::SkillInvocationUpdated {
+                        prompt_id: queued.prompt_id.clone(),
+                        phase: None,
+                        outcome: Some(invocation),
+                        display: None,
+                        error: Some(match &outcome {
+                            TurnOutcome::Cancelled => "cancelled".into(),
+                            TurnOutcome::Error { message } => message.clone(),
+                            _ => "failed".into(),
+                        }),
+                    });
+            }
             let _ = queued.respond_to.send(outcome.clone());
         }
     }
@@ -150,6 +184,7 @@ impl SessionActor {
     fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
         let Some(run) = self.running.as_mut() else {
             self.cancel_extension_op();
+            self.cancel_skills_reload();
             let _ = respond_to.send(());
             return;
         };
@@ -194,6 +229,10 @@ impl SessionActor {
     async fn shutdown_session(&mut self) {
         self.fail_queue(TurnOutcome::Cancelled);
         self.publish_queue_state();
+        self.cancel_skills_reload();
+        if let Some(op) = self.skills_reload.take() {
+            let _ = op.respond_to.send(Err("cancelled".into()));
+        }
         self.shutdown_extension_op().await;
         self.shutdown_running().await;
         self.publish_queue_state();
@@ -384,7 +423,7 @@ impl SessionActor {
         respond_to: oneshot::Sender<Result<(), String>>,
         server: Option<String>,
     ) {
-        if self.running.is_some() || self.extension_op.is_some() {
+        if self.running.is_some() || self.extension_op.is_some() || self.skills_reload.is_some() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
@@ -396,20 +435,69 @@ impl SessionActor {
     }
 
     fn run_skills_reload(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
-        if self.running.is_some() || self.extension_op.is_some() {
+        if self.running.is_some() || self.extension_op.is_some() || self.skills_reload.is_some() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
-        match self.turn_ctx.extensions.reload_skills() {
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let epoch = self.epoch;
+        let cancel = CancellationToken::new();
+        let ops = self.turn_ctx.extensions.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        let worker_id = operation_id.clone();
+        let join = tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || ops.reload_skills())
+                .await
+                .unwrap_or_else(|err| Err(format!("skills reload failed: {err}")));
+            let _ = cmd_tx.send(SessionCommand::SkillsReloadCompleted {
+                operation_id: worker_id,
+                epoch,
+                result,
+            });
+        });
+        self.skills_reload = Some(InFlightSkillsReload {
+            operation_id,
+            epoch,
+            cancel,
+            join,
+            respond_to,
+        });
+    }
+
+    fn cancel_skills_reload(&mut self) {
+        if let Some(op) = self.skills_reload.as_ref() {
+            op.cancel.cancel();
+        }
+    }
+
+    fn apply_skills_reload_completed(
+        &mut self,
+        operation_id: String,
+        epoch: u64,
+        result: Result<Arc<SkillCatalog>, String>,
+    ) {
+        let matches = self
+            .skills_reload
+            .as_ref()
+            .is_some_and(|op| op.operation_id == operation_id);
+        if !matches {
+            return;
+        }
+        let op = self.skills_reload.take().expect("matched skills reload");
+        if op.epoch != epoch || op.epoch != self.epoch || op.cancel.is_cancelled() {
+            let _ = op.respond_to.send(Err("cancelled".into()));
+            return;
+        }
+        match result {
             Ok(catalog) => {
                 self.turn_ctx.extensions.replace_skills(catalog);
                 self.turn_ctx
                     .extensions
                     .publish_skills(&self.turn_ctx.bridge);
-                let _ = respond_to.send(Ok(()));
+                let _ = op.respond_to.send(Ok(()));
             }
             Err(error) => {
-                let _ = respond_to.send(Err(error));
+                let _ = op.respond_to.send(Err(error));
             }
         }
     }
@@ -486,6 +574,7 @@ impl SessionActor {
                     | Some(SessionCommand::SkillsReload { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
+                    Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
                         epoch,
@@ -580,7 +669,7 @@ impl SessionActor {
                         self.publish_queue_state();
                     }
                     Some(SessionCommand::Compact { respond_to }) => {
-                        if self.extension_op.is_some() {
+                        if self.extension_op.is_some() || self.skills_reload.is_some() {
                             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                             continue;
                         }
@@ -595,7 +684,7 @@ impl SessionActor {
                         }
                     }
                     Some(SessionCommand::Rewind { target, respond_to }) => {
-                        if self.extension_op.is_some() {
+                        if self.extension_op.is_some() || self.skills_reload.is_some() {
                             let _ = respond_to.send(RewindReport::error(EXTENSION_BUSY));
                             continue;
                         }
@@ -664,6 +753,13 @@ impl SessionActor {
                         ..
                     }) => {
                         self.run_skills_reload(respond_to);
+                    }
+                    Some(SessionCommand::SkillsReloadCompleted {
+                        operation_id,
+                        epoch,
+                        result,
+                    }) => {
+                        self.apply_skills_reload_completed(operation_id, epoch, result);
                     }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,

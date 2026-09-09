@@ -1405,11 +1405,11 @@ fn submit_skill_turn(
     args: String,
     original_input: String,
 ) {
-    view.echo_user(&original_input);
+    let submitted = handle.submit_skill(name.clone(), args, original_input.clone());
+    view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
     if !queue.busy() {
         view.begin_turn();
     }
-    let submitted = handle.submit_skill(name, args, original_input);
     let prompt_id = submitted.prompt_id.clone();
     tokio::spawn(async move {
         let _ = submitted.completion.await;

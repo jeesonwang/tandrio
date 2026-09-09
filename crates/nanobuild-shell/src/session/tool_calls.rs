@@ -1,11 +1,12 @@
 use nanobuild_tools::{
     format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
-    parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, started_display,
-    started_display_for, within_write_boundary, ApprovedAccessSet, LoadSkillTool, McpResultPreview,
-    PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
-    ReadPathGuard, RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
-    ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MCP_STATUS_RUNNING,
+    parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, skill_header_summary,
+    skill_status_label, started_display, started_display_for, within_write_boundary,
+    ApprovedAccessSet, LoadSkillTool, McpResultPreview, PermissionDecision, PolicyEvaluation,
+    PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard, RegisteredTool, TaskRegistry,
+    ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
+    WritePathGuard, MCP_STATUS_RUNNING,
 };
 use nanobuild_types::{
     ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
@@ -134,6 +135,9 @@ impl ExecutedCall {
         } else if let Some(ToolDisplayData::Mcp(mcp)) = &executed.display {
             executed.summary =
                 mcp_header_summary(&mcp.server, &mcp.tool, mcp_status_label(executed.outcome));
+        } else if let Some(ToolDisplayData::Skill(skill)) = &executed.display {
+            executed.summary =
+                skill_header_summary(&skill.name, skill_status_label(executed.outcome));
         }
         executed
     }
@@ -353,6 +357,8 @@ fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &nanobuild_tools::ToolSn
     };
     let summary = if let Some(ToolDisplayData::Mcp(mcp)) = &display {
         mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
+    } else if let Some(ToolDisplayData::Skill(skill)) = &display {
+        skill_header_summary(&skill.name, nanobuild_tools::SKILL_STATUS_LOADING)
     } else {
         match &parsed {
             Some(args) => {
@@ -702,6 +708,8 @@ async fn execute_prepared(
     let started = started_display_for(&prepared.origin, &name, &prepared.args);
     let started_summary = if let Some(ToolDisplayData::Mcp(mcp)) = &started {
         mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
+    } else if let Some(ToolDisplayData::Skill(skill)) = &started {
+        skill_header_summary(&skill.name, nanobuild_tools::SKILL_STATUS_LOADING)
     } else {
         prepared.summary
     };

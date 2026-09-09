@@ -8,6 +8,8 @@ pub const TOOL_DISPLAY_VERSION: u32 = 1;
 pub const MCP_STATUS_RUNNING: &str = "执行中";
 pub const MCP_UNKNOWN_RESULT: &str = "远端结果未知：远程工具可能已执行，并未被撤销";
 pub const MCP_REWIND_NOTE: &str = "外部操作无法由 /rewind 撤销";
+pub const SKILL_STATUS_LOADED: &str = "已加载";
+pub const SKILL_STATUS_LOADING: &str = "加载中";
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -87,6 +89,17 @@ pub fn mcp_header_summary(server: &str, tool: &str, status: &str) -> String {
     format!("MCP · {server} / {tool} · {status}")
 }
 
+pub fn skill_status_label(outcome: InvocationOutcome) -> &'static str {
+    match outcome {
+        InvocationOutcome::Succeeded => SKILL_STATUS_LOADED,
+        other => mcp_status_label(other),
+    }
+}
+
+pub fn skill_header_summary(name: &str, status: &str) -> String {
+    format!("Skill · {} · {status}", sanitize_display_text(name))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpResultPreview {
     pub preview: String,
@@ -157,7 +170,22 @@ pub fn sanitize_restored_display(display: ToolDisplayData) -> ToolDisplayData {
                 result_unknown: mcp.result_unknown,
             })
         }
+        ToolDisplayData::Skill(skill) => ToolDisplayData::Skill(sanitize_skill_display(skill)),
         other => other,
+    }
+}
+
+pub fn sanitize_skill_display(skill: SkillDisplay) -> SkillDisplay {
+    let (args_preview, _) = bounded_display_text(&skill.args_preview);
+    let (body_preview, body_truncated) = bounded_display_text(&skill.body_preview);
+    SkillDisplay {
+        version: TOOL_DISPLAY_VERSION,
+        name: sanitize_display_text(&skill.name),
+        source: sanitize_display_text(&skill.source),
+        base_directory: sanitize_display_text(&skill.base_directory),
+        args_preview,
+        body_preview,
+        body_truncated: body_truncated || skill.body_truncated,
     }
 }
 
@@ -353,8 +381,27 @@ pub fn started_display(name: &str, args: &serde_json::Value) -> Option<ToolDispl
         "write_file" => write_started(args),
         "search_replace" => replace_started(args),
         "get_task_output" | "kill_task" => task_started(name, args),
+        "load_skill" => skill_started(args),
         _ => None,
     }
+}
+
+fn skill_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+    let name = args.get("name")?.as_str()?;
+    let skill_args = args
+        .get("args")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let (args_preview, _) = bounded_display_text(skill_args);
+    Some(ToolDisplayData::Skill(SkillDisplay {
+        version: TOOL_DISPLAY_VERSION,
+        name: sanitize_display_text(name),
+        source: String::new(),
+        base_directory: String::new(),
+        args_preview,
+        body_preview: String::new(),
+        body_truncated: false,
+    }))
 }
 
 fn read_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
@@ -645,5 +692,47 @@ mod tests {
         assert_eq!(mcp_status_label(InvocationOutcome::Cancelled), "取消");
         assert_eq!(mcp_status_label(InvocationOutcome::TimedOut), "超时");
         assert_eq!(mcp_status_label(InvocationOutcome::Denied), "拒绝");
+    }
+
+    #[test]
+    fn skill_display_started_summary_and_restore_clamp_controls() {
+        let args = serde_json::json!({"name": "review", "args": "HEAD~1..HEAD"});
+        let started = started_display("load_skill", &args).expect("skill started");
+        match &started {
+            ToolDisplayData::Skill(skill) => {
+                assert_eq!(skill.name, "review");
+                assert_eq!(skill.args_preview, "HEAD~1..HEAD");
+                assert!(skill.body_preview.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            skill_header_summary("review", SKILL_STATUS_LOADED),
+            "Skill · review · 已加载"
+        );
+        assert_eq!(
+            skill_status_label(InvocationOutcome::Succeeded),
+            SKILL_STATUS_LOADED
+        );
+
+        let dirty = SkillDisplay {
+            version: 1,
+            name: "review\u{001b}[31m".into(),
+            source: "project".into(),
+            base_directory: "/repo/\u{0007}skills/review".into(),
+            args_preview: "src\u{001b}]8;;x\u{0007}".into(),
+            body_preview: format!("ok\u{001b}[0m{}", "B".repeat(MAX_DISPLAY_BYTES + 8)),
+            body_truncated: false,
+        };
+        let ToolDisplayData::Skill(clean) =
+            sanitize_restored_display(ToolDisplayData::Skill(dirty))
+        else {
+            panic!("expected skill");
+        };
+        assert_eq!(clean.name, "review");
+        assert!(!clean.args_preview.contains('\u{1b}'));
+        assert!(!clean.body_preview.contains('\u{1b}'));
+        assert!(clean.body_truncated);
+        assert!(clean.body_preview.len() <= MAX_DISPLAY_BYTES);
     }
 }

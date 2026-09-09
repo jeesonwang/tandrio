@@ -2217,6 +2217,9 @@ impl TuiView {
         match self.transcript.entry(id) {
             Some(TranscriptEntry::Thought { collapsed, .. })
             | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
+            Some(TranscriptEntry::User {
+                skill: Some(skill), ..
+            }) => Some(skill.collapsed),
             _ => None,
         }
     }
@@ -2456,6 +2459,13 @@ impl SessionView for TuiView {
     fn echo_user(&mut self, text: &str) {
         self.return_to_bottom();
         self.transcript.echo_user(text, Local::now());
+        self.dirty = true;
+    }
+
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.return_to_bottom();
+        self.transcript
+            .echo_skill_user(prompt_id, name, original_input, Local::now());
         self.dirty = true;
     }
 
@@ -10303,5 +10313,149 @@ Untracked files:
                 "width {width} missing MCP header"
             );
         }
+    }
+
+    fn skill_display(body: &str) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+            version: 1,
+            name: "review".into(),
+            source: "project".into(),
+            base_directory: "/repo/.nanobuild/skills/review".into(),
+            args_preview: "src".into(),
+            body_preview: body.into(),
+            body_truncated: false,
+        })
+    }
+
+    #[test]
+    fn skill_expand_then_update_keeps_fold_and_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "load_skill".into(),
+            summary: "Skill · review · 加载中".into(),
+            display: Some(skill_display("")),
+        });
+        let id = tool_id(&v, "c1");
+        v.transcript.set_collapsed(id, false);
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        let scroll = v.scroll;
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "load_skill".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: String::new(),
+            preview: "Check".into(),
+            preview_truncated: false,
+            display: Some(skill_display("Check the 中文 diff.")),
+        });
+        match &v.transcript.entries()[0] {
+            TranscriptEntry::Tool {
+                id: card_id,
+                collapsed: false,
+                summary,
+                ..
+            } => {
+                assert_eq!(*card_id, id);
+                assert_eq!(summary, "Skill · review · 已加载");
+            }
+            other => panic!("{other:?}"),
+        }
+        v.sync_scrollback();
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.scroll, scroll);
+        assert!(painted_has(&v, "中文"));
+    }
+
+    #[test]
+    fn skill_relayout_keeps_scroll_anchor_across_widths() {
+        for width in [40_u16, 80, 120] {
+            let mut v = TuiView::headless_for_test(width, 24);
+            v.apply_event(&SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "load_skill".into(),
+                summary: "Skill · review · 已加载".into(),
+                display: Some(skill_display("preview")),
+            });
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "load_skill".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: String::new(),
+                preview: "preview".into(),
+                preview_truncated: false,
+                display: Some(skill_display("preview")),
+            });
+            let id = tool_id(&v, "c1");
+            v.transcript.set_collapsed(id, false);
+            v.focus = Focus::Scrollback;
+            v.selection = Some(InteractionTarget::Member(id));
+            v.sync_scrollback();
+            let _ = v.draw();
+            assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+            assert!(
+                buffer_has(&v, "Skill") || painted_has(&v, "Skill"),
+                "width {width} missing Skill header"
+            );
+        }
+    }
+
+    #[test]
+    fn user_skill_is_foldable_and_replace_items_clears_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_skill_user("p1", "review", "/review src");
+        v.apply_event(&SessionEvent::SkillInvocationUpdated {
+            prompt_id: "p1".into(),
+            phase: None,
+            outcome: Some(InvocationOutcome::Succeeded),
+            display: Some(nanobuild_types::SkillInvocationDisplay {
+                version: 1,
+                name: "review".into(),
+                source: "project".into(),
+                base_directory: "/repo".into(),
+                original_input: "/review src".into(),
+                args_preview: "src".into(),
+                body_preview: "preview".into(),
+                body_truncated: false,
+            }),
+            error: None,
+        });
+        let id = v.transcript.interactive_ids()[0];
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        v.handle_crossterm(key_code(KeyCode::Right));
+        match v.transcript.entry(id) {
+            Some(TranscriptEntry::User {
+                skill: Some(skill), ..
+            }) => assert!(!skill.collapsed),
+            other => panic!("{other:?}"),
+        }
+        v.replace_items(&[ConversationItem::User(nanobuild_types::UserItem {
+            content: "body".into(),
+            images: Vec::new(),
+            prompt_index: Some(1),
+            skill_invocation: Some(nanobuild_types::SkillInvocationDisplay {
+                version: 1,
+                name: "review".into(),
+                source: "project".into(),
+                base_directory: "/repo".into(),
+                original_input: "/review src".into(),
+                args_preview: "src".into(),
+                body_preview: "preview".into(),
+                body_truncated: false,
+            }),
+        })]);
+        assert!(v.selection.is_none(), "rewind/replace must clear focus");
+        assert!(v.anchor.is_none());
+        let rendered = crate::tui::render::render_entry(&v.transcript.entries()[0], 80).join("\n");
+        assert!(rendered.contains("/review src"), "{rendered}");
+        assert!(rendered.contains("已加载"), "{rendered}");
+        assert!(!rendered.contains("body"), "{rendered}");
     }
 }

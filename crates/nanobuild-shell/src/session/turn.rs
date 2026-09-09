@@ -309,7 +309,19 @@ async fn load_user_skill(
         );
         return Err(TurnOutcome::Cancelled);
     }
-    let loaded = match tokio::task::spawn_blocking(move || load_prepared(&prepared)).await {
+    let loaded = tokio::task::spawn_blocking(move || load_prepared(&prepared)).await;
+    if cancel.is_cancelled() {
+        emit_skill_update(
+            ctx,
+            prompt_id,
+            None,
+            Some(InvocationOutcome::Cancelled),
+            None,
+            Some("cancelled".into()),
+        );
+        return Err(TurnOutcome::Cancelled);
+    }
+    let loaded = match loaded {
         Ok(Ok(loaded)) => loaded,
         Ok(Err(err)) => {
             let (outcome, message) = skill_error_outcome(err);
@@ -336,17 +348,6 @@ async fn load_user_skill(
             return Err(TurnOutcome::Error { message });
         }
     };
-    if cancel.is_cancelled() {
-        emit_skill_update(
-            ctx,
-            prompt_id,
-            None,
-            Some(InvocationOutcome::Cancelled),
-            None,
-            Some("cancelled".into()),
-        );
-        return Err(TurnOutcome::Cancelled);
-    }
     let display = skill_invocation_display(&loaded, args, original_input);
     emit_skill_update(
         ctx,

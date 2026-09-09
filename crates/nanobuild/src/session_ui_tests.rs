@@ -123,6 +123,9 @@ impl SessionView for RecordingView {
     fn echo_user(&mut self, text: &str) {
         self.inner.echo_user(text);
     }
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.inner.echo_skill_user(prompt_id, name, original_input);
+    }
     fn begin_turn(&mut self) {
         self.inner.begin_turn();
     }
@@ -334,7 +337,8 @@ fn spawn_latched_handle_at(
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -1253,7 +1257,8 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -1496,7 +1501,8 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2160,7 +2166,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2224,7 +2231,8 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2285,7 +2293,8 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2334,7 +2343,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2387,7 +2397,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2742,7 +2753,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::SkillsReload { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2882,7 +2894,8 @@ fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<A
                     reconnect_count.fetch_add(1, Ordering::SeqCst);
                     held = Some(respond_to);
                 }
-                SessionCommand::ExtensionCompleted { .. } => {}
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
         }
         drop(held);
@@ -3079,6 +3092,231 @@ async fn stale_epoch_mcp_status_after_clear_does_not_update_new_session() {
     let code = timeout(Duration::from_secs(2), ui)
         .await
         .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let skills = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let skill_count = skills.clone();
+    let prompt_count = prompts.clone();
+    tokio::spawn(async move {
+        let mut held = None;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::SkillPrompt { respond_to, .. } => {
+                    skill_count.fetch_add(1, Ordering::SeqCst);
+                    held = Some(respond_to);
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    prompt_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
+            }
+        }
+        drop(held);
+        drop(event_tx);
+    });
+    (
+        SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "hang-skill".into(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/hang-skill.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        ),
+        skills,
+        prompts,
+    )
+}
+
+#[tokio::test]
+async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
+    let (handle, _inject, reconnects) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ticks = view.ticks.clone();
+    let terminals = view.terminal_events.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            Some(term_rx),
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/skills reload".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while reconnects.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reload must be submitted before scan finishes");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("reloading skills"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reload start must be visible while still hanging");
+
+    let before_ticks = ticks.load(Ordering::SeqCst);
+    term_tx
+        .send(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("hello during reload".into()))
+        .unwrap();
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("keyboard, ticks, and ctrl-c must be handled before reload completes");
+    assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging reload")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
+    let (handle, skills, prompts) = spawn_hanging_skill_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let ticks = view.ticks.clone();
+    let terminals = view.terminal_events.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            Some(term_rx),
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/skill review src".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while skills.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("skill submit must be accepted while load hangs");
+
+    let before_ticks = ticks.load(Ordering::SeqCst);
+    term_tx
+        .send(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("next prompt while loading".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while prompts.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("next prompt must be accepted while skill load hangs");
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("keyboard, ticks, and ctrl-c must be handled before skill load completes");
+    assert_eq!(skills.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging skill load")
         .expect("ui task");
     assert_eq!(code, 0);
 }

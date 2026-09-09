@@ -23,7 +23,7 @@ pub(crate) use spawn::spawn;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_mcp::{redact_status_error, McpRuntime, McpServerStatus};
@@ -138,6 +138,12 @@ struct ExtensionOpsInner {
     release_refresh: Notify,
     lifetime: CancellationToken,
     replace_mcp_generations: Mutex<Vec<u64>>,
+    hang_skills_reload: AtomicBool,
+    skills_reload_released: AtomicBool,
+    skills_reload_lock: Mutex<()>,
+    skills_reload_cv: Condvar,
+    skills_reload_started: AtomicU64,
+    skills_published: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -223,8 +229,35 @@ impl ExtensionOps {
                 release_refresh: Notify::new(),
                 lifetime: CancellationToken::new(),
                 replace_mcp_generations: Mutex::new(Vec::new()),
+                hang_skills_reload: AtomicBool::new(false),
+                skills_reload_released: AtomicBool::new(false),
+                skills_reload_lock: Mutex::new(()),
+                skills_reload_cv: Condvar::new(),
+                skills_reload_started: AtomicU64::new(0),
+                skills_published: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub fn hanging_skills_reload() -> Self {
+        let ops = Self::disabled();
+        ops.inner.hang_skills_reload.store(true, Ordering::SeqCst);
+        ops
+    }
+
+    pub fn release_skills_reload(&self) {
+        self.inner
+            .skills_reload_released
+            .store(true, Ordering::SeqCst);
+        self.inner.skills_reload_cv.notify_all();
+    }
+
+    pub fn skills_reload_started(&self) -> u64 {
+        self.inner.skills_reload_started.load(Ordering::SeqCst)
+    }
+
+    pub fn skills_published(&self) -> u64 {
+        self.inner.skills_published.load(Ordering::SeqCst)
     }
 
     pub fn has_enabled_mcp_servers(&self) -> bool {
@@ -399,6 +432,7 @@ impl ExtensionOps {
 
     pub fn replace_skills(&self, catalog: Arc<SkillCatalog>) {
         *self.inner.skills.lock().expect("skills") = catalog;
+        self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn configure_skills(
@@ -421,6 +455,19 @@ impl ExtensionOps {
     }
 
     pub fn reload_skills(&self) -> Result<Arc<SkillCatalog>, String> {
+        self.inner
+            .skills_reload_started
+            .fetch_add(1, Ordering::SeqCst);
+        if self.inner.hang_skills_reload.load(Ordering::SeqCst) {
+            let mut guard = self.inner.skills_reload_lock.lock().expect("skills reload");
+            while !self.inner.skills_reload_released.load(Ordering::SeqCst) {
+                guard = self
+                    .inner
+                    .skills_reload_cv
+                    .wait(guard)
+                    .expect("skills reload");
+            }
+        }
         let config = self
             .inner
             .skills_config

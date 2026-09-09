@@ -828,3 +828,36 @@ async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
 fn _submitted_skill_type_exists(skill: nanobuild_shell::SubmittedSkill) {
     let _ = (skill.prompt_id, skill.completion);
 }
+
+#[tokio::test]
+async fn cancelled_skills_reload_does_not_publish_catalog() {
+    let ops = ExtensionOps::hanging_skills_reload();
+    let (sampler, probe) = scripted_handle(vec![completed_text("unused")]);
+    let spawned = spawn_with_ops(ops.clone(), sampler, probe).await;
+    let published_before = spawned.ops.skills_published();
+
+    let submitted = spawned.handle.submit_skills_reload();
+    wait_until(|| spawned.ops.skills_reload_started() >= 1).await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Cancel { respond_to: tx });
+    timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("cancel ack")
+        .expect("cancel dropped");
+
+    spawned.ops.release_skills_reload();
+    let result = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("reload completion")
+        .expect("reload dropped");
+    assert_eq!(result, Err("cancelled".into()));
+    assert_eq!(
+        spawned.ops.skills_published(),
+        published_before,
+        "cancelled spawn_blocking result must not publish a catalog"
+    );
+    spawned.handle.send(SessionCommand::Shutdown);
+}

@@ -15,6 +15,7 @@ pub enum ToolProfile {
     List,
     Task,
     Mcp,
+    Skill,
     Generic,
 }
 
@@ -34,6 +35,7 @@ impl ToolProfile {
     pub fn from_display(name: &str, display: Option<&ToolDisplayData>) -> Self {
         match display {
             Some(ToolDisplayData::Mcp(_)) => Self::Mcp,
+            Some(ToolDisplayData::Skill(_)) => Self::Skill,
             _ => Self::for_name(name),
         }
     }
@@ -152,6 +154,24 @@ mod tests {
         assert_eq!(
             ToolProfile::from_display("docs__search", None),
             ToolProfile::Generic
+        );
+        let skill = ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+            version: 1,
+            name: "review".into(),
+            source: "project".into(),
+            base_directory: "/repo/.nanobuild/skills/review".into(),
+            args_preview: "src".into(),
+            body_preview: String::new(),
+            body_truncated: false,
+        });
+        assert_eq!(
+            ToolProfile::from_display("load_skill", Some(&skill)),
+            ToolProfile::Skill
+        );
+        assert_eq!(
+            ToolProfile::for_name("load_skill"),
+            ToolProfile::Generic,
+            "load_skill must not infer Skill without a host display"
         );
     }
 

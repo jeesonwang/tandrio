@@ -199,6 +199,10 @@ fn provider_encoders_do_not_leak_extension_fields() {
             "encoder leaked mcp display metadata: {encoded}"
         );
         assert!(
+            encoded.contains("please review"),
+            "model still needs the user content: {encoded}"
+        );
+        assert!(
             encoded.contains("please review") || encoded.contains("found docs"),
             "encoder should still send user/tool content: {encoded}"
         );

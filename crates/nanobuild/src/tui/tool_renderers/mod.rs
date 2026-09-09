@@ -6,6 +6,7 @@ mod mcp;
 mod read;
 pub(crate) use read::range_text as read_range_text;
 mod search;
+pub(crate) mod skill;
 mod task;
 
 use super::render::{prepare_tool_display_output, tool_output_spans};
@@ -22,6 +23,7 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
         ToolProfile::List => list::render(ctx),
         ToolProfile::Task => task::render(ctx),
         ToolProfile::Mcp => mcp::render(ctx),
+        ToolProfile::Skill => skill::render(ctx),
         ToolProfile::Generic => render_generic(ctx),
     }
 }

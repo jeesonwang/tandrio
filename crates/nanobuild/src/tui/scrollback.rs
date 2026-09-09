@@ -403,7 +403,9 @@ impl ScrollbackCache {
             target,
             interactive: matches!(
                 entry.snapshot,
-                TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+                TranscriptEntry::Thought { .. }
+                    | TranscriptEntry::Tool { .. }
+                    | TranscriptEntry::User { skill: Some(_), .. }
             ),
             interactive_header: line.interactive_header,
         })
@@ -427,7 +429,9 @@ impl ScrollbackCache {
                 None => {
                     if matches!(
                         entry.snapshot,
-                        TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+                        TranscriptEntry::Thought { .. }
+                            | TranscriptEntry::Tool { .. }
+                            | TranscriptEntry::User { skill: Some(_), .. }
                     ) {
                         out.push(InteractionTarget::Member(entry.id));
                     }

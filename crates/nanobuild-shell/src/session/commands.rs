@@ -72,6 +72,11 @@ pub enum SessionCommand {
         operation_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SkillsReloadCompleted {
+        operation_id: String,
+        epoch: u64,
+        result: Result<std::sync::Arc<nanobuild_skills::SkillCatalog>, String>,
+    },
     ExtensionCompleted {
         operation_id: String,
         epoch: u64,
