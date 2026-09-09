@@ -130,6 +130,7 @@ struct ExtensionOpsInner {
     release_initialize: Notify,
     release_refresh: Notify,
     lifetime: CancellationToken,
+    replace_mcp_generations: Mutex<Vec<u64>>,
 }
 
 #[derive(Clone)]
@@ -211,6 +212,7 @@ impl ExtensionOps {
                 release_initialize: Notify::new(),
                 release_refresh: Notify::new(),
                 lifetime: CancellationToken::new(),
+                replace_mcp_generations: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -272,6 +274,14 @@ impl ExtensionOps {
 
     pub fn wait_for_extensions_entered(&self) -> u64 {
         self.inner.wait_for_extensions.load(Ordering::SeqCst)
+    }
+
+    pub fn mcp_replace_generations(&self) -> Vec<u64> {
+        self.inner
+            .replace_mcp_generations
+            .lock()
+            .expect("replace_mcp_generations")
+            .clone()
     }
 
     pub fn generation(&self) -> u64 {
@@ -361,14 +371,20 @@ impl ExtensionOps {
         true
     }
 
-    pub(crate) fn apply_mcp_tools(&self, bridge: &ToolBridge) {
+    pub fn apply_mcp_tools(&self, bridge: &ToolBridge) {
         let Some(runtime) = &self.inner.runtime else {
             return;
         };
         let snap = runtime.snapshot();
-        if snap.generation == 0 {
+        let current = bridge.snapshot().generation;
+        if snap.generation <= current {
             return;
         }
+        self.inner
+            .replace_mcp_generations
+            .lock()
+            .expect("replace_mcp_generations")
+            .push(snap.generation);
         match bridge.replace_mcp_tools(snap.generation, snap.registrations) {
             Ok(()) => {}
             Err(nanobuild_tools::RegistrationError::StaleGeneration { .. }) => {}
@@ -451,7 +467,7 @@ impl ExtensionOps {
         }
     }
 
-    pub(crate) async fn run_refresh(
+    pub async fn run_refresh(
         &self,
         cancel: &CancellationToken,
         bridge: &ToolBridge,
@@ -464,9 +480,9 @@ impl ExtensionOps {
                 result = runtime.refresh_dirty() => result.map_err(|error| error.to_string()),
             };
             self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
-            if result.is_ok() {
+            if runtime.snapshot().generation > bridge.snapshot().generation {
                 self.apply_mcp_tools(bridge);
-            } else {
+            } else if result.is_err() {
                 self.inner.dirty.store(true, Ordering::SeqCst);
             }
             self.inner.progress.notify_waiters();
@@ -508,7 +524,7 @@ impl ExtensionOps {
         result
     }
 
-    pub(crate) async fn run_reconnect_or_reload(
+    pub async fn run_reconnect_or_reload(
         &self,
         kind: ExtensionOperationKind,
         cancel: &CancellationToken,

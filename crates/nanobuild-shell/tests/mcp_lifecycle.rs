@@ -13,13 +13,14 @@ use nanobuild_sampler::{
     scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
 use nanobuild_shell::{
-    AgentHost, ExtensionOperationKind, ExtensionServerStatus, SessionCommand, SessionEvent,
-    SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+    AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, SessionCommand,
+    SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
-use nanobuild_tools::AtomicPermission;
+use nanobuild_tools::{AtomicPermission, ToolBridge};
 use nanobuild_types::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
@@ -470,6 +471,127 @@ async fn failed_refresh_removes_that_server_and_keeps_others() {
         .iter()
         .any(|tool| tool.tool.id() == "ok__echo"));
     spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn completed_refresh_applies_when_turn_cancels_at_the_same_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    let runtime = Arc::new(nanobuild_mcp::McpRuntime::new(
+        servers([stdio("docs")]),
+        cwd,
+    ));
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    let ops = ExtensionOps::from_runtime(Arc::clone(&runtime));
+    let bridge = ToolBridge::new();
+    ops.apply_mcp_tools(&bridge);
+    let applied_before = bridge.snapshot().generation;
+    assert!(applied_before > 0, "initialize must publish a catalog");
+    assert!(bridge.contains("docs__echo"));
+
+    runtime.mark_dirty("docs");
+    runtime.refresh_dirty().await.expect("refresh_dirty");
+    assert!(
+        !runtime.is_dirty(),
+        "refresh_dirty commits by clearing dirty"
+    );
+    let committed = runtime.snapshot().generation;
+    assert!(
+        committed > applied_before,
+        "refresh_dirty must bump generation before returning"
+    );
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let result = ops.run_refresh(&cancel, &bridge).await;
+    assert_eq!(result, Err("cancelled".into()));
+
+    assert!(
+        bridge.snapshot().generation == committed || runtime.is_dirty(),
+        "refresh that finished as the turn cancelled must apply generation {committed} (bridge {}) or stay dirty",
+        bridge.snapshot().generation
+    );
+    assert!(
+        bridge.contains("docs__echo") || runtime.is_dirty(),
+        "applied catalog must keep server tools"
+    );
+    let _ = runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_reconnect_does_not_replace_at_same_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    let mut delayed = stdio("docs");
+    delayed.env.insert("LIST_DELAY_MS".into(), "800".into());
+    let runtime = Arc::new(nanobuild_mcp::McpRuntime::new(servers([delayed]), cwd));
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    let ops = ExtensionOps::from_runtime(Arc::clone(&runtime));
+    let bridge = ToolBridge::new();
+    ops.apply_mcp_tools(&bridge);
+    let applied = bridge.snapshot().generation;
+    assert!(applied > 0);
+    assert!(bridge.contains("docs__echo"));
+    let attempts_before = ops.mcp_replace_generations();
+    assert_eq!(attempts_before, vec![applied]);
+
+    let cancel = CancellationToken::new();
+    let worker = {
+        let ops = ops.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            ops.run_reconnect_or_reload(ExtensionOperationKind::Reconnect, &cancel)
+                .await
+        })
+    };
+    wait_until(|| {
+        let snap = runtime.snapshot();
+        snap.generation == applied
+            && snap.statuses.get("docs") == Some(&McpServerStatus::Connecting)
+            && snap.registrations.is_empty()
+    })
+    .await;
+
+    // Actor still calls apply_mcp_tools on cancelled Reconnect/Reload.
+    ops.apply_mcp_tools(&bridge);
+    assert_eq!(
+        ops.mcp_replace_generations(),
+        attempts_before,
+        "cancelled reconnect must not call replace_mcp_tools with a non-increasing generation ({applied}); CAS swallowing StaleGeneration would hide a wipe of {:?}",
+        runtime.snapshot().registrations
+    );
+    assert_eq!(bridge.snapshot().generation, applied);
+    assert!(
+        bridge.contains("docs__echo"),
+        "same-generation replace must not drop tools"
+    );
+
+    cancel.cancel();
+    worker.abort();
+    let _ = worker.await;
+
+    let reload_cancel = CancellationToken::new();
+    reload_cancel.cancel();
+    let reload = ops
+        .run_reconnect_or_reload(ExtensionOperationKind::Reload, &reload_cancel)
+        .await;
+    assert_eq!(reload, Err("cancelled".into()));
+    ops.apply_mcp_tools(&bridge);
+    assert_eq!(
+        ops.mcp_replace_generations(),
+        attempts_before,
+        "cancelled reload must not call replace_mcp_tools at generation {applied}"
+    );
+    assert!(bridge.contains("docs__echo"));
+    let _ = runtime.shutdown().await;
 }
 
 #[tokio::test]
