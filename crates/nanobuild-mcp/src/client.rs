@@ -14,7 +14,7 @@ use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::McpToolAdapter;
-use crate::catalog::{list_server_tools, CatalogEntry};
+use crate::catalog::{list_server_tools, CatalogEntry, IngestedTools};
 use crate::config::{
     config_fingerprint, resolve_env_vars, resolve_http_config, McpError, McpServerConfig,
     ResolvedHttpConfig, ResolvedSecrets,
@@ -53,6 +53,7 @@ pub struct McpClient {
     service: Mutex<Option<RunningService<RoleClient, ListChangedHandler>>>,
     list_changed: watch::Sender<u64>,
     tools: std::sync::Mutex<Vec<CatalogEntry>>,
+    catalog_diagnostics: std::sync::Mutex<Vec<String>>,
     tool_timeout: Duration,
     startup_timeout: Duration,
     lifetime: CancellationToken,
@@ -111,6 +112,13 @@ impl McpClient {
         self.registrations_from(&tools)
     }
 
+    pub fn catalog_diagnostics(&self) -> Vec<String> {
+        self.catalog_diagnostics
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
     fn registrations_from(
         self: &Arc<Self>,
         tools: &[CatalogEntry],
@@ -143,8 +151,8 @@ impl McpClient {
             return Err(McpError::Cancelled);
         }
         let deadline = Instant::now() + self.startup_timeout;
-        let tools = list_server_tools(&self.name, &self.peer, deadline).await?;
-        *self.tools.lock().unwrap_or_else(|err| err.into_inner()) = tools;
+        let catalog = list_server_tools(&self.name, &self.peer, deadline).await?;
+        self.store_catalog(catalog);
         self.registrations()
     }
 
@@ -214,6 +222,14 @@ impl McpClient {
     fn limit_exceeded(&self) -> bool {
         self.exceeded.load(Ordering::SeqCst)
     }
+
+    fn store_catalog(&self, catalog: IngestedTools) {
+        *self.tools.lock().unwrap_or_else(|err| err.into_inner()) = catalog.entries;
+        *self
+            .catalog_diagnostics
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = catalog.diagnostics;
+    }
 }
 
 async fn connect_stdio(
@@ -257,8 +273,8 @@ async fn connect_stdio(
         }
     };
 
-    let tools = match list_server_tools(&config.name, service.peer(), deadline).await {
-        Ok(tools) => tools,
+    let catalog = match list_server_tools(&config.name, service.peer(), deadline).await {
+        Ok(catalog) => catalog,
         Err(err) => {
             let mut service = service;
             let _ = service
@@ -280,7 +296,8 @@ async fn connect_stdio(
         peer: service.peer().clone(),
         service: Mutex::new(Some(service)),
         list_changed,
-        tools: std::sync::Mutex::new(tools),
+        tools: std::sync::Mutex::new(catalog.entries),
+        catalog_diagnostics: std::sync::Mutex::new(catalog.diagnostics),
         tool_timeout: Duration::from_secs(config.tool_timeout_sec),
         startup_timeout: startup,
         lifetime,
@@ -324,8 +341,8 @@ async fn connect_http(
         }
     };
 
-    let tools = match list_server_tools(&config.name, service.peer(), deadline).await {
-        Ok(tools) => tools,
+    let catalog = match list_server_tools(&config.name, service.peer(), deadline).await {
+        Ok(catalog) => catalog,
         Err(err) => {
             let mut service = service;
             let _ = service
@@ -346,7 +363,8 @@ async fn connect_http(
         peer: service.peer().clone(),
         service: Mutex::new(Some(service)),
         list_changed,
-        tools: std::sync::Mutex::new(tools),
+        tools: std::sync::Mutex::new(catalog.entries),
+        catalog_diagnostics: std::sync::Mutex::new(catalog.diagnostics),
         tool_timeout: Duration::from_secs(resolved.tool_timeout_sec()),
         startup_timeout: startup,
         lifetime,

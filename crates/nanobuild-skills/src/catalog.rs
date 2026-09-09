@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use crate::types::{SkillDiagnostic, SkillError, SkillInfo, MAX_MODEL_LISTING_BYTES};
+use crate::types::{
+    SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_MODEL_LISTING_BYTES,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillCatalog {
@@ -9,6 +12,22 @@ pub struct SkillCatalog {
 }
 
 impl SkillCatalog {
+    pub fn from_error(error: SkillError) -> Self {
+        let (kind, message) = match error {
+            SkillError::Limit(message) => (SkillDiagnosticKind::Limit, message),
+            SkillError::Io(message) => (SkillDiagnosticKind::Io, message),
+            other => (SkillDiagnosticKind::Io, other.to_string()),
+        };
+        Self {
+            skills: BTreeMap::new(),
+            diagnostics: vec![SkillDiagnostic {
+                path: PathBuf::from("<discover>"),
+                kind,
+                message,
+            }],
+        }
+    }
+
     pub fn resolve(&self, name: &str) -> Result<&SkillInfo, SkillError> {
         match self.skills.get(name) {
             Some(skill) if skill.enabled => Ok(skill),

@@ -52,3 +52,10 @@ fn qualified_name_rejects_empty_and_illegal_segments() {
         Err(McpError::InvalidCatalog(_))
     ));
 }
+
+#[test]
+fn explicit_non_object_schema_is_invalid_catalog() {
+    let err = normalize_input_schema(serde_json::json!({"type": "array"})).unwrap_err();
+    assert!(matches!(err, McpError::InvalidCatalog(_)));
+    assert!(err.to_string().to_lowercase().contains("object"));
+}

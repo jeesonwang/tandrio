@@ -10,6 +10,7 @@ use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{AgentHost, SessionCommand, SessionHandle, TurnOutcome};
+use nanobuild_skills::{SkillDiagnosticKind, MAX_SKILL_DEPTH};
 use nanobuild_types::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
 use tokio::time::timeout;
 
@@ -469,6 +470,81 @@ disabled = ["deploy"]
     let items = handle.items().await.unwrap();
     let encoded = serde_json::to_string(&items).unwrap();
     assert!(!encoded.contains("SECRET_DEPLOY_BODY"), "{encoded}");
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn discover_limit_failure_is_visible_in_skills_diagnostics() {
+    let cwd = leak_tempdir();
+    let mut dir = cwd.join(".nanobuild").join("skills");
+    for i in 0..=MAX_SKILL_DEPTH {
+        dir = dir.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: deep\ndescription: too deep\n---\nBody.\n",
+    )
+    .unwrap();
+    let handle = spawn_host(
+        cwd.clone(),
+        wiring_from_toml(None, &cwd),
+        vec![completed("ok")],
+    )
+    .await;
+    assert!(handle.skills_status().is_empty());
+    assert!(!has_load_skill(&handle));
+    let diagnostics = handle.skills_diagnostics();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == SkillDiagnosticKind::Limit
+                && diagnostic.message.to_lowercase().contains("depth")
+        }),
+        "Limit discover failure must be visible, got {diagnostics:?}"
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn discover_io_failure_is_visible_in_skills_diagnostics() {
+    let cwd = leak_tempdir();
+    write_skill(
+        &cwd,
+        "review",
+        "name: review\ndescription: Review the diff.",
+        "BODY",
+    );
+    let handle = spawn_host(
+        cwd.clone(),
+        wiring_from_toml(
+            Some(
+                r#"
+api_key = "k"
+[skills]
+paths = ["~/team-skills"]
+"#,
+            ),
+            &cwd,
+        ),
+        vec![completed("ok")],
+    )
+    .await;
+    assert!(
+        handle.skills_status().is_empty(),
+        "Io discover failure must not publish a happy catalog: {:?}",
+        handle.skills_status()
+    );
+    assert!(!has_load_skill(&handle));
+    let diagnostics = handle.skills_diagnostics();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == SkillDiagnosticKind::Io
+                && (diagnostic.message.contains("expand")
+                    || diagnostic.message.to_lowercase().contains("home")
+                    || diagnostic.message.to_lowercase().contains("io"))
+        }),
+        "Io discover failure must be visible, got {diagnostics:?}"
+    );
     handle.send(SessionCommand::Shutdown);
 }
 

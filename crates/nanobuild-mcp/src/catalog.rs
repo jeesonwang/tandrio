@@ -15,6 +15,12 @@ pub(crate) struct CatalogEntry {
     pub schema: serde_json::Value,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct IngestedTools {
+    pub entries: Vec<CatalogEntry>,
+    pub diagnostics: Vec<String>,
+}
+
 pub fn normalize_input_schema(schema: serde_json::Value) -> Result<serde_json::Value, McpError> {
     let mut object = match schema {
         serde_json::Value::Object(object) => object,
@@ -42,9 +48,10 @@ pub fn normalize_input_schema(schema: serde_json::Value) -> Result<serde_json::V
     Ok(serde_json::Value::Object(object))
 }
 
-pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<Vec<CatalogEntry>, McpError> {
+pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<IngestedTools, McpError> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
+    let mut diagnostics = Vec::new();
     for tool in tools {
         if entries.len() >= MAX_TOOLS_PER_SERVER {
             return Err(McpError::CatalogLimit(format!(
@@ -53,6 +60,7 @@ pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<Vec<CatalogEn
         }
         let raw_name = tool.name.as_ref();
         if raw_name.contains("__") || !is_name_segment(raw_name) {
+            diagnostics.push(format!("skipped tool '{raw_name}': illegal MCP name"));
             continue;
         }
         if !seen.insert(raw_name.to_string()) {
@@ -60,14 +68,18 @@ pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<Vec<CatalogEn
                 "server '{server}' repeated tool name '{raw_name}'"
             )));
         }
-        if qualified_name(server, raw_name).is_err() {
+        if let Err(err) = qualified_name(server, raw_name) {
+            diagnostics.push(format!("skipped tool '{raw_name}': {err}"));
             continue;
         }
         let description = tool.description.as_deref().unwrap_or("").to_string();
         let schema = serde_json::Value::Object((*tool.input_schema).clone());
         let schema = match normalize_input_schema(schema) {
             Ok(schema) => schema,
-            Err(_) => continue,
+            Err(err) => {
+                diagnostics.push(format!("skipped tool '{raw_name}': {err}"));
+                continue;
+            }
         };
         let encoded = serde_json::to_vec(&schema).unwrap_or_default();
         if encoded.len().saturating_add(description.len()) > MAX_TOOL_SCHEMA_BYTES {
@@ -81,14 +93,17 @@ pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<Vec<CatalogEn
             schema,
         });
     }
-    Ok(entries)
+    Ok(IngestedTools {
+        entries,
+        diagnostics,
+    })
 }
 
 pub(crate) async fn list_server_tools(
     server: &str,
     peer: &Peer<RoleClient>,
     deadline: Instant,
-) -> Result<Vec<CatalogEntry>, McpError> {
+) -> Result<IngestedTools, McpError> {
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut collected = Vec::new();
@@ -170,13 +185,41 @@ mod tests {
     }
 
     #[test]
-    fn invalid_raw_names_are_skipped() {
+    fn invalid_raw_names_are_skipped_and_diagnosed() {
         let tools = vec![
             Tool::new("bad__name", "nope", empty_object_schema()),
             Tool::new("echo", "ok", empty_object_schema()),
         ];
-        let entries = ingest_tools("docs", &tools).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].raw_name, "echo");
+        let ingested = ingest_tools("docs", &tools).unwrap();
+        assert_eq!(ingested.entries.len(), 1);
+        assert_eq!(ingested.entries[0].raw_name, "echo");
+        assert!(
+            ingested
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("bad__name")),
+            "{:?}",
+            ingested.diagnostics
+        );
+    }
+
+    #[test]
+    fn non_object_schema_is_skipped_and_diagnosed() {
+        let mut array_schema = serde_json::Map::new();
+        array_schema.insert("type".into(), serde_json::json!("array"));
+        let tools = vec![
+            Tool::new("arr", "nope", Arc::new(array_schema)),
+            Tool::new("echo", "ok", empty_object_schema()),
+        ];
+        let ingested = ingest_tools("docs", &tools).unwrap();
+        assert_eq!(ingested.entries.len(), 1);
+        assert_eq!(ingested.entries[0].raw_name, "echo");
+        assert!(
+            ingested.diagnostics.iter().any(|diagnostic| {
+                diagnostic.contains("arr") && diagnostic.to_lowercase().contains("object")
+            }),
+            "{:?}",
+            ingested.diagnostics
+        );
     }
 }

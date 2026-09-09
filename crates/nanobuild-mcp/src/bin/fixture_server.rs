@@ -21,6 +21,8 @@ enum FixtureMode {
     HangList,
     HangRefresh,
     FailRefresh,
+    Bulk,
+    SkipInvalid,
 }
 
 impl FixtureMode {
@@ -32,6 +34,8 @@ impl FixtureMode {
             Some("hang_list") => Self::HangList,
             Some("hang_refresh") => Self::HangRefresh,
             Some("fail_refresh") => Self::FailRefresh,
+            Some("bulk") => Self::Bulk,
+            Some("skip_invalid") => Self::SkipInvalid,
             _ => Self::Normal,
         }
     }
@@ -58,6 +62,27 @@ fn fail_tool() -> Tool {
     Tool::new("fail", "return isError", object_schema())
 }
 
+fn bulk_tools() -> Vec<Tool> {
+    let count = std::env::var("TOOL_COUNT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    (0..count)
+        .map(|i| Tool::new(format!("t{i:03}"), "bulk tool", object_schema()))
+        .collect()
+}
+
+fn skip_invalid_tools() -> Vec<Tool> {
+    let mut array_schema = serde_json::Map::new();
+    array_schema.insert("type".into(), serde_json::json!("array"));
+    vec![
+        echo_tool(),
+        Tool::new("bad__name", "illegal name", object_schema()),
+        Tool::new("arr", "array schema", Arc::new(array_schema)),
+        fail_tool(),
+    ]
+}
+
 fn list_delay() -> Option<Duration> {
     let ms = std::env::var("LIST_DELAY_MS").ok()?.parse::<u64>().ok()?;
     Some(Duration::from_millis(ms))
@@ -79,6 +104,8 @@ fn append_call_log(name: &str) {
 impl FixtureServer {
     fn list_page(&self, cursor: Option<&str>) -> ListToolsResult {
         match (self.mode, cursor) {
+            (FixtureMode::Bulk, _) => ListToolsResult::with_all_items(bulk_tools()),
+            (FixtureMode::SkipInvalid, _) => ListToolsResult::with_all_items(skip_invalid_tools()),
             (_, None) => {
                 let mut page = ListToolsResult::with_all_items(vec![echo_tool()]);
                 page.next_cursor = Some("p2".into());

@@ -122,7 +122,8 @@ impl McpRuntime {
     }
 
     pub fn snapshot(&self) -> McpRuntimeSnapshot {
-        let state = self.inner.lock_state();
+        let mut state = self.inner.lock_state();
+        let registrations = collect_registrations(&mut state.servers);
         McpRuntimeSnapshot {
             generation: state.generation,
             statuses: state
@@ -130,7 +131,7 @@ impl McpRuntime {
                 .iter()
                 .map(|(name, slot)| (name.clone(), slot.status))
                 .collect(),
-            registrations: collect_registrations(&state.servers),
+            registrations,
             last_errors: state
                 .servers
                 .iter()
@@ -291,7 +292,7 @@ impl McpRuntime {
                 }
             } else {
                 let user_cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
-                let mut any_ready = false;
+                let mut connected = Vec::new();
                 for (name, result) in outcomes {
                     match result {
                         Ok(client) => {
@@ -308,8 +309,7 @@ impl McpRuntime {
                                         client.clone(),
                                         registrations,
                                     );
-                                    watch.push((name, client));
-                                    any_ready = true;
+                                    connected.push((name, client));
                                 }
                                 Err(err) => {
                                     late.push(client);
@@ -329,7 +329,21 @@ impl McpRuntime {
                         }
                     }
                 }
-                if any_ready {
+                late.extend(apply_session_catalog_limits(&mut state.servers));
+                for (name, client) in connected {
+                    if state
+                        .servers
+                        .get(&name)
+                        .is_some_and(|slot| slot.status == McpServerStatus::Ready)
+                    {
+                        watch.push((name, client));
+                    }
+                }
+                if state
+                    .servers
+                    .values()
+                    .any(|slot| slot.status == McpServerStatus::Ready)
+                {
                     state.generation = state.generation.saturating_add(1);
                 }
             }
@@ -378,7 +392,9 @@ impl McpRuntime {
                 continue;
             }
             match client.refresh_tools().await {
-                Ok(registrations) => succeeded.push((name, registrations)),
+                Ok(registrations) => {
+                    succeeded.push((name, registrations, client.catalog_diagnostics()))
+                }
                 Err(McpError::Cancelled) => {
                     cancelled = true;
                     still_dirty.insert(name);
@@ -390,10 +406,11 @@ impl McpRuntime {
         let mut late = Vec::new();
         {
             let mut state = self.inner.lock_state();
-            for (name, registrations) in succeeded {
+            for (name, registrations, diagnostics) in succeeded {
                 if let Some(slot) = state.servers.get_mut(&name) {
                     slot.registrations = registrations;
                     slot.status = McpServerStatus::Ready;
+                    slot.last_error = ready_last_error(&diagnostics);
                 }
                 if !still_dirty.contains(&name) {
                     state.dirty.remove(&name);
@@ -404,6 +421,7 @@ impl McpRuntime {
                 state.dirty.remove(&name);
                 late.push(client);
             }
+            late.extend(apply_session_catalog_limits(&mut state.servers));
             for name in still_dirty {
                 state.dirty.insert(name);
             }
@@ -455,7 +473,7 @@ impl McpRuntime {
         match result {
             Ok(client) => match client.registrations() {
                 Ok(registrations) => {
-                    {
+                    let (late, excluded) = {
                         let mut state = self.inner.lock_state();
                         set_ready(
                             &mut state,
@@ -463,8 +481,20 @@ impl McpRuntime {
                             client.clone(),
                             registrations,
                         );
+                        let late = apply_session_catalog_limits(&mut state.servers);
+                        let excluded = state
+                            .servers
+                            .get(server)
+                            .is_some_and(|slot| slot.status != McpServerStatus::Ready);
                         state.dirty.remove(server);
                         state.generation = state.generation.saturating_add(1);
+                        (late, excluded)
+                    };
+                    close_late(late).await;
+                    if excluded {
+                        return Err(McpError::CatalogLimit(format!(
+                            "server '{server}' excluded by session catalog limits"
+                        )));
                     }
                     watch_list_changed(&self.inner, server, &client);
                     Ok(())
@@ -585,6 +615,7 @@ fn set_ready(
     client: Arc<McpClient>,
     registrations: Vec<RegisteredTool>,
 ) {
+    let diagnostics = client.catalog_diagnostics();
     let slot = state.servers.entry(name).or_insert_with(|| ServerSlot {
         status: McpServerStatus::Stopped,
         client: None,
@@ -594,7 +625,15 @@ fn set_ready(
     slot.status = McpServerStatus::Ready;
     slot.client = Some(client);
     slot.registrations = registrations;
-    slot.last_error = None;
+    slot.last_error = ready_last_error(&diagnostics);
+}
+
+fn ready_last_error(diagnostics: &[String]) -> Option<String> {
+    if diagnostics.is_empty() {
+        None
+    } else {
+        Some(redact_status_error(&diagnostics.join("; ")))
+    }
 }
 
 fn set_status(
@@ -676,36 +715,60 @@ fn connect_abort_error(init_cancel: &CancellationToken, lifetime: &CancellationT
     }
 }
 
-fn collect_registrations(servers: &BTreeMap<String, ServerSlot>) -> Vec<RegisteredTool> {
+fn registration_schema_bytes(registered: &RegisteredTool) -> usize {
+    let spec = registered.tool.definition();
+    spec.description.len()
+        + serde_json::to_vec(&spec.parameters)
+            .map(|bytes| bytes.len())
+            .unwrap_or(0)
+}
+
+fn apply_session_catalog_limits(servers: &mut BTreeMap<String, ServerSlot>) -> Vec<Arc<McpClient>> {
     let mut total_tools = 0usize;
     let mut total_bytes = 0usize;
-    let mut out = Vec::new();
-    for slot in servers.values() {
+    let mut rejected = Vec::new();
+    for (name, slot) in servers.iter() {
         if slot.status != McpServerStatus::Ready {
             continue;
         }
         let server_bytes = slot
             .registrations
             .iter()
-            .map(|registered| {
-                let spec = registered.tool.definition();
-                spec.description.len()
-                    + serde_json::to_vec(&spec.parameters)
-                        .map(|bytes| bytes.len())
-                        .unwrap_or(0)
-            })
+            .map(registration_schema_bytes)
             .sum::<usize>();
-        if total_tools.saturating_add(slot.registrations.len()) > MAX_TOOLS_PER_SESSION {
-            continue;
-        }
-        if total_bytes.saturating_add(server_bytes) > MAX_SESSION_SCHEMA_BYTES {
+        if total_tools.saturating_add(slot.registrations.len()) > MAX_TOOLS_PER_SESSION
+            || total_bytes.saturating_add(server_bytes) > MAX_SESSION_SCHEMA_BYTES
+        {
+            rejected.push(name.clone());
             continue;
         }
         total_tools += slot.registrations.len();
         total_bytes += server_bytes;
-        out.extend(slot.registrations.iter().cloned());
     }
-    out
+    let mut late = Vec::new();
+    for name in rejected {
+        let err = McpError::CatalogLimit(format!(
+            "accepting server '{name}' would exceed session catalog limits ({MAX_TOOLS_PER_SESSION} tools or {MAX_SESSION_SCHEMA_BYTES} bytes)"
+        ));
+        if let Some(slot) = servers.get_mut(&name) {
+            if let Some(client) = slot.client.take() {
+                late.push(client);
+            }
+            slot.status = status_from_error(&err);
+            slot.registrations.clear();
+            slot.last_error = Some(redact_status_error(&err.to_string()));
+        }
+    }
+    late
+}
+
+fn collect_registrations(servers: &mut BTreeMap<String, ServerSlot>) -> Vec<RegisteredTool> {
+    let _late = apply_session_catalog_limits(servers);
+    servers
+        .values()
+        .filter(|slot| slot.status == McpServerStatus::Ready)
+        .flat_map(|slot| slot.registrations.iter().cloned())
+        .collect()
 }
 
 async fn close_late(clients: Vec<Arc<McpClient>>) {

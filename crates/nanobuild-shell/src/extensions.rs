@@ -36,9 +36,10 @@ impl ExtensionRuntime {
             user_dir: skill_user_dir,
             home: skill_home,
         };
-        let skills = Arc::new(
-            discover(&discovery_roots, &skills_config).unwrap_or_else(|_| SkillCatalog::default()),
-        );
+        let skills = Arc::new(match discover(&discovery_roots, &skills_config) {
+            Ok(catalog) => catalog,
+            Err(error) => SkillCatalog::from_error(error),
+        });
         let mcp = if configs.values().any(|config| config.enabled) {
             Some(Arc::new(McpRuntime::new(
                 configs,

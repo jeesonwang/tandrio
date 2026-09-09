@@ -56,6 +56,21 @@ fn fail_refresh(name: &str) -> McpServerConfig {
     config
 }
 
+fn bulk(name: &str, count: usize) -> McpServerConfig {
+    let mut config = healthy(name);
+    config.env.insert("FIXTURE_MODE".into(), "bulk".into());
+    config.env.insert("TOOL_COUNT".into(), count.to_string());
+    config
+}
+
+fn skip_invalid(name: &str) -> McpServerConfig {
+    let mut config = healthy(name);
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "skip_invalid".into());
+    config
+}
+
 fn hang_call(name: &str, log: &std::path::Path) -> McpServerConfig {
     let mut config = healthy(name);
     config.env.insert("FIXTURE_MODE".into(), "hang".into());
@@ -369,5 +384,85 @@ async fn transport_error_is_result_unknown() {
     let _ = runtime.initialize(CancellationToken::new()).await;
     let snap = runtime.snapshot();
     assert_ne!(snap.statuses.get("gone"), Some(&McpServerStatus::Ready));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn session_catalog_limit_fails_overflowing_server() {
+    let runtime = McpRuntime::new(
+        map([bulk("alpha", 256), bulk("beta", 256), bulk("omega", 256)]),
+        std::env::temp_dir(),
+    );
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    let snap = runtime.snapshot();
+    assert_eq!(
+        snap.statuses.get("alpha"),
+        Some(&McpServerStatus::Ready),
+        "statuses={:?}",
+        snap.statuses
+    );
+    assert_eq!(
+        snap.statuses.get("beta"),
+        Some(&McpServerStatus::Ready),
+        "statuses={:?}",
+        snap.statuses
+    );
+    assert_eq!(
+        snap.statuses.get("omega"),
+        Some(&McpServerStatus::Failed),
+        "overflowing server must be Failed, not Ready with zero tools: {:?}",
+        snap.statuses
+    );
+    let omega = runtime
+        .status_list()
+        .into_iter()
+        .find(|server| server.name == "omega")
+        .expect("omega status");
+    assert_eq!(omega.tool_count, 0);
+    assert_eq!(omega.status, McpServerStatus::Failed);
+    let error = omega.last_error.expect("CatalogLimit must be visible");
+    assert!(
+        error.to_lowercase().contains("catalog limit") || error.contains("512"),
+        "expected CatalogLimit diagnosis, got {error}"
+    );
+    let names = tool_names(&runtime);
+    assert_eq!(names.len(), 512, "{names:?}");
+    assert!(names.iter().any(|name| name == "alpha__t000"));
+    assert!(names.iter().any(|name| name == "beta__t000"));
+    assert!(!names.iter().any(|name| name.starts_with("omega__")));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn skipped_illegal_tools_are_diagnosed_and_valid_tools_remain() {
+    let runtime = McpRuntime::new(map([skip_invalid("docs")]), std::env::temp_dir());
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    let snap = runtime.snapshot();
+    assert_eq!(snap.statuses.get("docs"), Some(&McpServerStatus::Ready));
+    let names = tool_names(&runtime);
+    assert!(names.contains(&"docs__echo".to_string()), "{names:?}");
+    assert!(names.contains(&"docs__fail".to_string()), "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("bad__name")));
+    assert!(!names.iter().any(|name| name.ends_with("__arr")));
+    let docs = runtime
+        .status_list()
+        .into_iter()
+        .find(|server| server.name == "docs")
+        .expect("docs status");
+    let error = docs.last_error.expect("skipped tools must be diagnosed");
+    assert!(
+        error.contains("bad__name"),
+        "illegal name must be diagnosed: {error}"
+    );
+    assert!(
+        error.contains("arr") && error.to_lowercase().contains("object"),
+        "non-object schema must be diagnosed: {error}"
+    );
     runtime.shutdown().await.expect("shutdown");
 }

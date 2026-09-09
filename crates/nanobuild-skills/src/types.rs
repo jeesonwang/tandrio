@@ -48,6 +48,7 @@ pub enum SkillDiagnosticKind {
     UnsupportedExecution,
     OutsideRoot,
     Io,
+    Limit,
     NotUtf8,
 }
 
