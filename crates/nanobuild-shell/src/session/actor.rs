@@ -170,11 +170,12 @@ impl SessionActor {
 
     async fn run_manual_compact(
         &mut self,
+        focus: Option<String>,
         respond_to: oneshot::Sender<Result<bool, String>>,
     ) -> bool {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
-        let work = compact_chat(&ctx, &cancel, None);
+        let work = compact_chat(&ctx, &cancel, focus.as_deref());
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
         let mut shutting_down = false;
@@ -199,7 +200,7 @@ impl SessionActor {
                     Some(SessionCommand::Prompt { prompt_id, text, respond_to }) => {
                         self.enqueue_prompt(prompt_id, text, respond_to);
                     }
-                    Some(SessionCommand::Compact { respond_to }) => {
+                    Some(SessionCommand::Compact { focus: _, respond_to }) => {
                         let _ = respond_to.send(Err("compact is already running".into()));
                     }
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
@@ -270,14 +271,14 @@ impl SessionActor {
                         self.start_turn(prompt_id, text, respond_to);
                         self.publish_queue_state();
                     }
-                    Some(SessionCommand::Compact { respond_to }) => {
+                    Some(SessionCommand::Compact { focus, respond_to }) => {
                         if self.running.is_some() || !self.queued.is_empty() {
                             let _ = respond_to.send(Err(
                                 "a turn or queued prompt is already pending".into(),
                             ));
                             continue;
                         }
-                        if self.run_manual_compact(respond_to).await {
+                        if self.run_manual_compact(focus, respond_to).await {
                             break;
                         }
                     }

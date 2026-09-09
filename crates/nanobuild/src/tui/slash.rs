@@ -37,7 +37,7 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/compact",
-        help: "Compact conversation history",
+        help: "Compact conversation [focus]",
         tab: "/compact",
     },
     SlashEntry {
@@ -115,7 +115,7 @@ mod tests {
                 ("/new", "Start a new session", "/new"),
                 ("/resume", "Resume a previous session", "/resume"),
                 ("/delete", "Delete this session", "/delete"),
-                ("/compact", "Compact conversation history", "/compact"),
+                ("/compact", "Compact conversation [focus]", "/compact"),
                 ("/rewind", "Rewind to a previous turn", "/rewind "),
                 ("/exit", "Quit the application", "/exit"),
             ]

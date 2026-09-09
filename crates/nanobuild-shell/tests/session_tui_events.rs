@@ -147,7 +147,10 @@ async fn compact_success_emits_usage_and_summary() {
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Compact { respond_to: tx });
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     let compacted = rx.await.unwrap().expect("compact command");
     assert!(compacted, "three completed turns must compact");
     let mut saw_usage = false;
@@ -266,7 +269,10 @@ async fn operation_compact_success_emits_started_usage_finished() {
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Compact { respond_to: tx });
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     let compacted = rx.await.unwrap().expect("compact command");
     assert!(compacted, "three completed turns must compact");
     let events = drain_pending(&mut ev);
@@ -298,7 +304,10 @@ async fn operation_compact_cancel_emits_started_finished_pair() {
     while ev.try_recv().is_ok() {}
 
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Compact { respond_to: tx });
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("compact sampling should start");
@@ -326,7 +335,10 @@ async fn operation_compact_nothing_to_compact_emits_no_operation_events() {
     let handle = spawn_session(vec![completed_text("unused")]).await;
     let mut ev = handle.subscribe().unwrap();
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Compact { respond_to: tx });
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     let compacted = rx.await.unwrap().expect("compact command");
     assert!(!compacted, "empty session must not compact");
     let events = drain_pending(&mut ev);
@@ -422,7 +434,10 @@ async fn compact_then_thinking_turn_emits_no_extra_operation_events() {
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Compact { respond_to: tx });
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     let compacted = rx.await.unwrap().expect("compact command");
     assert!(compacted, "three completed turns must compact");
     let compact_events = drain_pending(&mut ev);

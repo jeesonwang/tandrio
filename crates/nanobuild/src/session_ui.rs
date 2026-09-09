@@ -1651,7 +1651,7 @@ async fn handle_line(
         ParsedInput::Slash(SlashCommand::Resume) => {
             open_session_picker(view, &handle.session_path());
         }
-        ParsedInput::Slash(SlashCommand::Compact) => {
+        ParsedInput::Slash(SlashCommand::Compact { focus }) => {
             if session_busy(queue, compact_rx, rewind_rx) {
                 view.system(
                     reject_compact_message(compact_rx.is_some()),
@@ -1660,7 +1660,10 @@ async fn handle_line(
                 return None;
             }
             let (tx, rx) = oneshot::channel();
-            handle.send(SessionCommand::Compact { respond_to: tx });
+            handle.send(SessionCommand::Compact {
+                focus,
+                respond_to: tx,
+            });
             *compact_rx = Some(rx);
         }
         ParsedInput::Slash(SlashCommand::Rewind { target }) => {

@@ -6,7 +6,9 @@ pub enum SlashCommand {
     New,
     Clear,
     Delete,
-    Compact,
+    Compact {
+        focus: Option<String>,
+    },
     Rewind {
         target: Option<String>,
     },
@@ -52,7 +54,14 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/delete",
                 usage: "/delete",
             },
-            "/compact" => SlashCommand::Compact,
+            "/compact" => {
+                let focus = line
+                    .strip_prefix("/compact")
+                    .map(str::trim)
+                    .filter(|rest| !rest.is_empty())
+                    .map(str::to_string);
+                SlashCommand::Compact { focus }
+            }
             "/rewind" => SlashCommand::Rewind {
                 target: parts.next().map(str::to_string),
             },
@@ -143,6 +152,22 @@ mod tests {
                 command: "/delete",
                 usage: "/delete"
             })
+        ));
+    }
+
+    #[test]
+    fn parse_compact_optional_focus() {
+        assert!(matches!(
+            parse_input("/compact"),
+            ParsedInput::Slash(SlashCommand::Compact { focus: None })
+        ));
+        assert!(matches!(
+            parse_input("/compact 关注 auth"),
+            ParsedInput::Slash(SlashCommand::Compact { focus: Some(ref s) }) if s == "关注 auth"
+        ));
+        assert!(matches!(
+            parse_input("/compacted"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/compacted"
         ));
     }
 }

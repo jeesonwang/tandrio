@@ -153,7 +153,10 @@ async fn prompt_and_wait(
 
 async fn compact_and_wait(handle: &nanobuild_shell::SessionHandle) -> Result<bool, String> {
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Compact { respond_to: tx });
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     timeout(Duration::from_secs(8), rx)
         .await
         .expect("compact oneshot timed out")

@@ -13,6 +13,7 @@ pub enum SessionCommand {
         respond_to: oneshot::Sender<()>,
     },
     Compact {
+        focus: Option<String>,
         respond_to: oneshot::Sender<Result<bool, String>>,
     },
     Rewind {

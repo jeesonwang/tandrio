@@ -997,6 +997,7 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
 
     let (compact_tx, mut compact_rx) = oneshot::channel();
     h.send(SessionCommand::Compact {
+        focus: None,
         respond_to: compact_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -1089,7 +1090,10 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
         .await
         .unwrap();
     let (tx, rx) = oneshot::channel();
-    h.send(SessionCommand::Compact { respond_to: tx });
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     let compacted = timeout(Duration::from_secs(2), rx)
         .await
         .expect("compact oneshot timed out")
@@ -1110,11 +1114,35 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 }
 
 #[tokio::test]
+async fn manual_compact_with_focus_succeeds_and_writes_continuation() {
+    let (h, _, chat) = spawn_session_with_chat(vec![completed_compact_summary("sum")]).await;
+    seed_user_turns(&chat, 1).await;
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: Some("关注 auth".into()),
+        respond_to: compact_tx,
+    });
+    let compacted = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r) if r.content.contains(CONTINUATION_PREFIX)
+    )));
+}
+
+#[tokio::test]
 async fn manual_compact_user_without_assistant_is_nothing_to_compact() {
     let (h, _, chat) = spawn_session_with_chat(vec![completed_text("unused")]).await;
     chat.push_user_message("u1".into()).await.unwrap();
     let (tx, rx) = oneshot::channel();
-    h.send(SessionCommand::Compact { respond_to: tx });
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
     let compacted = timeout(Duration::from_secs(2), rx)
         .await
         .expect("compact oneshot timed out")
@@ -1140,6 +1168,7 @@ async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
 
     let (compact_tx, compact_rx) = oneshot::channel();
     h.send(SessionCommand::Compact {
+        focus: None,
         respond_to: compact_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -1186,6 +1215,7 @@ async fn delete_during_compact_cancels_queued_prompt() {
 
     let (compact_tx, compact_rx) = oneshot::channel();
     h.send(SessionCommand::Compact {
+        focus: None,
         respond_to: compact_tx,
     });
     timeout(Duration::from_secs(2), started.notified())

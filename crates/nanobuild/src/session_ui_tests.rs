@@ -295,7 +295,10 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -430,7 +433,7 @@ fn parse_slash_commands() {
     ));
     assert!(matches!(
         parse_input("/compact"),
-        ParsedInput::Slash(SlashCommand::Compact)
+        ParsedInput::Slash(SlashCommand::Compact { focus: None })
     ));
     assert!(matches!(
         parse_input("/rewind"),
@@ -1176,7 +1179,10 @@ fn spawn_latched_compact_handle(
         let mut compact_respond = None;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     compact_count.fetch_add(1, Ordering::SeqCst);
                     compact_started.notify_waiters();
                     compact_respond = Some(respond_to);
@@ -1430,7 +1436,10 @@ fn spawn_latched_rewind_handle_at(
                         final_text: "ok".into(),
                     });
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Err("rewind is already running".into()));
                 }
                 SessionCommand::GetItems { respond_to } => {
@@ -2089,7 +2098,10 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::Cancel { respond_to } => {
                     let _ = respond_to.send(());
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -2137,7 +2149,10 @@ fn spawn_latched_counted_handle(
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
                     break;
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -2188,7 +2203,10 @@ fn spawn_gated_delete_handle(
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
                     break;
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -2242,7 +2260,10 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                         final_text: "ok".into(),
                     });
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -2287,7 +2308,10 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                         final_text: "ok".into(),
                     });
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -2636,7 +2660,10 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::Cancel { respond_to } => {
                     let _ = respond_to.send(());
                 }
-                SessionCommand::Compact { respond_to } => {
+                SessionCommand::Compact {
+                    focus: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {

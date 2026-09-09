@@ -746,7 +746,10 @@ mod tests {
         .unwrap();
         let before = chat.items().await.unwrap();
         let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Compact { respond_to: tx });
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
         let result = timeout(Duration::from_secs(2), rx)
             .await
             .expect("compact oneshot timed out")

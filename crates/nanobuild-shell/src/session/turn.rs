@@ -1044,7 +1044,10 @@ mod tests {
 
         seed_user_turns(&chat, 5, "a").await;
         let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Compact { respond_to: tx });
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
             Ok(true)
