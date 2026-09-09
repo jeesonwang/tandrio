@@ -141,7 +141,13 @@ impl TurnStatus {
             SessionEvent::Retrying { attempt } => {
                 self.set_activity(ActivityKind::Retrying { attempt: *attempt }, now);
             }
-            SessionEvent::ToolStarted {
+            SessionEvent::ToolCallPrepared {
+                call_id,
+                name,
+                summary,
+                ..
+            }
+            | SessionEvent::ToolStarted {
                 call_id,
                 name,
                 summary,
@@ -164,7 +170,6 @@ impl TurnStatus {
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::CompactionCompleted { .. }
-            | SessionEvent::ToolCallPrepared { .. }
             | SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::SkillInvocationUpdated { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
@@ -840,6 +845,100 @@ mod tests {
         assert!(
             !creating.contains("Responding…"),
             "TurnEnded still clears turn activity: {creating:?}"
+        );
+    }
+
+    #[test]
+    fn prepared_registers_running_tool_like_started() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "cargo test".into(),
+                display: None,
+            },
+            t0,
+        );
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Running cargo test…"),
+            "Prepared must register a running tool: {text:?}"
+        );
+    }
+
+    #[test]
+    fn phase_changed_does_not_clear_prepared_running_tool() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "cargo test".into(),
+                display: None,
+            },
+            t0,
+        );
+        status.apply_event(
+            &SessionEvent::ToolPhaseChanged {
+                call_id: "c1".into(),
+                phase: nanobuild_types::InvocationPhase::AwaitingPermission,
+            },
+            t0,
+        );
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Running cargo test…"),
+            "PhaseChanged must not clear the running tool: {text:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                outcome: nanobuild_types::InvocationOutcome::Succeeded,
+                summary: "exit 0".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            t0,
+        );
+        let waiting = line_text(&status, t0, 80, None);
+        assert!(
+            waiting.contains("Waiting for response…"),
+            "Finished still clears the running tool: {waiting:?}"
+        );
+    }
+
+    #[test]
+    fn skill_invocation_updated_does_not_enter_running_set() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::SkillInvocationUpdated {
+                prompt_id: "p1".into(),
+                phase: Some(nanobuild_types::InvocationPhase::Running),
+                outcome: None,
+                display: None,
+                error: None,
+            },
+            t0,
+        );
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Waiting for response…"),
+            "Skill events must not enter the tool running set: {text:?}"
+        );
+        assert!(
+            !text.contains("Running "),
+            "Skill events must not look like a running tool: {text:?}"
         );
     }
 }
