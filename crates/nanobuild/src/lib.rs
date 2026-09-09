@@ -1,5 +1,7 @@
 mod cli;
 mod config;
+#[cfg(test)]
+mod extensions_e2e_tests;
 mod extensions_ui;
 mod headless;
 mod input;

@@ -158,7 +158,7 @@ async fn immediate_prompt_waits_for_initialize_instead_of_sampling() {
     })
     .await;
     assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
-    let _ = rx;
+    drop(rx);
     spawned.handle.send(SessionCommand::Shutdown);
 }
 

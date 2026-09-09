@@ -167,6 +167,8 @@ MCP 服务器只在个人 `~/.nanobuild/config.toml` 声明。本版本不会自
 
 首期限制：无 OAuth / 浏览器登录、无 legacy SSE、无 MCP resources/prompts、无多媒体原生转发。HTTP 只支持 Streamable HTTP（`http`/`https`；除 loopback 外必须 https；禁止 URL userinfo；不跟随重定向；不复用 sampler 的 headers/cookies/API key）。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。远端 MCP 副作用不能由 `/rewind` 撤销。
 
+联合自动化验证（2026-09-09）：`cargo test -p nanobuild-shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `nanobuild_mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcp` reconnect、`/skill review`、Ctrl-C、clear/resume 和窄终端布局。
+
 ### Skill
 
 Skill 是含 `SKILL.md` 的目录。会话启动和 `/skills reload` 时发现。较近层覆盖较远层；同层 `.nanobuild/skills` 优先于 `.agents/skills`。扫描顺序：cwd（沿祖先到 git root）、`NANOBUILD_HOME/skills`（未设则为 `~/.nanobuild/skills`）、`~/.agents/skills`，然后是配置里的 `paths`。显式路径相对个人配置目录，`~/` 展开为用户 home。

@@ -167,6 +167,8 @@ MCP servers are declared only in the personal `~/.nanobuild/config.toml`. nanobu
 
 First-ship limits: no OAuth / browser login, no legacy SSE, no MCP resources or prompts, no native multimodal forwarding. HTTP is Streamable HTTP only (`http`/`https`; https except loopback; no URL userinfo; no redirects; sampler headers/cookies/API keys are not reused). Session startup waits at most 30s with up to 4 concurrent connects; shutdown grace is 2s. External MCP side effects cannot be undone by `/rewind`.
 
+Joint automated verification (2026-09-09): `cargo test -p nanobuild-shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `nanobuild_mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcp` reconnect, `/skill review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
+
 ### Skills
 
 Skills are directories with a `SKILL.md` file. nanobuild discovers them at session start and on `/skills reload`. Closer layers override farther ones; at the same layer `.nanobuild/skills` wins over `.agents/skills`. Scan order: cwd (and ancestors up to the git root), then `NANOBUILD_HOME/skills` (or `~/.nanobuild/skills`), `~/.agents/skills`, then `paths` from config. Explicit paths are relative to the personal config directory; `~/` expands to home.

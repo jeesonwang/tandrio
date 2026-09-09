@@ -143,6 +143,7 @@ impl ExecutedCall {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Preflight {
     Ready(ExecutedCall),
     Run(Box<PreparedCall>),
@@ -311,6 +312,7 @@ pub async fn execute_tool_calls(
                 let denied = coord.slots[index]
                     .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
                 coord.finish_once(index, denied);
+                #[allow(clippy::needless_range_loop)]
                 for rest in index + 1..calls.len() {
                     let skipped = coord.slots[rest].mcp_terminal(
                         InvocationOutcome::Skipped,
@@ -746,7 +748,11 @@ async fn execute_prepared(
     );
     let result = match prepared.invocation {
         PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &prepared.call.name, args).await,
-        PreparedInvocation::Skill(skill) => LoadSkillTool::run_prepared(&tool_ctx, skill).await,
+        PreparedInvocation::Skill(skill) => {
+            let result = LoadSkillTool::run_prepared(&tool_ctx, skill).await;
+            drop(tool_ctx);
+            result
+        }
     };
     drop(out_tx);
     match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {

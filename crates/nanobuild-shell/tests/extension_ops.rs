@@ -259,7 +259,7 @@ async fn immediate_prompt_waits_for_in_flight_initialize_instead_of_sampling() {
         spawned.ops.snapshot().in_flight,
         Some(ExtensionOperationKind::Initialize)
     );
-    let _ = rx;
+    drop(rx);
 }
 
 #[tokio::test]

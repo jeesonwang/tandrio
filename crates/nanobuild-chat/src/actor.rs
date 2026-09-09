@@ -413,6 +413,7 @@ fn record_usage(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reseed_after_compaction(
     persistence: &ChatPersistence,
     items: &[ConversationItem],

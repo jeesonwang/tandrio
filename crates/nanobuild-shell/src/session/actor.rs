@@ -374,6 +374,7 @@ impl SessionActor {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_extension_completed(
         &mut self,
         operation_id: String,

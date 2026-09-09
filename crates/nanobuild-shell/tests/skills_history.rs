@@ -157,6 +157,7 @@ async fn call_load_skill(ctx: &TurnCtx, call_id: &str, args: &str) {
         .unwrap();
 }
 
+#[allow(clippy::type_complexity)]
 fn tool_contents(
     items: &[ConversationItem],
 ) -> Vec<(
