@@ -11,6 +11,8 @@ pub enum SlashCommand {
         target: Option<String>,
     },
     Resume,
+    McpList,
+    McpReconnect(String),
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -61,10 +63,32 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/resume",
                 usage: "/resume",
             },
+            "/mcp" => parse_mcp_command(parts),
             other => SlashCommand::Unknown(other.to_string()),
         });
     }
     ParsedInput::Prompt(line.to_string())
+}
+
+const MCP_USAGE: &str = "/mcp [reconnect <server>]";
+
+fn parse_mcp_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+    match parts.next() {
+        None => SlashCommand::McpList,
+        Some("reconnect") => match (parts.next(), parts.next()) {
+            (Some(server), None) if !server.is_empty() => {
+                SlashCommand::McpReconnect(server.to_string())
+            }
+            _ => SlashCommand::InvalidUsage {
+                command: "/mcp",
+                usage: MCP_USAGE,
+            },
+        },
+        Some(_) => SlashCommand::InvalidUsage {
+            command: "/mcp",
+            usage: MCP_USAGE,
+        },
+    }
 }
 
 pub fn split_continuation(line: &str) -> Option<String> {
@@ -112,6 +136,46 @@ mod tests {
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/resume",
                 usage: "/resume"
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_mcp_list_and_reconnect() {
+        assert!(matches!(
+            parse_input("/mcp"),
+            ParsedInput::Slash(SlashCommand::McpList)
+        ));
+        assert!(matches!(
+            parse_input("/mcp reconnect docs"),
+            ParsedInput::Slash(SlashCommand::McpReconnect(ref s)) if s == "docs"
+        ));
+        assert!(matches!(
+            parse_input("/mcp reconnect"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/mcp",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_input("/mcp unknown"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/mcp",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_input("/mcp extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/mcp",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_input("/mcp reconnect docs extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/mcp",
+                ..
             })
         ));
     }

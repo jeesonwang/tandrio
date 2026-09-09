@@ -251,6 +251,7 @@ impl TranscriptModel {
             SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::SkillInvocationUpdated { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. } => {}
             SessionEvent::ToolOutputDelta {
                 call_id,

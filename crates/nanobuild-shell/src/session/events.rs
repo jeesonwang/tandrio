@@ -111,6 +111,12 @@ pub enum SessionEvent {
         in_flight: bool,
         error: Option<String>,
     },
+    McpServersUpdated {
+        epoch: u64,
+        operation_id: String,
+        generation: u64,
+        servers: Vec<nanobuild_mcp::McpServerInfo>,
+    },
     TurnPreparing {
         prompt_id: String,
         step: TurnPreparation,

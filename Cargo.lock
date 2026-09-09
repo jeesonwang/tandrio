@@ -1312,6 +1312,7 @@ dependencies = [
  "futures",
  "nanobuild-agent",
  "nanobuild-chat",
+ "nanobuild-mcp",
  "nanobuild-sampler",
  "nanobuild-shell",
  "nanobuild-tools",

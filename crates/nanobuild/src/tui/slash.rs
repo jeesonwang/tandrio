@@ -46,6 +46,11 @@ const COMMANDS: &[SlashEntry] = &[
         tab: "/rewind ",
     },
     SlashEntry {
+        command: "/mcp",
+        help: "List MCP servers or reconnect one",
+        tab: "/mcp",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit",
@@ -89,7 +94,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 9);
+        assert_eq!(slash_matches("/").len(), 10);
     }
 
     #[test]
@@ -117,6 +122,7 @@ mod tests {
                 ("/delete", "Delete this session", "/delete"),
                 ("/compact", "Compact conversation history", "/compact"),
                 ("/rewind", "Rewind to a previous turn", "/rewind "),
+                ("/mcp", "List MCP servers or reconnect one", "/mcp"),
                 ("/exit", "Quit the application", "/exit"),
             ]
         );

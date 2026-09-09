@@ -40,7 +40,7 @@ fn default_tool() -> u64 {
     DEFAULT_TOOL_TIMEOUT_SEC
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct McpServerConfig {
     #[serde(default, skip)]
     pub name: String,

@@ -122,20 +122,33 @@ impl SessionHandle {
         self.extensions.mcp_snapshot()
     }
 
+    pub fn mcp_status(&self) -> Vec<nanobuild_mcp::McpServerInfo> {
+        self.extensions.mcp_status()
+    }
+
     pub fn submit_reconnect(&self) -> SubmittedOperation {
-        self.submit_extension_op(true)
+        self.submit_mcp_reconnect_inner(None)
+    }
+
+    pub fn submit_mcp_reconnect(&self, server: String) -> SubmittedOperation {
+        self.submit_mcp_reconnect_inner(Some(server))
     }
 
     pub fn submit_reload(&self) -> SubmittedOperation {
-        self.submit_extension_op(false)
+        self.submit_extension_op(false, None)
     }
 
-    fn submit_extension_op(&self, reconnect: bool) -> SubmittedOperation {
+    fn submit_mcp_reconnect_inner(&self, server: Option<String>) -> SubmittedOperation {
+        self.submit_extension_op(true, server)
+    }
+
+    fn submit_extension_op(&self, reconnect: bool, server: Option<String>) -> SubmittedOperation {
         let operation_id = uuid::Uuid::now_v7().to_string();
         let (tx, rx) = oneshot::channel();
         let cmd = if reconnect {
             SessionCommand::Reconnect {
                 operation_id: operation_id.clone(),
+                server,
                 respond_to: tx,
             }
         } else {

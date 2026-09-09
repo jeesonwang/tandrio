@@ -10,7 +10,8 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
-- 八个工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）
+- 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）
+- 从个人 `~/.nanobuild/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcp` 列出状态，`/mcp reconnect <server>` 在空闲时重连）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
@@ -67,7 +68,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact`、`/rewind`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact`、`/rewind`、`/mcp`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
 
 ## 配置
 
@@ -98,14 +99,34 @@ auto_compact_threshold_percent = 85
 # 默认：敏感 read/edit deny 开启、写边界开启、bash 不受限（无 OS sandbox）。
 # [[permission.rules]]
 # action = "deny"          # 缺省即 deny；只写 tool = "read" 且缺 pattern = 拒绝全部 read
-# tool = "bash"            # any / bash / edit / read
+# tool = "bash"            # any / bash / edit / read / mcp
 # pattern = "rm *"
+# [[permission.rules]]
+# tool = "mcp"
+# pattern = "docs__search"
+# action = "allow"
 # [permission]
 # disable_default_deny = false
 # [workspace]
 # writable_roots = ["/tmp/extra"]
 # enforce_boundary = true
 # bash_requires_sandbox = false  # true 时无 sandbox 即拒绝全部 bash，包括 --bypass
+
+# MCP 服务器只来自个人配置（不读仓库 .mcp.json）。每个服务器必须且只能设置 command 或 url。
+# 无效条目单独诊断并跳过，不影响其他有效服务器。
+# [mcp_servers.files]
+# command = "node"
+# args = ["/absolute/path/server.js"]
+# cwd = "/absolute/path/workspace"   # 相对 cwd 相对于配置文件目录解析
+# enabled = true                     # 默认 true
+# startup_timeout_sec = 10           # 1..=3600；默认 10
+# tool_timeout_sec = 60              # 1..=3600；默认 60
+# env = { MODE = "readonly" }
+# env_vars = ["FILES_TOKEN"]         # 从宿主环境取值；缺失是该服务配置错误
+# [mcp_servers.docs]
+# url = "https://mcp.example.com/mcp"
+# bearer_token_env_var = "DOCS_TOKEN"
+# headers = { "X-Tenant" = "example" }
 ```
 
 | 环境变量 | 默认 |
@@ -137,6 +158,14 @@ Provider opaque state（Messages thinking signature、Responses 原始 output it
 
 `/rewind` 列出剩余 user prompt，默认选最近一轮。`/rewind [N]` 跳过 picker，直接确认该 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。确认是卡片（`y` / `n` / Esc），不写入 transcript。缺失或已被 compact 的 target 在确认前拒绝。成功以 toast `rewound` 提示，只截断会话历史，工作区文件不变。未完成的 rewind 事务从 journal 恢复。
 
+### MCP
+
+MCP 服务器只在个人 `~/.nanobuild/config.toml` 声明。本版本不会自动读取仓库 `.mcp.json` 或项目配置。限定名是 `<server>__<tool>`（两段只允许 ASCII `[A-Za-z0-9_-]+`、不得含 `__`，总长最多 64）。默认权限为 Ask；`--accept-edits` 不会自动放行 MCP；显式 Deny 仍高于 `--bypass`。无头 `-p` 不等待 stdin：未满足 allow/bypass 的 Ask 会让该工具失败。
+
+`/mcp` 列出缓存中的状态、工具数量和最近一次脱敏错误，不会触发连接。`/mcp reconnect <server>` 仅在空闲时重连该服务器；正在运行的 turn 或已有扩展操作会返回 `busy`。Connecting 时 Ctrl-C 仍可取消。状态、错误、Debug 和 JSONL 持久化文件都不包含 URL query、头值、环境变量值、bearer token 和配置指纹。
+
+首期限制：无 OAuth / 浏览器登录、无 legacy SSE、无 MCP resources/prompts、无多媒体原生转发。HTTP 只支持 Streamable HTTP（`http`/`https`；除 loopback 外必须 https；禁止 URL userinfo；不跟随重定向；不复用 sampler 的 headers/cookies/API key）。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。远端 MCP 副作用不能由 `/rewind` 撤销。
+
 ## 仓库目录
 
 ```text
@@ -149,6 +178,7 @@ nanobuild/
 │   ├── nanobuild-types/
 │   ├── nanobuild-sampler/
 │   ├── nanobuild-tools/
+│   ├── nanobuild-mcp/
 │   ├── nanobuild-agent/
 │   ├── nanobuild-chat/
 │   ├── nanobuild-shell/
@@ -169,20 +199,23 @@ nanobuild/
 
 ```text
 nanobuild-shell   → nanobuild-agent, nanobuild-chat, nanobuild-sampler,
-                    nanobuild-tools, nanobuild-types
+                    nanobuild-mcp, nanobuild-tools, nanobuild-types
+nanobuild-mcp     → nanobuild-tools, nanobuild-types
 nanobuild-agent   → nanobuild-tools, nanobuild-types
 nanobuild-tools   → nanobuild-types
 nanobuild-chat    → nanobuild-types
 nanobuild-sampler → nanobuild-types
 ```
 
-`nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `types` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
+`nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `mcp` / `types` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
 
 ```mermaid
 flowchart BT
   types[nanobuild-types]
   sampler[nanobuild-sampler] --> types
   tools[nanobuild-tools] --> types
+  mcp[nanobuild-mcp] --> tools
+  mcp --> types
   agent[nanobuild-agent] --> tools
   agent --> types
   chat[nanobuild-chat] --> types
@@ -191,12 +224,14 @@ flowchart BT
   shell --> sampler
   shell --> tools
   shell --> types
+  shell --> mcp
   bin[nanobuild] --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
   bin --> types
   bin --> tools
+  bin --> mcp
 ```
 
 `PermissionHandle` 的 trait 在 `nanobuild-tools`。二进制 crate 把会话界面或无头实现注入 `SessionActor`。因此 `nanobuild` 依赖 `tools` 但不会成环。
@@ -208,6 +243,7 @@ flowchart BT
 | `nanobuild-types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
 | `nanobuild-tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
+| `nanobuild-mcp` | MCP stdio/HTTP 客户端、目录、`McpRuntime` |
 | `nanobuild-agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
 | `nanobuild-shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |

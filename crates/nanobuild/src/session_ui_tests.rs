@@ -457,6 +457,14 @@ fn parse_slash_commands() {
         })
     ));
     assert!(matches!(
+        parse_input("/mcp"),
+        ParsedInput::Slash(SlashCommand::McpList)
+    ));
+    assert!(matches!(
+        parse_input("/mcp reconnect docs"),
+        ParsedInput::Slash(SlashCommand::McpReconnect(ref s)) if s == "docs"
+    ));
+    assert!(matches!(
         parse_input("/yes"),
         ParsedInput::Slash(SlashCommand::Unknown(_))
     ));

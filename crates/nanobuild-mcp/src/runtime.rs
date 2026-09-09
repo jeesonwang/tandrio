@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nanobuild_tools::RegisteredTool;
+use nanobuild_tools::{RegisteredTool, ToolOrigin};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -26,17 +26,27 @@ pub enum McpServerStatus {
     Stopped,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerInfo {
+    pub name: String,
+    pub status: McpServerStatus,
+    pub tool_count: usize,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct McpRuntimeSnapshot {
     pub generation: u64,
     pub statuses: BTreeMap<String, McpServerStatus>,
     pub registrations: Vec<RegisteredTool>,
+    pub last_errors: BTreeMap<String, String>,
 }
 
 struct ServerSlot {
     status: McpServerStatus,
     client: Option<Arc<McpClient>>,
     registrations: Vec<RegisteredTool>,
+    last_error: Option<String>,
 }
 
 struct RuntimeState {
@@ -89,6 +99,7 @@ impl McpRuntime {
                     },
                     client: None,
                     registrations: Vec::new(),
+                    last_error: None,
                 },
             );
         }
@@ -120,7 +131,20 @@ impl McpRuntime {
                 .map(|(name, slot)| (name.clone(), slot.status))
                 .collect(),
             registrations: collect_registrations(&state.servers),
+            last_errors: state
+                .servers
+                .iter()
+                .filter_map(|(name, slot)| {
+                    slot.last_error
+                        .as_ref()
+                        .map(|error| (name.clone(), error.clone()))
+                })
+                .collect(),
         }
+    }
+
+    pub fn status_list(&self) -> Vec<McpServerInfo> {
+        self.snapshot().server_info()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -147,6 +171,21 @@ impl McpRuntime {
 
     pub fn has_enabled_servers(&self) -> bool {
         self.inner.configs.values().any(|config| config.enabled)
+    }
+
+    pub fn mark_connecting(&self) {
+        let mut state = self.inner.lock_state();
+        for (name, config) in &self.inner.configs {
+            if !config.enabled {
+                continue;
+            }
+            if let Some(slot) = state.servers.get_mut(name) {
+                if slot.status != McpServerStatus::Disabled {
+                    slot.status = McpServerStatus::Connecting;
+                    slot.last_error = None;
+                }
+            }
+        }
     }
 
     pub fn mark_dirty(&self, server: &str) {
@@ -503,6 +542,30 @@ fn watch_list_changed(inner: &Arc<Inner>, name: &str, client: &Arc<McpClient>) {
     });
 }
 
+impl McpRuntimeSnapshot {
+    pub fn server_info(&self) -> Vec<McpServerInfo> {
+        self.statuses
+            .iter()
+            .map(|(name, status)| {
+                let tool_count = self
+                    .registrations
+                    .iter()
+                    .filter(|registered| match &registered.origin {
+                        ToolOrigin::Mcp { server, .. } => server == name,
+                        _ => false,
+                    })
+                    .count();
+                McpServerInfo {
+                    name: name.clone(),
+                    status: *status,
+                    tool_count,
+                    last_error: self.last_errors.get(name).cloned(),
+                }
+            })
+            .collect()
+    }
+}
+
 fn set_ready(
     state: &mut RuntimeState,
     name: String,
@@ -513,10 +576,12 @@ fn set_ready(
         status: McpServerStatus::Stopped,
         client: None,
         registrations: Vec::new(),
+        last_error: None,
     });
     slot.status = McpServerStatus::Ready;
     slot.client = Some(client);
     slot.registrations = registrations;
+    slot.last_error = None;
 }
 
 fn set_status(
@@ -531,6 +596,12 @@ fn set_status(
         if !matches!(status, McpServerStatus::Ready) {
             slot.client = None;
         }
+        if matches!(
+            status,
+            McpServerStatus::Ready | McpServerStatus::Connecting | McpServerStatus::Disabled
+        ) {
+            slot.last_error = None;
+        }
     }
 }
 
@@ -540,7 +611,38 @@ fn fail_slot(state: &mut RuntimeState, name: &str, err: McpError) {
         slot.status = status;
         slot.registrations.clear();
         slot.client = None;
+        slot.last_error = Some(redact_status_error(&err.to_string()));
     }
+}
+
+fn redact_status_error(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        out.push_str(&rest[..scheme]);
+        let after = &rest[scheme..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        if let Some(query) = url.find('?') {
+            out.push_str(&url[..query]);
+            out.push_str("?…");
+        } else {
+            out.push_str(url);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    const MAX: usize = crate::MAX_SUMMARY_BYTES;
+    if out.len() > MAX {
+        let mut end = MAX;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
 }
 
 fn status_from_error(err: &McpError) -> McpServerStatus {

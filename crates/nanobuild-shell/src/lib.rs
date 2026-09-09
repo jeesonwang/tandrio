@@ -4,6 +4,7 @@ pub mod session;
 
 pub use extensions::ExtensionRuntime;
 pub use host::{AgentHost, HostError, SessionWiring};
+pub use nanobuild_mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use nanobuild_sampler::SamplerConfig;
 pub use session::{
     session_event_channel, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,

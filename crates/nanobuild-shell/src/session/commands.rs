@@ -43,6 +43,7 @@ pub enum SessionCommand {
     },
     Reconnect {
         operation_id: String,
+        server: Option<String>,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     Reload {

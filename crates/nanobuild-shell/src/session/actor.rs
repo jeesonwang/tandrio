@@ -206,7 +206,16 @@ impl SessionActor {
         if !self.turn_ctx.extensions.has_enabled_mcp_servers() {
             return;
         }
-        self.start_extension_op(ExtensionOperationKind::Initialize, None, None);
+        self.start_extension_op(ExtensionOperationKind::Initialize, None, None, None);
+    }
+
+    fn publish_mcp_status(&self, operation_id: &str, generation: u64) {
+        let _ = self.turn_ctx.events.send(SessionEvent::McpServersUpdated {
+            epoch: self.epoch,
+            operation_id: operation_id.to_string(),
+            generation,
+            servers: self.turn_ctx.extensions.mcp_status(),
+        });
     }
 
     fn start_extension_op(
@@ -214,12 +223,16 @@ impl SessionActor {
         kind: ExtensionOperationKind,
         operation_id: Option<String>,
         respond_to: Option<oneshot::Sender<Result<(), String>>>,
+        server: Option<String>,
     ) {
         let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let epoch = self.epoch;
         let generation = self.turn_ctx.extensions.generation();
         let cancel = CancellationToken::new();
-        let connecting = matches!(kind, ExtensionOperationKind::Initialize);
+        let connecting = matches!(
+            kind,
+            ExtensionOperationKind::Initialize | ExtensionOperationKind::Reconnect
+        );
         self.turn_ctx
             .extensions
             .begin_operation(&operation_id, kind, connecting);
@@ -234,15 +247,18 @@ impl SessionActor {
                 in_flight: true,
                 error: None,
             });
+        self.publish_mcp_status(&operation_id, generation);
         let ops = self.turn_ctx.extensions.clone();
         let cmd_tx = self.cmd_tx.clone();
         let worker_cancel = cancel.clone();
         let worker_id = operation_id.clone();
+        let worker_server = server;
         let join = tokio::spawn(async move {
             let result = match kind {
                 ExtensionOperationKind::Initialize => ops.run_initialize(&worker_cancel).await,
                 ExtensionOperationKind::Reconnect | ExtensionOperationKind::Reload => {
-                    ops.run_reconnect_or_reload(kind, &worker_cancel).await
+                    ops.run_reconnect_or_reload(kind, &worker_cancel, worker_server.as_deref())
+                        .await
                 }
             };
             let status = ops.status_from_runtime().unwrap_or(match (kind, &result) {
@@ -344,13 +360,14 @@ impl SessionActor {
             .turn_ctx
             .events
             .send(SessionEvent::ExtensionOperationUpdated {
-                operation_id,
+                operation_id: operation_id.clone(),
                 epoch,
                 generation: next_generation,
                 kind,
                 in_flight: false,
                 error,
             });
+        self.publish_mcp_status(&operation_id, next_generation);
     }
 
     fn submit_idle_extension_op(
@@ -358,6 +375,7 @@ impl SessionActor {
         kind: ExtensionOperationKind,
         operation_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
+        server: Option<String>,
     ) {
         if self.running.is_some() || self.extension_op.is_some() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
@@ -367,7 +385,7 @@ impl SessionActor {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
-        self.start_extension_op(kind, Some(operation_id), Some(respond_to));
+        self.start_extension_op(kind, Some(operation_id), Some(respond_to), server);
     }
 
     async fn run_manual_compact(
@@ -556,12 +574,14 @@ impl SessionActor {
                     }
                     Some(SessionCommand::Reconnect {
                         operation_id,
+                        server,
                         respond_to,
                     }) => {
                         self.submit_idle_extension_op(
                             ExtensionOperationKind::Reconnect,
                             operation_id,
                             respond_to,
+                            server,
                         );
                     }
                     Some(SessionCommand::Reload {
@@ -572,6 +592,7 @@ impl SessionActor {
                             ExtensionOperationKind::Reload,
                             operation_id,
                             respond_to,
+                            None,
                         );
                     }
                     Some(SessionCommand::ExtensionCompleted {

@@ -120,6 +120,7 @@ impl ServerHandler for FixtureServer {
         let mode = self.mode;
         let round = self.catalog_round();
         self.list_calls.fetch_add(1, Ordering::SeqCst);
+        append_call_log("list");
         let delay = list_delay();
         let hang_this_refresh = mode == FixtureMode::HangRefresh
             && round >= 1
@@ -198,6 +199,7 @@ impl ServerHandler for FixtureServer {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    append_call_log("spawn");
     let server = FixtureServer {
         mode: FixtureMode::from_env(),
         list_calls: Arc::new(AtomicU64::new(0)),

@@ -548,7 +548,7 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
         let ops = ops.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            ops.run_reconnect_or_reload(ExtensionOperationKind::Reconnect, &cancel)
+            ops.run_reconnect_or_reload(ExtensionOperationKind::Reconnect, &cancel, None)
                 .await
         })
     };
@@ -581,7 +581,7 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
     let reload_cancel = CancellationToken::new();
     reload_cancel.cancel();
     let reload = ops
-        .run_reconnect_or_reload(ExtensionOperationKind::Reload, &reload_cancel)
+        .run_reconnect_or_reload(ExtensionOperationKind::Reload, &reload_cancel, None)
         .await;
     assert_eq!(reload, Err("cancelled".into()));
     ops.apply_mcp_tools(&bridge);

@@ -173,6 +173,7 @@ impl TurnStatus {
             | SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::SkillInvocationUpdated { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. } => {}
         }
     }

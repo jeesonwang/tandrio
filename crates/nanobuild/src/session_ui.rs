@@ -16,6 +16,7 @@ use nanobuild_tools::PermissionDecision;
 use nanobuild_types::ConversationItem;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::extensions_ui::format_mcp_status;
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind, TuiView};
@@ -424,6 +425,8 @@ fn install_prepared_session(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    mcp_cache: &mut Vec<nanobuild_mcp::McpServerInfo>,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<PendingRewind>,
@@ -445,6 +448,8 @@ fn install_prepared_session(
     *cancel_ack = None;
     *compact_rx = None;
     *rewind_rx = None;
+    *mcp_rx = None;
+    *mcp_cache = handle.mcp_status();
     *delete_rx = None;
     *pending_line = None;
     *pending_rewind = None;
@@ -799,6 +804,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
     let mut compact_rx: Option<oneshot::Receiver<Result<bool, String>>> = None;
     let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
+    let mut mcp_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
+    let mut mcp_cache = handle.mcp_status();
     let mut delete_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
     let mut delete_overlay_open = false;
     let mut pending_rewind: Option<PendingRewind> = None;
@@ -830,16 +837,27 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
                 dismiss_delete_overlay(&mut delete_overlay_open, view);
+                let name = ask.display_name();
                 if let Some(preview) = &ask.preview {
-                    view.set_permission_preview(&ask.name, preview);
+                    view.set_permission_preview(&name, preview);
                 } else {
-                    view.set_permission_ask(Some((&ask.name, &ask.summary)));
+                    view.set_permission_ask(Some((&name, &ask.summary)));
                 }
                 active_ask = Some(ask);
             },
             event = events.recv(), if delete_rx.is_none() => match event {
                 Some(event) => {
                     view.apply_event(&event);
+                    if let SessionEvent::McpServersUpdated {
+                        epoch,
+                        servers,
+                        ..
+                    } = &event
+                    {
+                        if *epoch == handle.extension_snapshot().epoch {
+                            mcp_cache = servers.clone();
+                        }
+                    }
                     if matches!(event, SessionEvent::PromptQueueState { .. }) {
                         queue.apply(&event);
                         view.set_queue(&queue);
@@ -904,6 +922,20 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     Some(Ok(Ok(false))) => view.system("nothing to compact", SystemKind::Info),
                     Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
                     Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
+                }
+            },
+            mcp = async {
+                match mcp_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if mcp_rx.is_some() => {
+                mcp_rx = None;
+                mcp_cache = handle.mcp_status();
+                match mcp {
+                    Some(Ok(Ok(()))) => view.system("mcp reconnect completed", SystemKind::Info),
+                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
+                    Some(Err(_)) | None => view.system("mcp reconnect failed", SystemKind::Error),
                 }
             },
             deleted = async {
@@ -974,6 +1006,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut cancel_ack,
                         &mut compact_rx,
                         &mut rewind_rx,
+                        &mut mcp_rx,
+                        &mut mcp_cache,
                         &mut delete_rx,
                         &mut pending_line,
                         &mut pending_rewind,
@@ -1004,6 +1038,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut cancel_ack,
                         &mut compact_rx,
                         &mut rewind_rx,
+                        &mut mcp_rx,
+                        &mcp_cache,
                         &mut delete_rx,
                         &mut delete_overlay_open,
                         &mut pending_rewind,
@@ -1045,6 +1081,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut cancel_ack,
                             &mut compact_rx,
                             &mut rewind_rx,
+                            &mut mcp_rx,
+                            &mcp_cache,
                             &mut delete_rx,
                             &mut delete_overlay_open,
                             &mut pending_rewind,
@@ -1345,6 +1383,8 @@ async fn dispatch_input(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    mcp_cache: &[nanobuild_mcp::McpServerInfo],
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
@@ -1369,6 +1409,8 @@ async fn dispatch_input(
                 cancel_ack,
                 compact_rx,
                 rewind_rx,
+                mcp_rx,
+                mcp_cache,
                 delete_overlay_open,
                 pending_rewind,
                 after_cancel,
@@ -1476,14 +1518,15 @@ async fn dispatch_input(
                 return None;
             }
             let had_ask = active_ask.is_some();
-            let busy = cancellable_busy(queue, compact_rx) || had_ask;
+            let connecting = handle.extension_snapshot().in_flight.is_some();
+            let busy = cancellable_busy(queue, compact_rx) || had_ask || connecting;
             if !busy && !view.input_is_empty() {
                 view.clear_input();
             } else if let Some(code) = handle_ctrl_c(
                 handle,
                 active_ask,
                 cancel_ack,
-                cancellable_busy(queue, compact_rx),
+                cancellable_busy(queue, compact_rx) || connecting,
             ) {
                 return Some(code);
             } else {
@@ -1556,6 +1599,8 @@ async fn handle_line(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    mcp_cache: &[nanobuild_mcp::McpServerInfo],
     delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
@@ -1746,6 +1791,16 @@ async fn handle_line(
                 handle_exit(handle, false).await;
                 return Some(0);
             }
+        }
+        ParsedInput::Slash(SlashCommand::McpList) => {
+            for line in format_mcp_status(mcp_cache) {
+                view.system(&line, SystemKind::Info);
+            }
+        }
+        ParsedInput::Slash(SlashCommand::McpReconnect(server)) => {
+            let submitted = handle.submit_mcp_reconnect(server.clone());
+            *mcp_rx = Some(submitted.completion);
+            view.system(&format!("reconnecting {server}"), SystemKind::Info);
         }
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
@@ -2125,6 +2180,8 @@ mod tests {
         let mut cancel_ack = None;
         let mut compact_rx = None;
         let mut rewind_rx = None;
+        let mut mcp_rx = None;
+        let mut mcp_cache = handle.mcp_status();
         let mut delete_rx = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
@@ -2139,6 +2196,8 @@ mod tests {
             &mut cancel_ack,
             &mut compact_rx,
             &mut rewind_rx,
+            &mut mcp_rx,
+            &mut mcp_cache,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,

@@ -244,6 +244,14 @@ impl ExtensionOps {
             .map(|runtime| runtime.snapshot())
     }
 
+    pub fn mcp_status(&self) -> Vec<nanobuild_mcp::McpServerInfo> {
+        self.inner
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.status_list())
+            .unwrap_or_default()
+    }
+
     pub fn mark_dirty(&self) {
         if let Some(runtime) = &self.inner.runtime {
             for (name, status) in runtime.snapshot().statuses {
@@ -337,6 +345,9 @@ impl ExtensionOps {
             self.inner.initialize_started.fetch_add(1, Ordering::SeqCst);
         }
         if connecting {
+            if let Some(runtime) = &self.inner.runtime {
+                runtime.mark_connecting();
+            }
             *self.inner.status.lock().expect("status") = ExtensionServerStatus::Connecting;
         }
         self.inner.progress.notify_waiters();
@@ -528,6 +539,7 @@ impl ExtensionOps {
         &self,
         kind: ExtensionOperationKind,
         cancel: &CancellationToken,
+        server: Option<&str>,
     ) -> Result<(), String> {
         if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
             return Err("cancelled".into());
@@ -537,13 +549,17 @@ impl ExtensionOps {
         };
         match kind {
             ExtensionOperationKind::Reconnect | ExtensionOperationKind::Reload => {
-                let names: Vec<String> = runtime
-                    .snapshot()
-                    .statuses
-                    .into_iter()
-                    .filter(|(_, status)| *status != McpServerStatus::Disabled)
-                    .map(|(name, _)| name)
-                    .collect();
+                let names: Vec<String> = if let Some(server) = server {
+                    vec![server.to_string()]
+                } else {
+                    runtime
+                        .snapshot()
+                        .statuses
+                        .into_iter()
+                        .filter(|(_, status)| *status != McpServerStatus::Disabled)
+                        .map(|(name, _)| name)
+                        .collect()
+                };
                 for name in names {
                     if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
                         return Err("cancelled".into());

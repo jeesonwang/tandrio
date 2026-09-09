@@ -13,11 +13,12 @@ pub use catalog::normalize_input_schema;
 pub use client::McpClient;
 pub use config::{
     config_fingerprint, resolve_http_config, McpError, McpServerConfig, ResolvedHttpConfig,
-    ResolvedSecrets,
+    ResolvedSecrets, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC, MAX_TIMEOUT_SEC,
+    MIN_TIMEOUT_SEC,
 };
 pub use names::qualified_name;
 pub use output::render_result;
-pub use runtime::{McpRuntime, McpRuntimeSnapshot, McpServerStatus};
+pub use runtime::{McpRuntime, McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
 
 use std::path::{Path, PathBuf};
 
