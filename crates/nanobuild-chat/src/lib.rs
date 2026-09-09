@@ -9,8 +9,8 @@ mod session_id;
 pub mod usage;
 
 pub use compact::{
-    assemble_compacted_history, is_compactable, last_user_index, split_for_compact,
-    CompactAssembleError, CompactSplit, CONTINUATION_PREFIX,
+    assemble_compacted_history, is_compactable, last_user_index, CompactAssembleError,
+    CONTINUATION_PREFIX,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use nanobuild_types::UsageCompleteness;

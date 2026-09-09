@@ -108,6 +108,7 @@ pub async fn process_conversation_turn(
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut tool_turn_count = 1u32;
     let mut compacted = false;
+    let mut auto_compact_suppressed = false;
     loop {
         if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
             return TurnOutcome::StationarityEnded;
@@ -140,13 +141,14 @@ pub async fn process_conversation_turn(
             .ledger
             .effective_input_tokens(token_estimate.input_tokens());
         if !compacted
+            && !auto_compact_suppressed
             && super::compact::should_auto_compact(
                 estimated_input_tokens,
                 ctx.sampler.context_window(),
                 ctx.sampler.auto_compact_threshold_percent(),
             )
         {
-            match super::compact::compact_chat(&ctx, &cancel).await {
+            match super::compact::compact_chat(&ctx, &cancel, None).await {
                 Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                     compacted = true;
                     continue;
@@ -154,6 +156,9 @@ pub async fn process_conversation_turn(
                 Ok(super::compact::CompactOutcome::NothingToCompact) => {}
                 Ok(super::compact::CompactOutcome::Cancelled) => {
                     return TurnOutcome::Cancelled;
+                }
+                Ok(super::compact::CompactOutcome::Failed { .. }) => {
+                    auto_compact_suppressed = true;
                 }
                 Err(error) => return persistence_outcome(&ctx.events, error),
             }
@@ -181,12 +186,13 @@ pub async fn process_conversation_turn(
                 if !should_compact {
                     return sample_error(&ctx.events, error).into_outcome();
                 }
-                match super::compact::compact_chat(&ctx, &cancel).await {
+                match super::compact::compact_chat(&ctx, &cancel, None).await {
                     Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                         compacted = true;
                         continue;
                     }
-                    Ok(super::compact::CompactOutcome::NothingToCompact) => {
+                    Ok(super::compact::CompactOutcome::NothingToCompact)
+                    | Ok(super::compact::CompactOutcome::Failed { .. }) => {
                         return sample_error(&ctx.events, error).into_outcome();
                     }
                     Ok(super::compact::CompactOutcome::Cancelled) => {
@@ -457,6 +463,14 @@ mod tests {
             request_id: String::new(),
             response: ConversationResponse::assistant(text, vec![]),
         }])
+    }
+
+    fn compacted_summary(marker: &str) -> String {
+        format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+    }
+
+    fn completed_compact_summary(marker: &str) -> ScriptedResponse {
+        completed_text(&compacted_summary(marker))
     }
 
     fn scripted_items(items: Vec<ConversationItem>) -> ScriptedResponse {
@@ -927,7 +941,7 @@ mod tests {
             let (sampler, _) = scripted_handle_with_limits(
                 vec![
                     completed_with_usage("ok", usage.clone()),
-                    completed_text("summary"),
+                    completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
                 64,
@@ -976,7 +990,10 @@ mod tests {
             assert!(
                 items.iter().any(|item| matches!(
                     item,
-                    ConversationItem::SystemReminder(reminder) if reminder.content == "summary"
+                    ConversationItem::SystemReminder(reminder)
+                        if reminder.content.contains(
+                            "This session is being continued from a previous conversation"
+                        ) && reminder.content.contains("summary")
                 )),
                 "next round must auto-compact using the full local estimate: {items:?}"
             );
@@ -998,7 +1015,7 @@ mod tests {
                     ..Default::default()
                 }),
             ),
-            completed_text("sum"),
+            completed_compact_summary("sum"),
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),

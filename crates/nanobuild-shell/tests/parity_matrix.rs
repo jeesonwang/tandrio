@@ -51,6 +51,14 @@ fn completed_text(text: &str) -> ScriptedResponse {
     }])
 }
 
+fn compacted_summary(marker: &str) -> String {
+    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+}
+
+fn completed_compact_summary(marker: &str) -> ScriptedResponse {
+    completed_text(&compacted_summary(marker))
+}
+
 fn completed_items(items: Vec<ConversationItem>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -570,7 +578,7 @@ async fn compact_keeps_scaled_authoritative_total() {
         completed_with_usage("a1", 10_000),
         completed_with_usage("a2", 10_000),
         completed_with_usage("a3", 10_000),
-        completed_text("summary"),
+        completed_compact_summary("summary"),
     ])
     .await;
     for (id, text) in [("p1", "u1"), ("p2", "u2"), ("p3", "u3")] {
@@ -598,7 +606,7 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() {
         completed_text("a1"),
         completed_text("a2"),
         completed_text("a3"),
-        completed_text("summary"),
+        completed_compact_summary("summary"),
     ])
     .await;
     for (id, text) in [("p1", "u1"), ("p2", "u2"), ("p3", "u3")] {
@@ -615,7 +623,9 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() {
     );
     assert_eq!(compact_and_wait(&spawned.handle).await, Ok(true));
     let compacted = spawned.chat.items().await.unwrap();
-    assert_eq!(user_indices(&compacted), vec![2, 3]);
+    assert_eq!(user_indices(&compacted), vec![3]);
+    let rejected = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert_ne!(rejected.message, "rewound");
     let report = rewind_and_wait(&spawned.handle, Some(3)).await;
     assert!(
         report.conflicts.is_empty() && report.taints.is_empty(),
@@ -623,10 +633,10 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() {
     );
     assert_eq!(report.target, Some(3));
     let rewound = spawned.chat.items().await.unwrap();
-    assert_eq!(user_indices(&rewound), vec![2]);
-    assert!(!rewound.iter().any(|item| {
-        matches!(item, ConversationItem::User(user) if user.prompt_index == Some(3))
-    }));
+    assert!(matches!(rewound.first(), Some(ConversationItem::System(_))));
+    assert!(!rewound
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(_))));
 }
 
 #[tokio::test]

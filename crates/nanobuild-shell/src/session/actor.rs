@@ -174,7 +174,7 @@ impl SessionActor {
     ) -> bool {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
-        let work = compact_chat(&ctx, &cancel);
+        let work = compact_chat(&ctx, &cancel, None);
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
         let mut shutting_down = false;
@@ -224,6 +224,7 @@ impl SessionActor {
             Ok(CompactOutcome::Compacted { .. }) => Ok(true),
             Ok(CompactOutcome::NothingToCompact) => Ok(false),
             Ok(CompactOutcome::Cancelled) => Err("compact cancelled".into()),
+            Ok(CompactOutcome::Failed { message }) => Err(message),
             Err(error) => Err(error.to_string()),
         };
         let _ = respond_to.send(command_result);

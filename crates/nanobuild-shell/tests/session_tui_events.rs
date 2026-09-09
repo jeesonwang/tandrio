@@ -28,6 +28,14 @@ fn completed_text(text: &str) -> ScriptedResponse {
     }])
 }
 
+fn compacted_summary(marker: &str) -> String {
+    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+}
+
+fn completed_compact_summary(marker: &str) -> ScriptedResponse {
+    completed_text(&compacted_summary(marker))
+}
+
 async fn spawn_session(scripts: Vec<ScriptedResponse>) -> SessionHandle {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
@@ -129,7 +137,7 @@ async fn compact_success_emits_usage_and_summary() {
         completed_text("a"),
         completed_text("b"),
         completed_text("c"),
-        completed_text("summary"),
+        completed_compact_summary("summary"),
     ];
     let handle = spawn_session(scripts).await;
     let mut ev = handle.subscribe().unwrap();
@@ -141,10 +149,7 @@ async fn compact_success_emits_usage_and_summary() {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Compact { respond_to: tx });
     let compacted = rx.await.unwrap().expect("compact command");
-    assert!(
-        compacted,
-        "3 user turns with KEEP=2 must compact the middle"
-    );
+    assert!(compacted, "three completed turns must compact");
     let mut saw_usage = false;
     let mut summary = None;
     while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
@@ -252,7 +257,7 @@ async fn operation_compact_success_emits_started_usage_finished() {
         completed_text("a"),
         completed_text("b"),
         completed_text("c"),
-        completed_text("summary"),
+        completed_compact_summary("summary"),
     ];
     let handle = spawn_session(scripts).await;
     let mut ev = handle.subscribe().unwrap();
@@ -263,10 +268,7 @@ async fn operation_compact_success_emits_started_usage_finished() {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Compact { respond_to: tx });
     let compacted = rx.await.unwrap().expect("compact command");
-    assert!(
-        compacted,
-        "3 user turns with KEEP=2 must compact the middle"
-    );
+    assert!(compacted, "three completed turns must compact");
     let events = drain_pending(&mut ev);
     assert_started_usage_finished(&events, SessionOperation::Compacting);
 }
@@ -326,7 +328,7 @@ async fn operation_compact_nothing_to_compact_emits_no_operation_events() {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Compact { respond_to: tx });
     let compacted = rx.await.unwrap().expect("compact command");
-    assert!(!compacted, "history shorter than KEEP must not compact");
+    assert!(!compacted, "empty session must not compact");
     let events = drain_pending(&mut ev);
     assert!(
         operation_marks(&events, SessionOperation::Compacting).is_empty(),
@@ -397,7 +399,7 @@ async fn compact_then_thinking_turn_emits_no_extra_operation_events() {
         completed_text("a"),
         completed_text("b"),
         completed_text("c"),
-        completed_text("summary"),
+        completed_compact_summary("summary"),
         ScriptedResponse::Events(vec![
             SamplingEvent::ReasoningDelta {
                 request_id: String::new(),
@@ -422,10 +424,7 @@ async fn compact_then_thinking_turn_emits_no_extra_operation_events() {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Compact { respond_to: tx });
     let compacted = rx.await.unwrap().expect("compact command");
-    assert!(
-        compacted,
-        "3 user turns with KEEP=2 must compact the middle"
-    );
+    assert!(compacted, "three completed turns must compact");
     let compact_events = drain_pending(&mut ev);
     assert_started_usage_finished(&compact_events, SessionOperation::Compacting);
 

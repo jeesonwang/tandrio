@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use nanobuild_chat::{split_for_compact, ChatError, CompactSplit};
+use nanobuild_chat::{assemble_compacted_history, is_compactable, ChatError, CompactAssembleError};
 use nanobuild_sampler::estimate_request_token_budget;
 use nanobuild_types::{ConversationItem, ConversationRequest};
 use tokio_util::sync::CancellationToken;
@@ -30,14 +30,12 @@ impl Drop for SessionOperationGuard {
     }
 }
 
-pub const COMPACT_KEEP_USER_TURNS: usize = 2;
-pub const COMPACT_STUB: &str = "Earlier turns were dropped after a context overflow.";
 pub(crate) const MIN_SUMMARY_SEED_CHARS: usize = 500;
 pub(crate) const TOOL_OUTPUT_STUB: &str = "Output truncated for compaction";
 const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
+const MAX_SUMMARY_ATTEMPTS: usize = 3;
 
-const COMPACT_SUMMARIZER: &str = "Summarize the dropped conversation for a coding assistant. Keep file paths, decisions, and unfinished work. Be concise.";
 const SUMMARIZER_SYSTEM: &str = r#"Your task is to produce a faithful, concise summary of the conversation so far so that a successor assistant can continue the work after earlier turns are discarded. The successor will see the user's latest query plus this summary; it will not see tool calls or tool outputs.
 
 If earlier turns include a prior compaction summary, treat it as authoritative for the early history and carry still-relevant information forward.
@@ -57,21 +55,29 @@ pub(crate) enum CompactOutcome {
     },
     NothingToCompact,
     Cancelled,
+    Failed {
+        message: String,
+    },
 }
 
 pub async fn compact_chat(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
+    focus: Option<&str>,
 ) -> Result<CompactOutcome, ChatError> {
     let items = ctx.chat.items().await?;
-    let split = match split_for_compact(&items, COMPACT_KEEP_USER_TURNS) {
-        Some(split) => split,
-        None => return Ok(CompactOutcome::NothingToCompact),
-    };
+    if !is_compactable(&items) {
+        return Ok(CompactOutcome::NothingToCompact);
+    }
+    if !matches!(items.first(), Some(ConversationItem::System(_))) {
+        return Ok(CompactOutcome::Failed {
+            message: "compaction failed: no system message in conversation history".into(),
+        });
+    }
     let started_at = Instant::now();
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
     let before_tokens = estimated_context_tokens(ctx).await?;
-    let result = compact_after_split(ctx, cancel, split, before_tokens).await;
+    let result = compact_full_replace(ctx, cancel, focus, items, before_tokens).await;
     drop(guard);
     if let Ok(CompactOutcome::Compacted {
         before_tokens,
@@ -98,10 +104,17 @@ async fn estimated_context_tokens(ctx: &TurnCtx) -> Result<u64, ChatError> {
         .effective_input_tokens(estimate.input_tokens()))
 }
 
-async fn compact_after_split(
+enum CompactLadder {
+    ToolStub,
+    Budget,
+    Lossy,
+}
+
+async fn compact_full_replace(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
-    split: CompactSplit,
+    focus: Option<&str>,
+    items: Vec<ConversationItem>,
     before_tokens: u64,
 ) -> Result<CompactOutcome, ChatError> {
     if cancel.is_cancelled() {
@@ -110,42 +123,85 @@ async fn compact_after_split(
     let context_window = ctx.sampler.context_window();
     let base_budget = compact_input_budget(context_window);
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let mut summary = COMPACT_STUB.to_string();
-    for divisor in COMPACT_INPUT_STEPS {
-        let prefix_text = format_prefix(&split.prefix, base_budget / divisor);
-        let request = ConversationRequest::new(
-            ctx.provider_scope.clone(),
-            vec![
-                ConversationItem::system(COMPACT_SUMMARIZER),
-                ConversationItem::user(prefix_text),
-            ],
-            vec![],
-        );
-        let request_id = uuid::Uuid::now_v7().to_string();
-        let current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
-        ctx.sampler.submit(request_id.clone(), request);
-        let sampled = drain_sample(
-            ctx.sampler.clone(),
-            ctx.sampler_events.clone(),
-            &quiet_events,
-            cancel,
-            &request_id,
-        )
-        .await;
-        drop(current);
-        match sampled {
-            SampleOut::Response(response) if !response.text().is_empty() => {
-                summary = response.text();
-                break;
-            }
-            SampleOut::Outcome(TurnOutcome::Cancelled)
-            | SampleOut::Error(nanobuild_sampler::SamplingError::Cancelled) => {
+    let mut working = items.clone();
+    let mut last_error: Option<String> = None;
+    let mut cleaned = None;
+
+    'stages: for stage in [
+        CompactLadder::ToolStub,
+        CompactLadder::Budget,
+        CompactLadder::Lossy,
+    ] {
+        for attempt in 0..MAX_SUMMARY_ATTEMPTS {
+            if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
             }
-            SampleOut::Error(error) if error.is_context_overflow_hint() => {
-                continue;
+            let user_text = match stage {
+                CompactLadder::ToolStub => {
+                    let max_bytes = (base_budget.saturating_mul(4).min(usize::MAX as u64)) as usize;
+                    stub_oldest_tool_results(&mut working, max_bytes);
+                    flattened_text(&working)
+                }
+                CompactLadder::Budget => {
+                    format_prefix(&working, base_budget / COMPACT_INPUT_STEPS[attempt])
+                }
+                CompactLadder::Lossy => {
+                    format_prefix(&lossy_copy(&working), base_budget.saturating_mul(7) / 10)
+                }
+            };
+            let request = ConversationRequest::new(
+                ctx.provider_scope.clone(),
+                vec![
+                    ConversationItem::system(build_summarizer_system(focus)),
+                    ConversationItem::user(user_text),
+                ],
+                vec![],
+            );
+            let request_id = uuid::Uuid::now_v7().to_string();
+            let current =
+                CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+            ctx.sampler.submit(request_id.clone(), request);
+            let sampled = drain_sample(
+                ctx.sampler.clone(),
+                ctx.sampler_events.clone(),
+                &quiet_events,
+                cancel,
+                &request_id,
+            )
+            .await;
+            drop(current);
+            match sampled {
+                SampleOut::Outcome(TurnOutcome::Cancelled)
+                | SampleOut::Error(nanobuild_sampler::SamplingError::Cancelled) => {
+                    return Ok(CompactOutcome::Cancelled);
+                }
+                SampleOut::Error(error) if error.is_context_overflow_hint() => {
+                    last_error = Some(error.to_string());
+                    break;
+                }
+                SampleOut::Response(response) => {
+                    let text = response.text();
+                    if text.is_empty() || is_degenerate_summary(&text) {
+                        last_error = Some("compaction failed: empty summary".into());
+                        tokio::time::sleep(compact_retry_delay()).await;
+                        continue;
+                    }
+                    cleaned = Some(format_compact_summary(&text));
+                    break 'stages;
+                }
+                SampleOut::Error(error) => {
+                    last_error = Some(error.to_string());
+                    tokio::time::sleep(compact_retry_delay()).await;
+                }
+                SampleOut::Outcome(TurnOutcome::Error { message }) => {
+                    last_error = Some(message);
+                    tokio::time::sleep(compact_retry_delay()).await;
+                }
+                SampleOut::Outcome(_) => {
+                    last_error = Some("compaction failed: empty summary".into());
+                    tokio::time::sleep(compact_retry_delay()).await;
+                }
             }
-            SampleOut::Response(_) | SampleOut::Error(_) | SampleOut::Outcome(_) => break,
         }
     }
 
@@ -153,10 +209,20 @@ async fn compact_after_split(
         return Ok(CompactOutcome::Cancelled);
     }
 
-    let mut new_items = Vec::with_capacity(2 + split.tail.len());
-    new_items.push(split.system);
-    new_items.push(ConversationItem::system_reminder(summary));
-    new_items.extend(split.tail);
+    let Some(cleaned) = cleaned else {
+        return Ok(CompactOutcome::Failed {
+            message: last_error.unwrap_or_else(|| "compaction failed: empty summary".into()),
+        });
+    };
+
+    let new_items = match assemble_compacted_history(&items, &cleaned) {
+        Ok(new_items) => new_items,
+        Err(CompactAssembleError::MissingSystem) => {
+            return Ok(CompactOutcome::Failed {
+                message: "compaction failed: no system message in conversation history".into(),
+            });
+        }
+    };
     ctx.chat.replace_items(new_items).await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
@@ -167,6 +233,14 @@ async fn compact_after_split(
         before_tokens,
         after_tokens,
     })
+}
+
+fn compact_retry_delay() -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(3)
+    }
 }
 
 fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
@@ -373,6 +447,23 @@ fn lossy_copy(items: &[ConversationItem]) -> Vec<ConversationItem> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nanobuild_agent::AgentDefinition;
+    use nanobuild_chat::{ChatStateHandle, CONTINUATION_PREFIX};
+    use nanobuild_sampler::{
+        scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent,
+        ScriptedResponse,
+    };
+    use nanobuild_tools::AtomicPermission;
+    use nanobuild_types::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    use crate::{SessionCommand, TurnOutcome};
+
     use super::*;
 
     #[test]
@@ -593,5 +684,139 @@ mod tests {
             &lossy[3],
             ConversationItem::ToolResult(t) if t.content == TOOL_OUTPUT_STUB
         ));
+    }
+
+    fn completed_text(text: &str) -> ScriptedResponse {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(text, vec![]),
+        }])
+    }
+
+    fn context_overflow_error() -> SamplingError {
+        SamplingError::Api {
+            status: 400,
+            message: "prompt is too long for this model".into(),
+            error_code: Some("context_length_exceeded".into()),
+            should_retry: Some(false),
+        }
+    }
+
+    fn test_wiring() -> crate::SessionWiring {
+        crate::SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ))
+    }
+
+    async fn seed_user_turns(chat: &ChatStateHandle, n: usize, assistant_content: &str) {
+        for i in 1..=n {
+            chat.push_user_message(format!("u{i}")).await.unwrap();
+            chat.push_assistant(AssistantItem {
+                content: assistant_content.to_string(),
+                tool_calls: vec![],
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn degenerate_summary_three_times_fails_closed_without_rewriting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle((0..9).map(|_| completed_text("ok")).collect());
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("u1".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+        })
+        .await
+        .unwrap();
+        let before = chat.items().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact { respond_to: tx });
+        let result = timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("compact oneshot timed out")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "degenerate summaries must fail closed: {result:?}"
+        );
+        assert_eq!(chat.items().await.unwrap(), before);
+        assert!(!before.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+        assert!(!chat.items().await.unwrap().iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+    }
+
+    #[tokio::test]
+    async fn auto_compact_failure_suppresses_retry_and_samples_uncompressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let overflow_event = || {
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: context_overflow_error(),
+            }])
+        };
+        let (sampler, probe) = scripted_handle_with_limits(
+            vec![
+                overflow_event(),
+                overflow_event(),
+                overflow_event(),
+                completed_text("after fail"),
+            ],
+            64,
+            8,
+        );
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 5, &"x".repeat(400)).await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "go".into(),
+            text: "go".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "after fail".into()
+            }
+        );
+        let items = chat.items().await.unwrap();
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")));
+        assert!(!items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
     }
 }

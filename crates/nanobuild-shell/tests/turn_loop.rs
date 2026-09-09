@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
 use nanobuild_agent::{AgentDefinition, PermissionMode};
-use nanobuild_chat::ChatStateHandle;
+use nanobuild_chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use nanobuild_sampler::{
     scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
     ScriptedResponse,
@@ -148,6 +148,14 @@ impl PermissionHandle for RecordingPermission {
 
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![completed_event(text)])
+}
+
+fn compacted_summary(marker: &str) -> String {
+    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+}
+
+fn completed_compact_summary(marker: &str) -> ScriptedResponse {
+    completed_text(&compacted_summary(marker))
 }
 
 #[tokio::test]
@@ -786,7 +794,10 @@ async fn spawn_session_with_chat_context(
 #[tokio::test]
 async fn preflight_budget_compacts_before_first_user_sample() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
-        vec![completed_text("summary"), completed_text("after compact")],
+        vec![
+            completed_compact_summary("summary"),
+            completed_text("after compact"),
+        ],
         64,
     )
     .await;
@@ -799,10 +810,21 @@ async fn preflight_budget_compacts_before_first_user_sample() {
         }
     );
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
-    assert!(chat.items().await.unwrap().iter().any(|item| matches!(
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
         item,
-        ConversationItem::SystemReminder(reminder) if reminder.content == "summary"
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains(CONTINUATION_PREFIX) && reminder.content.contains("summary")
     )));
+    let users: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => Some(user.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(users.contains(&"go"));
+    assert!(!users.contains(&"u1"));
 }
 
 #[tokio::test]
@@ -834,20 +856,7 @@ async fn context_overflow_compacts_once_then_resamples() {
             request_id: String::new(),
             error: context_overflow_error(),
         }]),
-        ScriptedResponse::Events(vec![
-            SamplingEvent::TextDelta {
-                request_id: String::new(),
-                text: "sum".into(),
-            },
-            SamplingEvent::ReasoningDelta {
-                request_id: String::new(),
-                text: "compact-think".into(),
-            },
-            SamplingEvent::Completed {
-                request_id: String::new(),
-                response: ConversationResponse::assistant("sum", vec![]),
-            },
-        ]),
+        completed_compact_summary("sum"),
         ScriptedResponse::Events(vec![
             SamplingEvent::TextDelta {
                 request_id: String::new(),
@@ -896,7 +905,12 @@ async fn context_overflow_compacts_once_then_resamples() {
     assert!(matches!(items.first(), Some(ConversationItem::System(_))));
     assert!(matches!(
         items.get(1),
-        Some(ConversationItem::SystemReminder(r)) if r.content == "sum"
+        Some(ConversationItem::User(u)) if u.content == "go"
+    ));
+    assert!(matches!(
+        items.get(2),
+        Some(ConversationItem::SystemReminder(r))
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
     ));
     let users: Vec<_> = items
         .iter()
@@ -905,17 +919,20 @@ async fn context_overflow_compacts_once_then_resamples() {
             _ => None,
         })
         .collect();
-    assert_eq!(users, ["u5", "go"]);
+    assert_eq!(users, ["go"]);
     assert!(items
         .iter()
         .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
     assert!(!items
         .iter()
         .any(|i| matches!(i, ConversationItem::User(u) if u.content == "u1")));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "a1")));
 }
 
 #[tokio::test]
-async fn compact_sample_failure_uses_stub_without_session_error() {
+async fn compact_sample_failure_leaves_history_and_fails_overflow() {
     let (h, _, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
@@ -923,35 +940,34 @@ async fn compact_sample_failure_uses_stub_without_session_error() {
         }]),
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
-            error: SamplingError::Transport {
-                message: "summarizer down".into(),
-            },
+            error: context_overflow_error(),
         }]),
-        completed_text("after compact"),
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: context_overflow_error(),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: context_overflow_error(),
+        }]),
     ])
     .await;
     seed_user_turns(&chat, 5).await;
-    let mut ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "go").await;
-    assert_eq!(
-        outcome,
-        TurnOutcome::Completed {
-            final_text: "after compact".into()
-        }
-    );
-    let events = recv_until_ended(&mut ev).await;
     assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, SessionEvent::Error { .. })),
-        "compact sample failure must not emit SessionEvent::Error: {events:?}"
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "overflow compact failure must return the original error, got {outcome:?}"
     );
     let items = chat.items().await.unwrap();
-    assert!(matches!(
-        items.get(1),
-        Some(ConversationItem::SystemReminder(r))
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r)
             if r.content == "Earlier turns were dropped after a context overflow."
-    ));
+    )));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+    )));
 }
 
 #[tokio::test]
@@ -969,7 +985,7 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
                 },
                 SamplingEvent::Completed {
                     request_id: String::new(),
-                    response: ConversationResponse::assistant("sum", vec![]),
+                    response: ConversationResponse::assistant(compacted_summary("sum"), vec![]),
                 },
             ],
         },
@@ -1010,6 +1026,21 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         .expect("compact oneshot timed out")
         .unwrap();
     assert_eq!(compacted, Ok(true));
+    let skeleton = chat.items().await.unwrap();
+    assert!(skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content == "u5")));
+    assert!(skeleton.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
+    )));
+    assert!(!skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::ToolResult(_))));
+    assert!(!skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(_))));
     let outcome = timeout(Duration::from_secs(5), prompt_rx)
         .await
         .expect("prompt oneshot timed out")
@@ -1029,15 +1060,66 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         "manual compact sampling must not emit session deltas: {events:?}"
     );
     let items = chat.items().await.unwrap();
-    assert!(items
-        .iter()
-        .any(|i| matches!(i, ConversationItem::SystemReminder(r) if r.content == "sum")));
+    assert!(items.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
+    )));
     assert!(items
         .iter()
         .any(|i| matches!(i, ConversationItem::User(u) if u.content == "go")));
     assert!(items
         .iter()
         .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
+}
+
+#[tokio::test]
+async fn manual_compact_one_user_with_tools_replaces_history() {
+    let (h, _, chat) = spawn_session_with_chat(vec![completed_compact_summary("sum")]).await;
+    chat.push_indexed_user_message("only".into(), 1)
+        .await
+        .unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c1", "bash", "{}")],
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c1", "out"))
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact { respond_to: tx });
+    let compacted = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let items = chat.items().await.unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(matches!(
+        &items[1],
+        ConversationItem::User(u) if u.content == "only" && u.prompt_index == Some(1)
+    ));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(_))));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::Assistant(_))));
+}
+
+#[tokio::test]
+async fn manual_compact_user_without_assistant_is_nothing_to_compact() {
+    let (h, _, chat) = spawn_session_with_chat(vec![completed_text("unused")]).await;
+    chat.push_user_message("u1".into()).await.unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact { respond_to: tx });
+    let compacted = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(false));
 }
 
 #[tokio::test]
