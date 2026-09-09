@@ -1,5 +1,8 @@
 use std::future::Future;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -15,6 +18,9 @@ enum FixtureMode {
     Hang,
     RepeatCursor,
     ListChanged,
+    HangList,
+    HangRefresh,
+    FailRefresh,
 }
 
 impl FixtureMode {
@@ -23,6 +29,9 @@ impl FixtureMode {
             Some("hang") => Self::Hang,
             Some("repeat_cursor") => Self::RepeatCursor,
             Some("list_changed") => Self::ListChanged,
+            Some("hang_list") => Self::HangList,
+            Some("hang_refresh") => Self::HangRefresh,
+            Some("fail_refresh") => Self::FailRefresh,
             _ => Self::Normal,
         }
     }
@@ -30,6 +39,8 @@ impl FixtureMode {
 
 struct FixtureServer {
     mode: FixtureMode,
+    list_calls: Arc<AtomicU64>,
+    refresh_hung: Arc<AtomicBool>,
 }
 
 fn object_schema() -> Arc<rmcp::model::JsonObject> {
@@ -45,6 +56,24 @@ fn echo_tool() -> Tool {
 
 fn fail_tool() -> Tool {
     Tool::new("fail", "return isError", object_schema())
+}
+
+fn list_delay() -> Option<Duration> {
+    let ms = std::env::var("LIST_DELAY_MS").ok()?.parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
+fn append_call_log(name: &str) {
+    let Ok(path) = std::env::var("CALL_LOG") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{name}");
+    }
 }
 
 impl FixtureServer {
@@ -64,12 +93,19 @@ impl FixtureServer {
             _ => ListToolsResult::with_all_items(Vec::new()),
         }
     }
+
+    fn catalog_round(&self) -> u64 {
+        self.list_calls.load(Ordering::SeqCst) / 2
+    }
 }
 
 impl ServerHandler for FixtureServer {
     fn get_info(&self) -> ServerInfo {
         let mut builder = ServerCapabilities::builder().enable_tools();
-        if self.mode == FixtureMode::ListChanged {
+        if matches!(
+            self.mode,
+            FixtureMode::ListChanged | FixtureMode::HangRefresh | FixtureMode::FailRefresh
+        ) {
             builder = builder.enable_tool_list_changed();
         }
         ServerInfo::new(builder.build())
@@ -78,10 +114,41 @@ impl ServerHandler for FixtureServer {
     fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
         let cursor = request.and_then(|params| params.cursor);
-        std::future::ready(Ok(self.list_page(cursor.as_deref())))
+        let mode = self.mode;
+        let round = self.catalog_round();
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = list_delay();
+        let hang_this_refresh = mode == FixtureMode::HangRefresh
+            && round >= 1
+            && !self.refresh_hung.swap(true, Ordering::SeqCst);
+        async move {
+            if let Some(delay) = delay {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = context.ct.cancelled() => {
+                        return Err(ErrorData::internal_error("list delay cancelled", None));
+                    }
+                }
+            }
+            match mode {
+                FixtureMode::HangList => {
+                    context.ct.cancelled().await;
+                    return Err(ErrorData::internal_error("hung list", None));
+                }
+                FixtureMode::HangRefresh if hang_this_refresh => {
+                    context.ct.cancelled().await;
+                    return Err(ErrorData::internal_error("hung refresh", None));
+                }
+                FixtureMode::FailRefresh if round >= 1 => {
+                    return Err(ErrorData::internal_error("refresh failed", None));
+                }
+                _ => {}
+            }
+            Ok(self.list_page(cursor.as_deref()))
+        }
     }
 
     fn call_tool(
@@ -91,6 +158,7 @@ impl ServerHandler for FixtureServer {
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
         let mode = self.mode;
         async move {
+            append_call_log(request.name.as_ref());
             if mode == FixtureMode::Hang {
                 context.ct.cancelled().await;
                 return Ok(CallToolResult::error(vec![ContentBlock::text("hung")]).into());
@@ -116,7 +184,10 @@ impl ServerHandler for FixtureServer {
         &self,
         context: NotificationContext<RoleServer>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        let notify = self.mode == FixtureMode::ListChanged;
+        let notify = matches!(
+            self.mode,
+            FixtureMode::ListChanged | FixtureMode::HangRefresh | FixtureMode::FailRefresh
+        );
         async move {
             if notify {
                 let _ = context.peer.notify_tool_list_changed().await;
@@ -129,6 +200,8 @@ impl ServerHandler for FixtureServer {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = FixtureServer {
         mode: FixtureMode::from_env(),
+        list_calls: Arc::new(AtomicU64::new(0)),
+        refresh_hung: Arc::new(AtomicBool::new(false)),
     };
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;

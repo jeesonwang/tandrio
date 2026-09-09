@@ -8,6 +8,16 @@ use async_trait::async_trait;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::scripted_handle;
 use nanobuild_shell::session::tool_calls::{execute_tool_calls, ToolBatch};
+
+async fn run_tool_calls(
+    calls: Vec<nanobuild_types::ToolCall>,
+    ctx: &nanobuild_shell::TurnCtx,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolBatch {
+    let tools = ctx.bridge.snapshot();
+    execute_tool_calls(calls, ctx, cancel, &tools).await
+}
+
 use nanobuild_shell::{session_event_channel, SessionEventReceiver, TurnCtx, TurnOutcome};
 use nanobuild_tools::{
     AtomicPermission, ErasedTool, PermissionDecision, PermissionGrant, PermissionHandle,
@@ -257,7 +267,7 @@ async fn run_mcp_call(
         mvp_with_mcp(vec![registered]),
     )
     .await;
-    let batch = execute_tool_calls(
+    let batch = run_tool_calls(
         vec![tool_call("c1", name, arguments)],
         &ctx,
         &CancellationToken::new(),
@@ -549,7 +559,7 @@ async fn grants_are_scoped_to_server_and_fingerprint() {
         bridge.clone(),
     )
     .await;
-    execute_tool_calls(
+    run_tool_calls(
         vec![
             tool_call("a", "alpha__search", "{}"),
             tool_call("b", "beta__search", "{}"),
@@ -582,7 +592,7 @@ async fn grants_are_scoped_to_server_and_fingerprint() {
         bridge,
     )
     .await;
-    execute_tool_calls(
+    run_tool_calls(
         vec![tool_call("c", "alpha__search", "{}")],
         &ctx,
         &CancellationToken::new(),
@@ -706,7 +716,7 @@ async fn cancel_permission_wait_does_not_call_rpc() {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
     let exec = tokio::spawn(async move {
-        execute_tool_calls(
+        run_tool_calls(
             vec![tool_call("c1", "docs__search", "{}")],
             &ctx,
             &cancel_task,
@@ -751,7 +761,7 @@ async fn unknown_tool_fails_without_asking() {
         Arc::new(ToolBridge::mvp()),
     )
     .await;
-    execute_tool_calls(
+    run_tool_calls(
         vec![tool_call("c1", "mystery_tool", r#"{"x":1}"#)],
         &ctx,
         &CancellationToken::new(),

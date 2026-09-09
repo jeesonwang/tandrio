@@ -5,6 +5,7 @@ mod config;
 mod http;
 mod names;
 mod output;
+mod runtime;
 mod stdio;
 
 pub use adapter::McpToolAdapter;
@@ -16,6 +17,7 @@ pub use config::{
 };
 pub use names::qualified_name;
 pub use output::render_result;
+pub use runtime::{McpRuntime, McpRuntimeSnapshot, McpServerStatus};
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,10 @@ pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 pub const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 pub const SHUTDOWN_GRACE_SECS: u64 = 2;
+pub const MAX_CONCURRENT_STARTUPS: usize = 4;
+pub const SESSION_STARTUP_DEADLINE_SECS: u64 = 30;
+pub const MAX_TOOLS_PER_SESSION: usize = 512;
+pub const MAX_SESSION_SCHEMA_BYTES: usize = 512 * 1024;
 
 pub fn fixture_server_bin() -> PathBuf {
     fixture_bin(

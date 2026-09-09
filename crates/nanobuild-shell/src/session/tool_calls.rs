@@ -197,6 +197,7 @@ pub async fn execute_tool_calls(
     calls: Vec<ToolCall>,
     ctx: &TurnCtx,
     cancel: &CancellationToken,
+    tools: &nanobuild_tools::ToolSnapshot,
 ) -> ToolBatch {
     restore_agents_md_history(ctx).await;
     let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -218,7 +219,7 @@ pub async fn execute_tool_calls(
             break;
         }
 
-        let preflight = preflight_one(call, ctx, cancel);
+        let preflight = preflight_one(call, ctx, cancel, tools);
         tokio::pin!(preflight);
         let outcome = loop {
             tokio::select! {
@@ -274,8 +275,9 @@ pub async fn execute_tool_calls(
                 let ctx_task = ctx.clone();
                 let cancel_task = cancel.clone();
                 let done_tx = done_tx.clone();
+                let tools = tools.clone();
                 coord.slots[index].handle = Some(tokio::spawn(async move {
-                    let executed = execute_prepared(ctx_task, *prepared, cancel_task).await;
+                    let executed = execute_prepared(ctx_task, *prepared, cancel_task, tools).await;
                     let _ = done_tx.send(Completion {
                         index,
                         result: Ok(executed),
@@ -486,7 +488,12 @@ fn skipped_after_rejection_message(tool_name: &str) -> String {
     format!("Tool execution cancelled due to earlier permission rejection for tool `{tool_name}`")
 }
 
-async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToken) -> Preflight {
+async fn preflight_one(
+    call: &ToolCall,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    tools: &nanobuild_tools::ToolSnapshot,
+) -> Preflight {
     let args = match serde_json::from_str(&call.arguments) {
         Ok(args) => args,
         Err(error) => {
@@ -498,8 +505,7 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
         }
     };
 
-    let snapshot = ctx.bridge.snapshot();
-    let Some(registered) = snapshot.get(&call.name) else {
+    let Some(registered) = tools.get(&call.name) else {
         return Preflight::Ready(ExecutedCall::terminal(
             &call.name,
             InvocationOutcome::Failed,
@@ -596,6 +602,7 @@ async fn execute_prepared(
     ctx: TurnCtx,
     prepared: PreparedCall,
     cancel: CancellationToken,
+    tools: nanobuild_tools::ToolSnapshot,
 ) -> ExecutedCall {
     let name = prepared.call.name.clone();
     let call_id = prepared.call.id.clone();
@@ -659,14 +666,8 @@ async fn execute_prepared(
         Some(out_tx.clone()),
         ReadGuardPhase::Execute(approved),
     );
-    let result = ctx
-        .bridge
-        .call(
-            tool_ctx,
-            &prepared.call.name,
-            prepared.args,
-            &prepared.call.id,
-        )
+    let result = tools
+        .call(tool_ctx, &prepared.call.name, prepared.args)
         .await;
     drop(out_tx);
     match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
@@ -882,6 +883,15 @@ mod tests {
     use super::{execute_tool_calls, tool_result_preview, ToolBatch, TOOL_RESULT_PREVIEW_BYTES};
     use crate::session::{session_event_channel, TurnCtx, TurnOutcome};
 
+    async fn run_tool_calls(
+        calls: Vec<ToolCall>,
+        ctx: &TurnCtx,
+        cancel: &CancellationToken,
+    ) -> ToolBatch {
+        let tools = ctx.bridge.snapshot();
+        execute_tool_calls(calls, ctx, cancel, &tools).await
+    }
+
     #[test]
     fn final_tool_preview_keeps_a_bounded_utf8_tail() {
         let content = format!("{}终", "x".repeat(TOOL_RESULT_PREVIEW_BYTES));
@@ -1072,7 +1082,7 @@ mod tests {
         let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Deny]));
         let (ctx, chat) =
             turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
-        let batch = execute_tool_calls(
+        let batch = run_tool_calls(
             vec![
                 tool_call("c1", "write_file", r#"{"path":"a.txt","content":"secret"}"#),
                 tool_call("c2", "write_file", r#"{"path":"b.txt","content":"also"}"#),
@@ -1119,7 +1129,7 @@ mod tests {
             ask_txt_policy(),
         )
         .await;
-        execute_tool_calls(
+        run_tool_calls(
             vec![
                 tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
                 tool_call("c2", "read_file", r#"{"target_file":"docs/sibling.txt"}"#),
@@ -1203,7 +1213,7 @@ mod tests {
         let permission = Arc::new(ScriptedPermission::new([]));
         permission.set_bypass(true);
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission.clone(), session).await;
-        execute_tool_calls(
+        run_tool_calls(
             vec![
                 tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
                 tool_call("c2", "read_file", r#"{"target_file":"docs/.env"}"#),
@@ -1267,9 +1277,10 @@ mod tests {
             tool_call("c1", "read_file", r#"{"target_file":"a"}"#),
             tool_call("c2", "read_file", r#"{"target_file":"b"}"#),
         ];
-        let spawned = tokio::spawn(async move {
-            execute_tool_calls(calls, &ctx, &CancellationToken::new()).await
-        });
+        let spawned =
+            tokio::spawn(
+                async move { run_tool_calls(calls, &ctx, &CancellationToken::new()).await },
+            );
         let timed = timeout(Duration::from_secs(2), spawned).await;
         if timed.is_err() {
             unblock_fifo(&fifo1);
@@ -1325,8 +1336,7 @@ mod tests {
             tool_call("c1", "read_file", r#"{"target_file":"a"}"#),
             tool_call("c2", "read_file", r#"{"target_file":"b"}"#),
         ];
-        let spawned =
-            tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel_task).await });
+        let spawned = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
         tokio::time::sleep(Duration::from_millis(150)).await;
         cancel.cancel();
         let batch = timeout(Duration::from_secs(2), spawned).await;
@@ -1372,7 +1382,7 @@ mod tests {
         std::fs::write(dir.path().join("file.txt"), "AB").unwrap();
         let permission = Arc::new(AtomicPermission::allow_all());
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
-        execute_tool_calls(
+        run_tool_calls(
             vec![
                 tool_call(
                     "c1",
@@ -1407,7 +1417,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let permission = Arc::new(AtomicPermission::allow_all());
         let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
-        execute_tool_calls(
+        run_tool_calls(
             vec![
                 tool_call(
                     "c1",
@@ -1440,7 +1450,7 @@ mod tests {
         std::fs::write(dir.path().join("file.txt"), "AB").unwrap();
         let permission = Arc::new(AtomicPermission::allow_all());
         let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
-        execute_tool_calls(
+        run_tool_calls(
             vec![
                 tool_call(
                     "c1",
@@ -1476,8 +1486,7 @@ mod tests {
             "bash",
             r#"{"command":"printf UNIQUE_MUTATION | tee out.txt; sleep 30"}"#,
         )];
-        let spawned =
-            tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel_task).await });
+        let spawned = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
         tokio::time::sleep(Duration::from_millis(150)).await;
         cancel.cancel();
         timeout(Duration::from_secs(2), spawned)
@@ -1501,7 +1510,7 @@ mod tests {
         let permission = Arc::new(AtomicPermission::allow_all());
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
 
-        let batch = execute_tool_calls(
+        let batch = run_tool_calls(
             vec![
                 tool_call("c1", "read_file", r#"{"target_file":"sample.rs"}"#),
                 tool_call("c2", "read_file", r#"{"target_file":"missing.rs"}"#),

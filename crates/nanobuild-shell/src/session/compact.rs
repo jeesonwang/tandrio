@@ -49,6 +49,7 @@ pub(crate) enum CompactOutcome {
 pub async fn compact_chat(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
+    tools: &nanobuild_tools::ToolSnapshot,
 ) -> Result<CompactOutcome, ChatError> {
     let items = ctx.chat.items().await?;
     let split = match split_for_compact(&items, COMPACT_KEEP_USER_TURNS) {
@@ -57,8 +58,8 @@ pub async fn compact_chat(
     };
     let started_at = Instant::now();
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
-    let before_tokens = estimated_context_tokens(ctx).await?;
-    let result = compact_after_split(ctx, cancel, split, before_tokens).await;
+    let before_tokens = estimated_context_tokens(ctx, tools).await?;
+    let result = compact_after_split(ctx, cancel, split, before_tokens, tools).await;
     drop(guard);
     if let Ok(CompactOutcome::Compacted {
         before_tokens,
@@ -74,10 +75,13 @@ pub async fn compact_chat(
     result
 }
 
-async fn estimated_context_tokens(ctx: &TurnCtx) -> Result<u64, ChatError> {
+async fn estimated_context_tokens(
+    ctx: &TurnCtx,
+    tools: &nanobuild_tools::ToolSnapshot,
+) -> Result<u64, ChatError> {
     let chat_request = ctx
         .chat
-        .build_request(ctx.bridge.tool_definitions(), ctx.provider_scope.clone())
+        .build_request(tools.definitions(), ctx.provider_scope.clone())
         .await?;
     let estimate = estimate_request_token_budget(&chat_request.request);
     Ok(chat_request
@@ -90,6 +94,7 @@ async fn compact_after_split(
     cancel: &CancellationToken,
     split: CompactSplit,
     before_tokens: u64,
+    tools: &nanobuild_tools::ToolSnapshot,
 ) -> Result<CompactOutcome, ChatError> {
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
@@ -149,7 +154,7 @@ async fn compact_after_split(
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
     ctx.emit_usage().await;
-    let after_tokens = estimated_context_tokens(ctx).await?;
+    let after_tokens = estimated_context_tokens(ctx, tools).await?;
     Ok(CompactOutcome::Compacted {
         before_tokens,
         after_tokens,

@@ -8,6 +8,7 @@ license.workspace = true
 dirs = { workspace = true }
 nanobuild-agent = { path = "../nanobuild-agent" }
 nanobuild-chat = { path = "../nanobuild-chat" }
+nanobuild-mcp = { path = "../nanobuild-mcp" }
 nanobuild-sampler = { path = "../nanobuild-sampler" }
 nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }

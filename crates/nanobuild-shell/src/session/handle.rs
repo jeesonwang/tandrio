@@ -118,6 +118,10 @@ impl SessionHandle {
         self.extensions.snapshot()
     }
 
+    pub fn mcp_snapshot(&self) -> Option<nanobuild_mcp::McpRuntimeSnapshot> {
+        self.extensions.mcp_snapshot()
+    }
+
     pub fn submit_reconnect(&self) -> SubmittedOperation {
         self.submit_extension_op(true)
     }

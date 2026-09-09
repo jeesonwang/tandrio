@@ -1,6 +1,8 @@
+mod extensions;
 mod host;
 pub mod session;
 
+pub use extensions::ExtensionRuntime;
 pub use host::{AgentHost, HostError, SessionWiring};
 pub use nanobuild_sampler::SamplerConfig;
 pub use session::{

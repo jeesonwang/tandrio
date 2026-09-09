@@ -52,8 +52,9 @@ pub struct McpClient {
     peer: rmcp::service::Peer<RoleClient>,
     service: Mutex<Option<RunningService<RoleClient, ListChangedHandler>>>,
     list_changed: watch::Sender<u64>,
-    tools: Vec<CatalogEntry>,
+    tools: std::sync::Mutex<Vec<CatalogEntry>>,
     tool_timeout: Duration,
+    startup_timeout: Duration,
     lifetime: CancellationToken,
     exceeded: Arc<AtomicBool>,
     stderr: Arc<StderrTail>,
@@ -67,7 +68,14 @@ impl fmt::Debug for McpClient {
         f.debug_struct("McpClient")
             .field("name", &self.name)
             .field("enabled", &self.enabled)
-            .field("tool_count", &self.tools.len())
+            .field(
+                "tool_count",
+                &self
+                    .tools
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .len(),
+            )
             .field("pid", &self.pid)
             .finish_non_exhaustive()
     }
@@ -94,11 +102,23 @@ impl McpClient {
         connect_stdio(config, cwd, lifetime, resolved, fingerprint).await
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn registrations(self: &Arc<Self>) -> Result<Vec<RegisteredTool>, McpError> {
-        let mut tools = Vec::with_capacity(self.tools.len());
-        for entry in &self.tools {
+        let tools = self.tools.lock().unwrap_or_else(|err| err.into_inner());
+        self.registrations_from(&tools)
+    }
+
+    fn registrations_from(
+        self: &Arc<Self>,
+        tools: &[CatalogEntry],
+    ) -> Result<Vec<RegisteredTool>, McpError> {
+        let mut out = Vec::with_capacity(tools.len());
+        for entry in tools {
             let qualified = qualified_name(&self.name, &entry.raw_name)?;
-            tools.push(RegisteredTool {
+            out.push(RegisteredTool {
                 tool: Arc::new(McpToolAdapter::new(
                     qualified,
                     entry.raw_name.clone(),
@@ -114,7 +134,17 @@ impl McpClient {
                 access: RegistrationAccess::Mcp,
             });
         }
-        Ok(tools)
+        Ok(out)
+    }
+
+    pub async fn refresh_tools(self: &Arc<Self>) -> Result<Vec<RegisteredTool>, McpError> {
+        if self.lifetime.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
+        let deadline = Instant::now() + self.startup_timeout;
+        let tools = list_server_tools(&self.name, &self.peer, deadline).await?;
+        *self.tools.lock().unwrap_or_else(|err| err.into_inner()) = tools;
+        self.registrations()
     }
 
     pub async fn call(
@@ -169,7 +199,10 @@ impl McpClient {
             "mcp {} {} tools={}",
             self.name,
             self.transport_kind,
-            self.tools.len()
+            self.tools
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .len()
         )
     }
 
@@ -246,8 +279,9 @@ async fn connect_stdio(
         peer: service.peer().clone(),
         service: Mutex::new(Some(service)),
         list_changed,
-        tools,
+        tools: std::sync::Mutex::new(tools),
         tool_timeout: Duration::from_secs(config.tool_timeout_sec),
+        startup_timeout: startup,
         lifetime,
         exceeded: exceeded_flag,
         stderr,
@@ -311,8 +345,9 @@ async fn connect_http(
         peer: service.peer().clone(),
         service: Mutex::new(Some(service)),
         list_changed,
-        tools,
+        tools: std::sync::Mutex::new(tools),
         tool_timeout: Duration::from_secs(resolved.tool_timeout_sec()),
+        startup_timeout: startup,
         lifetime,
         exceeded: exceeded_flag,
         stderr: StderrTail::new(),

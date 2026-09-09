@@ -81,7 +81,7 @@ async fn prepare_turn(
             prompt_id: prompt_id.to_string(),
             step: TurnPreparation::RefreshCatalog,
         });
-        if let Err(error) = ctx.extensions.run_refresh(cancel).await {
+        if let Err(error) = ctx.extensions.run_refresh(cancel, &ctx.bridge).await {
             return if error == "cancelled" {
                 PrepareOutcome::Cancelled
             } else {
@@ -133,10 +133,15 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
 /// * `cancel` - A cancellation token used to stop the turn and any active work.
 /// * `ctx` - Shared session state and services, including chat persistence, the
 ///   sampler, tools, permissions, model configuration, and event reporting.
-pub async fn process_conversation_turn(
+pub(crate) struct TurnExecution {
+    tools: nanobuild_tools::ToolSnapshot,
+}
+
+pub(crate) async fn process_conversation_turn(
     user_text: String,
     cancel: CancellationToken,
     ctx: TurnCtx,
+    exec: TurnExecution,
 ) -> TurnOutcome {
     let prompt_index = match ctx.chat.reserve_prompt_index().await {
         Ok(index) => index,
@@ -180,7 +185,7 @@ pub async fn process_conversation_turn(
             }
         }
 
-        let tools = ctx.bridge.tool_definitions();
+        let tools = exec.tools.definitions();
         let chat_request = match ctx
             .chat
             .build_request(tools, ctx.provider_scope.clone())
@@ -201,7 +206,7 @@ pub async fn process_conversation_turn(
                 ctx.sampler.auto_compact_threshold_percent(),
             )
         {
-            match super::compact::compact_chat(&ctx, &cancel).await {
+            match super::compact::compact_chat(&ctx, &cancel, &exec.tools).await {
                 Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                     compacted = true;
                     continue;
@@ -236,7 +241,7 @@ pub async fn process_conversation_turn(
                 if !should_compact {
                     return sample_error(&ctx.events, error).into_outcome();
                 }
-                match super::compact::compact_chat(&ctx, &cancel).await {
+                match super::compact::compact_chat(&ctx, &cancel, &exec.tools).await {
                     Ok(super::compact::CompactOutcome::Compacted { .. }) => {
                         compacted = true;
                         continue;
@@ -282,7 +287,7 @@ pub async fn process_conversation_turn(
         let is_true_noop = is_true_noop_step(&tool_calls);
         identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
-        match execute_tool_calls(tool_calls, &ctx, &cancel).await {
+        match execute_tool_calls(tool_calls, &ctx, &cancel, &exec.tools).await {
             ToolBatch::Continue => {
                 let next_turn = tool_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
@@ -462,7 +467,10 @@ pub(crate) fn spawn_turn_supervisor(
             PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
             PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
         }
-        process_conversation_turn(text, cancel, ctx).await
+        let exec = TurnExecution {
+            tools: ctx.bridge.snapshot(),
+        };
+        process_conversation_turn(text, cancel, ctx, exec).await
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {

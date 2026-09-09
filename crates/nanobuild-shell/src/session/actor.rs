@@ -242,22 +242,19 @@ impl SessionActor {
             let result = match kind {
                 ExtensionOperationKind::Initialize => ops.run_initialize(&worker_cancel).await,
                 ExtensionOperationKind::Reconnect | ExtensionOperationKind::Reload => {
-                    if worker_cancel.is_cancelled() {
-                        Err("cancelled".into())
-                    } else {
-                        Ok(())
-                    }
+                    ops.run_reconnect_or_reload(kind, &worker_cancel).await
                 }
             };
-            let (status, next_generation) = match (kind, &result) {
-                (ExtensionOperationKind::Initialize, Ok(())) => {
-                    (ExtensionServerStatus::Ready, generation.saturating_add(1))
-                }
-                (ExtensionOperationKind::Initialize, Err(_)) => {
-                    (ExtensionServerStatus::Stopped, generation)
-                }
-                (_, Ok(())) => (ExtensionServerStatus::Ready, generation),
-                (_, Err(_)) => (ExtensionServerStatus::Stopped, generation),
+            let status = ops.status_from_runtime().unwrap_or(match (kind, &result) {
+                (_, Ok(())) => ExtensionServerStatus::Ready,
+                (ExtensionOperationKind::Initialize, Err(_)) => ExtensionServerStatus::Stopped,
+                (_, Err(_)) => ExtensionServerStatus::Stopped,
+            });
+            let next_generation = ops.generation();
+            let next_generation = if result.is_ok() && next_generation == generation {
+                generation.saturating_add(1)
+            } else {
+                next_generation
             };
             let _ = cmd_tx.send(SessionCommand::ExtensionCompleted {
                 operation_id: worker_id,
@@ -290,11 +287,11 @@ impl SessionActor {
     async fn shutdown_extension_op(&mut self) {
         self.bump_epoch();
         let Some(op) = self.extension_op.take() else {
-            self.turn_ctx.extensions.cancel_lifetime();
+            self.turn_ctx.extensions.shutdown_runtime().await;
             return;
         };
         op.cancel.cancel();
-        self.turn_ctx.extensions.cancel_lifetime();
+        self.turn_ctx.extensions.shutdown_runtime().await;
         op.join.abort();
         let _ = op.join.await;
         if let Some(tx) = op.respond_to {
@@ -333,6 +330,9 @@ impl SessionActor {
             return;
         }
         let op = self.extension_op.take().expect("matched in-flight op");
+        self.turn_ctx
+            .extensions
+            .apply_mcp_tools(&self.turn_ctx.bridge);
         self.turn_ctx
             .extensions
             .commit_completion(status, next_generation);
@@ -376,7 +376,8 @@ impl SessionActor {
     ) -> bool {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
-        let work = compact_chat(&ctx, &cancel);
+        let tools = ctx.bridge.snapshot();
+        let work = compact_chat(&ctx, &cancel, &tools);
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
         let mut shutting_down = false;

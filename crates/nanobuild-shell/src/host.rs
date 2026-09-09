@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::extensions::ExtensionRuntime;
 use crate::session::{
     self, session_event_channel, ExtensionOps, RewindState, SessionHandle, TurnCtx,
 };
 use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_mcp::McpServerConfig;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
@@ -24,6 +27,7 @@ pub enum HostError {
 pub struct SessionWiring {
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub extension_ops: ExtensionOps,
 }
 
@@ -32,12 +36,18 @@ impl SessionWiring {
         Self {
             provider_scope,
             policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
             extension_ops: ExtensionOps::disabled(),
         }
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_mcp_servers(mut self, mcp_servers: BTreeMap<String, McpServerConfig>) -> Self {
+        self.mcp_servers = mcp_servers;
         self
     }
 
@@ -81,6 +91,13 @@ fn finish_session(
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
+    let extensions = {
+        let runtime = ExtensionRuntime::new(wiring.mcp_servers, cwd.clone());
+        match runtime.mcp {
+            Some(runtime) => ExtensionOps::from_runtime(runtime),
+            None => wiring.extension_ops,
+        }
+    };
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -94,7 +111,7 @@ fn finish_session(
         events: event_tx,
         max_turns,
         rewind,
-        extensions: wiring.extension_ops,
+        extensions,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }

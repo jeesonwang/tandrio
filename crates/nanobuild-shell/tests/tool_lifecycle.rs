@@ -8,6 +8,16 @@ use async_trait::async_trait;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::scripted_handle;
 use nanobuild_shell::session::tool_calls::{execute_tool_calls, ToolBatch};
+
+async fn run_tool_calls(
+    calls: Vec<nanobuild_types::ToolCall>,
+    ctx: &nanobuild_shell::TurnCtx,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolBatch {
+    let tools = ctx.bridge.snapshot();
+    execute_tool_calls(calls, ctx, cancel, &tools).await
+}
+
 use nanobuild_shell::{
     session_event_channel, SessionEvent, SessionEventReceiver, TurnCtx, TurnOutcome,
 };
@@ -389,7 +399,7 @@ async fn slow_a_fast_b_finishes_without_waiting_for_a() {
         tool_call("a", "read_file", r#"{"target_file":"slow"}"#),
         tool_call("b", "list_dir", r#"{"target_directory":"."}"#),
     ];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
     recv_until(&mut rx, &mut events, |event| {
         matches!(
@@ -457,7 +467,7 @@ async fn fast_b_finishes_while_later_permission_still_pending() {
         tool_call("b", "list_dir", r#"{"target_directory":"."}"#),
         tool_call("c", "write_file", r#"{"path":"out.txt","content":"x"}"#),
     ];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
     recv_until(&mut rx, &mut events, |event| {
         matches!(
@@ -538,7 +548,7 @@ async fn cancel_and_natural_finish_do_not_duplicate_events() {
         tool_call("a", "read_file", r#"{"target_file":"fast"}"#),
         tool_call("b", "list_dir", r#"{"target_directory":"."}"#),
     ];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel_task).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     let mut events = Vec::new();
     recv_until(&mut rx, &mut events, |event| {
         matches!(
@@ -585,7 +595,7 @@ async fn policy_deny_is_denied_without_executing() {
         mvp_with([read.clone()]),
     )
     .await;
-    let batch = execute_tool_calls(
+    let batch = run_tool_calls(
         vec![tool_call(
             "a",
             "read_file",
@@ -624,7 +634,7 @@ async fn illegal_arguments_are_failed_without_executing() {
         mvp_with([read.clone()]),
     )
     .await;
-    let batch = execute_tool_calls(
+    let batch = run_tool_calls(
         vec![tool_call("a", "read_file", "not-json")],
         &ctx,
         &CancellationToken::new(),
@@ -666,7 +676,7 @@ async fn unknown_tool_uses_generic_display() {
         Arc::new(ToolBridge::mvp()),
     )
     .await;
-    let _ = execute_tool_calls(
+    let _ = run_tool_calls(
         vec![tool_call("a", "mystery_tool", r#"{"x":1}"#)],
         &ctx,
         &CancellationToken::new(),
@@ -703,7 +713,7 @@ async fn user_deny_skips_remaining_calls() {
         mvp_with([first.clone(), second.clone()]),
     )
     .await;
-    let batch = execute_tool_calls(
+    let batch = run_tool_calls(
         vec![
             tool_call("a", "write_file", r#"{"path":"a.txt","content":"x"}"#),
             tool_call("b", "bash", r#"{"command":"true"}"#),
@@ -767,7 +777,7 @@ async fn cancel_while_waiting_for_lock_is_cancelled_without_executing() {
         tool_call("a", "bash", r#"{"command":"true"}"#),
         tool_call("b", "write_file", r#"{"path":"out.txt","content":"x"}"#),
     ];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel_task).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     timeout(Duration::from_secs(2), first_perm)
         .await
         .expect("bash permission");
@@ -830,7 +840,7 @@ async fn cancel_in_flight_non_mutating_is_cancelled() {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
     let calls = vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel_task).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     timeout(Duration::from_secs(2), gated.started.notified())
         .await
         .expect("in-flight tool should start");
@@ -867,7 +877,7 @@ async fn cancel_in_flight_mutating_awaits_call_then_finishes() {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
     let calls = vec![tool_call("a", "bash", r#"{"command":"true"}"#)];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel_task).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     timeout(Duration::from_secs(2), gated.started.notified())
         .await
         .expect("mutating tool should start");
@@ -906,7 +916,7 @@ async fn task_panic_emits_failed_once() {
         mvp_with([boom.clone()]),
     )
     .await;
-    let batch = execute_tool_calls(
+    let batch = run_tool_calls(
         vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)],
         &ctx,
         &CancellationToken::new(),
@@ -942,7 +952,7 @@ async fn background_bash_finishes_while_pump_still_emits_deltas() {
         "bash",
         r#"{"command":"printf 'one\n'; sleep 0.4; printf 'two\n'","background":true}"#,
     )];
-    let exec = tokio::spawn(async move { execute_tool_calls(calls, &ctx, &cancel).await });
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
     recv_until(
         &mut rx,
@@ -1002,7 +1012,7 @@ async fn timeout_outcome_does_not_depend_on_error_keywords() {
         mvp_with([timed_out.clone()]),
     )
     .await;
-    let _ = execute_tool_calls(
+    let _ = run_tool_calls(
         vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)],
         &ctx,
         &CancellationToken::new(),
@@ -1033,7 +1043,7 @@ async fn cancel_outcome_does_not_depend_on_error_keywords() {
         mvp_with([cancelled.clone()]),
     )
     .await;
-    let _ = execute_tool_calls(
+    let _ = run_tool_calls(
         vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)],
         &ctx,
         &CancellationToken::new(),

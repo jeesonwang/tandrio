@@ -57,10 +57,17 @@ impl ErasedTool for McpToolAdapter {
             Err(McpError::Timeout) => {
                 ToolRunResult::from_outcome(InvocationOutcome::TimedOut, "timed out", "timed out")
             }
+            Err(McpError::Transport(_)) | Err(McpError::CatalogLimit(_)) => {
+                ToolRunResult::from_outcome(
+                    InvocationOutcome::Failed,
+                    "result unknown: the remote tool may have already executed; it was not undone",
+                    "result unknown",
+                )
+            }
             Err(err) => ToolRunResult::from_outcome(
                 InvocationOutcome::Failed,
                 err.to_string(),
-                "mcp transport error",
+                "mcp tool error",
             ),
         }
     }
