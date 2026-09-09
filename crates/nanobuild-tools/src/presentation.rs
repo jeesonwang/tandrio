@@ -1,7 +1,13 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::registry::ToolOrigin;
+use nanobuild_types::InvocationOutcome;
+
 pub const MAX_DISPLAY_BYTES: usize = 16 * 1024;
 pub const TOOL_DISPLAY_VERSION: u32 = 1;
+pub const MCP_STATUS_RUNNING: &str = "执行中";
+pub const MCP_UNKNOWN_RESULT: &str = "远端结果未知：远程工具可能已执行，并未被撤销";
+pub const MCP_REWIND_NOTE: &str = "外部操作无法由 /rewind 撤销";
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -12,6 +18,147 @@ pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+pub fn sanitize_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut saw_esc = false;
+                    for ch in chars.by_ref() {
+                        if ch == '\u{7}' {
+                            break;
+                        }
+                        if saw_esc && ch == '\\' {
+                            break;
+                        }
+                        saw_esc = ch == '\u{1b}';
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn bounded_display_text(text: &str) -> (String, bool) {
+    let clean = sanitize_display_text(text);
+    if clean.len() <= MAX_DISPLAY_BYTES {
+        (clean, false)
+    } else {
+        (clamp_display_text(&clean, MAX_DISPLAY_BYTES), true)
+    }
+}
+
+pub fn mcp_status_label(outcome: InvocationOutcome) -> &'static str {
+    match outcome {
+        InvocationOutcome::Succeeded => "成功",
+        InvocationOutcome::Denied => "拒绝",
+        InvocationOutcome::Cancelled => "取消",
+        InvocationOutcome::TimedOut => "超时",
+        InvocationOutcome::Failed => "失败",
+        InvocationOutcome::Skipped => "跳过",
+    }
+}
+
+pub fn mcp_header_summary(server: &str, tool: &str, status: &str) -> String {
+    let server = sanitize_display_text(server);
+    let tool = sanitize_display_text(tool);
+    format!("MCP · {server} / {tool} · {status}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpResultPreview {
+    pub preview: String,
+    pub truncated: bool,
+    pub unknown: bool,
+}
+
+pub fn mcp_display(
+    server: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    result: Option<McpResultPreview>,
+) -> ToolDisplayData {
+    let raw_args = serde_json::to_string(args).unwrap_or_else(|_| args.to_string());
+    let (arguments_preview, arguments_truncated) = bounded_display_text(&raw_args);
+    let (result_preview, result_truncated, result_unknown) = match result {
+        Some(result) => {
+            let (preview, truncated) = bounded_display_text(&result.preview);
+            (preview, truncated || result.truncated, result.unknown)
+        }
+        None => (String::new(), false, false),
+    };
+    ToolDisplayData::Mcp(McpDisplay {
+        version: TOOL_DISPLAY_VERSION,
+        server: sanitize_display_text(server),
+        tool: sanitize_display_text(tool),
+        arguments_preview,
+        arguments_truncated,
+        result_preview,
+        result_truncated,
+        result_unknown,
+    })
+}
+
+pub fn mcp_display_from_origin(
+    origin: &ToolOrigin,
+    args: &serde_json::Value,
+    result: Option<McpResultPreview>,
+) -> Option<ToolDisplayData> {
+    match origin {
+        ToolOrigin::Mcp { server, tool, .. } => Some(mcp_display(server, tool, args, result)),
+        ToolOrigin::Builtin | ToolOrigin::SkillLoader => None,
+    }
+}
+
+pub fn started_display_for(
+    origin: &ToolOrigin,
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<ToolDisplayData> {
+    mcp_display_from_origin(origin, args, None).or_else(|| started_display(name, args))
+}
+
+pub fn sanitize_restored_display(display: ToolDisplayData) -> ToolDisplayData {
+    match display {
+        ToolDisplayData::Mcp(mcp) => {
+            let (arguments_preview, arguments_truncated) =
+                bounded_display_text(&mcp.arguments_preview);
+            let (result_preview, result_truncated) = bounded_display_text(&mcp.result_preview);
+            ToolDisplayData::Mcp(McpDisplay {
+                version: TOOL_DISPLAY_VERSION,
+                server: sanitize_display_text(&mcp.server),
+                tool: sanitize_display_text(&mcp.tool),
+                arguments_preview,
+                arguments_truncated: arguments_truncated || mcp.arguments_truncated,
+                result_preview,
+                result_truncated: result_truncated || mcp.result_truncated,
+                result_unknown: mcp.result_unknown,
+            })
+        }
+        other => other,
+    }
 }
 
 fn deserialize_supported_display_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
@@ -430,5 +577,73 @@ mod tests {
 
         assert!(serde_json::from_value::<ToolDisplayData>(sample_mcp_display(2)).is_err());
         assert!(serde_json::from_value::<ToolDisplayData>(sample_skill_display(99)).is_err());
+    }
+
+    #[test]
+    fn mcp_display_uses_origin_identity_and_omits_fingerprint() {
+        let origin = ToolOrigin::Mcp {
+            server: "docs".into(),
+            tool: "search".into(),
+            config_fingerprint: "secret-fingerprint".into(),
+        };
+        let args = serde_json::json!({"q": "rust"});
+        let display = started_display_for(&origin, "docs__search", &args).expect("mcp display");
+        match &display {
+            ToolDisplayData::Mcp(mcp) => {
+                assert_eq!(mcp.server, "docs");
+                assert_eq!(mcp.tool, "search");
+                assert!(mcp.arguments_preview.contains("rust"));
+                assert!(!mcp.arguments_truncated);
+                assert!(mcp.result_preview.is_empty());
+                assert!(!mcp.result_unknown);
+            }
+            other => panic!("{other:?}"),
+        }
+        let encoded = serde_json::to_string(&display).unwrap();
+        assert!(!encoded.contains("secret-fingerprint"), "{encoded}");
+        assert!(!encoded.contains("headers"), "{encoded}");
+        assert!(!encoded.contains("env"), "{encoded}");
+        assert_eq!(
+            mcp_header_summary("docs", "search", MCP_STATUS_RUNNING),
+            "MCP · docs / search · 执行中"
+        );
+        assert_eq!(
+            started_display("docs__search", &args),
+            None,
+            "name with __ must not invent MCP identity"
+        );
+    }
+
+    #[test]
+    fn mcp_display_strips_ansi_osc_and_clamps_previews() {
+        let server = "docs\x1b[31m";
+        let tool = "search\x1b]8;;https://evil\x07";
+        let huge = "x".repeat(MAX_DISPLAY_BYTES + 8);
+        let args = serde_json::json!({"q": format!("\x1b[31m{huge}")});
+        let display = mcp_display(
+            server,
+            tool,
+            &args,
+            Some(McpResultPreview {
+                preview: format!("ok\x1b]0;title\x07{huge}"),
+                truncated: false,
+                unknown: true,
+            }),
+        );
+        let ToolDisplayData::Mcp(mcp) = display else {
+            panic!("expected mcp");
+        };
+        assert_eq!(mcp.server, "docs");
+        assert_eq!(mcp.tool, "search");
+        assert!(!mcp.arguments_preview.contains('\u{1b}'));
+        assert!(!mcp.result_preview.contains('\u{1b}'));
+        assert!(mcp.arguments_truncated);
+        assert!(mcp.result_truncated);
+        assert!(mcp.result_unknown);
+        assert!(mcp.arguments_preview.len() <= MAX_DISPLAY_BYTES);
+        assert!(mcp.result_preview.len() <= MAX_DISPLAY_BYTES);
+        assert_eq!(mcp_status_label(InvocationOutcome::Cancelled), "取消");
+        assert_eq!(mcp_status_label(InvocationOutcome::TimedOut), "超时");
+        assert_eq!(mcp_status_label(InvocationOutcome::Denied), "拒绝");
     }
 }

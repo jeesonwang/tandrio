@@ -121,6 +121,7 @@ impl McpClient {
             out.push(RegisteredTool {
                 tool: Arc::new(McpToolAdapter::new(
                     qualified,
+                    self.name.clone(),
                     entry.raw_name.clone(),
                     entry.description.clone(),
                     entry.schema.clone(),

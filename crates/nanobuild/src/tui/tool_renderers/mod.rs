@@ -2,6 +2,7 @@ mod edit;
 mod execute;
 pub(crate) use execute::command_line;
 mod list;
+mod mcp;
 mod read;
 pub(crate) use read::range_text as read_range_text;
 mod search;
@@ -13,13 +14,14 @@ use super::tool_display::{RenderToolContext, ToolLogicalLine, ToolProfile};
 use super::{MdSpan, SpanStyle};
 
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
-    match ToolProfile::for_name(ctx.name) {
+    match ToolProfile::from_display(ctx.name, ctx.display) {
         ToolProfile::Execute => execute::render(ctx),
         ToolProfile::Edit => edit::render(ctx),
         ToolProfile::Read => read::render(ctx),
         ToolProfile::Search => search::render(ctx),
         ToolProfile::List => list::render(ctx),
         ToolProfile::Task => task::render(ctx),
+        ToolProfile::Mcp => mcp::render(ctx),
         ToolProfile::Generic => render_generic(ctx),
     }
 }

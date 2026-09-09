@@ -2521,6 +2521,11 @@ impl SessionView for TuiView {
             Some(nanobuild_tools::ToolDisplayData::Execute(display)) => {
                 Some(display.command.clone())
             }
+            Some(nanobuild_tools::ToolDisplayData::Mcp(mcp))
+                if !mcp.arguments_preview.is_empty() =>
+            {
+                Some(mcp.arguments_preview.clone())
+            }
             _ => None,
         };
         if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &preview.display {
@@ -10184,5 +10189,119 @@ Untracked files:
         assert!(v.input_is_empty());
         v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
         assert_eq!(v.input.buffer(), "hi");
+    }
+
+    fn mcp_display(
+        result: &str,
+        truncated: bool,
+        unknown: bool,
+    ) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+            version: 1,
+            server: "docs".into(),
+            tool: "search".into(),
+            arguments_preview: r#"{"q":"中文查询很长很长很长"}"#.into(),
+            arguments_truncated: false,
+            result_preview: result.into(),
+            result_truncated: truncated,
+            result_unknown: unknown,
+        })
+    }
+
+    fn apply_mcp(
+        v: &mut TuiView,
+        call_id: &str,
+        summary: &str,
+        display: nanobuild_tools::ToolDisplayData,
+        finished: Option<(InvocationOutcome, &str)>,
+    ) {
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: call_id.into(),
+            name: "docs__search".into(),
+            summary: summary.into(),
+            display: Some(display.clone()),
+        });
+        if let Some((outcome, preview)) = finished {
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: "docs__search".into(),
+                ok: outcome == InvocationOutcome::Succeeded,
+                outcome,
+                summary: String::new(),
+                preview: preview.into(),
+                preview_truncated: false,
+                display: Some(display),
+            });
+        }
+    }
+
+    #[test]
+    fn mcp_expand_then_update_keeps_fold_and_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        apply_mcp(
+            &mut v,
+            "c1",
+            "MCP · docs / search · 执行中",
+            mcp_display("", false, false),
+            None,
+        );
+        let id = tool_id(&v, "c1");
+        v.transcript.set_collapsed(id, false);
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        let scroll = v.scroll;
+        apply_mcp(
+            &mut v,
+            "c1",
+            "MCP · docs / search · 成功",
+            mcp_display(r#"{"hits":[{"title":"中文"}]} "#, false, false),
+            Some((InvocationOutcome::Succeeded, r#"{"hits":1}"#)),
+        );
+        match &v.transcript.entries()[0] {
+            TranscriptEntry::Tool {
+                id: card_id,
+                collapsed: false,
+                summary,
+                display: Some(nanobuild_tools::ToolDisplayData::Mcp(mcp)),
+                ..
+            } => {
+                assert_eq!(*card_id, id);
+                assert_eq!(summary, "MCP · docs / search · 成功");
+                assert!(mcp.result_preview.contains("hits"));
+            }
+            other => panic!("{other:?}"),
+        }
+        v.sync_scrollback();
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.scroll, scroll);
+        assert!(painted_has(&v, "中文"));
+        assert!(painted_has(&v, nanobuild_tools::MCP_REWIND_NOTE));
+    }
+
+    #[test]
+    fn mcp_relayout_keeps_scroll_anchor_across_widths() {
+        for width in [40_u16, 80, 120] {
+            let mut v = TuiView::headless_for_test(width, 24);
+            apply_mcp(
+                &mut v,
+                "c1",
+                "MCP · docs / search · 成功",
+                mcp_display("{\"hits\":1}", true, false),
+                Some((InvocationOutcome::Succeeded, "{\"hits\":1}")),
+            );
+            let id = tool_id(&v, "c1");
+            v.transcript.set_collapsed(id, false);
+            v.focus = Focus::Scrollback;
+            v.selection = Some(InteractionTarget::Member(id));
+            v.sync_scrollback();
+            let _ = v.draw();
+            assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+            assert!(
+                buffer_has(&v, "MCP") || painted_has(&v, "MCP"),
+                "width {width} missing MCP header"
+            );
+        }
     }
 }

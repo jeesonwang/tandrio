@@ -467,6 +467,9 @@ fn painted_collapsed_tool_header(
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
     }
+    if let Some(header) = mcp_header_text(summary, display) {
+        return painted_mcp_header(&header, status, width);
+    }
     let header = tool_header_text(name, summary, display, true, cwd);
     if name == "bash" {
         return painted_tool_status_header(name, &header, status, true, width);
@@ -489,6 +492,9 @@ fn painted_one_line_tool_header(
 ) -> Vec<PaintedLine> {
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
+    }
+    if let Some(header) = mcp_header_text(summary, display) {
+        return painted_mcp_header(&header, status, width);
     }
     let header = tool_header_text(name, summary, display, collapsed, cwd);
     if name == "bash" {
@@ -1440,6 +1446,8 @@ fn painted_tool(
     let title_width = width.saturating_sub(title_frame.cols()).max(1);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
         painted_edit_header(name, edit, status, false, title_width, cwd)
+    } else if let Some(mcp_header) = mcp_header_text(summary, display) {
+        painted_mcp_header(&mcp_header, status, title_width)
     } else if name == "bash" {
         painted_tool_status_header(name, &header, status, false, title_width)
     } else {
@@ -1470,7 +1478,25 @@ fn clips_tool_output(name: &str, display: Option<&ToolDisplayData>) -> bool {
     if matches!(display, Some(ToolDisplayData::Edit(edit)) if !edit.hunks.is_empty()) {
         return false;
     }
+    if matches!(display, Some(ToolDisplayData::Mcp(_))) {
+        return false;
+    }
     !matches!(name, "list_dir" | "read_file" | "grep")
+}
+
+fn mcp_header_text(summary: &str, display: Option<&ToolDisplayData>) -> Option<String> {
+    let ToolDisplayData::Mcp(mcp) = display? else {
+        return None;
+    };
+    if !summary.is_empty() {
+        return Some(summary.to_string());
+    }
+    Some(format!("MCP · {} / {}", mcp.server, mcp.tool))
+}
+
+fn painted_mcp_header(header: &str, status: ToolStatus, width: usize) -> Vec<PaintedLine> {
+    let spans = vec![indicator_span(), md_plain(" "), md_plain(header)];
+    painted_single_header(spans, status, width)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4431,5 +4457,73 @@ diff --git a/script.sql b/script.sql
                 "failed write showed uncommitted content"
             );
         }
+    }
+
+    fn mcp_entry(summary: &str, collapsed: bool, result: &str, truncated: bool) -> TranscriptEntry {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                summary: summary.into(),
+                display: Some(ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+                    version: 1,
+                    server: "docs".into(),
+                    tool: "search".into(),
+                    arguments_preview: r#"{"q":"中文查询"}"#.into(),
+                    arguments_truncated: false,
+                    result_preview: result.into(),
+                    result_truncated: truncated,
+                    result_unknown: false,
+                })),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.set_collapsed(t.entries()[0].id(), collapsed);
+        t.entries()[0].clone()
+    }
+
+    #[test]
+    fn mcp_header_fits_narrow_and_wide_columns() {
+        let entry = mcp_entry("MCP · docs / search · 执行中", true, "", false);
+        for width in [40, 80, 120] {
+            let painted = render_entry_painted(&entry, width);
+            assert_eq!(painted.len(), 1, "collapsed MCP wrapped at {width}");
+            let visual = painted_text(&painted[0]);
+            assert!(
+                display_cols(&visual) <= width,
+                "width {width} overflowed: {visual:?}"
+            );
+            assert!(visual.contains("MCP"), "{visual}");
+            assert!(visual.contains("docs"), "{visual}");
+            assert!(!visual.contains("docs__search"), "{visual}");
+            assert!(!visual.contains(" running"), "{visual}");
+            if let Some(selectable) = painted[0].selectable.as_ref() {
+                assert!(
+                    !selectable.text.contains('◆'),
+                    "copy included decoration at {width}: {:?}",
+                    selectable.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_copy_excludes_frame_and_keeps_result_text() {
+        let entry = mcp_entry("MCP · docs / search · 成功", false, r#"{"hits":1}"#, false);
+        let painted = render_entry_painted(&entry, 80);
+        let text = painted
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("中文查询"), "{text}");
+        assert!(text.contains("hits"), "{text}");
+        assert!(text.contains(nanobuild_tools::MCP_REWIND_NOTE), "{text}");
+        let copied = copy_painted(&painted, 0, painted.len() - 1);
+        assert!(!copied.contains('◆'), "{copied}");
+        assert!(!copied.contains('│'), "{copied}");
+        assert!(copied.contains("hits"), "{copied}");
     }
 }

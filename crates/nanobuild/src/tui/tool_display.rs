@@ -14,6 +14,7 @@ pub enum ToolProfile {
     Search,
     List,
     Task,
+    Mcp,
     Generic,
 }
 
@@ -27,6 +28,13 @@ impl ToolProfile {
             "list_dir" => Self::List,
             "get_task_output" | "kill_task" => Self::Task,
             _ => Self::Generic,
+        }
+    }
+
+    pub fn from_display(name: &str, display: Option<&ToolDisplayData>) -> Self {
+        match display {
+            Some(ToolDisplayData::Mcp(_)) => Self::Mcp,
+            _ => Self::for_name(name),
         }
     }
 }
@@ -122,6 +130,29 @@ mod tests {
             assert_eq!(ToolProfile::for_name(name), expected);
         }
         assert_eq!(ToolProfile::for_name("future_tool"), ToolProfile::Generic);
+        assert_eq!(
+            ToolProfile::for_name("docs__search"),
+            ToolProfile::Generic,
+            "qualified names must not infer MCP without a host display"
+        );
+        let mcp = ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+            version: 1,
+            server: "docs".into(),
+            tool: "search".into(),
+            arguments_preview: "{}".into(),
+            arguments_truncated: false,
+            result_preview: String::new(),
+            result_truncated: false,
+            result_unknown: false,
+        });
+        assert_eq!(
+            ToolProfile::from_display("docs__search", Some(&mcp)),
+            ToolProfile::Mcp
+        );
+        assert_eq!(
+            ToolProfile::from_display("docs__search", None),
+            ToolProfile::Generic
+        );
     }
 
     #[test]

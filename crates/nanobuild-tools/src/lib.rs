@@ -35,13 +35,17 @@ pub use permission::{
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
-    clamp_display_text, started_display, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
-    ExecuteDisplay, ListDisplay, ListRow, McpDisplay, ReadDisplay, SearchDisplay, SearchGroup,
-    SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
-    ToolDisplayStatus, MAX_DISPLAY_BYTES, TOOL_DISPLAY_VERSION,
+    bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
+    mcp_header_summary, mcp_status_label, sanitize_display_text, sanitize_restored_display,
+    started_display, started_display_for, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
+    ExecuteDisplay, ListDisplay, ListRow, McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay,
+    SearchGroup, SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
+    ToolDisplayStatus, MAX_DISPLAY_BYTES, MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT,
+    TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
-    history_summary, permission_preview, plain_text_preview, preview_summary, tool_argument_summary,
+    history_summary, permission_preview, permission_preview_for, plain_text_preview,
+    preview_summary, tool_argument_summary,
 };
 pub use registry::{
     PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,

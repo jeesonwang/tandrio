@@ -15,6 +15,7 @@ use crate::session_ui::{
 use crate::tui::{NullView, SessionView, SystemKind};
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_mcp::{McpServerInfo, McpServerStatus};
 use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
@@ -2795,6 +2796,244 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
     let code = timeout(Duration::from_secs(2), ui)
         .await
         .expect("ui should finish after input exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<AtomicUsize>) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let inject = event_tx.clone();
+    let reconnects = Arc::new(AtomicUsize::new(0));
+    let reconnect_count = reconnects.clone();
+    tokio::spawn(async move {
+        let mut held = None;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    reconnect_count.fetch_add(1, Ordering::SeqCst);
+                    held = Some(respond_to);
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
+            }
+        }
+        drop(held);
+        drop(event_tx);
+    });
+    (
+        SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "hang-reconnect".into(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/hang-reconnect.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        ),
+        inject,
+        reconnects,
+    )
+}
+
+fn poison_servers(name: &str) -> Vec<McpServerInfo> {
+    vec![McpServerInfo {
+        name: name.into(),
+        status: McpServerStatus::Ready,
+        tool_count: 9,
+        last_error: None,
+    }]
+}
+
+#[tokio::test]
+async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
+    let (handle, _inject, reconnects) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ticks = view.ticks.clone();
+    let terminals = view.terminal_events.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            Some(term_rx),
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/mcp reconnect docs".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while reconnects.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reconnect must be submitted before connect finishes");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("reconnecting docs"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reconnect start must be visible while still hanging");
+
+    let before_ticks = ticks.load(Ordering::SeqCst);
+    term_tx
+        .send(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("hello during reconnect".into()))
+        .unwrap();
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("keyboard, ticks, and ctrl-c must be handled before reconnect completes");
+    assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging reconnect")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn stale_epoch_mcp_status_after_clear_does_not_update_new_session() {
+    let (handle, inject, _) = spawn_hanging_reconnect_handle();
+    let cleared = Arc::new(AtomicUsize::new(0));
+    let factory_cleared = cleared.clone();
+    let factory: SessionFactory = Arc::new(move |_| {
+        let factory_cleared = factory_cleared.clone();
+        Box::pin(async move {
+            let (next, _, _) = spawn_hanging_reconnect_handle();
+            factory_cleared.fetch_add(1, Ordering::SeqCst);
+            PreparedSession::from_handle(next).await
+        })
+    });
+    let (ui, input_tx, systems, _, _) = spawn_recording_ui(handle, factory, None).await;
+
+    let _ = inject.send(SessionEvent::McpServersUpdated {
+        epoch: 1,
+        operation_id: "op-old".into(),
+        generation: 1,
+        servers: poison_servers("docs"),
+    });
+    input_tx.send(InputEvent::Line("/mcp".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("docs") && line.contains("ready"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("matching epoch should update status cache");
+
+    let _ = inject.send(SessionEvent::McpServersUpdated {
+        epoch: 99,
+        operation_id: "op-stale".into(),
+        generation: 9,
+        servers: poison_servers("poison"),
+    });
+    input_tx.send(InputEvent::Line("/mcp".into())).unwrap();
+    sleep(Duration::from_millis(80)).await;
+    {
+        let lines = systems.lock().expect("systems");
+        assert!(
+            !lines.iter().any(|line| line.contains("poison")),
+            "stale epoch must not change MCP cache: {lines:?}"
+        );
+    }
+
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while cleared.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("clear should install a new session");
+    sleep(Duration::from_millis(50)).await;
+    let _ = inject.send(SessionEvent::McpServersUpdated {
+        epoch: 1,
+        operation_id: "op-after-clear".into(),
+        generation: 2,
+        servers: poison_servers("stale-after-clear"),
+    });
+    input_tx.send(InputEvent::Line("/mcp".into())).unwrap();
+    sleep(Duration::from_millis(80)).await;
+    {
+        let lines = systems.lock().expect("systems");
+        assert!(
+            !lines.iter().any(|line| line.contains("stale-after-clear")),
+            "old-epoch events after clear must not change the new session: {lines:?}"
+        );
+    }
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
         .expect("ui task");
     assert_eq!(code, 0);
 }

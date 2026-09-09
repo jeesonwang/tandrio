@@ -1,10 +1,11 @@
 use nanobuild_tools::{
     format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
-    is_edit_tool, normalize_path, parse_agents_md_discovery_reminder, permission_preview,
-    resolve_path, started_display, within_write_boundary, ApprovedAccessSet, PermissionDecision,
-    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
-    RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData, ToolOrigin,
-    ToolOutputDelta, ToolRunResult, WritePathGuard,
+    is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
+    parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, started_display,
+    started_display_for, within_write_boundary, ApprovedAccessSet, McpResultPreview,
+    PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
+    ReadPathGuard, RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
+    ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MCP_STATUS_RUNNING,
 };
 use nanobuild_types::{
     ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
@@ -53,6 +54,7 @@ struct PreparedCall {
     summary: String,
     evaluated: PolicyEvaluation,
     lock_key: MutationLockKey,
+    origin: ToolOrigin,
 }
 
 struct ExecutedCall {
@@ -83,11 +85,40 @@ impl ExecutedCall {
         }
     }
 
-    fn from_result(name: &str, result: ToolRunResult) -> Self {
+    fn with_mcp_identity(
+        mut self,
+        origin: &ToolOrigin,
+        args: &serde_json::Value,
+        unknown: bool,
+    ) -> Self {
+        if let Some(display) = mcp_display_from_origin(
+            origin,
+            args,
+            Some(McpResultPreview {
+                preview: self.preview.clone(),
+                truncated: self.preview_truncated,
+                unknown,
+            }),
+        ) {
+            if let ToolDisplayData::Mcp(mcp) = &display {
+                self.summary =
+                    mcp_header_summary(&mcp.server, &mcp.tool, mcp_status_label(self.outcome));
+            }
+            self.display = Some(display);
+        }
+        self
+    }
+
+    fn from_result(
+        name: &str,
+        result: ToolRunResult,
+        origin: &ToolOrigin,
+        args: &serde_json::Value,
+    ) -> Self {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
-        Self {
+        let mut executed = Self {
             ok: result.ok,
             outcome: result.outcome,
             content: result.prompt_text,
@@ -96,7 +127,14 @@ impl ExecutedCall {
             preview_truncated,
             display: result.display,
             discovered: Vec::new(),
+        };
+        if executed.display.is_none() {
+            executed = executed.with_mcp_identity(origin, args, false);
+        } else if let Some(ToolDisplayData::Mcp(mcp)) = &executed.display {
+            executed.summary =
+                mcp_header_summary(&mcp.server, &mcp.tool, mcp_status_label(executed.outcome));
         }
+        executed
     }
 }
 
@@ -110,6 +148,8 @@ enum Preflight {
 struct Slot {
     id: String,
     name: String,
+    origin: Option<ToolOrigin>,
+    args: serde_json::Value,
     outcome: Option<ExecutedCall>,
     handle: Option<JoinHandle<()>>,
     mutating: bool,
@@ -117,14 +157,26 @@ struct Slot {
 }
 
 impl Slot {
-    fn pending(call: &ToolCall) -> Self {
+    fn pending(call: &ToolCall, tools: &nanobuild_tools::ToolSnapshot) -> Self {
         Self {
             id: call.id.clone(),
             name: call.name.clone(),
+            origin: tools
+                .get(&call.name)
+                .map(|registered| registered.origin.clone()),
+            args: serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({})),
             outcome: None,
             handle: None,
             mutating: false,
             finished: false,
+        }
+    }
+
+    fn mcp_terminal(&self, outcome: InvocationOutcome, content: impl Into<String>) -> ExecutedCall {
+        let executed = ExecutedCall::terminal(&self.name, outcome, content);
+        match &self.origin {
+            Some(origin) => executed.with_mcp_identity(origin, &self.args, false),
+            None => executed,
         }
     }
 }
@@ -202,12 +254,15 @@ pub async fn execute_tool_calls(
     restore_agents_md_history(ctx).await;
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     let mut coord = Coordinator {
-        slots: calls.iter().map(Slot::pending).collect(),
+        slots: calls
+            .iter()
+            .map(|call| Slot::pending(call, tools))
+            .collect(),
         ctx,
         done_rx,
     };
     for call in &calls {
-        emit_prepared(ctx, call);
+        emit_prepared(ctx, call, tools);
     }
 
     let mut force_cancel = false;
@@ -235,10 +290,9 @@ pub async fn execute_tool_calls(
             Preflight::Ready(executed) => coord.finish_once(index, executed),
             Preflight::Cancelled => {
                 force_cancel = true;
-                coord.finish_once(
-                    index,
-                    ExecutedCall::terminal(&call.name, InvocationOutcome::Cancelled, "cancelled"),
-                );
+                let executed =
+                    coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                coord.finish_once(index, executed);
                 finish_unstarted(
                     &mut coord,
                     index + 1,
@@ -249,23 +303,15 @@ pub async fn execute_tool_calls(
             }
             Preflight::Rejected { tool_name } => {
                 stop = true;
-                coord.finish_once(
-                    index,
-                    ExecutedCall::terminal(
-                        &tool_name,
-                        InvocationOutcome::Denied,
-                        user_rejected_message(&tool_name),
-                    ),
-                );
+                let denied = coord.slots[index]
+                    .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                coord.finish_once(index, denied);
                 for rest in index + 1..calls.len() {
-                    coord.finish_once(
-                        rest,
-                        ExecutedCall::terminal(
-                            &calls[rest].name,
-                            InvocationOutcome::Skipped,
-                            skipped_after_rejection_message(&calls[rest].name),
-                        ),
+                    let skipped = coord.slots[rest].mcp_terminal(
+                        InvocationOutcome::Skipped,
+                        skipped_after_rejection_message(&calls[rest].name),
                     );
+                    coord.finish_once(rest, skipped);
                 }
                 break;
             }
@@ -296,16 +342,23 @@ pub async fn execute_tool_calls(
     .await
 }
 
-fn emit_prepared(ctx: &TurnCtx, call: &ToolCall) {
+fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &nanobuild_tools::ToolSnapshot) {
     let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
-    let display = parsed
-        .as_ref()
-        .and_then(|args| started_display(&call.name, args));
-    let summary = match &parsed {
-        Some(args) => {
-            history_summary(&ctx.cwd, &call.name, args).unwrap_or_else(|| call.name.clone())
+    let registered = tools.get(&call.name);
+    let display = match (registered.as_ref(), parsed.as_ref()) {
+        (Some(registered), Some(args)) => started_display_for(&registered.origin, &call.name, args),
+        (_, Some(args)) => started_display(&call.name, args),
+        _ => None,
+    };
+    let summary = if let Some(ToolDisplayData::Mcp(mcp)) = &display {
+        mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
+    } else {
+        match &parsed {
+            Some(args) => {
+                history_summary(&ctx.cwd, &call.name, args).unwrap_or_else(|| call.name.clone())
+            }
+            None => call.name.clone(),
         }
-        None => call.name.clone(),
     };
     let _ = ctx.events.send(SessionEvent::ToolCallPrepared {
         call_id: call.id.clone(),
@@ -323,8 +376,8 @@ fn finish_unstarted(
 ) {
     for index in from..coord.slots.len() {
         if coord.slots[index].handle.is_none() && !coord.slots[index].finished {
-            let name = coord.slots[index].name.clone();
-            coord.finish_once(index, ExecutedCall::terminal(&name, outcome, content));
+            let executed = coord.slots[index].mcp_terminal(outcome, content);
+            coord.finish_once(index, executed);
         }
     }
 }
@@ -362,12 +415,17 @@ impl Coordinator<'_> {
         match completion.result {
             Ok(executed) => self.finish_once(completion.index, executed),
             Err(error) => {
-                let name = self.slots[completion.index].name.clone();
-                let executed = if error.is_panic() {
-                    ExecutedCall::terminal(&name, InvocationOutcome::Failed, "tool task panicked")
+                let outcome = if error.is_panic() {
+                    InvocationOutcome::Failed
                 } else {
-                    ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled")
+                    InvocationOutcome::Cancelled
                 };
+                let content = if error.is_panic() {
+                    "tool task panicked"
+                } else {
+                    "cancelled"
+                };
+                let executed = self.slots[completion.index].mcp_terminal(outcome, content);
                 self.finish_once(completion.index, executed);
             }
         }
@@ -408,11 +466,9 @@ impl Coordinator<'_> {
     fn finish_leftovers_cancelled(&mut self) {
         for index in 0..self.slots.len() {
             if !self.slots[index].finished {
-                let name = self.slots[index].name.clone();
-                self.finish_once(
-                    index,
-                    ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled"),
-                );
+                let executed =
+                    self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                self.finish_once(index, executed);
             }
         }
     }
@@ -447,11 +503,9 @@ impl Coordinator<'_> {
             joined = &mut handle => self.ingest_join(index, joined),
             _ = std::future::ready(()) => {
                 if !self.slots[index].finished {
-                    let name = self.slots[index].name.clone();
-                    self.finish_once(
-                        index,
-                        ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled"),
-                    );
+                    let executed = self.slots[index]
+                        .mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                    self.finish_once(index, executed);
                 }
             }
         }
@@ -466,11 +520,9 @@ impl Coordinator<'_> {
         }
         match joined {
             Ok(()) => {
-                let name = self.slots[index].name.clone();
-                self.finish_once(
-                    index,
-                    ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled"),
-                );
+                let executed =
+                    self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                self.finish_once(index, executed);
             }
             Err(error) => self.apply_completion(Completion {
                 index,
@@ -494,7 +546,7 @@ async fn preflight_one(
     cancel: &CancellationToken,
     tools: &nanobuild_tools::ToolSnapshot,
 ) -> Preflight {
-    let args = match serde_json::from_str(&call.arguments) {
+    let args: serde_json::Value = match serde_json::from_str(&call.arguments) {
         Ok(args) => args,
         Err(error) => {
             return Preflight::Ready(ExecutedCall::terminal(
@@ -512,14 +564,13 @@ async fn preflight_one(
             format!("unknown tool: {}", call.name),
         ));
     };
-    let prepared = match registered.prepare_access(&ctx.cwd, args) {
+    let prepared = match registered.prepare_access(&ctx.cwd, args.clone()) {
         Ok(prepared) => prepared,
         Err(error) => {
-            return Preflight::Ready(ExecutedCall::terminal(
-                &call.name,
-                InvocationOutcome::Failed,
-                error.to_string(),
-            ));
+            return Preflight::Ready(
+                ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, error.to_string())
+                    .with_mcp_identity(&registered.origin, &args, false),
+            );
         }
     };
     let PreparedInvocation::ToolArgs(args) = prepared.invocation;
@@ -535,22 +586,28 @@ async fn preflight_one(
             matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, &ctx.cwd, &ctx.policy.writable_roots))
         });
     if let Some(PolicyVerdict::Deny(reason)) = &verdict {
-        return Preflight::Ready(ExecutedCall::terminal(
-            &call.name,
-            InvocationOutcome::Denied,
-            format!("permission denied: {reason}"),
-        ));
+        return Preflight::Ready(
+            ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Denied,
+                format!("permission denied: {reason}"),
+            )
+            .with_mcp_identity(&registered.origin, &args, false),
+        );
     }
     if outside_boundary {
-        return Preflight::Ready(ExecutedCall::terminal(
-            &call.name,
-            InvocationOutcome::Denied,
-            "permission denied: path is outside configured writable roots",
-        ));
+        return Preflight::Ready(
+            ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Denied,
+                "permission denied: path is outside configured writable roots",
+            )
+            .with_mcp_identity(&registered.origin, &args, false),
+        );
     }
 
     let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
-    let preview = permission_preview(&tool_ctx, &call.id, &call.name, &args).await;
+    let preview = permission_preview_for(&tool_ctx, &call.id, &registered, &args).await;
     let summary = preview.summary.clone();
     let grant = grant_for_registered(&ctx.cwd, &registered, &args);
 
@@ -586,6 +643,7 @@ async fn preflight_one(
             accesses,
             summary,
             evaluated,
+            origin: registered.origin.clone(),
         })),
         PermissionDecision::Deny => Preflight::Rejected {
             tool_name: call.name.clone(),
@@ -594,8 +652,9 @@ async fn preflight_one(
     }
 }
 
-fn cancelled_execution(name: &str) -> ExecutedCall {
+fn cancelled_execution(name: &str, origin: &ToolOrigin, args: &serde_json::Value) -> ExecutedCall {
     ExecutedCall::terminal(name, InvocationOutcome::Cancelled, "cancelled")
+        .with_mcp_identity(origin, args, false)
 }
 
 async fn execute_prepared(
@@ -613,20 +672,20 @@ async fn execute_prepared(
     let _lock = match &prepared.lock_key {
         MutationLockKey::Path(path) => {
             tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(&name),
+                _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
                 guard = ctx.bridge.file_op_lock().wait_for_path(path) => Some(guard),
             }
         }
         MutationLockKey::Exclusive => {
             tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(&name),
+                _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
                 guard = ctx.bridge.file_op_lock().wait_for_exclusive() => Some(guard),
             }
         }
         MutationLockKey::None => None,
     };
     if cancel.is_cancelled() {
-        return cancelled_execution(&name);
+        return cancelled_execution(&name, &prepared.origin, &prepared.args);
     }
 
     let approved = ApprovedAccessSet::for_call(
@@ -634,7 +693,12 @@ async fn execute_prepared(
         &prepared.call.name,
         &prepared.evaluated.ask_matches,
     );
-    let started = started_display(&name, &prepared.args);
+    let started = started_display_for(&prepared.origin, &name, &prepared.args);
+    let started_summary = if let Some(ToolDisplayData::Mcp(mcp)) = &started {
+        mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
+    } else {
+        prepared.summary
+    };
     let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
         call_id: call_id.clone(),
         phase: InvocationPhase::Running,
@@ -642,7 +706,7 @@ async fn execute_prepared(
     let _ = ctx.events.send(SessionEvent::ToolStarted {
         call_id: call_id.clone(),
         name: name.clone(),
-        summary: prepared.summary,
+        summary: started_summary,
         display: started,
     });
     let (out_tx, mut out_rx) = mpsc::channel::<ToolOutputDelta>(TOOL_OUTPUT_CHANNEL_CAPACITY);
@@ -667,7 +731,7 @@ async fn execute_prepared(
         ReadGuardPhase::Execute(approved),
     );
     let result = tools
-        .call(tool_ctx, &prepared.call.name, prepared.args)
+        .call(tool_ctx, &prepared.call.name, prepared.args.clone())
         .await;
     drop(out_tx);
     match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
@@ -678,7 +742,7 @@ async fn execute_prepared(
             let _ = pump.disarm().await;
         }
     }
-    let mut executed = ExecutedCall::from_result(&name, result);
+    let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
     for path in discovery_targets(&ctx, &name, &prepared.accesses) {
         executed
             .discovered

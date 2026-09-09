@@ -362,6 +362,7 @@ mod tests {
             "get_task_output",
             "kill_task",
             "unknown_tool",
+            "docs__search",
         ] {
             let mut model = TranscriptModel::default();
             start_tool(&mut model, "a", "read_file");

@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use nanobuild_shell::{SessionEvent, TurnOutcome};
-use nanobuild_tools::{history_summary, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
+use nanobuild_tools::{
+    history_summary, mcp_header_summary, mcp_status_label, sanitize_restored_display, ListRow,
+    ToolDisplayData, MAX_DISPLAY_BYTES,
+};
 use nanobuild_types::{ConversationItem, InvocationOutcome, ToolResultItem};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -363,7 +366,7 @@ impl TranscriptModel {
             output: String::new(),
             output_base_offset: 0,
             output_truncated: false,
-            collapsed: readonly_tool(name),
+            collapsed: default_collapsed(name, &display),
             status: ToolStatus::Running,
             display,
         });
@@ -391,6 +394,9 @@ impl TranscriptModel {
             *status = ToolStatus::Failed;
             if is_edit_tool(name, display) {
                 record_failed_edit(summary, output, display, "");
+            }
+            if let Some(ToolDisplayData::Mcp(mcp)) = display {
+                *summary = mcp_header_summary(&mcp.server, &mcp.tool, "拒绝");
             }
             failed = true;
         }
@@ -471,6 +477,19 @@ impl TranscriptModel {
                         }
                         let mut summary =
                             tool_summary_from_arguments(&self.cwd, &call.name, &call.arguments);
+                        if let Some(ToolDisplayData::Mcp(mcp)) = &display {
+                            let label = match results.get(call.id.as_str()) {
+                                Some(result) => result.outcome.map(mcp_status_label).unwrap_or(
+                                    if result.ok == Some(true) {
+                                        "成功"
+                                    } else {
+                                        "失败"
+                                    },
+                                ),
+                                None => "失败",
+                            };
+                            summary = mcp_header_summary(&mcp.server, &mcp.tool, label);
+                        }
                         if call.name == "grep" && status == ToolStatus::Ok {
                             if let Some(result_summary) = results
                                 .get(call.id.as_str())
@@ -494,7 +513,7 @@ impl TranscriptModel {
                             output,
                             output_base_offset,
                             output_truncated,
-                            collapsed: readonly_tool(&call.name),
+                            collapsed: default_collapsed(&call.name, &display),
                             status,
                             display,
                         });
@@ -683,7 +702,7 @@ impl TranscriptModel {
             output: String::new(),
             output_base_offset: 0,
             output_truncated: false,
-            collapsed: readonly_tool(name),
+            collapsed: default_collapsed(name, &display),
             status: ToolStatus::Running,
             display,
         });
@@ -801,7 +820,7 @@ impl TranscriptModel {
                 output: String::new(),
                 output_base_offset: 0,
                 output_truncated: false,
-                collapsed: readonly_tool(name),
+                collapsed: default_collapsed(name, &display),
                 status: ToolStatus::Running,
                 display: None,
             });
@@ -818,15 +837,16 @@ impl TranscriptModel {
             ..
         }) = self.tool_mut(call_id, name)
         {
-            // Execute commands and reviewed edit hunks remain useful when the
-            // final result has no display. Other started displays are placeholders.
+            // Execute commands, MCP identity, and reviewed edit hunks remain
+            // useful when the final result has no display.
             if !keep_edit_preview(stored_display, &display)
-                && (display.is_some()
-                    || !matches!(stored_display, Some(ToolDisplayData::Execute(_))))
+                && (display.is_some() || !keep_started_display(stored_display))
             {
                 *stored_display = display;
             }
-            if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
+            if let Some(ToolDisplayData::Mcp(mcp)) = stored_display {
+                *summary = mcp_header_summary(&mcp.server, &mcp.tool, mcp_status_label(outcome));
+            } else if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
                 *summary = final_summary.to_string();
             } else if name == "grep" && !final_summary.is_empty() {
                 append_summary_detail(summary, final_summary);
@@ -1001,6 +1021,17 @@ fn readonly_tool(name: &str) -> bool {
     matches!(name, "read_file" | "list_dir" | "grep")
 }
 
+fn default_collapsed(name: &str, display: &Option<ToolDisplayData>) -> bool {
+    readonly_tool(name) || matches!(display, Some(ToolDisplayData::Mcp(_)))
+}
+
+fn keep_started_display(stored: &Option<ToolDisplayData>) -> bool {
+    matches!(
+        stored,
+        Some(ToolDisplayData::Execute(_)) | Some(ToolDisplayData::Mcp(_))
+    )
+}
+
 fn is_edit_tool(name: &str, display: &Option<ToolDisplayData>) -> bool {
     matches!(ToolProfile::for_name(name), ToolProfile::Edit)
         || matches!(display, Some(ToolDisplayData::Edit(_)))
@@ -1113,6 +1144,7 @@ fn tool_summary_from_arguments(cwd: &Path, name: &str, arguments: &str) -> Strin
 
 fn restore_tool_display(value: &serde_json::Value) -> Option<ToolDisplayData> {
     let display = serde_json::from_value::<ToolDisplayData>(value.clone()).ok()?;
+    let display = sanitize_restored_display(display);
     let renderable = match &display {
         ToolDisplayData::Read(read) => {
             let rows = if read.content.is_empty() {
@@ -3716,5 +3748,393 @@ mod tests {
         assert!(render_entry(&t.entries()[0], 80)
             .join("\n")
             .contains("Read  a.rs"));
+    }
+
+    fn mcp_display(
+        server: &str,
+        tool: &str,
+        args: &str,
+        result: &str,
+        unknown: bool,
+    ) -> ToolDisplayData {
+        ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+            version: 1,
+            server: server.into(),
+            tool: tool.into(),
+            arguments_preview: args.into(),
+            arguments_truncated: false,
+            result_preview: result.into(),
+            result_truncated: false,
+            result_unknown: unknown,
+        })
+    }
+
+    #[test]
+    fn mcp_started_to_finished_refreshes_summary_and_keeps_fold() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                summary: "MCP · docs / search · 执行中".into(),
+                display: Some(mcp_display("docs", "search", r#"{"q":"rust"}"#, "", false)),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                collapsed: true,
+                summary,
+                status: ToolStatus::Running,
+                ..
+            } => assert_eq!(summary, "MCP · docs / search · 执行中"),
+            other => panic!("{other:?}"),
+        }
+        let id = t.entries()[0].id();
+        t.set_collapsed(id, false);
+        for (outcome, label) in [
+            (InvocationOutcome::Succeeded, "成功"),
+            (InvocationOutcome::Denied, "拒绝"),
+            (InvocationOutcome::Cancelled, "取消"),
+            (InvocationOutcome::TimedOut, "超时"),
+            (InvocationOutcome::Failed, "失败"),
+        ] {
+            let mut t = TranscriptModel::default();
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    name: "docs__search".into(),
+                    summary: "MCP · docs / search · 执行中".into(),
+                    display: Some(mcp_display("docs", "search", "{}", "", false)),
+                },
+                now(),
+                tick(),
+            );
+            let id = t.entries()[0].id();
+            t.set_collapsed(id, false);
+            t.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: "c1".into(),
+                    name: "docs__search".into(),
+                    ok: outcome == InvocationOutcome::Succeeded,
+                    outcome,
+                    summary: "ignored builtin whitelist".into(),
+                    preview: "hits".into(),
+                    preview_truncated: false,
+                    display: Some(mcp_display("docs", "search", "{}", "hits", false)),
+                },
+                now(),
+                tick(),
+            );
+            match &t.entries()[0] {
+                TranscriptEntry::Tool {
+                    id: finished_id,
+                    collapsed: false,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(*finished_id, id);
+                    assert_eq!(summary, &format!("MCP · docs / search · {label}"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_permission_and_ctrl_c_update_the_same_call_id() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                summary: "MCP · docs / search · 执行中".into(),
+                display: Some(mcp_display("docs", "search", "{}", "", false)),
+            },
+            now(),
+            tick(),
+        );
+        let id = only_tool(&t).id();
+        t.set_permission_preview(
+            "docs / search",
+            &nanobuild_tools::PermissionPreview {
+                call_id: "c1".into(),
+                summary: "MCP · docs / search · 执行中".into(),
+                display: Some(mcp_display("docs", "search", "{}", "", false)),
+            },
+        );
+        assert_eq!(t.entries().len(), 1);
+        t.permission_resolved(false);
+        match only_tool(&t) {
+            TranscriptEntry::Tool {
+                id: card_id,
+                call_id: Some(call_id),
+                status: ToolStatus::Failed,
+                summary,
+                ..
+            } => {
+                assert_eq!(*card_id, id);
+                assert_eq!(call_id, "c1");
+                assert_eq!(summary, "MCP · docs / search · 拒绝");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_same_name_different_call_ids_do_not_mix() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "a".into(),
+                name: "docs__search".into(),
+                summary: "MCP · docs / search · 执行中".into(),
+                display: Some(mcp_display("docs", "search", r#"{"q":"a"}"#, "", false)),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "b".into(),
+                name: "files__search".into(),
+                summary: "MCP · files / search · 执行中".into(),
+                display: Some(mcp_display("files", "search", r#"{"q":"b"}"#, "", false)),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "b".into(),
+                name: "files__search".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: String::new(),
+                preview: "from-files".into(),
+                preview_truncated: false,
+                display: Some(mcp_display(
+                    "files",
+                    "search",
+                    r#"{"q":"b"}"#,
+                    "from-files",
+                    false,
+                )),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                call_id: Some(id),
+                status: ToolStatus::Running,
+                display: Some(ToolDisplayData::Mcp(mcp)),
+                ..
+            } => {
+                assert_eq!(id, "a");
+                assert_eq!(mcp.server, "docs");
+                assert!(mcp.result_preview.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match &t.entries()[1] {
+            TranscriptEntry::Tool {
+                call_id: Some(id),
+                status: ToolStatus::Ok,
+                display: Some(ToolDisplayData::Mcp(mcp)),
+                ..
+            } => {
+                assert_eq!(id, "b");
+                assert_eq!(mcp.server, "files");
+                assert_eq!(mcp.result_preview, "from-files");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_live_and_restore_share_identity_outcome_and_preview() {
+        let display = mcp_display("docs", "search", r#"{"q":"中文"}"#, "hits", false);
+        let mut live = TranscriptModel::default();
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                summary: "MCP · docs / search · 执行中".into(),
+                display: Some(display.clone()),
+            },
+            now(),
+            tick(),
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: String::new(),
+                preview: "hits".into(),
+                preview_truncated: false,
+                display: Some(display.clone()),
+            },
+            now(),
+            tick(),
+        );
+
+        let mut replay = TranscriptModel::default();
+        replay.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "docs__search".into(),
+                    arguments: r#"{"q":"中文"}"#.into(),
+                }],
+            ),
+            ConversationItem::ToolResult(nanobuild_types::ToolResultItem {
+                tool_call_id: "c1".into(),
+                content: "hits".into(),
+                ok: Some(true),
+                display: Some(serde_json::to_value(&display).unwrap()),
+                outcome: Some(InvocationOutcome::Succeeded),
+            }),
+        ]);
+
+        let live_tool = only_tool(&live);
+        let replay_tool = only_tool(&replay);
+        match (live_tool, replay_tool) {
+            (
+                TranscriptEntry::Tool {
+                    name: live_name,
+                    summary: live_summary,
+                    status: live_status,
+                    display: live_display,
+                    collapsed: live_collapsed,
+                    ..
+                },
+                TranscriptEntry::Tool {
+                    name: replay_name,
+                    summary: replay_summary,
+                    status: replay_status,
+                    display: replay_display,
+                    collapsed: replay_collapsed,
+                    ..
+                },
+            ) => {
+                assert_eq!(live_name, replay_name);
+                assert_eq!(live_summary, replay_summary);
+                assert_eq!(live_summary, "MCP · docs / search · 成功");
+                assert_eq!(live_status, replay_status);
+                assert_eq!(live_display, replay_display);
+                assert!(*live_collapsed && *replay_collapsed);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_restore_strips_controls_and_unknown_version_falls_back() {
+        let dirty = serde_json::json!({
+            "type": "mcp",
+            "data": {
+                "version": 1,
+                "server": "docs\u{001b}[31m",
+                "tool": "search",
+                "arguments_preview": "{\u{001b}]8;;x\u{0007}\"q\":\"a\"}",
+                "arguments_truncated": false,
+                "result_preview": "ok",
+                "result_truncated": false,
+                "result_unknown": false
+            }
+        });
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "c1".into(),
+                    name: "docs__search".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::ToolResult(nanobuild_types::ToolResultItem {
+                tool_call_id: "c1".into(),
+                content: "ok".into(),
+                ok: Some(true),
+                display: Some(dirty),
+                outcome: Some(InvocationOutcome::Succeeded),
+            }),
+        ]);
+        match only_tool(&t) {
+            TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Mcp(mcp)),
+                summary,
+                ..
+            } => {
+                assert_eq!(mcp.server, "docs");
+                assert!(!mcp.arguments_preview.contains('\u{1b}'));
+                assert_eq!(summary, "MCP · docs / search · 成功");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let mut generic = TranscriptModel::default();
+        generic.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![nanobuild_types::ToolCall {
+                    id: "old".into(),
+                    name: "docs__search".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("old", "legacy"),
+        ]);
+        match only_tool(&generic) {
+            TranscriptEntry::Tool { display: None, .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_unknown_result_keeps_remote_unknown_note_on_cancel() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                ok: false,
+                outcome: InvocationOutcome::Cancelled,
+                summary: String::new(),
+                preview: "cancelled".into(),
+                preview_truncated: false,
+                display: Some(mcp_display("docs", "search", "{}", "cancelled", true)),
+            },
+            now(),
+            tick(),
+        );
+        match only_tool(&t) {
+            TranscriptEntry::Tool {
+                summary,
+                display: Some(ToolDisplayData::Mcp(mcp)),
+                ..
+            } => {
+                assert_eq!(summary, "MCP · docs / search · 取消");
+                assert!(mcp.result_unknown);
+            }
+            other => panic!("{other:?}"),
+        }
+        let id = t.entries()[0].id();
+        t.set_collapsed(id, false);
+        let rendered = render_entry(&t.entries()[0], 80).join("\n");
+        assert!(
+            rendered.contains(nanobuild_tools::MCP_UNKNOWN_RESULT),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(nanobuild_tools::MCP_REWIND_NOTE),
+            "{rendered}"
+        );
     }
 }
