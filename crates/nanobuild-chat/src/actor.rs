@@ -125,6 +125,11 @@ pub(crate) async fn run(
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || items.clone()));
             }
+            ChatCommand::Delete { reply } => {
+                let result = delete_session(&mut persistence, &rewind_pause).await;
+                let _ = reply.send(result);
+                break;
+            }
             ChatCommand::Replace { items: next, reply } => {
                 let _ = reply.send(
                     replace(
@@ -237,6 +242,41 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+async fn delete_session(
+    persistence: &mut ChatPersistence,
+    rewind_pause: &Option<RewindPause>,
+) -> ChatResult<()> {
+    if rewind_pause.is_some() {
+        return Err(ChatError::PersistenceFailed("rewind in progress".into()));
+    }
+    let Some(session_path) = persistence.session_path().map(PathBuf::from) else {
+        return Err(ChatError::PersistenceFailed(
+            "cannot delete an injected append-only writer".into(),
+        ));
+    };
+    persistence.flush_sync().await?;
+
+    let closed = std::mem::replace(
+        persistence,
+        ChatPersistence::Injected(Box::new(tokio::io::sink())),
+    );
+    drop(closed);
+
+    for path in [
+        crate::usage::meta_path_for(&session_path),
+        crate::rewind::rewind_points_path(&session_path),
+        crate::rewind_txn::rewind_txn_path(&session_path),
+        session_path,
+    ] {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn rewind_blocked(pause: &Option<RewindPause>) -> ChatResult<()> {

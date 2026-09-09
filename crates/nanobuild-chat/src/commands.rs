@@ -31,6 +31,9 @@ pub(crate) enum ChatCommand {
     Items {
         reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
     },
+    Delete {
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     Replace {
         items: Vec<ConversationItem>,
         reply: oneshot::Sender<ChatResult<()>>,

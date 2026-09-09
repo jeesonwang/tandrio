@@ -42,6 +42,8 @@ pub enum InputEvent {
     ResumeSession(PathBuf),
     RewindConfirm { target: u64 },
     RewindCancel,
+    DeleteConfirm,
+    DeleteCancel,
     CtrlC,
     Eof,
     Error(String),
@@ -71,6 +73,17 @@ pub enum RewindOverlay {
         preview: String,
         selected: usize,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteOverlay {
+    Confirm { selected: usize },
+}
+
+impl DeleteOverlay {
+    pub fn confirm() -> Self {
+        Self::Confirm { selected: 0 }
+    }
 }
 
 impl RewindOverlay {
@@ -328,6 +341,18 @@ fn cancellable_busy(
     queue.busy() || compact_rx.is_some()
 }
 
+fn delete_pending(
+    delete_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    after_cancel: &AfterCancel,
+) -> bool {
+    delete_rx.is_some() || matches!(after_cancel, AfterCancel::Delete)
+}
+
+fn dismiss_delete_overlay(open: &mut bool, view: &mut dyn SessionView) {
+    *open = false;
+    view.set_delete_overlay(None);
+}
+
 fn maybe_enter_creating_from_cancel(
     phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
@@ -399,8 +424,10 @@ fn install_prepared_session(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<PendingRewind>,
+    after_cancel: &mut AfterCancel,
     view: &mut dyn SessionView,
     mut prepared: PreparedSession,
     branch: Option<&str>,
@@ -418,8 +445,10 @@ fn install_prepared_session(
     *cancel_ack = None;
     *compact_rx = None;
     *rewind_rx = None;
+    *delete_rx = None;
     *pending_line = None;
     *pending_rewind = None;
+    *after_cancel = AfterCancel::None;
     while asks_rx.try_recv().is_ok() {}
     apply_replaced_session_to_view(view, queue, &prepared.items);
     view.set_header(branch, &handle.cwd());
@@ -770,6 +799,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     let mut cancel_ack: Option<oneshot::Receiver<()>> = None;
     let mut compact_rx: Option<oneshot::Receiver<Result<bool, String>>> = None;
     let mut rewind_rx: Option<oneshot::Receiver<RewindReport>> = None;
+    let mut delete_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
+    let mut delete_overlay_open = false;
     let mut pending_rewind: Option<PendingRewind> = None;
     let mut after_cancel = AfterCancel::None;
     let mut pending_line: Option<String> = None;
@@ -798,6 +829,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
+                dismiss_delete_overlay(&mut delete_overlay_open, view);
                 if let Some(preview) = &ask.preview {
                     view.set_permission_preview(&ask.name, preview);
                 } else {
@@ -805,7 +837,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 }
                 active_ask = Some(ask);
             },
-            event = events.recv() => match event {
+            event = events.recv(), if delete_rx.is_none() => match event {
                 Some(event) => {
                     view.apply_event(&event);
                     if matches!(event, SessionEvent::PromptQueueState { .. }) {
@@ -826,7 +858,13 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &factory,
                             view,
                         );
-                        if let Some(code) = apply_after_cancel(&mut after_cancel, &handle).await {
+                        if let Some(code) = apply_after_cancel(
+                            &mut after_cancel,
+                            &handle,
+                            &mut delete_rx,
+                        )
+                        .await
+                        {
                             return finish_session_loop(view, replace_phase, code);
                         }
                     }
@@ -844,7 +882,13 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             }, if cancel_ack.is_some() => {
                 cancel_ack = None;
                 maybe_enter_creating_from_cancel(&mut replace_phase, &factory, view);
-                if let Some(code) = apply_after_cancel(&mut after_cancel, &handle).await {
+                if let Some(code) = apply_after_cancel(
+                    &mut after_cancel,
+                    &handle,
+                    &mut delete_rx,
+                )
+                .await
+                {
                     return finish_session_loop(view, replace_phase, code);
                 }
             },
@@ -860,6 +904,24 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     Some(Ok(Ok(false))) => view.system("nothing to compact", SystemKind::Info),
                     Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
                     Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
+                }
+            },
+            deleted = async {
+                match delete_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if delete_rx.is_some() => {
+                match deleted {
+                    Some(Ok(Ok(()))) => return finish_session_loop(view, replace_phase, 0),
+                    Some(Ok(Err(err))) => {
+                        view.system(&format!("delete failed: {err}"), SystemKind::Error);
+                        return finish_session_loop(view, replace_phase, 1);
+                    }
+                    Some(Err(_)) | None => {
+                        view.system("delete failed", SystemKind::Error);
+                        return finish_session_loop(view, replace_phase, 1);
+                    }
                 }
             },
             rewind = async {
@@ -881,7 +943,13 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     }
                     Some(Err(_)) | None => view.system("rewind failed", SystemKind::Error),
                 }
-                if let Some(code) = apply_after_cancel(&mut after_cancel, &handle).await {
+                if let Some(code) = apply_after_cancel(
+                    &mut after_cancel,
+                    &handle,
+                    &mut delete_rx,
+                )
+                .await
+                {
                     return finish_session_loop(view, replace_phase, code);
                 }
                 let _ = maybe_enter_creating_from_waiting(&mut replace_phase, &factory, view);
@@ -906,8 +974,10 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut cancel_ack,
                         &mut compact_rx,
                         &mut rewind_rx,
+                        &mut delete_rx,
                         &mut pending_line,
                         &mut pending_rewind,
+                        &mut after_cancel,
                         view,
                         prepared,
                         branch.as_deref(),
@@ -934,6 +1004,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut cancel_ack,
                         &mut compact_rx,
                         &mut rewind_rx,
+                        &mut delete_rx,
+                        &mut delete_overlay_open,
                         &mut pending_rewind,
                         &mut after_cancel,
                         &mut pending_line,
@@ -949,8 +1021,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 None => {
                     input_rx = None;
                     if rewind_rx.is_some() {
-                        after_cancel = AfterCancel::Exit(0);
-                    } else {
+                        remember_exit_after_cancel(&mut after_cancel, 0);
+                    } else if !delete_pending(&delete_rx, &after_cancel) {
                         handle_exit(&handle, cancellable_busy(&queue, &compact_rx)).await;
                         return finish_session_loop(view, replace_phase, 0);
                     }
@@ -973,6 +1045,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut cancel_ack,
                             &mut compact_rx,
                             &mut rewind_rx,
+                            &mut delete_rx,
+                            &mut delete_overlay_open,
                             &mut pending_rewind,
                             &mut after_cancel,
                             &mut pending_line,
@@ -989,8 +1063,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 None => {
                     term_rx = None;
                     if rewind_rx.is_some() {
-                        after_cancel = AfterCancel::Exit(0);
-                    } else {
+                        remember_exit_after_cancel(&mut after_cancel, 0);
+                    } else if !delete_pending(&delete_rx, &after_cancel) {
                         handle_exit(&handle, cancellable_busy(&queue, &compact_rx)).await;
                         return finish_session_loop(view, replace_phase, 0);
                     }
@@ -1175,6 +1249,7 @@ enum AfterCancel {
     #[default]
     None,
     Exit(i32),
+    Delete,
 }
 
 fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Receiver<()>>) {
@@ -1185,12 +1260,26 @@ fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Recei
     }
 }
 
-async fn apply_after_cancel(after_cancel: &mut AfterCancel, handle: &SessionHandle) -> Option<i32> {
+fn remember_exit_after_cancel(after_cancel: &mut AfterCancel, code: i32) {
+    if !matches!(after_cancel, AfterCancel::Delete) {
+        *after_cancel = AfterCancel::Exit(code);
+    }
+}
+
+async fn apply_after_cancel(
+    after_cancel: &mut AfterCancel,
+    handle: &SessionHandle,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+) -> Option<i32> {
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
         AfterCancel::Exit(code) => {
             handle_exit(handle, false).await;
             Some(code)
+        }
+        AfterCancel::Delete => {
+            start_delete(handle, delete_rx);
+            None
         }
     }
 }
@@ -1203,6 +1292,7 @@ fn apply_replaced_session_to_view(
     view.set_queue(queue);
     view.set_permission_ask(None);
     view.set_rewind_overlay(None);
+    view.set_delete_overlay(None);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);
@@ -1236,6 +1326,15 @@ fn start_rewind(
     *rewind_rx = Some(rx);
 }
 
+fn start_delete(
+    handle: &SessionHandle,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+) {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Delete { respond_to: tx });
+    *delete_rx = Some(rx);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_input(
     input: InputEvent,
@@ -1246,6 +1345,8 @@ async fn dispatch_input(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
@@ -1255,7 +1356,7 @@ async fn dispatch_input(
 ) -> Option<i32> {
     match input {
         InputEvent::Line(line) => {
-            if replace_phase.is_some() {
+            if replace_phase.is_some() || delete_pending(delete_rx, after_cancel) {
                 view.toast("session operation in progress", Duration::from_secs(2));
                 return None;
             }
@@ -1268,6 +1369,7 @@ async fn dispatch_input(
                 cancel_ack,
                 compact_rx,
                 rewind_rx,
+                delete_overlay_open,
                 pending_rewind,
                 after_cancel,
                 pending_line,
@@ -1295,9 +1397,36 @@ async fn dispatch_input(
             view.set_rewind_overlay(None);
             None
         }
+        InputEvent::DeleteConfirm => {
+            *delete_overlay_open = false;
+            view.set_delete_overlay(None);
+            if rewind_rx.is_some() {
+                view.system("cannot delete while rewind is running", SystemKind::Error);
+                return None;
+            }
+            if delete_rx.is_some() {
+                view.toast("delete already in progress", Duration::from_secs(2));
+                return None;
+            }
+            if cancellable_busy(queue, compact_rx) {
+                request_cancel(handle, cancel_ack);
+                *after_cancel = AfterCancel::Delete;
+                if queue.busy() {
+                    view.set_cancelling();
+                }
+            } else {
+                start_delete(handle, delete_rx);
+            }
+            None
+        }
+        InputEvent::DeleteCancel => {
+            *delete_overlay_open = false;
+            view.set_delete_overlay(None);
+            None
+        }
         InputEvent::ResumeSession(path) => {
             view.set_session_picker(None);
-            if replace_phase.is_some() {
+            if replace_phase.is_some() || delete_pending(delete_rx, after_cancel) {
                 view.toast("session operation in progress", Duration::from_secs(2));
                 return None;
             }
@@ -1324,6 +1453,19 @@ async fn dispatch_input(
         InputEvent::CtrlC => {
             if pending_rewind.take().is_some() {
                 view.set_rewind_overlay(None);
+                return None;
+            }
+            if active_ask.is_some() {
+                dismiss_delete_overlay(delete_overlay_open, view);
+            } else if std::mem::take(delete_overlay_open) {
+                view.set_delete_overlay(None);
+                return None;
+            }
+            if matches!(after_cancel, AfterCancel::Delete) {
+                *after_cancel = AfterCancel::None;
+                return None;
+            }
+            if delete_rx.is_some() {
                 return None;
             }
             if rewind_rx.is_some() {
@@ -1357,7 +1499,10 @@ async fn dispatch_input(
         }
         InputEvent::Eof => {
             if rewind_rx.is_some() {
-                *after_cancel = AfterCancel::Exit(0);
+                remember_exit_after_cancel(after_cancel, 0);
+                return None;
+            }
+            if delete_pending(delete_rx, after_cancel) {
                 return None;
             }
             handle_exit(handle, cancellable_busy(queue, compact_rx)).await;
@@ -1366,7 +1511,10 @@ async fn dispatch_input(
         InputEvent::Error(message) => {
             view.system(&message, SystemKind::Error);
             if rewind_rx.is_some() {
-                *after_cancel = AfterCancel::Exit(1);
+                remember_exit_after_cancel(after_cancel, 1);
+                return None;
+            }
+            if delete_pending(delete_rx, after_cancel) {
                 return None;
             }
             handle_exit(handle, cancellable_busy(queue, compact_rx)).await;
@@ -1408,6 +1556,7 @@ async fn handle_line(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
@@ -1432,6 +1581,7 @@ async fn handle_line(
     }
 
     if active_ask.is_some() {
+        dismiss_delete_overlay(delete_overlay_open, view);
         let grant = active_ask.as_ref().and_then(|ask| ask.grant.clone());
         let decision = match line.trim() {
             "y" | "Y" => PermissionDecision::Allow,
@@ -1559,7 +1709,7 @@ async fn handle_line(
                 }
             }
         }
-        ParsedInput::Slash(SlashCommand::Clear) => {
+        ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
             request_session_replace(
                 SessionReplaceRequest {
                     operation: UiOperation::ClearingSession,
@@ -1575,15 +1725,23 @@ async fn handle_line(
                 view,
             );
         }
+        ParsedInput::Slash(SlashCommand::Delete) => {
+            if rewind_rx.is_some() {
+                view.system("cannot delete while rewind is running", SystemKind::Error);
+            } else {
+                *delete_overlay_open = true;
+                view.set_delete_overlay(Some(DeleteOverlay::confirm()));
+            }
+        }
         ParsedInput::Slash(SlashCommand::Exit) => {
             if rewind_rx.is_some() {
-                *after_cancel = AfterCancel::Exit(0);
+                remember_exit_after_cancel(after_cancel, 0);
             } else if cancellable_busy(queue, compact_rx) {
                 request_cancel(handle, cancel_ack);
                 if queue.busy() {
                     view.set_cancelling();
                 }
-                *after_cancel = AfterCancel::Exit(0);
+                remember_exit_after_cancel(after_cancel, 0);
             } else {
                 handle_exit(handle, false).await;
                 return Some(0);
@@ -1967,8 +2125,10 @@ mod tests {
         let mut cancel_ack = None;
         let mut compact_rx = None;
         let mut rewind_rx = None;
+        let mut delete_rx = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
+        let mut after_cancel = AfterCancel::None;
         let mut view = NullView::default();
         install_prepared_session(
             &mut handle,
@@ -1979,8 +2139,10 @@ mod tests {
             &mut cancel_ack,
             &mut compact_rx,
             &mut rewind_rx,
+            &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,
+            &mut after_cancel,
             &mut view,
             prepared,
             None,

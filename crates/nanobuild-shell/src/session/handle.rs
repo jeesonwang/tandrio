@@ -87,4 +87,10 @@ impl SessionHandle {
         self.send(SessionCommand::GetItems { respond_to: tx });
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
+
+    pub async fn delete(&self) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::Delete { respond_to: tx });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
 }

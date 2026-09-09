@@ -222,6 +222,14 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    pub async fn delete(&self) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::Delete { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn replace_items(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -454,6 +462,48 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(meta.usage.authoritative_total, Some(1_000));
+    }
+
+    #[tokio::test]
+    async fn delete_removes_session_and_known_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let meta_path = crate::usage::meta_path_for(&path);
+        let points_path = crate::rewind::rewind_points_path(&path);
+        let txn_path = crate::rewind_txn::rewind_txn_path(&path);
+        std::fs::write(&meta_path, b"{}").unwrap();
+        std::fs::write(&points_path, b"[]").unwrap();
+        std::fs::write(&txn_path, b"{}").unwrap();
+
+        chat.delete().await.unwrap();
+
+        assert!(!path.exists());
+        assert!(!meta_path.exists());
+        assert!(!points_path.exists());
+        assert!(!txn_path.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_jsonl_when_sidecar_unlink_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let meta_path = crate::usage::meta_path_for(&path);
+        std::fs::create_dir(&meta_path).unwrap();
+
+        let err = chat
+            .delete()
+            .await
+            .expect_err("directory sidecar must fail unlink");
+        assert!(
+            path.exists(),
+            "jsonl must remain if delete returns Err: {err}"
+        );
     }
 
     #[tokio::test]

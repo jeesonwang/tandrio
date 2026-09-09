@@ -21,14 +21,19 @@ const COMMANDS: &[SlashEntry] = &[
         tab: "/accept-edits",
     },
     SlashEntry {
+        command: "/new",
+        help: "Start a new session",
+        tab: "/new",
+    },
+    SlashEntry {
         command: "/resume",
         help: "Resume a previous session",
         tab: "/resume",
     },
     SlashEntry {
-        command: "/clear",
-        help: "Start a new session",
-        tab: "/clear",
+        command: "/delete",
+        help: "Delete this session",
+        tab: "/delete",
     },
     SlashEntry {
         command: "/compact",
@@ -84,7 +89,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 8);
+        assert_eq!(slash_matches("/").len(), 9);
     }
 
     #[test]
@@ -107,8 +112,9 @@ mod tests {
                     "Enable accept-edits mode (auto-approve file edits)",
                     "/accept-edits"
                 ),
+                ("/new", "Start a new session", "/new"),
                 ("/resume", "Resume a previous session", "/resume"),
-                ("/clear", "Start a new session", "/clear"),
+                ("/delete", "Delete this session", "/delete"),
                 ("/compact", "Compact conversation history", "/compact"),
                 ("/rewind", "Rewind to a previous turn", "/rewind "),
                 ("/exit", "Quit the application", "/exit"),

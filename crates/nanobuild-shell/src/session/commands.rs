@@ -22,6 +22,9 @@ pub enum SessionCommand {
     GetItems {
         respond_to: oneshot::Sender<Result<Vec<nanobuild_types::ConversationItem>, String>>,
     },
+    Delete {
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     Shutdown,
 }
 

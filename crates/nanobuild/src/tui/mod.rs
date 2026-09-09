@@ -36,7 +36,9 @@ use chrono::Local;
 use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
-use crate::session_ui::{PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation};
+use crate::session_ui::{
+    DeleteOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+};
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -52,6 +54,7 @@ pub trait SessionView: Send {
         self.set_permission_ask(Some((name, &nanobuild_tools::plain_text_preview(preview))));
     }
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>);
+    fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>);
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
     fn set_cancelling(&mut self);
@@ -102,6 +105,8 @@ impl SessionView for NullView {
     }
 
     fn set_rewind_overlay(&mut self, _overlay: Option<RewindOverlay>) {}
+
+    fn set_delete_overlay(&mut self, _overlay: Option<DeleteOverlay>) {}
 
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);

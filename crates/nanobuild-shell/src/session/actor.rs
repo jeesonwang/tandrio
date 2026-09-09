@@ -178,6 +178,7 @@ impl SessionActor {
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
         let mut shutting_down = false;
+        let mut delete_reply = None;
 
         let result = loop {
             tokio::select! {
@@ -208,6 +209,13 @@ impl SessionActor {
                         let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
                         let _ = respond_to.send(result);
                     }
+                    Some(SessionCommand::Delete { respond_to }) => {
+                        shutting_down = true;
+                        delete_reply = Some(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
                 },
             }
         };
@@ -225,6 +233,15 @@ impl SessionActor {
 
         if shutting_down {
             self.turn_ctx.bridge.kill_all_background().await;
+            if let Some(reply) = delete_reply {
+                let result = self
+                    .turn_ctx
+                    .chat
+                    .delete()
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(result);
+            }
             return true;
         }
         self.start_next_queued();
@@ -284,6 +301,17 @@ impl SessionActor {
                     Some(SessionCommand::GetItems { respond_to }) => {
                         let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
                         let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::Delete { respond_to }) => {
+                        self.shutdown_session().await;
+                        let result = self
+                            .turn_ctx
+                            .chat
+                            .delete()
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
+                        break;
                     }
                     Some(SessionCommand::Cancel { respond_to }) => {
                         self.fail_queue(TurnOutcome::Cancelled);

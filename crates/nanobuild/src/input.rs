@@ -3,7 +3,9 @@ pub enum SlashCommand {
     Exit,
     AlwaysApprove,
     AcceptEdits,
+    New,
     Clear,
+    Delete,
     Compact,
     Rewind {
         target: Option<String>,
@@ -35,7 +37,21 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/exit" => SlashCommand::Exit,
             "/always-approve" => SlashCommand::AlwaysApprove,
             "/accept-edits" => SlashCommand::AcceptEdits,
-            "/clear" => SlashCommand::Clear,
+            "/new" if parts.next().is_none() => SlashCommand::New,
+            "/new" => SlashCommand::InvalidUsage {
+                command: "/new",
+                usage: "/new",
+            },
+            "/clear" if parts.next().is_none() => SlashCommand::Clear,
+            "/clear" => SlashCommand::InvalidUsage {
+                command: "/clear",
+                usage: "/clear",
+            },
+            "/delete" if parts.next().is_none() => SlashCommand::Delete,
+            "/delete" => SlashCommand::InvalidUsage {
+                command: "/delete",
+                usage: "/delete",
+            },
             "/compact" => SlashCommand::Compact,
             "/rewind" => SlashCommand::Rewind {
                 target: parts.next().map(str::to_string),
@@ -96,6 +112,36 @@ mod tests {
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/resume",
                 usage: "/resume"
+            })
+        ));
+    }
+
+    #[test]
+    fn new_and_delete_are_no_argument_commands() {
+        assert!(matches!(
+            parse_input("/new"),
+            ParsedInput::Slash(SlashCommand::New)
+        ));
+        assert!(matches!(
+            parse_input("/clear"),
+            ParsedInput::Slash(SlashCommand::Clear)
+        ));
+        assert!(matches!(
+            parse_input("/delete"),
+            ParsedInput::Slash(SlashCommand::Delete)
+        ));
+        assert!(matches!(
+            parse_input("/new extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/new",
+                usage: "/new"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/delete extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/delete",
+                usage: "/delete"
             })
         ));
     }

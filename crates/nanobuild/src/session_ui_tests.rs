@@ -8,9 +8,9 @@ use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, Sl
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
-    run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
-    PromptQueueView, RewindOverlay, SessionFactory, SessionPickerEntry, TerminalEvents,
-    UiOperation,
+    run_session_loop_with_factory, run_session_ui_with_input, DeleteOverlay, InputEvent,
+    PreparedSession, PromptQueueView, RewindOverlay, SessionFactory, SessionPickerEntry,
+    TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SystemKind};
 use nanobuild_agent::AgentDefinition;
@@ -96,6 +96,8 @@ struct RecordingView {
     turn_ended: Arc<AtomicUsize>,
     input_text: Arc<Mutex<Option<String>>>,
     systems: Arc<Mutex<Vec<String>>>,
+    delete_overlay: Arc<Mutex<Option<DeleteOverlay>>>,
+    permission_ask: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl RecordingView {
@@ -110,6 +112,8 @@ impl RecordingView {
             turn_ended: Arc::new(AtomicUsize::new(0)),
             input_text: Arc::new(Mutex::new(None)),
             systems: Arc::new(Mutex::new(Vec::new())),
+            delete_overlay: Arc::new(Mutex::new(None)),
+            permission_ask: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -132,10 +136,16 @@ impl SessionView for RecordingView {
         self.inner.system(text, kind);
     }
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        *self.permission_ask.lock().expect("permission_ask") =
+            ask.map(|(name, summary)| (name.to_string(), summary.to_string()));
         self.inner.set_permission_ask(ask);
     }
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
         self.inner.set_rewind_overlay(overlay);
+    }
+    fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
+        *self.delete_overlay.lock().expect("delete_overlay") = overlay.clone();
+        self.inner.set_delete_overlay(overlay);
     }
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
@@ -308,6 +318,10 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
             }
         }
@@ -1187,6 +1201,10 @@ fn spawn_latched_compact_handle(
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
             }
         }
@@ -1418,6 +1436,10 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to
                         .send(Ok(vec![ConversationItem::indexed_user("latest prompt", 1)]));
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => break,
             }
@@ -1668,6 +1690,266 @@ async fn failed_rewind_does_not_restore_prompt() {
     assert_eq!(*input_text.lock().expect("input_text"), None);
 }
 
+#[tokio::test]
+async fn delete_confirmation_sends_delete_and_exits_tui() {
+    let shutdown = Arc::new(AtomicUsize::new(0));
+    let handle = spawn_shutdown_counting_handle(shutdown.clone());
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("delete should finish the UI")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(shutdown.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_delete_exits_tui_without_unexpected_actor_exit() {
+    let handle = spawn_failed_delete_handle("disk error");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, _toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("failed delete should finish the UI")
+        .expect("ui task");
+    assert_eq!(code, 1);
+    let systems = systems.lock().expect("systems").clone();
+    assert!(
+        systems
+            .iter()
+            .any(|text| text == "delete failed: disk error"),
+        "failed delete must surface the actor error: {systems:?}"
+    );
+    assert!(
+        !systems
+            .iter()
+            .any(|text| text.contains("session actor exited unexpectedly")),
+        "failed delete must not continue the loop after the actor exits: {systems:?}"
+    );
+}
+
+#[tokio::test]
+async fn busy_delete_then_exit_still_deletes() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let shutdown_count = Arc::new(AtomicUsize::new(0));
+    let handle =
+        spawn_latched_counted_handle(open_rx, delete_count.clone(), shutdown_count.clone());
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, Some("hi".into())).await;
+
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "session operation in progress"),
+        "/exit after delete confirm must be rejected"
+    );
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+    assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("busy delete should finish the UI")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(delete_count.load(Ordering::SeqCst), 1);
+    assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn delete_in_progress_rejects_new() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let shutdown_count = Arc::new(AtomicUsize::new(0));
+    let handle = spawn_gated_delete_handle(open_rx, delete_count.clone(), shutdown_count.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = hanging_factory(calls.clone());
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while delete_count.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("delete should start");
+    input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "session operation in progress"),
+        "/new during delete must be rejected"
+    );
+
+    let _ = open_tx.send(());
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("delete should finish the UI")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ctrl_c_dismisses_delete_overlay() {
+    let (handle, _) = spawn_live_handle();
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (mut ui, input_tx, _systems, _toasts, overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if overlay.lock().expect("overlay").is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("delete overlay should open");
+
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if overlay.lock().expect("overlay").is_none() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ctrl-c should dismiss the delete overlay");
+    assert_ui_still_running(&mut ui, "ctrl-c dismissing delete overlay").await;
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn ctrl_c_aborts_pending_delete_after_confirm() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let shutdown_count = Arc::new(AtomicUsize::new(0));
+    let handle =
+        spawn_latched_counted_handle(open_rx, delete_count.clone(), shutdown_count.clone());
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (mut ui, input_tx, _systems, _toasts, _overlay) =
+        spawn_recording_ui(handle, factory, Some("hi".into())).await;
+
+    sleep(Duration::from_millis(50)).await;
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    assert_ui_still_running(&mut ui, "ctrl-c after delete confirm").await;
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+
+    let _ = open_tx.send(());
+    assert_ui_still_running(&mut ui, "after cancel ack with aborted delete").await;
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn permission_ask_dismisses_delete_overlay_and_ctrl_c_cancels_ask() {
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let shutdown_count = Arc::new(AtomicUsize::new(0));
+    let handle = spawn_gated_delete_handle(
+        oneshot::channel::<()>().1,
+        delete_count.clone(),
+        shutdown_count.clone(),
+    );
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (mut ui, input_tx, permission, overlay, permission_ask) =
+        spawn_recording_ui_with_permission(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if overlay.lock().expect("overlay").is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("delete overlay should open");
+
+    let request = tokio::spawn({
+        let permission = permission.clone();
+        async move { permission.request("write_file", "diff", None).await }
+    });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if permission_ask.lock().expect("permission_ask").is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("permission ask should be shown");
+    assert!(
+        overlay.lock().expect("overlay").is_none(),
+        "permission ask must dismiss the delete overlay"
+    );
+
+    input_tx.send(InputEvent::CtrlC).unwrap();
+    let decision = timeout(Duration::from_secs(2), request)
+        .await
+        .expect("ctrl-c should resolve the permission request")
+        .expect("permission task");
+    assert_eq!(decision, PermissionDecision::Cancelled);
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+    assert_ui_still_running(&mut ui, "ctrl-c cancelling permission over delete").await;
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+}
+
 fn two_session_files() -> (tempfile::TempDir, String, PathBuf, String, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let (id_a, path_a) = nanobuild_chat::create_session_file(dir.path()).unwrap();
@@ -1675,6 +1957,82 @@ fn two_session_files() -> (tempfile::TempDir, String, PathBuf, String, PathBuf) 
     std::fs::write(&path_a, "{\"type\":\"system\",\"content\":\"a\"}\n").unwrap();
     std::fs::write(&path_b, "{\"type\":\"system\",\"content\":\"b\"}\n").unwrap();
     (dir, id_a, path_a, id_b, path_b)
+}
+
+async fn spawn_recording_ui_with_permission(
+    handle: SessionHandle,
+    factory: SessionFactory,
+    first_prompt: Option<String>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    Arc<InteractivePermission>,
+    Arc<Mutex<Option<DeleteOverlay>>>,
+    Arc<Mutex<Option<(String, String)>>>,
+) {
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let delete_overlay = view.delete_overlay.clone();
+    let permission_ask = view.permission_ask.clone();
+    let ui_permission = permission.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            ui_permission,
+            asks_rx,
+            input_rx,
+            None,
+            first_prompt,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    (ui, input_tx, permission, delete_overlay, permission_ask)
+}
+
+async fn spawn_recording_ui(
+    handle: SessionHandle,
+    factory: SessionFactory,
+    first_prompt: Option<String>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Option<DeleteOverlay>>>,
+) {
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
+    let delete_overlay = view.delete_overlay.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            first_prompt,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    (ui, input_tx, systems, toasts, delete_overlay)
 }
 
 async fn spawn_ui_with_factory(
@@ -1737,6 +2095,10 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
                 }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
             }
         }
         drop(event_tx);
@@ -1751,6 +2113,156 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
             Arc::new(AtomicPermission::deny_by_default()),
         ),
         prompts,
+    )
+}
+
+fn spawn_latched_counted_handle(
+    open: oneshot::Receiver<()>,
+    delete_count: Arc<AtomicUsize>,
+    shutdown_count: Arc<AtomicUsize>,
+) -> SessionHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    tokio::spawn(async move {
+        let mut gate = Some(open);
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to } => {
+                    if let Some(rx) = gate.take() {
+                        let _ = rx.await;
+                    }
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Shutdown => {
+                    shutdown_count.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Delete { respond_to } => {
+                    delete_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+            }
+        }
+        drop(event_tx);
+    });
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "latched-counted".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/latched-counted.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+}
+
+fn spawn_gated_delete_handle(
+    open: oneshot::Receiver<()>,
+    delete_count: Arc<AtomicUsize>,
+    shutdown_count: Arc<AtomicUsize>,
+) -> SessionHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    tokio::spawn(async move {
+        let mut gate = Some(open);
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Shutdown => {
+                    shutdown_count.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Delete { respond_to } => {
+                    delete_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rx) = gate.take() {
+                        let _ = rx.await;
+                    }
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+            }
+        }
+        drop(event_tx);
+    });
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "gated-delete".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/gated-delete.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+}
+
+fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Prompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::Compact { respond_to } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Err(message.into()));
+                    break;
+                }
+            }
+        }
+        drop(event_tx);
+    });
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "failed-delete".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/failed-delete.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
     )
 }
 
@@ -1780,6 +2292,11 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Delete { respond_to } => {
+                    shutdown.fetch_add(1, Ordering::SeqCst);
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
             }
         }
@@ -2124,6 +2641,10 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
             }
         }

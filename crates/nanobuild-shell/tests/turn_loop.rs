@@ -1090,6 +1090,70 @@ async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
 }
 
 #[tokio::test]
+async fn delete_during_compact_cancels_queued_prompt() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release,
+        events: vec![completed_event("unused")],
+    }])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "queued-during-compact".into(),
+        text: "go".into(),
+        respond_to: prompt_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+
+    let (delete_tx, delete_rx) = oneshot::channel();
+    h.send(SessionCommand::Delete {
+        respond_to: delete_tx,
+    });
+    let outcome = timeout(Duration::from_secs(2), prompt_rx)
+        .await
+        .expect("queued prompt oneshot must not be dropped");
+    assert_eq!(outcome, Ok(TurnOutcome::Cancelled));
+    timeout(Duration::from_secs(2), delete_rx)
+        .await
+        .expect("delete oneshot timed out")
+        .expect("delete reply closed")
+        .expect("delete should succeed");
+    let _ = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+
+    let mut events = Vec::new();
+    while let Ok(Some(event)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        events.push(event);
+    }
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::PromptQueueState {
+                queued_count: 0,
+                ..
+            }
+        )),
+        "delete during compact must publish an empty queue: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn cancel_during_overflow_compact_keeps_history() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

@@ -53,7 +53,7 @@ use super::{
     turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, TOOL_OUTPUT,
 };
 use crate::session_ui::{
-    InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+    DeleteOverlay, InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -193,6 +193,7 @@ pub struct TuiView {
     permission: Option<PermissionCardState>,
     session_picker: Option<SessionPickerState>,
     rewind: Option<RewindOverlay>,
+    delete: Option<DeleteOverlay>,
     follow: bool,
     scroll: usize,
     focus: Focus,
@@ -295,6 +296,7 @@ impl TuiView {
             permission: None,
             session_picker: None,
             rewind: None,
+            delete: None,
             follow: true,
             scroll: 0,
             focus: Focus::Input,
@@ -386,6 +388,7 @@ impl TuiView {
             }
             Event::Paste(_)
                 if self.permission.is_some()
+                    || self.delete.is_some()
                     || self.rewind.is_some()
                     || self.session_picker.is_some() =>
             {
@@ -405,6 +408,7 @@ impl TuiView {
 
     fn slash_card_open(&self) -> bool {
         self.permission.is_none()
+            && self.delete.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
             && self.input.overlay_open()
@@ -468,6 +472,10 @@ impl TuiView {
         if self.permission.is_some() {
             self.cancel_esc_arm();
             return self.handle_permission_key(key);
+        }
+        if self.delete.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_delete_key(key);
         }
         if self.rewind.is_some() {
             self.cancel_esc_arm();
@@ -541,6 +549,68 @@ impl TuiView {
                 permission_key(key)
             }
             _ => None,
+        }
+    }
+
+    fn handle_delete_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                self.move_delete_selection(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                self.move_delete_selection(1);
+                None
+            }
+            KeyCode::Esc => {
+                self.delete = None;
+                Some(InputEvent::DeleteCancel)
+            }
+            KeyCode::Enter => self.activate_delete(),
+            KeyCode::Char('y' | 'Y') => self.confirm_delete_yes(),
+            KeyCode::Char('n' | 'N') => self.confirm_delete_no(),
+            _ => None,
+        }
+    }
+
+    fn move_delete_selection(&mut self, delta: i32) {
+        if let Some(DeleteOverlay::Confirm { selected }) = self.delete.as_mut() {
+            *selected = (*selected as i32).saturating_add(delta).clamp(0, 1) as usize;
+        }
+    }
+
+    fn activate_delete(&mut self) -> Option<InputEvent> {
+        match self.delete.as_ref() {
+            Some(DeleteOverlay::Confirm { selected }) if *selected == 1 => {
+                self.delete = None;
+                Some(InputEvent::DeleteCancel)
+            }
+            Some(DeleteOverlay::Confirm { .. }) => {
+                self.delete = None;
+                Some(InputEvent::DeleteConfirm)
+            }
+            None => None,
+        }
+    }
+
+    fn confirm_delete_yes(&mut self) -> Option<InputEvent> {
+        if matches!(self.delete, Some(DeleteOverlay::Confirm { .. })) {
+            self.delete = None;
+            Some(InputEvent::DeleteConfirm)
+        } else {
+            None
+        }
+    }
+
+    fn confirm_delete_no(&mut self) -> Option<InputEvent> {
+        if matches!(self.delete, Some(DeleteOverlay::Confirm { .. })) {
+            self.delete = None;
+            Some(InputEvent::DeleteCancel)
+        } else {
+            None
         }
     }
 
@@ -776,7 +846,11 @@ impl TuiView {
             self.begin_permission_text_selection(column, row);
             return;
         }
-        if self.rewind.is_some() || self.session_picker.is_some() || self.slash_card_open() {
+        if self.delete.is_some()
+            || self.rewind.is_some()
+            || self.session_picker.is_some()
+            || self.slash_card_open()
+        {
             return;
         }
         if self.cue_area.height > 0 && self.cue_area.contains(Position::new(column, row)) {
@@ -1028,6 +1102,10 @@ impl TuiView {
             self.move_rewind_selection(dir);
             return;
         }
+        if self.delete.is_some() {
+            self.move_delete_selection(dir);
+            return;
+        }
         if self.slash_card_open() {
             self.input.move_slash(dir);
             return;
@@ -1213,6 +1291,7 @@ impl TuiView {
             Some(RewindOverlay::Confirm { .. }) => 2,
             None => 0,
         };
+        let delete_rows = self.delete.as_ref().map(|_| 2).unwrap_or(0);
         let permission_footer_lines = if self.permission.is_some() {
             PERMISSION_CHOICES.len() as u16
         } else {
@@ -1235,7 +1314,10 @@ impl TuiView {
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
-            slash_rows: picker_rows.max(slash_entries.len()).max(rewind_rows),
+            slash_rows: picker_rows
+                .max(slash_entries.len())
+                .max(rewind_rows)
+                .max(delete_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -1273,6 +1355,7 @@ impl TuiView {
         let cue_visible = screen.cue.height > 0
             && cue_active
             && self.permission.is_none()
+            && self.delete.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
             && !slash_open;
@@ -1384,6 +1467,14 @@ impl TuiView {
                 scroll,
             ));
             card_selected = Some(selected);
+        } else if let Some(overlay) = self.delete.as_ref().filter(|_| screen.card.height > 0) {
+            let selected = match overlay {
+                DeleteOverlay::Confirm { selected } => *selected,
+            };
+            card_title = "Delete this session permanently?".to_string();
+            card_body_lines = delete_card_rows(inner_w, selected);
+            card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
+            card_selected = Some(selected);
         } else if let Some(overlay) = self.rewind.as_ref().filter(|_| screen.card.height > 0) {
             let selected = match overlay {
                 RewindOverlay::Picker { selected, .. }
@@ -1437,6 +1528,7 @@ impl TuiView {
         let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.focus == Focus::Input
             && self.permission.is_none()
+            && self.delete.is_none()
             && self.rewind.is_none()
             && self.session_picker.is_none();
         let input_lines = input_layout.lines;
@@ -1753,6 +1845,17 @@ impl TuiView {
                         state.selected = idx.min(state.entries.len().saturating_sub(1));
                         self.dirty = true;
                     }
+                } else if let Some(overlay) = self.delete.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        match overlay {
+                            DeleteOverlay::Confirm { selected } => {
+                                *selected = idx.min(1);
+                            }
+                        }
+                        self.dirty = true;
+                    }
                 } else if let Some(overlay) = self.rewind.as_mut() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
@@ -1778,7 +1881,11 @@ impl TuiView {
                 return None;
             }
         }
-        if self.permission.is_some() || self.session_picker.is_some() || self.slash_card_open() {
+        if self.permission.is_some()
+            || self.delete.is_some()
+            || self.session_picker.is_some()
+            || self.slash_card_open()
+        {
             return None;
         }
         if self.rewind.is_some() || self.confirmation_area.contains(pos) {
@@ -1812,6 +1919,7 @@ impl TuiView {
         if self.permission.is_some()
             || self.session_picker.is_some()
             || self.slash_card_open()
+            || self.delete.is_some()
             || self.rewind.is_some()
             || self.confirmation_area.contains(pos)
             || (self.cue_area.height > 0 && self.cue_area.contains(pos))
@@ -1829,7 +1937,11 @@ impl TuiView {
     }
 
     fn tool_animation_active(&self) -> bool {
-        if self.permission.is_some() || self.rewind.is_some() || self.session_picker.is_some() {
+        if self.permission.is_some()
+            || self.delete.is_some()
+            || self.rewind.is_some()
+            || self.session_picker.is_some()
+        {
             return false;
         }
         let page = self.page.max(1) as usize;
@@ -2431,6 +2543,12 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
+        self.cancel_esc_arm();
+        self.delete = overlay;
+        self.dirty = true;
+    }
+
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
         self.note_new_output();
@@ -2665,6 +2783,19 @@ fn permission_key(key: KeyEvent) -> Option<InputEvent> {
             .map(|choice| InputEvent::Line(choice.submit.into())),
         _ => None,
     }
+}
+
+fn delete_card_rows(inner_width: usize, selected: usize) -> Vec<Line<'static>> {
+    vec![
+        selection_row(
+            "Delete",
+            "Remove history and return to shell",
+            selected == 0,
+            inner_width,
+            true,
+        ),
+        selection_row("Cancel", "", selected == 1, inner_width, false),
+    ]
 }
 
 fn rewind_card_title(overlay: &RewindOverlay, width: usize) -> String {
@@ -5308,6 +5439,33 @@ mod tests {
     }
 
     #[test]
+    fn delete_confirm_accepts_only_yes_or_no() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::DeleteConfirm)
+        ));
+        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        assert!(v.handle_crossterm(key('a')).is_none());
+        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        assert!(matches!(
+            v.handle_crossterm(key('n')),
+            Some(InputEvent::DeleteCancel)
+        ));
+    }
+
+    #[test]
+    fn delete_confirm_card_shows_permanent_delete_and_return_home_action() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Delete this session permanently?"));
+        assert!(buffer_has(&v, "Remove history and return to shell"));
+        assert!(buffer_has(&v, "Cancel"));
+    }
+
+    #[test]
     fn page_up_scrolls_during_permission_overlay() {
         let mut v = TuiView::headless_for_test(80, 24);
         for i in 0..40 {
@@ -7937,15 +8095,15 @@ Untracked files:
         v.handle_crossterm(key('/'));
         let _ = v.draw();
         assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/help"));
-        let exit_y = find_row(&v, "/exit").expect("slash row");
-        assert!(v.handle_crossterm(mouse_down(4, exit_y)).is_none());
-        assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/exit"));
+        let delete_y = find_row(&v, "/delete").expect("slash row");
+        assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
+        assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/delete"));
         assert_eq!(v.input.buffer(), "/");
         let _ = v.draw();
         assert!(buffer_has(&v, "Commands"));
         assert!(matches!(
             v.handle_crossterm(key_enter()),
-            Some(InputEvent::Line(s)) if s == "/exit"
+            Some(InputEvent::Line(s)) if s == "/delete"
         ));
     }
 
