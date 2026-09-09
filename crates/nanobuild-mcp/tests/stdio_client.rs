@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nanobuild_mcp::{
@@ -7,6 +8,8 @@ use nanobuild_mcp::{
 };
 use nanobuild_tools::{RegistrationAccess, ToolContext, ToolOrigin};
 use tokio_util::sync::CancellationToken;
+
+static REAP_MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nanobuild_mcp_fixture_server"))
@@ -35,6 +38,64 @@ fn process_alive(pid: u32) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+fn unique_reap_marker() -> String {
+    format!(
+        "mcp-reap-{}-{}",
+        std::process::id(),
+        REAP_MARKER_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn pids_matching(marker: &str) -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (pid, command) = line.split_once(char::is_whitespace)?;
+            if command.contains(marker) {
+                pid.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn spawn_pid_sampler(marker: String) -> tokio::task::JoinHandle<Option<u32>> {
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(pid) = pids_matching(&marker).into_iter().next() {
+                return Some(pid);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+}
+
+async fn connect_expect_err_reaped(mut config: McpServerConfig) -> McpError {
+    let marker = unique_reap_marker();
+    config.args.push(marker.clone());
+    let sampler = spawn_pid_sampler(marker);
+    let err = connect(config).await.expect_err("connect should fail");
+    let pid = sampler
+        .await
+        .expect("sampler join")
+        .expect("child pid observed");
+    assert!(
+        !process_alive(pid),
+        "child {pid} should be reaped (no zombie)"
+    );
+    err
 }
 
 #[tokio::test]
@@ -108,12 +169,17 @@ async fn hang_call_can_be_cancelled() {
     };
     tokio::time::sleep(Duration::from_millis(150)).await;
     cancel.cancel();
+    let pid = client.child_pid();
     let err = tokio::time::timeout(Duration::from_secs(2), call)
         .await
         .expect("call should finish after cancel")
         .expect("join");
     assert!(matches!(err, Err(McpError::Cancelled)));
     client.shutdown().await.expect("shutdown");
+    assert!(
+        !process_alive(pid),
+        "child {pid} should be reaped (no zombie)"
+    );
 }
 
 #[tokio::test]
@@ -149,7 +215,7 @@ async fn oversized_fails_before_decode() {
     let mut config = stdio_config("oversize", fault_bin());
     config.env.insert("FIXTURE_MODE".into(), "oversized".into());
     config.startup_timeout_sec = 3;
-    let err = connect(config).await.expect_err("oversized");
+    let err = connect_expect_err_reaped(config).await;
     assert!(
         matches!(err, McpError::CatalogLimit(_) | McpError::Transport(_)),
         "{err:?}"
@@ -163,7 +229,7 @@ async fn invalid_json_is_transport_or_timeout() {
         .env
         .insert("FIXTURE_MODE".into(), "invalid_json".into());
     config.startup_timeout_sec = 2;
-    let err = connect(config).await.expect_err("invalid json");
+    let err = connect_expect_err_reaped(config).await;
     assert!(
         matches!(err, McpError::Transport(_) | McpError::Timeout),
         "{err:?}"
@@ -175,10 +241,8 @@ async fn stderr_flood_does_not_deadlock() {
     let mut config = stdio_config("err", fault_bin());
     config.env.insert("FIXTURE_MODE".into(), "stderr".into());
     config.startup_timeout_sec = 1;
-    let err = tokio::time::timeout(Duration::from_secs(4), connect(config))
-        .await
-        .expect("stderr connect should not hang")
-        .expect_err("stderr has no handshake");
+    let connect = tokio::time::timeout(Duration::from_secs(10), connect_expect_err_reaped(config));
+    let err = connect.await.expect("stderr connect should not hang");
     assert!(
         matches!(err, McpError::Timeout | McpError::Transport(_)),
         "{err:?}"

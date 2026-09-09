@@ -110,27 +110,66 @@ pub(crate) fn spawn_stderr_drain(mut stderr: ChildStderr, tail: Arc<StderrTail>)
     });
 }
 
-pub(crate) struct StdioTransport {
-    child: Option<Child>,
+pub(crate) struct ProcessGuard {
+    child: Mutex<Option<Child>>,
     pid: u32,
+}
+
+impl ProcessGuard {
+    fn new(child: Child, pid: u32) -> Arc<Self> {
+        Arc::new(Self {
+            child: Mutex::new(Some(child)),
+            pid,
+        })
+    }
+
+    pub(crate) async fn reap(&self) {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(mut child) = child {
+            match tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS), child.wait()).await
+            {
+                Ok(_) => return,
+                Err(_) => {
+                    kill_group(self.pid);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+            }
+        }
+        // Handle already taken by a concurrent close; still kill and wait for ESRCH.
+        kill_group(self.pid);
+        wait_pid_gone(self.pid).await;
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            kill_group(self.pid);
+            let _ = child.start_kill();
+        }
+    }
+}
+
+pub(crate) struct StdioTransport {
+    guard: Arc<ProcessGuard>,
     transport: AsyncRwTransport<RoleClient, BoundedLineReader<ChildStdout>, ChildStdin>,
 }
 
 impl StdioTransport {
-    async fn reap(&mut self) -> Result<(), McpError> {
-        let Some(mut child) = self.child.take() else {
-            return Ok(());
-        };
+    async fn reap(&mut self) {
         let _ = self.transport.close().await;
-        match tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS), child.wait()).await {
-            Ok(_) => Ok(()),
-            Err(_) => {
-                kill_group(self.pid);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                Ok(())
-            }
-        }
+        self.guard.reap().await;
     }
 }
 
@@ -149,22 +188,14 @@ impl Transport<RoleClient> for StdioTransport {
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
-        let _ = self.reap().await;
+        self.reap().await;
         Ok(())
-    }
-}
-
-impl Drop for StdioTransport {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            kill_group(self.pid);
-            let _ = child.start_kill();
-        }
     }
 }
 
 pub(crate) struct SpawnedStdio {
     pub transport: StdioTransport,
+    pub guard: Arc<ProcessGuard>,
     pub exceeded: Arc<AtomicBool>,
     pub stderr: Arc<StderrTail>,
     pub pid: u32,
@@ -237,12 +268,13 @@ pub(crate) fn spawn_stdio(
         spawn_stderr_drain(stderr, Arc::clone(&stderr_tail));
     }
     let stdout = BoundedLineReader::new(stdout, Arc::clone(&exceeded));
+    let guard = ProcessGuard::new(child, pid);
     Ok(SpawnedStdio {
         transport: StdioTransport {
-            child: Some(child),
-            pid,
+            guard: Arc::clone(&guard),
             transport: AsyncRwTransport::new(stdout, stdin),
         },
+        guard,
         exceeded,
         stderr: stderr_tail,
         pid,
@@ -264,6 +296,30 @@ fn kill_group(pid: u32) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+fn pid_exists(pid: u32) -> bool {
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(pid as i32, 0) == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+async fn wait_pid_gone(pid: u32) {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(SHUTDOWN_GRACE_SECS.saturating_add(1));
+    while pid_exists(pid) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(test)]

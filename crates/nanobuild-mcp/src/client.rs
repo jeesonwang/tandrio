@@ -18,7 +18,7 @@ use crate::config::{
     config_fingerprint, resolve_env_vars, McpError, McpServerConfig, ResolvedSecrets,
 };
 use crate::names::qualified_name;
-use crate::stdio::{classify_transport, spawn_stdio, StderrTail};
+use crate::stdio::{classify_transport, spawn_stdio, ProcessGuard, StderrTail};
 
 struct ListChangedHandler {
     tx: watch::Sender<u64>,
@@ -55,6 +55,7 @@ pub struct McpClient {
     exceeded: Arc<AtomicBool>,
     stderr: Arc<StderrTail>,
     pid: u32,
+    guard: Arc<ProcessGuard>,
 }
 
 impl fmt::Debug for McpClient {
@@ -141,6 +142,7 @@ impl McpClient {
 
     pub async fn shutdown(&self) -> Result<(), McpError> {
         self.lifetime.cancel();
+        self.guard.reap().await;
         if let Some(mut service) = self.service.lock().await.take() {
             let _ = service
                 .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
@@ -177,6 +179,7 @@ async fn connect_stdio(
     let exceeded_flag = spawned.exceeded;
     let stderr = spawned.stderr;
     let pid = spawned.pid;
+    let guard = spawned.guard;
     let (list_changed, _) = watch::channel(0u64);
     let handler = ListChangedHandler {
         tx: list_changed.clone(),
@@ -184,22 +187,25 @@ async fn connect_stdio(
     let startup = Duration::from_secs(config.startup_timeout_sec);
     let deadline = Instant::now() + startup;
     let serve = handler.serve_with_ct(spawned.transport, lifetime.clone());
-    let service = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        _ = lifetime.cancelled() => {
-            return Err(McpError::Cancelled);
-        }
+        _ = lifetime.cancelled() => Err(McpError::Cancelled),
         result = tokio::time::timeout(startup, serve) => {
             match result {
-                Ok(Ok(service)) => service,
-                Ok(Err(err)) => {
-                    return Err(classify_transport(
-                        exceeded_flag.load(Ordering::SeqCst),
-                        err,
-                    ));
-                }
-                Err(_) => return Err(McpError::Timeout),
+                Ok(Ok(service)) => Ok(service),
+                Ok(Err(err)) => Err(classify_transport(
+                    exceeded_flag.load(Ordering::SeqCst),
+                    err,
+                )),
+                Err(_) => Err(McpError::Timeout),
             }
+        }
+    };
+    let service = match outcome {
+        Ok(service) => service,
+        Err(err) => {
+            guard.reap().await;
+            return Err(err);
         }
     };
 
@@ -210,6 +216,7 @@ async fn connect_stdio(
             let _ = service
                 .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
                 .await;
+            guard.reap().await;
             return Err(if exceeded_flag.load(Ordering::SeqCst) {
                 McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into())
             } else {
@@ -231,6 +238,7 @@ async fn connect_stdio(
         exceeded: exceeded_flag,
         stderr,
         pid,
+        guard,
     }))
 }
 
