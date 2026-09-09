@@ -403,7 +403,15 @@ fn render_member_header(
             status,
             display,
             ..
-        } => painted_one_line_tool_header(name, summary, *status, display.as_ref(), width, cwd),
+        } => painted_one_line_tool_header(
+            name,
+            summary,
+            *status,
+            display.as_ref(),
+            width,
+            cwd,
+            member_collapsed(entry),
+        ),
         _ => Vec::new(),
     }
 }
@@ -459,7 +467,7 @@ fn painted_collapsed_tool_header(
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
     }
-    let header = collapsed_tool_header_text(name, summary, display, cwd);
+    let header = tool_header_text(name, summary, display, true, cwd);
     if name == "bash" {
         return painted_tool_status_header(name, &header, status, true, width);
     }
@@ -477,11 +485,12 @@ fn painted_one_line_tool_header(
     display: Option<&ToolDisplayData>,
     width: usize,
     cwd: Option<&Path>,
+    collapsed: bool,
 ) -> Vec<PaintedLine> {
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
     }
-    let header = collapsed_tool_header_text(name, summary, display, cwd);
+    let header = tool_header_text(name, summary, display, collapsed, cwd);
     if name == "bash" {
         return painted_tool_status_header(name, &header, status, true, width);
     }
@@ -492,15 +501,16 @@ fn painted_one_line_tool_header(
     )
 }
 
-fn collapsed_tool_header_text(
+fn tool_header_text(
     name: &str,
     summary: &str,
     display: Option<&ToolDisplayData>,
+    collapsed: bool,
     cwd: Option<&Path>,
 ) -> String {
     let (header, _) = split_tool_header(name, summary, display);
     if name == "read_file" {
-        read_header(header, display, true, cwd)
+        read_header(header, display, collapsed, cwd)
     } else {
         header.to_string()
     }
@@ -668,9 +678,6 @@ fn selectable_from_roles<'a>(
         prev_chrome = matches!(*role, SpanRole::ToolIndicator | SpanRole::ToolNumber);
     }
     let text: String = spans[skip..].iter().map(|(text, _)| *text).collect();
-    if text.is_empty() && skip > 0 {
-        return None;
-    }
     Some(SelectableLine {
         text,
         display_start: frame_cols.saturating_add(skip_cols),
@@ -4114,6 +4121,101 @@ diff --git a/script.sql b/script.sql
         assert!(
             !copied.chars().any(|ch| ch.is_ascii_digit()),
             "read copy must omit the gutter: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn copying_read_body_keeps_blank_lines() {
+        let mut t = task_entry(
+            "read_file",
+            ToolDisplayData::Read(ReadDisplay {
+                path: "file.rs".into(),
+                start_line: 1,
+                total_lines: 3,
+                content: "first\n\nlast".into(),
+                truncated: false,
+            }),
+        );
+        let id = t.interactive_ids()[0];
+        t.set_collapsed(id, false);
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let texts: Vec<String> = painted.iter().map(painted_text).collect();
+        let first = painted
+            .iter()
+            .position(|line| {
+                painted_text(line).contains("first") && !painted_text(line).contains("Read")
+            })
+            .expect("first body line");
+        let blank = painted
+            .iter()
+            .position(|line| painted_text(line).trim() == "2")
+            .expect("blank body line");
+        let last = painted
+            .iter()
+            .position(|line| {
+                painted_text(line).contains("last") && !painted_text(line).contains("first")
+            })
+            .expect("last body line");
+        assert!(
+            first < blank && blank < last,
+            "blank line must sit between body rows: {texts:?}"
+        );
+        let selectable = painted[blank]
+            .selectable
+            .as_ref()
+            .expect("blank body line must stay selectable");
+        assert!(
+            selectable.text.is_empty(),
+            "gutter-only body row must copy as empty text: {selectable:?}"
+        );
+        assert_eq!(selectable.joiner, SelectionJoiner::Newline);
+        let copied = copy_painted(&painted, first, last);
+        assert_eq!(
+            copied, "first\n\nlast",
+            "blank read lines must keep their newline: {texts:?}"
+        );
+        assert!(
+            !copied.chars().any(|ch| ch.is_ascii_digit()),
+            "read copy must omit the gutter: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn activity_member_read_header_uses_workspace_path_when_expanded() {
+        let mut t = task_entry(
+            "read_file",
+            ToolDisplayData::Read(ReadDisplay {
+                path: "src/one/mod.rs".into(),
+                start_line: 1,
+                total_lines: 1,
+                content: "fn one() {}".into(),
+                truncated: false,
+            }),
+        );
+        let id = t.interactive_ids()[0];
+        let collapsed = render_activity_member(&t.entries()[0], 80, None);
+        let collapsed_header = painted_text(&collapsed[0]);
+        assert!(
+            collapsed_header.contains("mod.rs"),
+            "collapsed member keeps basename: {collapsed_header}"
+        );
+        assert!(
+            !collapsed_header.contains("src/one/mod.rs"),
+            "collapsed member must not show the workspace path: {collapsed_header}"
+        );
+
+        t.set_collapsed(id, false);
+        let expanded = render_activity_member(&t.entries()[0], 80, None);
+        let expanded_header = painted_text(&expanded[0]);
+        assert!(
+            expanded_header.contains("src/one/mod.rs"),
+            "expanded member must restore the workspace path: {expanded_header}"
+        );
+        assert!(
+            expanded
+                .iter()
+                .any(|line| painted_text(line).contains("fn one()")),
+            "expanded member still shows the body"
         );
     }
 

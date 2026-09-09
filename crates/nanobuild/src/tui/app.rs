@@ -2117,7 +2117,7 @@ impl TuiView {
             self.scroll
         };
         let screen_row = self.scrollback.target_span(target).and_then(|(start, _)| {
-            (start >= visible && start < visible.saturating_add(page)).then_some(start - visible)
+            (start >= visible && start < visible.saturating_add(page)).then(|| start - visible)
         });
         action(self);
         self.dirty = true;
@@ -8386,6 +8386,57 @@ Untracked files:
             "expanded group must stay in view\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn collapsing_read_after_title_scrolls_offscreen_does_not_overflow() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let body = (1..=40)
+            .map(|n| format!("body-line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        start_view_read(&mut v, "r1", "src/long.rs", &body);
+        finish_view_read(&mut v, "r1", "src/long.rs", &body);
+        let id = tool_id(&v, "r1");
+        let _ = v.draw();
+
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+
+        v.sync_scrollback();
+        let (start, _) = v
+            .scrollback
+            .target_span(InteractionTarget::Member(id))
+            .expect("member span");
+        let page = v.page.max(1) as usize;
+        assert!(
+            v.scrollback.total_lines() > page,
+            "fixture must be taller than the viewport"
+        );
+        v.follow = false;
+        v.scroll = start.saturating_add(page);
+        v.anchor = v.scrollback.anchor_at(v.scroll);
+        assert!(
+            start < v.scroll,
+            "title must sit above the visible window before collapse"
+        );
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -1498,6 +1498,51 @@ mod tests {
     }
 
     #[test]
+    fn expanded_grouped_read_member_shows_workspace_path() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "a", "src/one/mod.rs", "fn one() {}");
+        finish_read_with_display(&mut model, "b", "src/two/mod.rs", "fn two() {}");
+        let first = model.entries()[0].id();
+        let second = model.entries()[1].id();
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+        let collapsed: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            collapsed.iter().any(|line| line.contains("mod.rs")),
+            "collapsed members keep basename: {collapsed:?}"
+        );
+        assert!(
+            collapsed
+                .iter()
+                .all(|line| !line.contains("src/one/mod.rs") && !line.contains("src/two/mod.rs")),
+            "collapsed members must not show workspace paths: {collapsed:?}"
+        );
+
+        model.set_collapsed(first, false);
+        model.set_collapsed(second, false);
+        sync_groups(&mut cache, &model, 80, true);
+        let expanded: Vec<_> = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect();
+        assert!(
+            expanded.iter().any(|line| line.contains("src/one/mod.rs")),
+            "expanded member restores workspace path: {expanded:?}"
+        );
+        assert!(
+            expanded.iter().any(|line| line.contains("src/two/mod.rs")),
+            "same-named files must stay distinguishable: {expanded:?}"
+        );
+        assert!(expanded.iter().any(|line| line.contains("fn one()")));
+        assert!(expanded.iter().any(|line| line.contains("fn two()")));
+    }
+
+    #[test]
     fn expanded_single_read_shows_guttered_code_without_path_row() {
         let mut model = TranscriptModel::default();
         finish_read_with_display(
