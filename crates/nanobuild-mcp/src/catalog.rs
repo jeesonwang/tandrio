@@ -1,0 +1,182 @@
+use std::collections::HashSet;
+use std::time::Instant;
+
+use rmcp::model::{ListToolsResult, PaginatedRequestParams, Tool};
+use rmcp::service::{Peer, RoleClient};
+
+use crate::config::McpError;
+use crate::names::{is_name_segment, qualified_name};
+use crate::{MAX_PAGES_PER_SERVER, MAX_TOOLS_PER_SERVER, MAX_TOOL_SCHEMA_BYTES};
+
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogEntry {
+    pub raw_name: String,
+    pub description: String,
+    pub schema: serde_json::Value,
+}
+
+pub fn normalize_input_schema(schema: serde_json::Value) -> Result<serde_json::Value, McpError> {
+    let mut object = match schema {
+        serde_json::Value::Object(object) => object,
+        _ => {
+            return Err(McpError::InvalidCatalog(
+                "tool input schema must be a JSON object".into(),
+            ));
+        }
+    };
+
+    match object.get("type") {
+        None => {
+            object.insert("type".into(), serde_json::json!("object"));
+        }
+        Some(serde_json::Value::String(kind)) if kind == "object" => {}
+        Some(_) => {
+            return Err(McpError::InvalidCatalog(
+                "tool input schema type must be object".into(),
+            ));
+        }
+    }
+    object
+        .entry("properties")
+        .or_insert_with(|| serde_json::json!({}));
+    Ok(serde_json::Value::Object(object))
+}
+
+pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<Vec<CatalogEntry>, McpError> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for tool in tools {
+        if entries.len() >= MAX_TOOLS_PER_SERVER {
+            return Err(McpError::CatalogLimit(format!(
+                "server '{server}' exceeds {MAX_TOOLS_PER_SERVER} tools"
+            )));
+        }
+        let raw_name = tool.name.as_ref();
+        if raw_name.contains("__") || !is_name_segment(raw_name) {
+            continue;
+        }
+        if !seen.insert(raw_name.to_string()) {
+            return Err(McpError::InvalidCatalog(format!(
+                "server '{server}' repeated tool name '{raw_name}'"
+            )));
+        }
+        if qualified_name(server, raw_name).is_err() {
+            continue;
+        }
+        let description = tool.description.as_deref().unwrap_or("").to_string();
+        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+        let schema = match normalize_input_schema(schema) {
+            Ok(schema) => schema,
+            Err(_) => continue,
+        };
+        let encoded = serde_json::to_vec(&schema).unwrap_or_default();
+        if encoded.len().saturating_add(description.len()) > MAX_TOOL_SCHEMA_BYTES {
+            return Err(McpError::CatalogLimit(format!(
+                "server '{server}' tool '{raw_name}' schema exceeds {MAX_TOOL_SCHEMA_BYTES} bytes"
+            )));
+        }
+        entries.push(CatalogEntry {
+            raw_name: raw_name.to_string(),
+            description,
+            schema,
+        });
+    }
+    Ok(entries)
+}
+
+pub(crate) async fn list_server_tools(
+    server: &str,
+    peer: &Peer<RoleClient>,
+    deadline: Instant,
+) -> Result<Vec<CatalogEntry>, McpError> {
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    let mut collected = Vec::new();
+    for page in 0..MAX_PAGES_PER_SERVER {
+        if Instant::now() >= deadline {
+            return Err(McpError::Timeout);
+        }
+        if let Some(current) = &cursor {
+            if !seen_cursors.insert(current.clone()) {
+                return Err(McpError::CatalogLimit(format!(
+                    "server '{server}' repeated tools/list cursor"
+                )));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let page_result = tokio::time::timeout(
+            remaining,
+            peer.list_tools(Some(
+                PaginatedRequestParams::default().with_cursor(cursor.clone()),
+            )),
+        )
+        .await
+        .map_err(|_| McpError::Timeout)?
+        .map_err(|err| McpError::Transport(err.to_string()))?;
+        collected.extend(page_result.tools.iter().cloned());
+        if collected.len() > MAX_TOOLS_PER_SERVER {
+            return Err(McpError::CatalogLimit(format!(
+                "server '{server}' exceeds {MAX_TOOLS_PER_SERVER} tools"
+            )));
+        }
+        match next_cursor(&page_result) {
+            None => break,
+            Some(next) => {
+                if page + 1 == MAX_PAGES_PER_SERVER {
+                    return Err(McpError::CatalogLimit(format!(
+                        "server '{server}' exceeds {MAX_PAGES_PER_SERVER} tools/list pages"
+                    )));
+                }
+                cursor = Some(next);
+            }
+        }
+    }
+    ingest_tools(server, &collected)
+}
+
+fn next_cursor(page: &ListToolsResult) -> Option<String> {
+    page.next_cursor.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::Tool;
+    use std::sync::Arc;
+
+    fn empty_object_schema() -> Arc<rmcp::model::JsonObject> {
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), serde_json::json!("object"));
+        object.insert("properties".into(), serde_json::json!({}));
+        Arc::new(object)
+    }
+
+    #[test]
+    fn oversized_schema_fails_the_whole_catalog() {
+        let description = "x".repeat(MAX_TOOL_SCHEMA_BYTES + 1);
+        let tool = Tool::new("echo", description, empty_object_schema());
+        let err = ingest_tools("docs", &[tool]).unwrap_err();
+        assert!(matches!(err, McpError::CatalogLimit(_)));
+    }
+
+    #[test]
+    fn duplicate_raw_name_fails_the_whole_catalog() {
+        let tools = vec![
+            Tool::new("echo", "one", empty_object_schema()),
+            Tool::new("echo", "two", empty_object_schema()),
+        ];
+        let err = ingest_tools("docs", &tools).unwrap_err();
+        assert!(matches!(err, McpError::InvalidCatalog(_)));
+    }
+
+    #[test]
+    fn invalid_raw_names_are_skipped() {
+        let tools = vec![
+            Tool::new("bad__name", "nope", empty_object_schema()),
+            Tool::new("echo", "ok", empty_object_schema()),
+        ];
+        let entries = ingest_tools("docs", &tools).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].raw_name, "echo");
+    }
+}

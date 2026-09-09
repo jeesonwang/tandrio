@@ -1,0 +1,241 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nanobuild_mcp::{
+    config_fingerprint, render_result, McpClient, McpError, McpServerConfig, ResolvedSecrets,
+};
+use nanobuild_tools::{RegistrationAccess, ToolContext, ToolOrigin};
+use tokio_util::sync::CancellationToken;
+
+fn server_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_nanobuild_mcp_fixture_server"))
+}
+
+fn fault_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_nanobuild_mcp_fixture_fault"))
+}
+
+fn stdio_config(name: &str, bin: PathBuf) -> McpServerConfig {
+    let mut config = McpServerConfig::stdio(name, bin.to_string_lossy().into_owned());
+    config.startup_timeout_sec = 5;
+    config.tool_timeout_sec = 5;
+    config
+}
+
+async fn connect(config: McpServerConfig) -> Result<std::sync::Arc<McpClient>, McpError> {
+    McpClient::connect(config, std::env::temp_dir(), CancellationToken::new()).await
+}
+
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn initialize_lists_pages_and_calls_tools() {
+    let client = connect(stdio_config("fixture", server_bin()))
+        .await
+        .expect("connect fixture server");
+    let tools = client.registrations().expect("registrations");
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool.tool.id().to_string())
+        .collect();
+    assert_eq!(names, vec!["fixture__echo", "fixture__fail"]);
+    assert!(tools
+        .iter()
+        .all(|tool| matches!(tool.access, RegistrationAccess::Mcp)));
+
+    let echo = client
+        .call(
+            "echo",
+            serde_json::json!({"q": "hi"}),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("echo");
+    assert_ne!(echo.is_error, Some(true));
+    let echo_text = echo
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+        .collect::<String>();
+    assert!(echo_text.contains("hi"));
+    assert!(!echo_text.contains("__"));
+
+    let fail = client
+        .call("fail", serde_json::json!({}), CancellationToken::new())
+        .await
+        .expect("fail");
+    assert_eq!(fail.is_error, Some(true));
+    let rendered = render_result(fail);
+    assert!(!rendered.ok);
+
+    let echo_tool = &tools[0];
+    let spec = echo_tool.tool.definition();
+    assert_eq!(spec.name, "fixture__echo");
+    assert_eq!(spec.parameters["type"], "object");
+    let ctx = ToolContext::new(PathBuf::from("."), CancellationToken::new());
+    let result = echo_tool
+        .tool
+        .call(ctx, serde_json::json!({"via": "adapter"}))
+        .await;
+    assert!(result.ok);
+    assert!(result.prompt_text.contains("via"));
+
+    let pid = client.child_pid();
+    client.shutdown().await.expect("shutdown");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!process_alive(pid), "child {pid} should be reaped");
+}
+
+#[tokio::test]
+async fn hang_call_can_be_cancelled() {
+    let mut config = stdio_config("hang", server_bin());
+    config.env.insert("FIXTURE_MODE".into(), "hang".into());
+    let client = connect(config).await.expect("connect hang fixture");
+    let cancel = CancellationToken::new();
+    let call = {
+        let client = std::sync::Arc::clone(&client);
+        let cancel = cancel.clone();
+        tokio::spawn(async move { client.call("echo", serde_json::json!({}), cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("call should finish after cancel")
+        .expect("join");
+    assert!(matches!(err, Err(McpError::Cancelled)));
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn list_changed_increments_watch() {
+    let mut config = stdio_config("changed", server_bin());
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "list_changed".into());
+    let client = connect(config).await.expect("connect list_changed");
+    let mut rx = client.list_changed();
+    if *rx.borrow() == 0 {
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("list_changed notification")
+            .expect("watch");
+    }
+    assert!(*rx.borrow() >= 1);
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn repeated_cursor_fails_without_partial_catalog() {
+    let mut config = stdio_config("repeat", server_bin());
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "repeat_cursor".into());
+    let err = connect(config).await.expect_err("repeat cursor");
+    assert!(matches!(err, McpError::CatalogLimit(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn oversized_fails_before_decode() {
+    let mut config = stdio_config("oversize", fault_bin());
+    config.env.insert("FIXTURE_MODE".into(), "oversized".into());
+    config.startup_timeout_sec = 3;
+    let err = connect(config).await.expect_err("oversized");
+    assert!(
+        matches!(err, McpError::CatalogLimit(_) | McpError::Transport(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_json_is_transport_or_timeout() {
+    let mut config = stdio_config("badjson", fault_bin());
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "invalid_json".into());
+    config.startup_timeout_sec = 2;
+    let err = connect(config).await.expect_err("invalid json");
+    assert!(
+        matches!(err, McpError::Transport(_) | McpError::Timeout),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn stderr_flood_does_not_deadlock() {
+    let mut config = stdio_config("err", fault_bin());
+    config.env.insert("FIXTURE_MODE".into(), "stderr".into());
+    config.startup_timeout_sec = 1;
+    let err = tokio::time::timeout(Duration::from_secs(4), connect(config))
+        .await
+        .expect("stderr connect should not hang")
+        .expect_err("stderr has no handshake");
+    assert!(
+        matches!(err, McpError::Timeout | McpError::Transport(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn fingerprint_is_stable_and_secret_sensitive() {
+    let mut config = McpServerConfig::stdio("docs", "mcp-docs");
+    config.env.insert("MODE".into(), "readonly".into());
+    let mut resolved = ResolvedSecrets {
+        env_vars_resolved: BTreeMap::from([("DOCS_TOKEN".into(), "super-secret-token".into())]),
+        bearer_value: None,
+    };
+    let first = config_fingerprint(&config, &resolved);
+    let second = config_fingerprint(&config, &resolved);
+    assert_eq!(first, second);
+
+    resolved
+        .env_vars_resolved
+        .insert("DOCS_TOKEN".into(), "rotated".into());
+    assert_ne!(first, config_fingerprint(&config, &resolved));
+
+    let mut http = config.clone();
+    http.command = None;
+    http.url = Some("https://mcp.example.test/mcp".into());
+    assert_ne!(first, config_fingerprint(&http, &resolved));
+}
+
+#[tokio::test]
+async fn registrations_include_fingerprint_but_debug_omits_secrets() {
+    let mut config = stdio_config("docs", server_bin());
+    config.env.insert("VISIBLE".into(), "no-secret".into());
+    let resolved = ResolvedSecrets::default();
+    let expected = config_fingerprint(&config, &resolved);
+    let client = connect(config).await.expect("connect");
+    let tools = client.registrations().expect("registrations");
+    let origin = &tools[0].origin;
+    match origin {
+        ToolOrigin::Mcp {
+            server,
+            tool,
+            config_fingerprint,
+        } => {
+            assert_eq!(server, "docs");
+            assert_eq!(tool, "echo");
+            assert_eq!(config_fingerprint, &expected);
+        }
+        other => panic!("expected MCP origin, got {other:?}"),
+    }
+    let origin_debug = format!("{origin:?}");
+    let client_debug = format!("{client:?}");
+    let summary = client.status_summary();
+    assert!(origin_debug.contains("docs"));
+    assert!(!origin_debug.contains(&expected));
+    assert!(!client_debug.contains(&expected));
+    assert!(!client_debug.contains("super-secret-token"));
+    assert!(!summary.contains(&expected));
+    client.shutdown().await.expect("shutdown");
+}

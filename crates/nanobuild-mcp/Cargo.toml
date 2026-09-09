@@ -1,0 +1,45 @@
+[package]
+name = "nanobuild-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fixture-server = ["rmcp/server", "rmcp/transport-io"]
+
+[dependencies]
+async-trait = { workspace = true }
+nanobuild-tools = { path = "../nanobuild-tools" }
+nanobuild-types = { path = "../nanobuild-types" }
+rmcp = { version = "=3.2.0", default-features = false, features = [
+    "client",
+    "transport-async-rw",
+    "transport-child-process",
+] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+nanobuild-tools = { path = "../nanobuild-tools" }
+rmcp = { version = "=3.2.0", default-features = false, features = ["client"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
+tokio-util = { workspace = true }
+
+[[bin]]
+name = "nanobuild_mcp_fixture_server"
+path = "src/bin/fixture_server.rs"
+required-features = ["fixture-server"]
+
+[[bin]]
+name = "nanobuild_mcp_fixture_fault"
+path = "src/bin/fixture_fault.rs"

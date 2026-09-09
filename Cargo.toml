@@ -7,6 +7,7 @@ members = [
     "crates/nanobuild-agent",
     "crates/nanobuild-chat",
     "crates/nanobuild-shell",
+    "crates/nanobuild-mcp",
     "crates/nanobuild",
 ]
 
