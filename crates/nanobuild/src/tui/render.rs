@@ -2066,6 +2066,7 @@ mod tests {
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
+    use nanobuild_types::InvocationOutcome;
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
@@ -2114,7 +2115,7 @@ mod tests {
         for event in [
             SessionEvent::ToolStarted { call_id: "edit".into(), name: "search_replace".into(),
                 summary: "/workspace/progress.md\n--- progress.md\n+++ progress.md\n@@ legacy @@\n+legacy-preview".into(), display: None },
-            SessionEvent::ToolFinished { call_id: "edit".into(), name: "search_replace".into(), ok: true,
+            SessionEvent::ToolFinished { call_id: "edit".into(), name: "search_replace".into(), ok: true, outcome: InvocationOutcome::Succeeded,
                 summary: "updated progress.md".into(), preview: "updated progress.md".into(),
                 preview_truncated: false, display: Some(data) },
         ] {
@@ -2560,6 +2561,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: ". (2 entries)".into(),
                 preview: "a.rs\nb.rs".into(),
                 preview_truncated: false,
@@ -2630,6 +2632,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "src/tui/tool.rs (131-170 of 195)".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -2661,6 +2664,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "grep".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "19 matches".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -2709,6 +2713,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: ". (12 entries)".into(),
                 preview: (0..12)
                     .map(|i| format!("dir-{i}/\n"))
@@ -2919,6 +2924,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "查看最近提交，了解提交风格\n$ git log --oneline -3".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3014,6 +3020,11 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok,
+                outcome: if ok {
+                    InvocationOutcome::Succeeded
+                } else {
+                    InvocationOutcome::Failed
+                },
                 summary: summary.into(),
                 preview: preview.into(),
                 preview_truncated: false,
@@ -3318,6 +3329,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     ok: true,
+                    outcome: InvocationOutcome::Succeeded,
                     summary: "query".into(),
                     preview: preview.into(),
                     preview_truncated: false,
@@ -3400,6 +3412,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "grep".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "19 matches".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3537,6 +3550,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     ok: true,
+                    outcome: InvocationOutcome::Succeeded,
                     summary: "query".into(),
                     preview: preview.into(),
                     preview_truncated: false,
@@ -3752,6 +3766,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "暂存所有更改并提交\n$ git add -A && git commit -m \"feat: x\"".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3861,6 +3876,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: name.into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: name.into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3922,6 +3938,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "get_task_output".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "legacy".into(),
                 preview: "plain task output".into(),
                 preview_truncated: false,
@@ -4237,6 +4254,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "src/app.rs (1-3 of 3)".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -4281,6 +4299,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "中文目录/👨‍👩‍👧‍👦.rs (1-8 of 8)".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -4395,6 +4414,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     ok: false,
+                    outcome: InvocationOutcome::Failed,
                     summary: String::new(),
                     preview: error.into(),
                     preview_truncated: false,

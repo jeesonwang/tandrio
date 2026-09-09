@@ -1277,6 +1277,8 @@ dependencies = [
  "nanobuild-sampler",
  "nanobuild-tools",
  "nanobuild-types",
+ "schemars",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

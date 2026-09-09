@@ -217,6 +217,7 @@ mod tests {
 
     use chrono::Local;
     use nanobuild_shell::{SessionEvent, TurnOutcome};
+    use nanobuild_types::InvocationOutcome;
 
     use super::super::transcript::{EntryId, TranscriptEntry, TranscriptModel};
     use super::*;
@@ -280,6 +281,11 @@ mod tests {
                 call_id: call_id.into(),
                 name: name.into(),
                 ok,
+                outcome: if ok {
+                    InvocationOutcome::Succeeded
+                } else {
+                    InvocationOutcome::Failed
+                },
                 summary: if ok { "ok" } else { "failed" }.into(),
                 preview: "body".into(),
                 preview_truncated: false,

@@ -264,6 +264,7 @@ mod tests {
 
     use chrono::Local;
     use nanobuild_shell::SessionEvent;
+    use nanobuild_types::InvocationOutcome;
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 
@@ -526,6 +527,11 @@ mod tests {
                 call_id: call_id.into(),
                 name: name.into(),
                 ok,
+                outcome: if ok {
+                    InvocationOutcome::Succeeded
+                } else {
+                    InvocationOutcome::Failed
+                },
                 summary: if ok { "ok" } else { "failed" }.into(),
                 preview: "body".into(),
                 preview_truncated: false,

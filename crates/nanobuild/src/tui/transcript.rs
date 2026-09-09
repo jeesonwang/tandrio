@@ -7,6 +7,8 @@ use chrono::{DateTime, Local};
 use nanobuild_shell::{SessionEvent, TurnOutcome};
 use nanobuild_tools::{history_summary, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 use nanobuild_types::ConversationItem;
+#[cfg(test)]
+use nanobuild_types::InvocationOutcome;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
@@ -230,6 +232,7 @@ impl TranscriptModel {
                 preview,
                 preview_truncated,
                 display,
+                ..
             } => {
                 self.finish_running(
                     call_id,
@@ -241,6 +244,9 @@ impl TranscriptModel {
                     display.clone(),
                 );
             }
+            SessionEvent::ToolCallPrepared { .. }
+            | SessionEvent::ToolPhaseChanged { .. }
+            | SessionEvent::SkillInvocationUpdated { .. } => {}
             SessionEvent::ToolOutputDelta {
                 call_id,
                 name,
@@ -1161,6 +1167,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: "final output".into(),
                 preview_truncated: false,
@@ -1322,6 +1329,7 @@ mod tests {
                     call_id: call_id.into(),
                     name: "list_dir".into(),
                     ok: true,
+                    outcome: InvocationOutcome::Succeeded,
                     summary: summary.into(),
                     preview: preview.into(),
                     preview_truncated: false,
@@ -1575,6 +1583,7 @@ mod tests {
                 call_id: "edit-1".into(),
                 name: "search_replace".into(),
                 ok: false,
+                outcome: InvocationOutcome::Failed,
                 summary: "old_string not found in src/main.rs".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -1700,6 +1709,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "write_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "1 lines".into(),
                 preview: "wrote a.rs".into(),
                 preview_truncated: false,
@@ -1739,6 +1749,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "write_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "1 lines".into(),
                 preview: "wrote a.rs".into(),
                 preview_truncated: false,
@@ -1992,6 +2003,7 @@ mod tests {
                 call_id: "missing".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: "ignored".into(),
                 preview_truncated: false,
@@ -2493,6 +2505,7 @@ mod tests {
                         call_id: "c".into(),
                         name: name.into(),
                         ok: false,
+                        outcome: InvocationOutcome::Failed,
                         summary: "failed".into(),
                         preview: "err".into(),
                         preview_truncated: false,
@@ -2572,6 +2585,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "grep".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "3 matches".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -2647,6 +2661,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: "final output".into(),
                 preview_truncated: false,
@@ -2692,6 +2707,7 @@ mod tests {
                 call_id: "c2".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "second".into(),
                 preview: "second body".into(),
                 preview_truncated: false,
@@ -2705,6 +2721,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: false,
+                outcome: InvocationOutcome::Failed,
                 summary: "first".into(),
                 preview: "first body".into(),
                 preview_truncated: false,
@@ -2868,6 +2885,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: "authoritative tail\n".into(),
                 preview_truncated: true,
@@ -2910,6 +2928,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: "hello".into(),
                 preview_truncated: false,
@@ -2954,6 +2973,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: "hello".into(),
                 preview_truncated: false,

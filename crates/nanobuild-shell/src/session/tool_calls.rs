@@ -1,12 +1,15 @@
 use nanobuild_tools::{
-    accesses_for, format_agents_md_discovery_reminder, grant_for, is_auto_allow, is_edit_tool,
-    normalize_path, parse_agents_md_discovery_reminder, permission_preview, resolve_path,
-    within_write_boundary, ApprovedAccessSet, PermissionDecision, PolicyEvaluation, PolicyVerdict,
-    ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
-    ToolOutputDelta, ToolRunResult, WritePathGuard,
+    accesses_for, format_agents_md_discovery_reminder, grant_for, history_summary, is_auto_allow,
+    is_edit_tool, normalize_path, parse_agents_md_discovery_reminder, permission_preview,
+    resolve_path, started_display, within_write_boundary, ApprovedAccessSet, PermissionDecision,
+    PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess,
+    ToolContext, ToolDisplayData, ToolOutputDelta, ToolRunResult, WritePathGuard,
 };
-use nanobuild_types::{ConversationItem, ToolCall, ToolResultItem};
+use nanobuild_types::{
+    ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
+};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::turn::persistence_outcome;
@@ -31,7 +34,7 @@ fn tool_result_preview<'a>(name: &str, content: &'a str) -> (&'a str, bool) {
 }
 
 #[derive(Debug)]
-pub(crate) enum ToolBatch {
+pub enum ToolBatch {
     Continue,
     Stop(TurnOutcome),
 }
@@ -53,13 +56,51 @@ struct PreparedCall {
 
 struct ExecutedCall {
     ok: bool,
+    outcome: InvocationOutcome,
     content: String,
+    summary: String,
+    preview: String,
+    preview_truncated: bool,
     display: Option<ToolDisplayData>,
     discovered: Vec<std::path::PathBuf>,
 }
 
+impl ExecutedCall {
+    fn terminal(name: &str, outcome: InvocationOutcome, content: impl Into<String>) -> Self {
+        let content = content.into();
+        let (preview, preview_truncated) = tool_result_preview(name, &content);
+        let preview = preview.to_string();
+        Self {
+            ok: outcome == InvocationOutcome::Succeeded,
+            outcome,
+            summary: content.clone(),
+            content,
+            preview,
+            preview_truncated,
+            display: None,
+            discovered: Vec::new(),
+        }
+    }
+
+    fn from_result(name: &str, result: ToolRunResult) -> Self {
+        debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
+        let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
+        let preview = preview.to_string();
+        Self {
+            ok: result.ok,
+            outcome: result.outcome,
+            content: result.prompt_text,
+            summary: result.summary,
+            preview,
+            preview_truncated,
+            display: result.display,
+            discovered: Vec::new(),
+        }
+    }
+}
+
 enum Preflight {
-    Ready(String),
+    Ready(ExecutedCall),
     Run(Box<PreparedCall>),
     Cancelled,
     Rejected { tool_name: String },
@@ -67,33 +108,46 @@ enum Preflight {
 
 struct Slot {
     id: String,
+    name: String,
     outcome: Option<ExecutedCall>,
-    handle: Option<tokio::task::JoinHandle<ExecutedCall>>,
+    handle: Option<JoinHandle<()>>,
     mutating: bool,
+    finished: bool,
 }
 
 impl Slot {
-    fn ready(id: String, content: String) -> Self {
+    fn pending(call: &ToolCall) -> Self {
         Self {
-            id,
-            outcome: Some(ExecutedCall {
-                ok: false,
-                content,
-                display: None,
-                discovered: Vec::new(),
-            }),
+            id: call.id.clone(),
+            name: call.name.clone(),
+            outcome: None,
             handle: None,
             mutating: false,
+            finished: false,
         }
     }
+}
 
-    fn running(id: String, handle: tokio::task::JoinHandle<ExecutedCall>, mutating: bool) -> Self {
-        Self {
-            id,
-            outcome: None,
-            handle: Some(handle),
-            mutating,
+struct Completion {
+    index: usize,
+    result: Result<ExecutedCall, tokio::task::JoinError>,
+}
+
+struct UnattachedPump {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for UnattachedPump {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
+    }
+}
+
+impl UnattachedPump {
+    fn disarm(&mut self) -> JoinHandle<()> {
+        self.handle.take().expect("pump already disarmed")
     }
 }
 
@@ -135,54 +189,289 @@ fn lock_path_key(
     MutationLockKey::Exclusive
 }
 
-pub(crate) async fn execute_tool_calls(
+pub async fn execute_tool_calls(
     calls: Vec<ToolCall>,
     ctx: &TurnCtx,
     cancel: &CancellationToken,
 ) -> ToolBatch {
     restore_agents_md_history(ctx).await;
-    let mut slots: Vec<Slot> = Vec::with_capacity(calls.len());
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let mut coord = Coordinator {
+        slots: calls.iter().map(Slot::pending).collect(),
+        ctx,
+        done_rx,
+    };
+    for call in &calls {
+        emit_prepared(ctx, call);
+    }
+
+    let mut force_cancel = false;
+    let mut stop = false;
     for (index, call) in calls.iter().enumerate() {
         if cancel.is_cancelled() {
-            for rest in &calls[index..] {
-                slots.push(Slot::ready(rest.id.clone(), "cancelled".into()));
-            }
-            return persist_slots(slots, ctx, true).await;
+            force_cancel = true;
+            finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled");
+            break;
         }
 
-        match preflight_one(call, ctx, cancel).await {
-            Preflight::Ready(content) => slots.push(Slot::ready(call.id.clone(), content)),
-            Preflight::Cancelled => {
-                slots.push(Slot::ready(call.id.clone(), "cancelled".into()));
-                for rest in &calls[index + 1..] {
-                    slots.push(Slot::ready(rest.id.clone(), "cancelled".into()));
+        let preflight = preflight_one(call, ctx, cancel);
+        tokio::pin!(preflight);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                result = &mut preflight => break result,
+                Some(completion) = coord.done_rx.recv() => {
+                    coord.apply_completion(completion);
                 }
-                return persist_slots(slots, ctx, true).await;
+            }
+        };
+
+        match outcome {
+            Preflight::Ready(executed) => coord.finish_once(index, executed),
+            Preflight::Cancelled => {
+                force_cancel = true;
+                coord.finish_once(
+                    index,
+                    ExecutedCall::terminal(&call.name, InvocationOutcome::Cancelled, "cancelled"),
+                );
+                finish_unstarted(
+                    &mut coord,
+                    index + 1,
+                    InvocationOutcome::Cancelled,
+                    "cancelled",
+                );
+                break;
             }
             Preflight::Rejected { tool_name } => {
-                slots.push(Slot::ready(
-                    call.id.clone(),
-                    user_rejected_message(&tool_name),
-                ));
-                for rest in &calls[index + 1..] {
-                    slots.push(Slot::ready(
-                        rest.id.clone(),
-                        skipped_after_rejection_message(&rest.name),
-                    ));
+                stop = true;
+                coord.finish_once(
+                    index,
+                    ExecutedCall::terminal(
+                        &tool_name,
+                        InvocationOutcome::Denied,
+                        user_rejected_message(&tool_name),
+                    ),
+                );
+                for rest in index + 1..calls.len() {
+                    coord.finish_once(
+                        rest,
+                        ExecutedCall::terminal(
+                            &calls[rest].name,
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&calls[rest].name),
+                        ),
+                    );
                 }
-                return join_slots(slots, ctx, cancel, true).await;
+                break;
             }
             Preflight::Run(prepared) => {
                 let mutating = !matches!(prepared.lock_key, MutationLockKey::None);
+                coord.slots[index].mutating = mutating;
                 let ctx_task = ctx.clone();
                 let cancel_task = cancel.clone();
-                let handle = tokio::spawn(execute_prepared(ctx_task, *prepared, cancel_task));
-                slots.push(Slot::running(call.id.clone(), handle, mutating));
+                let done_tx = done_tx.clone();
+                coord.slots[index].handle = Some(tokio::spawn(async move {
+                    let executed = execute_prepared(ctx_task, *prepared, cancel_task).await;
+                    let _ = done_tx.send(Completion {
+                        index,
+                        result: Ok(executed),
+                    });
+                }));
+            }
+        }
+    }
+    drop(done_tx);
+    coord.wait_remaining(cancel, force_cancel).await;
+    persist_slots(
+        coord.slots,
+        ctx,
+        force_cancel || stop || cancel.is_cancelled(),
+    )
+    .await
+}
+
+fn emit_prepared(ctx: &TurnCtx, call: &ToolCall) {
+    let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+    let display = parsed
+        .as_ref()
+        .and_then(|args| started_display(&call.name, args));
+    let summary = match &parsed {
+        Some(args) => {
+            history_summary(&ctx.cwd, &call.name, args).unwrap_or_else(|| call.name.clone())
+        }
+        None => call.name.clone(),
+    };
+    let _ = ctx.events.send(SessionEvent::ToolCallPrepared {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        summary,
+        display,
+    });
+}
+
+fn finish_unstarted(
+    coord: &mut Coordinator<'_>,
+    from: usize,
+    outcome: InvocationOutcome,
+    content: &str,
+) {
+    for index in from..coord.slots.len() {
+        if coord.slots[index].handle.is_none() && !coord.slots[index].finished {
+            let name = coord.slots[index].name.clone();
+            coord.finish_once(index, ExecutedCall::terminal(&name, outcome, content));
+        }
+    }
+}
+
+struct Coordinator<'a> {
+    slots: Vec<Slot>,
+    ctx: &'a TurnCtx,
+    done_rx: mpsc::UnboundedReceiver<Completion>,
+}
+
+impl Coordinator<'_> {
+    fn finish_once(&mut self, index: usize, executed: ExecutedCall) {
+        let slot = &mut self.slots[index];
+        if slot.finished {
+            return;
+        }
+        slot.finished = true;
+        debug_assert_eq!(
+            executed.ok,
+            executed.outcome == InvocationOutcome::Succeeded
+        );
+        let _ = self.ctx.events.send(SessionEvent::tool_finished(
+            slot.id.clone(),
+            slot.name.clone(),
+            executed.outcome,
+            executed.summary.clone(),
+            executed.preview.clone(),
+            executed.preview_truncated,
+            executed.display.clone(),
+        ));
+        slot.outcome = Some(executed);
+    }
+
+    fn apply_completion(&mut self, completion: Completion) {
+        match completion.result {
+            Ok(executed) => self.finish_once(completion.index, executed),
+            Err(error) => {
+                let name = self.slots[completion.index].name.clone();
+                let executed = if error.is_panic() {
+                    ExecutedCall::terminal(&name, InvocationOutcome::Failed, "tool task panicked")
+                } else {
+                    ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled")
+                };
+                self.finish_once(completion.index, executed);
             }
         }
     }
 
-    join_slots(slots, ctx, cancel, false).await
+    async fn wait_remaining(&mut self, cancel: &CancellationToken, force_cancel: bool) {
+        if force_cancel || cancel.is_cancelled() {
+            self.harvest_all().await;
+            self.finish_leftovers_cancelled();
+            self.join_leftover_handles().await;
+            return;
+        }
+        while self.slots.iter().any(|slot| !slot.finished) {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.harvest_all().await;
+                    self.finish_leftovers_cancelled();
+                    break;
+                }
+                completion = self.done_rx.recv() => {
+                    match completion {
+                        Some(completion) => self.apply_completion(completion),
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.join_leftover_handles().await;
+        self.finish_leftovers_cancelled();
+    }
+
+    async fn harvest_all(&mut self) {
+        for index in 0..self.slots.len() {
+            self.harvest_or_cancel(index).await;
+        }
+    }
+
+    fn finish_leftovers_cancelled(&mut self) {
+        for index in 0..self.slots.len() {
+            if !self.slots[index].finished {
+                let name = self.slots[index].name.clone();
+                self.finish_once(
+                    index,
+                    ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled"),
+                );
+            }
+        }
+    }
+
+    async fn join_leftover_handles(&mut self) {
+        for index in 0..self.slots.len() {
+            if let Some(handle) = self.slots[index].handle.take() {
+                let joined = handle.await;
+                if !self.slots[index].finished {
+                    self.ingest_join(index, joined);
+                }
+            }
+        }
+    }
+
+    async fn harvest_or_cancel(&mut self, index: usize) {
+        let Some(mut handle) = self.slots[index].handle.take() else {
+            return;
+        };
+        if self.slots[index].finished {
+            let _ = handle.await;
+            return;
+        }
+        if self.slots[index].mutating {
+            let joined = handle.await;
+            self.ingest_join(index, joined);
+            return;
+        }
+        handle.abort();
+        tokio::select! {
+            biased;
+            joined = &mut handle => self.ingest_join(index, joined),
+            _ = std::future::ready(()) => {
+                if !self.slots[index].finished {
+                    let name = self.slots[index].name.clone();
+                    self.finish_once(
+                        index,
+                        ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn ingest_join(&mut self, index: usize, joined: Result<(), tokio::task::JoinError>) {
+        while let Ok(completion) = self.done_rx.try_recv() {
+            self.apply_completion(completion);
+        }
+        if self.slots[index].finished {
+            return;
+        }
+        match joined {
+            Ok(()) => {
+                let name = self.slots[index].name.clone();
+                self.finish_once(
+                    index,
+                    ExecutedCall::terminal(&name, InvocationOutcome::Cancelled, "cancelled"),
+                );
+            }
+            Err(error) => self.apply_completion(Completion {
+                index,
+                result: Err(error),
+            }),
+        }
+    }
 }
 
 fn user_rejected_message(tool_name: &str) -> String {
@@ -197,7 +486,11 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
     let args = match serde_json::from_str(&call.arguments) {
         Ok(args) => args,
         Err(error) => {
-            return Preflight::Ready(format!("invalid tool arguments: {error}"));
+            return Preflight::Ready(ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Failed,
+                format!("invalid tool arguments: {error}"),
+            ));
         }
     };
 
@@ -213,12 +506,18 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
             matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, &ctx.cwd, &ctx.policy.writable_roots))
         });
     if let Some(PolicyVerdict::Deny(reason)) = &verdict {
-        return Preflight::Ready(format!("permission denied: {reason}"));
+        return Preflight::Ready(ExecutedCall::terminal(
+            &call.name,
+            InvocationOutcome::Denied,
+            format!("permission denied: {reason}"),
+        ));
     }
     if outside_boundary {
-        return Preflight::Ready(
-            "permission denied: path is outside configured writable roots".into(),
-        );
+        return Preflight::Ready(ExecutedCall::terminal(
+            &call.name,
+            InvocationOutcome::Denied,
+            "permission denied: path is outside configured writable roots",
+        ));
     }
 
     let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
@@ -238,6 +537,10 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
             if auto {
                 PermissionDecision::Allow
             } else {
+                let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+                    call_id: call.id.clone(),
+                    phase: InvocationPhase::AwaitingPermission,
+                });
                 tokio::select! {
                     _ = cancel.cancelled() => PermissionDecision::Cancelled,
                     decision = ctx.permission.request_preview(&call.name, &preview, grant) => decision,
@@ -262,13 +565,8 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
     }
 }
 
-fn cancelled_execution() -> ExecutedCall {
-    ExecutedCall {
-        ok: false,
-        content: "cancelled".into(),
-        display: None,
-        discovered: Vec::new(),
-    }
+fn cancelled_execution(name: &str) -> ExecutedCall {
+    ExecutedCall::terminal(name, InvocationOutcome::Cancelled, "cancelled")
 }
 
 async fn execute_prepared(
@@ -276,23 +574,29 @@ async fn execute_prepared(
     prepared: PreparedCall,
     cancel: CancellationToken,
 ) -> ExecutedCall {
+    let name = prepared.call.name.clone();
+    let call_id = prepared.call.id.clone();
+    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+        call_id: call_id.clone(),
+        phase: InvocationPhase::WaitingForExecution,
+    });
     let _lock = match &prepared.lock_key {
         MutationLockKey::Path(path) => {
             tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(),
+                _ = cancel.cancelled() => return cancelled_execution(&name),
                 guard = ctx.bridge.file_op_lock().wait_for_path(path) => Some(guard),
             }
         }
         MutationLockKey::Exclusive => {
             tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(),
+                _ = cancel.cancelled() => return cancelled_execution(&name),
                 guard = ctx.bridge.file_op_lock().wait_for_exclusive() => Some(guard),
             }
         }
         MutationLockKey::None => None,
     };
     if cancel.is_cancelled() {
-        return cancelled_execution();
+        return cancelled_execution(&name);
     }
 
     let approved = ApprovedAccessSet::for_call(
@@ -300,9 +604,11 @@ async fn execute_prepared(
         &prepared.call.name,
         &prepared.evaluated.ask_matches,
     );
-    let name = prepared.call.name.clone();
-    let call_id = prepared.call.id.clone();
-    let started = nanobuild_tools::started_display(&name, &prepared.args);
+    let started = started_display(&name, &prepared.args);
+    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+        call_id: call_id.clone(),
+        phase: InvocationPhase::Running,
+    });
     let _ = ctx.events.send(SessionEvent::ToolStarted {
         call_id: call_id.clone(),
         name: name.clone(),
@@ -313,15 +619,17 @@ async fn execute_prepared(
     let events = ctx.events.clone();
     let pump_call_id = call_id.clone();
     let pump_name = name.clone();
-    let pump = tokio::spawn(async move {
-        while let Some(delta) = out_rx.recv().await {
-            let _ = events.send(SessionEvent::ToolOutputDelta {
-                call_id: pump_call_id.clone(),
-                name: pump_name.clone(),
-                text: delta.text,
-            });
-        }
-    });
+    let mut pump = UnattachedPump {
+        handle: Some(tokio::spawn(async move {
+            while let Some(delta) = out_rx.recv().await {
+                let _ = events.send(SessionEvent::ToolOutputDelta {
+                    call_id: pump_call_id.clone(),
+                    name: pump_name.clone(),
+                    text: delta.text,
+                });
+            }
+        })),
+    };
     let tool_ctx = guarded_context(
         &ctx,
         &cancel,
@@ -340,87 +648,43 @@ async fn execute_prepared(
     drop(out_tx);
     match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
         Some(id) => {
-            ctx.bridge.tasks.attach_pump(&id, pump);
+            ctx.bridge.tasks.attach_pump(&id, pump.disarm());
         }
         None => {
-            let _ = pump.await;
+            let _ = pump.disarm().await;
         }
     }
-    let (preview, preview_truncated) =
-        tool_result_preview(&prepared.call.name, &result.prompt_text);
-    let display = result.display;
-    let _ = ctx.events.send(SessionEvent::ToolFinished {
-        call_id,
-        name,
-        ok: result.ok,
-        summary: result.summary.clone(),
-        preview: preview.to_string(),
-        preview_truncated,
-        display: display.clone(),
-    });
-    let mut discovered = Vec::new();
-    for path in discovery_targets(&ctx, &prepared.call.name, &prepared.accesses) {
-        discovered.extend(ctx.bridge.discover_agents_md(&path));
+    let mut executed = ExecutedCall::from_result(&name, result);
+    for path in discovery_targets(&ctx, &name, &prepared.accesses) {
+        executed
+            .discovered
+            .extend(ctx.bridge.discover_agents_md(&path));
     }
-    ExecutedCall {
-        content: result.prompt_text,
-        ok: result.ok,
-        display,
-        discovered,
-    }
-}
-
-async fn join_slots(
-    mut slots: Vec<Slot>,
-    ctx: &TurnCtx,
-    cancel: &CancellationToken,
-    stop: bool,
-) -> ToolBatch {
-    while let Some(i) = slots.iter().position(|slot| slot.handle.is_some()) {
-        let mut handle = slots[i].handle.take().expect("position is Some");
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                slots[i].handle = Some(handle);
-                return persist_slots(slots, ctx, true).await;
-            }
-            result = &mut handle => {
-                slots[i].outcome = Some(match result {
-                    Ok(executed) => executed,
-                    Err(_) => ExecutedCall {
-                        ok: false,
-                        content: "cancelled".into(),
-                        display: None,
-                        discovered: Vec::new(),
-                    },
-                });
-            }
-        }
-    }
-    persist_slots(slots, ctx, stop || cancel.is_cancelled()).await
+    executed
 }
 
 async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> ToolBatch {
     let mut discovered = Vec::new();
     for slot in &mut slots {
-        if slot.handle.is_some() {
-            harvest_or_cancel(slot).await;
+        if let Some(handle) = slot.handle.take() {
+            let _ = handle.await;
         }
         if let Some(outcome) = &mut slot.outcome {
             discovered.append(&mut outcome.discovered);
         }
     }
     for slot in &slots {
-        let content = slot
-            .outcome
-            .as_ref()
+        let executed = slot.outcome.as_ref();
+        let content = executed
             .map(|outcome| outcome.content.as_str())
             .unwrap_or("cancelled");
-        let display = slot
-            .outcome
-            .as_ref()
-            .and_then(|outcome| outcome.display.as_ref());
-        let ok = slot.outcome.as_ref().is_some_and(|outcome| outcome.ok);
-        if let Err(error) = push_tool_result(ctx, &slot.id, content.to_string(), display, ok).await
+        let display = executed.and_then(|outcome| outcome.display.as_ref());
+        let ok = executed.is_some_and(|outcome| outcome.ok);
+        let outcome = executed
+            .map(|executed| executed.outcome)
+            .unwrap_or(InvocationOutcome::Cancelled);
+        if let Err(error) =
+            push_tool_result(ctx, &slot.id, content.to_string(), display, ok, outcome).await
         {
             if cancelled {
                 let message = format!("failed to persist cancellation: {error}");
@@ -439,32 +703,6 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
         ToolBatch::Stop(TurnOutcome::Cancelled)
     } else {
         ToolBatch::Continue
-    }
-}
-
-async fn harvest_or_cancel(slot: &mut Slot) {
-    let Some(mut handle) = slot.handle.take() else {
-        return;
-    };
-    if slot.mutating {
-        slot.outcome = Some(match handle.await {
-            Ok(executed) => executed,
-            Err(_) => cancelled_execution(),
-        });
-        return;
-    }
-    handle.abort();
-    tokio::select! {
-        biased;
-        result = &mut handle => {
-            slot.outcome = Some(match result {
-                Ok(executed) => executed,
-                Err(_) => cancelled_execution(),
-            });
-        }
-        _ = std::future::ready(()) => {
-            slot.outcome = Some(cancelled_execution());
-        }
     }
 }
 
@@ -583,7 +821,9 @@ async fn push_tool_result(
     content: String,
     display: Option<&ToolDisplayData>,
     ok: bool,
+    outcome: InvocationOutcome,
 ) -> nanobuild_chat::ChatResult<()> {
+    debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let display = display.map(serde_json::to_value).transpose()?;
     ctx.chat
         .push_tool_result(ToolResultItem {
@@ -591,7 +831,7 @@ async fn push_tool_result(
             tool_call_id: tool_call_id.to_string(),
             content,
             display,
-            outcome: None,
+            outcome: Some(outcome),
         })
         .await
 }

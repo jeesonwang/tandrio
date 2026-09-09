@@ -163,7 +163,10 @@ impl TurnStatus {
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. }
-            | SessionEvent::CompactionCompleted { .. } => {}
+            | SessionEvent::CompactionCompleted { .. }
+            | SessionEvent::ToolCallPrepared { .. }
+            | SessionEvent::ToolPhaseChanged { .. }
+            | SessionEvent::SkillInvocationUpdated { .. } => {}
         }
     }
 
