@@ -302,6 +302,328 @@ async fn reconnect_during_initialize_is_busy() {
     assert!(!submitted.operation_id.is_empty());
 }
 
+async fn spawn_idle_enabled() -> Spawned {
+    let ops = ExtensionOps::enabled();
+    let (sampler, probe) = scripted_handle(vec![completed_text("unused")]);
+    let spawned = spawn_with_ops(ops, sampler, probe).await;
+    wait_until(|| spawned.handle.extension_snapshot().in_flight.is_none()).await;
+    spawned
+}
+
+#[tokio::test]
+async fn idle_reconnect_clears_in_flight() {
+    let spawned = spawn_idle_enabled().await;
+    assert_eq!(
+        spawned.handle.extension_snapshot().status,
+        ExtensionServerStatus::Ready
+    );
+
+    let submitted = spawned.handle.submit_reconnect();
+    let result = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("reconnect completion timed out")
+        .expect("reconnect completion dropped");
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        spawned.handle.extension_snapshot().in_flight,
+        None,
+        "successful reconnect must clear snapshot in_flight"
+    );
+}
+
+#[tokio::test]
+async fn idle_reload_clears_in_flight() {
+    let spawned = spawn_idle_enabled().await;
+
+    let submitted = spawned.handle.submit_reload();
+    let result = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("reload completion timed out")
+        .expect("reload completion dropped");
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        spawned.handle.extension_snapshot().in_flight,
+        None,
+        "successful reload must clear snapshot in_flight"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
+    let ops = ExtensionOps::hanging_refresh();
+    let (sampler, probe) = scripted_handle(vec![completed_text("after-refresh")]);
+    let mut spawned = spawn_with_ops(ops, sampler, probe).await;
+
+    wait_until(|| spawned.handle.extension_snapshot().in_flight.is_none()).await;
+    spawned.ops.mark_dirty();
+    assert!(spawned.ops.snapshot().dirty);
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "refresh-cancel".into(),
+        text: "hi".into(),
+        respond_to: tx,
+    });
+    recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::TurnPreparing {
+                step: TurnPreparation::RefreshCatalog,
+                ..
+            }
+        )
+    })
+    .await;
+    let first_refresh = spawned.ops.refresh_started();
+    assert!(first_refresh >= 1);
+
+    let (ack_tx, ack_rx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    timeout(Duration::from_secs(2), ack_rx)
+        .await
+        .expect("cancel ack timed out")
+        .expect("cancel ack dropped");
+    match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
+        TurnOutcome::Cancelled => {}
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    assert!(
+        spawned.ops.snapshot().dirty,
+        "cancelled refresh must keep dirty so the next turn can refresh"
+    );
+
+    let (tx2, _rx2) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "refresh-again".into(),
+        text: "hi".into(),
+        respond_to: tx2,
+    });
+    recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::TurnPreparing {
+                step: TurnPreparation::RefreshCatalog,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(
+        spawned.ops.refresh_started() > first_refresh,
+        "next turn must start RefreshCatalog after a cancelled refresh"
+    );
+}
+
+#[tokio::test]
+async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
+    let ops = ExtensionOps::failing_refresh();
+    let (sampler, probe) = scripted_handle(vec![completed_text("unused")]);
+    let mut spawned = spawn_with_ops(ops, sampler, probe).await;
+
+    wait_until(|| spawned.handle.extension_snapshot().in_flight.is_none()).await;
+    spawned.ops.mark_dirty();
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "refresh-fail".into(),
+        text: "hi".into(),
+        respond_to: tx,
+    });
+    recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::TurnPreparing {
+                step: TurnPreparation::RefreshCatalog,
+                ..
+            }
+        )
+    })
+    .await;
+    match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
+        TurnOutcome::Error { message } => assert_eq!(message, "refresh failed"),
+        other => panic!("expected refresh failure, got {other:?}"),
+    }
+    let first_refresh = spawned.ops.refresh_started();
+    assert!(
+        spawned.ops.snapshot().dirty,
+        "failed refresh must keep dirty so the next turn can refresh"
+    );
+
+    let (tx2, rx2) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "refresh-fail-2".into(),
+        text: "hi".into(),
+        respond_to: tx2,
+    });
+    recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::TurnPreparing {
+                step: TurnPreparation::RefreshCatalog,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(spawned.ops.refresh_started() > first_refresh);
+    match timeout(Duration::from_secs(2), rx2).await.unwrap().unwrap() {
+        TurnOutcome::Error { message } => assert_eq!(message, "refresh failed"),
+        other => panic!("expected refresh failure, got {other:?}"),
+    }
+    assert!(spawned.ops.snapshot().dirty);
+}
+
+#[tokio::test]
+async fn compact_during_initialize_is_busy_and_shutdown_stops_initialize() {
+    let spawned = spawn_hanging().await;
+    wait_until(|| spawned.ops.snapshot().in_flight == Some(ExtensionOperationKind::Initialize))
+        .await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Compact { respond_to: tx });
+    let result = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact reply timed out")
+        .expect("compact reply dropped");
+    assert_eq!(result, Err("busy".into()));
+    assert_eq!(
+        spawned.ops.snapshot().in_flight,
+        Some(ExtensionOperationKind::Initialize)
+    );
+    assert_eq!(
+        spawned.ops.snapshot().status,
+        ExtensionServerStatus::Connecting
+    );
+
+    spawned.handle.send(SessionCommand::Shutdown);
+    wait_until(|| spawned.ops.snapshot().in_flight.is_none()).await;
+    assert_ne!(
+        spawned.ops.snapshot().status,
+        ExtensionServerStatus::Ready,
+        "shutdown must not commit Initialize Ready"
+    );
+    assert_ne!(
+        spawned.ops.snapshot().status,
+        ExtensionServerStatus::Connecting
+    );
+    assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rewind_during_initialize_is_busy() {
+    let spawned = spawn_hanging().await;
+    wait_until(|| spawned.ops.snapshot().in_flight == Some(ExtensionOperationKind::Initialize))
+        .await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    let report = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("rewind reply timed out")
+        .expect("rewind reply dropped");
+    assert_eq!(report.message, "busy");
+    assert_eq!(
+        spawned.ops.snapshot().in_flight,
+        Some(ExtensionOperationKind::Initialize)
+    );
+}
+
+#[tokio::test]
+async fn stale_epoch_completion_does_not_commit_ready() {
+    let spawned = spawn_hanging().await;
+    wait_until(|| {
+        spawned.ops.snapshot().status == ExtensionServerStatus::Connecting
+            && spawned.ops.snapshot().in_flight == Some(ExtensionOperationKind::Initialize)
+    })
+    .await;
+    let snap = spawned.handle.extension_snapshot();
+    let operation_id = snap.operation_id.clone().expect("initialize operation_id");
+    let generation_before = snap.generation;
+
+    spawned.handle.send(SessionCommand::ExtensionCompleted {
+        operation_id,
+        epoch: snap.epoch.saturating_add(1),
+        generation: snap.generation,
+        kind: ExtensionOperationKind::Initialize,
+        result: Ok(()),
+        status: ExtensionServerStatus::Ready,
+        next_generation: snap.generation.saturating_add(1),
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let after = spawned.handle.extension_snapshot();
+    assert_eq!(after.status, ExtensionServerStatus::Connecting);
+    assert_eq!(after.in_flight, Some(ExtensionOperationKind::Initialize));
+    assert_eq!(after.generation, generation_before);
+    assert_eq!(after.operation_id, snap.operation_id);
+
+    let (ack_tx, ack_rx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    timeout(Duration::from_secs(2), ack_rx)
+        .await
+        .expect("cancel ack timed out")
+        .expect("cancel ack dropped");
+    wait_until(|| spawned.ops.snapshot().in_flight.is_none()).await;
+    assert_ne!(spawned.ops.snapshot().status, ExtensionServerStatus::Ready);
+}
+
+#[tokio::test]
+async fn stale_generation_completion_does_not_commit_or_clear_current_op() {
+    let spawned = spawn_hanging().await;
+    wait_until(|| {
+        spawned.ops.snapshot().status == ExtensionServerStatus::Connecting
+            && spawned.ops.snapshot().in_flight == Some(ExtensionOperationKind::Initialize)
+    })
+    .await;
+    let snap = spawned.handle.extension_snapshot();
+    let operation_id = snap.operation_id.clone().expect("initialize operation_id");
+
+    spawned.handle.send(SessionCommand::ExtensionCompleted {
+        operation_id,
+        epoch: snap.epoch,
+        generation: snap.generation.saturating_add(1),
+        kind: ExtensionOperationKind::Initialize,
+        result: Ok(()),
+        status: ExtensionServerStatus::Ready,
+        next_generation: snap.generation.saturating_add(1),
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let after = spawned.handle.extension_snapshot();
+    assert_eq!(
+        after.status,
+        ExtensionServerStatus::Connecting,
+        "stale generation must not commit Ready"
+    );
+    assert_eq!(
+        after.in_flight,
+        Some(ExtensionOperationKind::Initialize),
+        "stale generation must not clear the current op"
+    );
+    assert_eq!(after.generation, snap.generation);
+    assert_eq!(after.operation_id, snap.operation_id);
+
+    let (ack_tx, ack_rx) = oneshot::channel();
+    spawned
+        .handle
+        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    timeout(Duration::from_secs(2), ack_rx)
+        .await
+        .expect("cancel ack timed out")
+        .expect("cancel ack dropped");
+    wait_until(|| spawned.ops.snapshot().in_flight.is_none()).await;
+    assert_ne!(spawned.ops.snapshot().status, ExtensionServerStatus::Ready);
+}
+
 #[allow(dead_code)]
 fn _submitted_skill_type_exists(skill: nanobuild_shell::SubmittedSkill) {
     let _ = (skill.prompt_id, skill.completion);

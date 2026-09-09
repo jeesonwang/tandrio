@@ -112,6 +112,7 @@ struct ExtensionOpsInner {
     has_enabled_mcp: bool,
     hang_initialize: bool,
     hang_refresh: bool,
+    fail_refresh: bool,
     epoch: AtomicU64,
     generation: AtomicU64,
     dirty: AtomicBool,
@@ -147,12 +148,30 @@ impl ExtensionOps {
         Self::new(true, false, false)
     }
 
+    pub fn hanging_refresh() -> Self {
+        Self::new(true, false, true)
+    }
+
+    pub fn failing_refresh() -> Self {
+        Self::with_flags(true, false, false, true)
+    }
+
     fn new(has_enabled_mcp: bool, hang_initialize: bool, hang_refresh: bool) -> Self {
+        Self::with_flags(has_enabled_mcp, hang_initialize, hang_refresh, false)
+    }
+
+    fn with_flags(
+        has_enabled_mcp: bool,
+        hang_initialize: bool,
+        hang_refresh: bool,
+        fail_refresh: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(ExtensionOpsInner {
                 has_enabled_mcp,
                 hang_initialize,
                 hang_refresh,
+                fail_refresh,
                 epoch: AtomicU64::new(1),
                 generation: AtomicU64::new(0),
                 dirty: AtomicBool::new(false),
@@ -283,16 +302,23 @@ impl ExtensionOps {
         if self.has_in_flight_initialize() || self.has_in_flight_refresh() {
             return false;
         }
-        self.inner.dirty.store(false, Ordering::SeqCst);
         self.inner.in_flight_refresh.store(true, Ordering::SeqCst);
         self.inner.refresh_started.fetch_add(1, Ordering::SeqCst);
         true
     }
 
-    pub(crate) async fn run_initialize(&self, cancel: &CancellationToken) -> Result<(), String> {
-        *self.inner.status.lock().expect("status") = ExtensionServerStatus::Connecting;
+    pub(crate) fn commit_completion(&self, status: ExtensionServerStatus, generation: u64) {
+        self.inner
+            .in_flight_initialize
+            .store(false, Ordering::SeqCst);
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = None;
+        *self.inner.operation_id.lock().expect("operation_id") = None;
+        *self.inner.status.lock().expect("status") = status;
+        self.inner.generation.store(generation, Ordering::SeqCst);
         self.inner.progress.notify_waiters();
+    }
 
+    pub(crate) async fn run_initialize(&self, cancel: &CancellationToken) -> Result<(), String> {
         let cancelled = if self.inner.hang_initialize {
             tokio::select! {
                 _ = cancel.cancelled() => true,
@@ -303,24 +329,22 @@ impl ExtensionOps {
             cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
         };
 
-        self.inner
-            .in_flight_initialize
-            .store(false, Ordering::SeqCst);
-        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = None;
-        *self.inner.operation_id.lock().expect("operation_id") = None;
         if cancelled {
-            *self.inner.status.lock().expect("status") = ExtensionServerStatus::Stopped;
-            self.inner.progress.notify_waiters();
             Err("cancelled".into())
         } else {
-            *self.inner.status.lock().expect("status") = ExtensionServerStatus::Ready;
-            self.inner.generation.fetch_add(1, Ordering::SeqCst);
-            self.inner.progress.notify_waiters();
             Ok(())
         }
     }
 
     pub(crate) async fn run_refresh(&self, cancel: &CancellationToken) -> Result<(), String> {
+        if self.inner.fail_refresh {
+            let cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
+            return self.finish_refresh(if cancelled {
+                Err("cancelled".into())
+            } else {
+                Err("refresh failed".into())
+            });
+        }
         let cancelled = if self.inner.hang_refresh {
             tokio::select! {
                 _ = cancel.cancelled() => true,
@@ -330,15 +354,23 @@ impl ExtensionOps {
         } else {
             cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
         };
-        self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
-        if cancelled {
-            self.inner.progress.notify_waiters();
+        self.finish_refresh(if cancelled {
             Err("cancelled".into())
         } else {
-            self.inner.generation.fetch_add(1, Ordering::SeqCst);
-            self.inner.progress.notify_waiters();
             Ok(())
+        })
+    }
+
+    fn finish_refresh(&self, result: Result<(), String>) -> Result<(), String> {
+        self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
+        if result.is_ok() {
+            self.inner.dirty.store(false, Ordering::SeqCst);
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.inner.dirty.store(true, Ordering::SeqCst);
         }
+        self.inner.progress.notify_waiters();
+        result
     }
 
     pub(crate) async fn wait_until_idle(&self, cancel: &CancellationToken) -> Result<(), String> {

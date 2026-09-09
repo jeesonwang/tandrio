@@ -9,8 +9,8 @@ use super::compact::{compact_chat, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
-    ExtensionOperationKind, RewindReport, RunningTurn, SessionCommand, SessionEvent,
-    SessionOperation, TurnCtx, TurnOutcome,
+    ExtensionOperationKind, ExtensionServerStatus, RewindReport, RunningTurn, SessionCommand,
+    SessionEvent, SessionOperation, TurnCtx, TurnOutcome,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -249,12 +249,24 @@ impl SessionActor {
                     }
                 }
             };
+            let (status, next_generation) = match (kind, &result) {
+                (ExtensionOperationKind::Initialize, Ok(())) => {
+                    (ExtensionServerStatus::Ready, generation.saturating_add(1))
+                }
+                (ExtensionOperationKind::Initialize, Err(_)) => {
+                    (ExtensionServerStatus::Stopped, generation)
+                }
+                (_, Ok(())) => (ExtensionServerStatus::Ready, generation),
+                (_, Err(_)) => (ExtensionServerStatus::Stopped, generation),
+            };
             let _ = cmd_tx.send(SessionCommand::ExtensionCompleted {
                 operation_id: worker_id,
                 epoch,
                 generation,
                 kind,
                 result,
+                status,
+                next_generation,
             });
         });
         self.extension_op = Some(InFlightExtension {
@@ -308,14 +320,22 @@ impl SessionActor {
         generation: u64,
         kind: ExtensionOperationKind,
         result: Result<(), String>,
+        status: ExtensionServerStatus,
+        next_generation: u64,
     ) {
         let matches = self.extension_op.as_ref().is_some_and(|op| {
-            op.operation_id == operation_id && op.epoch == epoch && op.kind == kind
+            op.operation_id == operation_id
+                && op.epoch == epoch
+                && op.kind == kind
+                && op.generation == generation
         });
         if !matches {
             return;
         }
         let op = self.extension_op.take().expect("matched in-flight op");
+        self.turn_ctx
+            .extensions
+            .commit_completion(status, next_generation);
         let error = result.as_ref().err().cloned();
         if let Some(tx) = op.respond_to {
             let _ = tx.send(result);
@@ -326,7 +346,7 @@ impl SessionActor {
             .send(SessionEvent::ExtensionOperationUpdated {
                 operation_id,
                 epoch,
-                generation,
+                generation: next_generation,
                 kind,
                 in_flight: false,
                 error,
@@ -375,6 +395,7 @@ impl SessionActor {
                     Some(SessionCommand::Cancel { respond_to }) => {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
+                        self.cancel_extension_op();
                         cancel.cancel();
                         cancel_acks.push(respond_to);
                     }
@@ -408,6 +429,8 @@ impl SessionActor {
                         generation,
                         kind,
                         result,
+                        status,
+                        next_generation,
                     }) => {
                         self.apply_extension_completed(
                             operation_id,
@@ -415,6 +438,8 @@ impl SessionActor {
                             generation,
                             kind,
                             result,
+                            status,
+                            next_generation,
                         );
                     }
                 },
@@ -433,6 +458,7 @@ impl SessionActor {
         }
 
         if shutting_down {
+            self.shutdown_extension_op().await;
             self.turn_ctx.bridge.kill_all_background().await;
             if let Some(reply) = delete_reply {
                 let result = self
@@ -471,6 +497,10 @@ impl SessionActor {
                         self.publish_queue_state();
                     }
                     Some(SessionCommand::Compact { respond_to }) => {
+                        if self.extension_op.is_some() {
+                            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                            continue;
+                        }
                         if self.running.is_some() || !self.queued.is_empty() {
                             let _ = respond_to.send(Err(
                                 "a turn or queued prompt is already pending".into(),
@@ -482,6 +512,10 @@ impl SessionActor {
                         }
                     }
                     Some(SessionCommand::Rewind { target, respond_to }) => {
+                        if self.extension_op.is_some() {
+                            let _ = respond_to.send(RewindReport::error(EXTENSION_BUSY));
+                            continue;
+                        }
                         if self.running.is_some() || !self.queued.is_empty() {
                             let _ = respond_to.send(RewindReport::error(
                                 "a turn or queued prompt is already pending",
@@ -545,6 +579,8 @@ impl SessionActor {
                         generation,
                         kind,
                         result,
+                        status,
+                        next_generation,
                     }) => {
                         self.apply_extension_completed(
                             operation_id,
@@ -552,6 +588,8 @@ impl SessionActor {
                             generation,
                             kind,
                             result,
+                            status,
+                            next_generation,
                         );
                     }
                     Some(SessionCommand::Shutdown) => {

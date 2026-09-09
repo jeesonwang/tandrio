@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use nanobuild_chat::rewind::{CheckpointTaint, Conflict};
 use tokio::sync::oneshot;
 
+use super::ExtensionServerStatus;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtensionOperationKind {
     Initialize,
@@ -53,6 +55,8 @@ pub enum SessionCommand {
         generation: u64,
         kind: ExtensionOperationKind,
         result: Result<(), String>,
+        status: ExtensionServerStatus,
+        next_generation: u64,
     },
     Shutdown,
 }
