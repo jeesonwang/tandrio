@@ -3,6 +3,20 @@ use std::path::PathBuf;
 use nanobuild_chat::rewind::{CheckpointTaint, Conflict};
 use tokio::sync::oneshot;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionOperationKind {
+    Initialize,
+    Reconnect,
+    Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPreparation {
+    WaitForExtensions,
+    RefreshCatalog,
+    LoadUserSkill,
+}
+
 pub enum SessionCommand {
     Prompt {
         prompt_id: String,
@@ -24,6 +38,21 @@ pub enum SessionCommand {
     },
     Delete {
         respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Reconnect {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Reload {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    ExtensionCompleted {
+        operation_id: String,
+        epoch: u64,
+        generation: u64,
+        kind: ExtensionOperationKind,
+        result: Result<(), String>,
     },
     Shutdown,
 }

@@ -323,6 +323,11 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -1206,6 +1211,11 @@ fn spawn_latched_compact_handle(
                     break;
                 }
                 SessionCommand::Shutdown => break,
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -1442,6 +1452,11 @@ fn spawn_latched_rewind_handle_at(
                     break;
                 }
                 SessionCommand::Shutdown => break,
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2099,6 +2114,11 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2156,6 +2176,11 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2210,6 +2235,11 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2252,6 +2282,11 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Err(message.into()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2298,6 +2333,11 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);
@@ -2646,6 +2686,11 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. } => {}
             }
         }
         drop(event_tx);

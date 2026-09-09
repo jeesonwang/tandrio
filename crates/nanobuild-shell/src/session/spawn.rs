@@ -22,7 +22,19 @@ pub(crate) fn spawn(
     let cwd = turn_ctx.cwd.clone();
     let permission = turn_ctx.permission.clone();
     let policy = turn_ctx.policy.clone();
-    tokio::spawn(SessionActor::new(agent, turn_ctx, mailbox, finished_tx, finished_rx).run());
+    let extensions = turn_ctx.extensions.clone();
+    tokio::spawn(
+        SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx.clone(),
+            finished_tx,
+            finished_rx,
+        )
+        .run(),
+    );
     SessionHandle::from_parts(cmd_tx, event_rx, session_id, cwd, session_path, permission)
         .with_session_policy(policy)
+        .with_extensions(extensions)
 }

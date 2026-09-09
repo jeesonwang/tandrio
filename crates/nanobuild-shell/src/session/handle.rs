@@ -6,7 +6,20 @@ use nanobuild_tools::{PermissionHandle, SessionPolicy};
 use nanobuild_types::ConversationItem;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{SessionCommand, SessionEventReceiver, SubscribeError};
+use super::{
+    ExtensionOps, ExtensionSnapshot, SessionCommand, SessionEventReceiver, SubscribeError,
+    TurnOutcome,
+};
+
+pub struct SubmittedOperation {
+    pub operation_id: String,
+    pub completion: oneshot::Receiver<Result<(), String>>,
+}
+
+pub struct SubmittedSkill {
+    pub prompt_id: String,
+    pub completion: oneshot::Receiver<Result<TurnOutcome, String>>,
+}
 
 pub struct SessionHandle {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
@@ -17,6 +30,7 @@ pub struct SessionHandle {
     #[allow(dead_code)]
     permission: Arc<dyn PermissionHandle>,
     policy: SessionPolicy,
+    extensions: ExtensionOps,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -46,11 +60,17 @@ impl SessionHandle {
             session_path,
             permission,
             policy: SessionPolicy::default(),
+            extensions: ExtensionOps::disabled(),
         }
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub(crate) fn with_extensions(mut self, extensions: ExtensionOps) -> Self {
+        self.extensions = extensions;
         self
     }
 
@@ -92,5 +112,45 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::Delete { respond_to: tx });
         rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub fn extension_snapshot(&self) -> ExtensionSnapshot {
+        self.extensions.snapshot()
+    }
+
+    pub fn submit_reconnect(&self) -> SubmittedOperation {
+        self.submit_extension_op(true)
+    }
+
+    pub fn submit_reload(&self) -> SubmittedOperation {
+        self.submit_extension_op(false)
+    }
+
+    fn submit_extension_op(&self, reconnect: bool) -> SubmittedOperation {
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        let cmd = if reconnect {
+            SessionCommand::Reconnect {
+                operation_id: operation_id.clone(),
+                respond_to: tx,
+            }
+        } else {
+            SessionCommand::Reload {
+                operation_id: operation_id.clone(),
+                respond_to: tx,
+            }
+        };
+        if self.cmd_tx.send(cmd).is_err() {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let _ = failed_tx.send(Err("session actor closed".into()));
+            return SubmittedOperation {
+                operation_id,
+                completion: failed_rx,
+            };
+        }
+        SubmittedOperation {
+            operation_id,
+            completion: rx,
+        }
     }
 }

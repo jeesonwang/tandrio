@@ -166,7 +166,9 @@ impl TurnStatus {
             | SessionEvent::CompactionCompleted { .. }
             | SessionEvent::ToolCallPrepared { .. }
             | SessionEvent::ToolPhaseChanged { .. }
-            | SessionEvent::SkillInvocationUpdated { .. } => {}
+            | SessionEvent::SkillInvocationUpdated { .. }
+            | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::TurnPreparing { .. } => {}
         }
     }
 

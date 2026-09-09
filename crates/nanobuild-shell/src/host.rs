@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::session::{self, session_event_channel, RewindState, SessionHandle, TurnCtx};
+use crate::session::{
+    self, session_event_channel, ExtensionOps, RewindState, SessionHandle, TurnCtx,
+};
 use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
@@ -22,6 +24,7 @@ pub enum HostError {
 pub struct SessionWiring {
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
+    pub extension_ops: ExtensionOps,
 }
 
 impl SessionWiring {
@@ -29,11 +32,17 @@ impl SessionWiring {
         Self {
             provider_scope,
             policy: SessionPolicy::default(),
+            extension_ops: ExtensionOps::disabled(),
         }
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_extension_ops(mut self, extension_ops: ExtensionOps) -> Self {
+        self.extension_ops = extension_ops;
         self
     }
 }
@@ -85,6 +94,7 @@ fn finish_session(
         events: event_tx,
         max_turns,
         rewind,
+        extensions: wiring.extension_ops,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }

@@ -4,7 +4,8 @@ pub mod session;
 pub use host::{AgentHost, HostError, SessionWiring};
 pub use nanobuild_sampler::SamplerConfig;
 pub use session::{
-    session_event_channel, RewindReport, RewindState, RunningTurn, SessionCommand, SessionEvent,
+    session_event_channel, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
+    ExtensionSnapshot, RewindReport, RewindState, RunningTurn, SessionCommand, SessionEvent,
     SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation, SharedSamplerEvents,
-    SubscribeError, TurnCtx, TurnOutcome,
+    SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnOutcome, TurnPreparation,
 };

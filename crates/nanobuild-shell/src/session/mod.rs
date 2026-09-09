@@ -10,23 +10,26 @@ mod stationarity;
 pub mod tool_calls;
 pub mod turn;
 
-pub use commands::{RewindReport, SessionCommand, TurnOutcome};
+pub use commands::{
+    ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation,
+};
 pub use events::{
     session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender,
     SessionOperation, SubscribeError,
 };
-pub use handle::SessionHandle;
+pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use spawn::spawn;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +62,8 @@ pub struct TurnCtx {
     pub max_turns: Option<u32>,
     /// Shared state used to coordinate rewind operations.
     pub rewind: Arc<RewindState>,
+    /// Session-level MCP/Skill fixture. Disabled unless tests declare enabled servers.
+    pub extensions: ExtensionOps,
 }
 
 pub struct RunningTurn {
@@ -80,5 +85,276 @@ impl TurnCtx {
         };
         let used = ledger.effective_input_tokens(nanobuild_chat::estimate_items_tokens(&items));
         let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionServerStatus {
+    Disabled,
+    Connecting,
+    Ready,
+    Failed,
+    AuthRequired,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionSnapshot {
+    pub epoch: u64,
+    pub generation: u64,
+    pub operation_id: Option<String>,
+    pub in_flight: Option<ExtensionOperationKind>,
+    pub status: ExtensionServerStatus,
+    pub dirty: bool,
+}
+
+struct ExtensionOpsInner {
+    has_enabled_mcp: bool,
+    hang_initialize: bool,
+    hang_refresh: bool,
+    epoch: AtomicU64,
+    generation: AtomicU64,
+    dirty: AtomicBool,
+    initialize_started: AtomicU64,
+    refresh_started: AtomicU64,
+    wait_for_extensions: AtomicU64,
+    in_flight_initialize: AtomicBool,
+    in_flight_refresh: AtomicBool,
+    status: Mutex<ExtensionServerStatus>,
+    operation_id: Mutex<Option<String>>,
+    in_flight_kind: Mutex<Option<ExtensionOperationKind>>,
+    progress: Notify,
+    release_initialize: Notify,
+    release_refresh: Notify,
+    lifetime: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct ExtensionOps {
+    inner: Arc<ExtensionOpsInner>,
+}
+
+impl ExtensionOps {
+    pub fn disabled() -> Self {
+        Self::new(false, false, false)
+    }
+
+    pub fn hanging_initialize() -> Self {
+        Self::new(true, true, false)
+    }
+
+    pub fn enabled() -> Self {
+        Self::new(true, false, false)
+    }
+
+    fn new(has_enabled_mcp: bool, hang_initialize: bool, hang_refresh: bool) -> Self {
+        Self {
+            inner: Arc::new(ExtensionOpsInner {
+                has_enabled_mcp,
+                hang_initialize,
+                hang_refresh,
+                epoch: AtomicU64::new(1),
+                generation: AtomicU64::new(0),
+                dirty: AtomicBool::new(false),
+                initialize_started: AtomicU64::new(0),
+                refresh_started: AtomicU64::new(0),
+                wait_for_extensions: AtomicU64::new(0),
+                in_flight_initialize: AtomicBool::new(false),
+                in_flight_refresh: AtomicBool::new(false),
+                status: Mutex::new(ExtensionServerStatus::Disabled),
+                operation_id: Mutex::new(None),
+                in_flight_kind: Mutex::new(None),
+                progress: Notify::new(),
+                release_initialize: Notify::new(),
+                release_refresh: Notify::new(),
+                lifetime: CancellationToken::new(),
+            }),
+        }
+    }
+
+    pub fn has_enabled_mcp_servers(&self) -> bool {
+        self.inner.has_enabled_mcp
+    }
+
+    pub fn snapshot(&self) -> ExtensionSnapshot {
+        ExtensionSnapshot {
+            epoch: self.inner.epoch.load(Ordering::SeqCst),
+            generation: self.inner.generation.load(Ordering::SeqCst),
+            operation_id: self
+                .inner
+                .operation_id
+                .lock()
+                .expect("operation_id")
+                .clone(),
+            in_flight: *self.inner.in_flight_kind.lock().expect("in_flight_kind"),
+            status: *self.inner.status.lock().expect("status"),
+            dirty: self.inner.dirty.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn mark_dirty(&self) {
+        self.inner.dirty.store(true, Ordering::SeqCst);
+    }
+
+    pub fn initialize_started(&self) -> u64 {
+        self.inner.initialize_started.load(Ordering::SeqCst)
+    }
+
+    pub fn refresh_started(&self) -> u64 {
+        self.inner.refresh_started.load(Ordering::SeqCst)
+    }
+
+    pub fn wait_for_extensions_entered(&self) -> u64 {
+        self.inner.wait_for_extensions.load(Ordering::SeqCst)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_epoch(&self, epoch: u64) {
+        self.inner.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    pub(crate) fn cancel_lifetime(&self) {
+        self.inner.lifetime.cancel();
+        self.force_clear_in_flight();
+    }
+
+    pub(crate) fn force_clear_in_flight(&self) {
+        self.inner
+            .in_flight_initialize
+            .store(false, Ordering::SeqCst);
+        self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = None;
+        *self.inner.operation_id.lock().expect("operation_id") = None;
+        let mut status = self.inner.status.lock().expect("status");
+        if *status == ExtensionServerStatus::Connecting {
+            *status = ExtensionServerStatus::Stopped;
+        }
+        self.inner.progress.notify_waiters();
+    }
+
+    pub(crate) fn begin_operation(
+        &self,
+        operation_id: &str,
+        kind: ExtensionOperationKind,
+        connecting: bool,
+    ) {
+        *self.inner.operation_id.lock().expect("operation_id") = Some(operation_id.to_string());
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = Some(kind);
+        if kind == ExtensionOperationKind::Initialize {
+            self.inner
+                .in_flight_initialize
+                .store(true, Ordering::SeqCst);
+            self.inner.initialize_started.fetch_add(1, Ordering::SeqCst);
+        }
+        if connecting {
+            *self.inner.status.lock().expect("status") = ExtensionServerStatus::Connecting;
+        }
+        self.inner.progress.notify_waiters();
+    }
+
+    pub(crate) fn has_in_flight_initialize(&self) -> bool {
+        self.inner.in_flight_initialize.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_in_flight_refresh(&self) -> bool {
+        self.inner.in_flight_refresh.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_wait_for_extensions(&self) {
+        self.inner
+            .wait_for_extensions
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn start_refresh_if_dirty(&self) -> bool {
+        if !self.inner.has_enabled_mcp {
+            return false;
+        }
+        if !self.inner.dirty.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.has_in_flight_initialize() || self.has_in_flight_refresh() {
+            return false;
+        }
+        self.inner.dirty.store(false, Ordering::SeqCst);
+        self.inner.in_flight_refresh.store(true, Ordering::SeqCst);
+        self.inner.refresh_started.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    pub(crate) async fn run_initialize(&self, cancel: &CancellationToken) -> Result<(), String> {
+        *self.inner.status.lock().expect("status") = ExtensionServerStatus::Connecting;
+        self.inner.progress.notify_waiters();
+
+        let cancelled = if self.inner.hang_initialize {
+            tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = self.inner.lifetime.cancelled() => true,
+                _ = self.inner.release_initialize.notified() => false,
+            }
+        } else {
+            cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
+        };
+
+        self.inner
+            .in_flight_initialize
+            .store(false, Ordering::SeqCst);
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = None;
+        *self.inner.operation_id.lock().expect("operation_id") = None;
+        if cancelled {
+            *self.inner.status.lock().expect("status") = ExtensionServerStatus::Stopped;
+            self.inner.progress.notify_waiters();
+            Err("cancelled".into())
+        } else {
+            *self.inner.status.lock().expect("status") = ExtensionServerStatus::Ready;
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+            self.inner.progress.notify_waiters();
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn run_refresh(&self, cancel: &CancellationToken) -> Result<(), String> {
+        let cancelled = if self.inner.hang_refresh {
+            tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = self.inner.lifetime.cancelled() => true,
+                _ = self.inner.release_refresh.notified() => false,
+            }
+        } else {
+            cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
+        };
+        self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
+        if cancelled {
+            self.inner.progress.notify_waiters();
+            Err("cancelled".into())
+        } else {
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+            self.inner.progress.notify_waiters();
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn wait_until_idle(&self, cancel: &CancellationToken) -> Result<(), String> {
+        loop {
+            if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let notified = self.inner.progress.notified();
+            if !self.has_in_flight_initialize() && !self.has_in_flight_refresh() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                _ = self.inner.lifetime.cancelled() => return Err("cancelled".into()),
+                _ = notified => {}
+            }
+        }
     }
 }

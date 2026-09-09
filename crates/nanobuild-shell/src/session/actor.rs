@@ -2,19 +2,33 @@ use std::collections::VecDeque;
 
 use nanobuild_agent::Agent;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::compact::{compact_chat, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
-    RewindReport, RunningTurn, SessionCommand, SessionEvent, SessionOperation, TurnCtx, TurnOutcome,
+    ExtensionOperationKind, RewindReport, RunningTurn, SessionCommand, SessionEvent,
+    SessionOperation, TurnCtx, TurnOutcome,
 };
+
+const EXTENSION_BUSY: &str = "busy";
 
 struct QueuedPrompt {
     prompt_id: String,
     text: String,
     respond_to: oneshot::Sender<TurnOutcome>,
+}
+
+struct InFlightExtension {
+    operation_id: String,
+    epoch: u64,
+    generation: u64,
+    kind: ExtensionOperationKind,
+    cancel: CancellationToken,
+    join: JoinHandle<()>,
+    respond_to: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 pub(crate) struct SessionActor {
@@ -29,10 +43,14 @@ pub(crate) struct SessionActor {
     queued: VecDeque<QueuedPrompt>,
     // Receives commands sent to the session actor.
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
+    // Sends commands back to this actor (extension completion).
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     // Sends notifications when a turn supervisor finishes.
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     // Receives turn completion notifications from supervisors.
     finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
+    epoch: u64,
+    extension_op: Option<InFlightExtension>,
 }
 
 impl SessionActor {
@@ -40,18 +58,24 @@ impl SessionActor {
         agent: Agent,
         turn_ctx: TurnCtx,
         mailbox: mpsc::UnboundedReceiver<SessionCommand>,
+        cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         finished_tx: mpsc::UnboundedSender<TurnFinished>,
         finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
     ) -> Self {
-        Self {
+        let mut actor = Self {
             agent,
             turn_ctx,
             running: None,
             queued: VecDeque::new(),
             mailbox,
+            cmd_tx,
             finished_tx,
             finished_rx,
-        }
+            epoch: 1,
+            extension_op: None,
+        };
+        actor.prime_initialize();
+        actor
     }
 
     fn publish_queue_state(&self) {
@@ -74,6 +98,7 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
         let cancel = CancellationToken::new();
+        let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             prompt_id.clone(),
             text,
@@ -81,6 +106,7 @@ impl SessionActor {
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
             self.turn_ctx.rewind.clone(),
+            start_rx,
         );
         self.running = Some(RunningTurn {
             prompt_id,
@@ -90,6 +116,7 @@ impl SessionActor {
             worker_abort,
             cancel_acks: Vec::new(),
         });
+        let _ = start_tx.send(());
     }
 
     fn start_next_queued(&mut self) {
@@ -119,6 +146,7 @@ impl SessionActor {
 
     fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
         let Some(run) = self.running.as_mut() else {
+            self.cancel_extension_op();
             let _ = respond_to.send(());
             return;
         };
@@ -163,9 +191,163 @@ impl SessionActor {
     async fn shutdown_session(&mut self) {
         self.fail_queue(TurnOutcome::Cancelled);
         self.publish_queue_state();
+        self.shutdown_extension_op().await;
         self.shutdown_running().await;
         self.publish_queue_state();
         self.turn_ctx.bridge.kill_all_background().await;
+    }
+
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.turn_ctx.extensions.set_epoch(self.epoch);
+    }
+
+    fn prime_initialize(&mut self) {
+        if !self.turn_ctx.extensions.has_enabled_mcp_servers() {
+            return;
+        }
+        self.start_extension_op(ExtensionOperationKind::Initialize, None, None);
+    }
+
+    fn start_extension_op(
+        &mut self,
+        kind: ExtensionOperationKind,
+        operation_id: Option<String>,
+        respond_to: Option<oneshot::Sender<Result<(), String>>>,
+    ) {
+        let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let epoch = self.epoch;
+        let generation = self.turn_ctx.extensions.generation();
+        let cancel = CancellationToken::new();
+        let connecting = matches!(kind, ExtensionOperationKind::Initialize);
+        self.turn_ctx
+            .extensions
+            .begin_operation(&operation_id, kind, connecting);
+        let _ = self
+            .turn_ctx
+            .events
+            .send(SessionEvent::ExtensionOperationUpdated {
+                operation_id: operation_id.clone(),
+                epoch,
+                generation,
+                kind,
+                in_flight: true,
+                error: None,
+            });
+        let ops = self.turn_ctx.extensions.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        let worker_cancel = cancel.clone();
+        let worker_id = operation_id.clone();
+        let join = tokio::spawn(async move {
+            let result = match kind {
+                ExtensionOperationKind::Initialize => ops.run_initialize(&worker_cancel).await,
+                ExtensionOperationKind::Reconnect | ExtensionOperationKind::Reload => {
+                    if worker_cancel.is_cancelled() {
+                        Err("cancelled".into())
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            let _ = cmd_tx.send(SessionCommand::ExtensionCompleted {
+                operation_id: worker_id,
+                epoch,
+                generation,
+                kind,
+                result,
+            });
+        });
+        self.extension_op = Some(InFlightExtension {
+            operation_id,
+            epoch,
+            generation,
+            kind,
+            cancel,
+            join,
+            respond_to,
+        });
+    }
+
+    fn cancel_extension_op(&mut self) {
+        let Some(op) = self.extension_op.as_ref() else {
+            return;
+        };
+        op.cancel.cancel();
+    }
+
+    async fn shutdown_extension_op(&mut self) {
+        self.bump_epoch();
+        let Some(op) = self.extension_op.take() else {
+            self.turn_ctx.extensions.cancel_lifetime();
+            return;
+        };
+        op.cancel.cancel();
+        self.turn_ctx.extensions.cancel_lifetime();
+        op.join.abort();
+        let _ = op.join.await;
+        if let Some(tx) = op.respond_to {
+            let _ = tx.send(Err("cancelled".into()));
+        }
+        let _ = self
+            .turn_ctx
+            .events
+            .send(SessionEvent::ExtensionOperationUpdated {
+                operation_id: op.operation_id,
+                epoch: op.epoch,
+                generation: op.generation,
+                kind: op.kind,
+                in_flight: false,
+                error: Some("cancelled".into()),
+            });
+    }
+
+    fn apply_extension_completed(
+        &mut self,
+        operation_id: String,
+        epoch: u64,
+        generation: u64,
+        kind: ExtensionOperationKind,
+        result: Result<(), String>,
+    ) {
+        let matches = self.extension_op.as_ref().is_some_and(|op| {
+            op.operation_id == operation_id && op.epoch == epoch && op.kind == kind
+        });
+        if !matches {
+            return;
+        }
+        let op = self.extension_op.take().expect("matched in-flight op");
+        let error = result.as_ref().err().cloned();
+        if let Some(tx) = op.respond_to {
+            let _ = tx.send(result);
+        }
+        let _ = self
+            .turn_ctx
+            .events
+            .send(SessionEvent::ExtensionOperationUpdated {
+                operation_id,
+                epoch,
+                generation,
+                kind,
+                in_flight: false,
+                error,
+            });
+    }
+
+    fn submit_idle_extension_op(
+        &mut self,
+        kind: ExtensionOperationKind,
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.running.is_some() || self.extension_op.is_some() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        if !self.turn_ctx.extensions.has_enabled_mcp_servers() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        self.start_extension_op(kind, Some(operation_id), Some(respond_to));
     }
 
     async fn run_manual_compact(
@@ -215,6 +397,25 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                    }
+                    Some(SessionCommand::Reconnect { respond_to, .. })
+                    | Some(SessionCommand::Reload { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::ExtensionCompleted {
+                        operation_id,
+                        epoch,
+                        generation,
+                        kind,
+                        result,
+                    }) => {
+                        self.apply_extension_completed(
+                            operation_id,
+                            epoch,
+                            generation,
+                            kind,
+                            result,
+                        );
                     }
                 },
             }
@@ -317,6 +518,41 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         self.cancel_running(respond_to);
+                    }
+                    Some(SessionCommand::Reconnect {
+                        operation_id,
+                        respond_to,
+                    }) => {
+                        self.submit_idle_extension_op(
+                            ExtensionOperationKind::Reconnect,
+                            operation_id,
+                            respond_to,
+                        );
+                    }
+                    Some(SessionCommand::Reload {
+                        operation_id,
+                        respond_to,
+                    }) => {
+                        self.submit_idle_extension_op(
+                            ExtensionOperationKind::Reload,
+                            operation_id,
+                            respond_to,
+                        );
+                    }
+                    Some(SessionCommand::ExtensionCompleted {
+                        operation_id,
+                        epoch,
+                        generation,
+                        kind,
+                        result,
+                    }) => {
+                        self.apply_extension_completed(
+                            operation_id,
+                            epoch,
+                            generation,
+                            kind,
+                            result,
+                        );
                     }
                     Some(SessionCommand::Shutdown) => {
                         self.shutdown_session().await;

@@ -258,6 +258,7 @@ async fn turn_ctx(
         max_turns: None,
         rewind: Arc::new(nanobuild_shell::RewindState::new(cwd.join("session.jsonl"))),
         cwd,
+        extensions: nanobuild_shell::ExtensionOps::disabled(),
     };
     (ctx, chat, rx)
 }

@@ -6,6 +6,7 @@ use nanobuild_tools::ToolDisplayData;
 use nanobuild_types::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
 
+use super::commands::{ExtensionOperationKind, TurnPreparation};
 use super::TurnOutcome;
 
 // Tool streaming is a best-effort preview. Bound only those events so terminal
@@ -101,6 +102,18 @@ pub enum SessionEvent {
         elapsed: Duration,
         before_tokens: u64,
         after_tokens: u64,
+    },
+    ExtensionOperationUpdated {
+        operation_id: String,
+        epoch: u64,
+        generation: u64,
+        kind: ExtensionOperationKind,
+        in_flight: bool,
+        error: Option<String>,
+    },
+    TurnPreparing {
+        prompt_id: String,
+        step: TurnPreparation,
     },
 }
 

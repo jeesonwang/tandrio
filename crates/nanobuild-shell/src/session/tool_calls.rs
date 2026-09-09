@@ -1038,6 +1038,7 @@ mod tests {
                 cwd.join("session.jsonl"),
             )),
             cwd,
+            extensions: crate::session::ExtensionOps::disabled(),
         };
         (ctx, chat)
     }

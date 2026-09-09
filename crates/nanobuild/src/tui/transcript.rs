@@ -246,7 +246,9 @@ impl TranscriptModel {
             }
             SessionEvent::ToolCallPrepared { .. }
             | SessionEvent::ToolPhaseChanged { .. }
-            | SessionEvent::SkillInvocationUpdated { .. } => {}
+            | SessionEvent::SkillInvocationUpdated { .. }
+            | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::TurnPreparing { .. } => {}
             SessionEvent::ToolOutputDelta {
                 call_id,
                 name,

@@ -5,7 +5,7 @@ use nanobuild_sampler::{
     estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent,
 };
 use nanobuild_types::{validate_provider_state_limits, ConversationResponse};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +15,7 @@ use super::stationarity::{
 use super::tool_calls::{execute_tool_calls, ToolBatch};
 use super::{
     RewindState, SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnOutcome,
+    TurnPreparation,
 };
 
 pub(crate) struct TurnFinished {
@@ -55,6 +56,60 @@ async fn persist_sample_response(
     }
     ctx.chat.record_usage(response.usage).await?;
     Ok(())
+}
+
+enum PrepareOutcome {
+    Ready,
+    Cancelled,
+    Failed(String),
+}
+
+async fn prepare_turn(
+    prompt_id: &str,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+) -> PrepareOutcome {
+    if cancel.is_cancelled() {
+        return PrepareOutcome::Cancelled;
+    }
+    if !ctx.extensions.has_enabled_mcp_servers() {
+        return PrepareOutcome::Ready;
+    }
+
+    if ctx.extensions.start_refresh_if_dirty() {
+        let _ = ctx.events.send(SessionEvent::TurnPreparing {
+            prompt_id: prompt_id.to_string(),
+            step: TurnPreparation::RefreshCatalog,
+        });
+        if let Err(error) = ctx.extensions.run_refresh(cancel).await {
+            return if error == "cancelled" {
+                PrepareOutcome::Cancelled
+            } else {
+                PrepareOutcome::Failed(error)
+            };
+        }
+    }
+
+    if ctx.extensions.has_in_flight_initialize() || ctx.extensions.has_in_flight_refresh() {
+        ctx.extensions.note_wait_for_extensions();
+        let _ = ctx.events.send(SessionEvent::TurnPreparing {
+            prompt_id: prompt_id.to_string(),
+            step: TurnPreparation::WaitForExtensions,
+        });
+        if let Err(error) = ctx.extensions.wait_until_idle(cancel).await {
+            return if error == "cancelled" {
+                PrepareOutcome::Cancelled
+            } else {
+                PrepareOutcome::Failed(error)
+            };
+        }
+    }
+
+    if cancel.is_cancelled() {
+        PrepareOutcome::Cancelled
+    } else {
+        PrepareOutcome::Ready
+    }
 }
 
 pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError) -> TurnOutcome {
@@ -391,11 +446,21 @@ pub(crate) fn spawn_turn_supervisor(
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
     rewind: Arc<RewindState>,
+    start: oneshot::Receiver<()>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
+        if start.await.is_err() || cancel.is_cancelled() {
+            return TurnOutcome::Cancelled;
+        }
         #[cfg(test)]
         if text == "__panic__" {
             panic!("test panic");
+        }
+        match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
+            PrepareOutcome::Ready => {}
+            PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
+            PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
         }
         process_conversation_turn(text, cancel, ctx).await
     });
