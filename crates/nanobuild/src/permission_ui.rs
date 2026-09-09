@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,16 @@ pub struct PermissionAsk {
     pub preview: Option<PermissionPreview>,
     pub grant: Option<PermissionGrant>,
     pub reply: oneshot::Sender<PermissionDecision>,
+}
+
+impl fmt::Debug for PermissionAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PermissionAsk")
+            .field("name", &self.name)
+            .field("summary", &self.summary)
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct InteractivePermission {

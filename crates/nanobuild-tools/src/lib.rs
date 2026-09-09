@@ -31,8 +31,8 @@ pub use paths::{
     canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
 };
 pub use permission::{
-    grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,
-    PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
+    grant_for, grant_for_registered, is_auto_allow, is_edit_tool, AtomicPermission,
+    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     clamp_display_text, started_display, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
@@ -44,7 +44,8 @@ pub use preview::{
     history_summary, permission_preview, plain_text_preview, preview_summary, tool_argument_summary,
 };
 pub use registry::{
-    RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
+    PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,
+    RegistrationError, ToolOrigin, ToolSnapshot,
 };
 pub use rules::{
     accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,

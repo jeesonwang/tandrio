@@ -1,9 +1,10 @@
 use nanobuild_tools::{
-    accesses_for, format_agents_md_discovery_reminder, grant_for, history_summary, is_auto_allow,
+    format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
     is_edit_tool, normalize_path, parse_agents_md_discovery_reminder, permission_preview,
     resolve_path, started_display, within_write_boundary, ApprovedAccessSet, PermissionDecision,
-    PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, TaskRegistry, ToolAccess,
-    ToolContext, ToolDisplayData, ToolOutputDelta, ToolRunResult, WritePathGuard,
+    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
+    RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData, ToolOrigin,
+    ToolOutputDelta, ToolRunResult, WritePathGuard,
 };
 use nanobuild_types::{
     ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
@@ -160,15 +161,18 @@ impl Drop for Slot {
 }
 
 fn mutation_lock_key(
+    tool: &RegisteredTool,
     cwd: &std::path::Path,
-    name: &str,
     args: &serde_json::Value,
 ) -> MutationLockKey {
-    match name {
-        "bash" | "kill_task" => MutationLockKey::Exclusive,
-        "write_file" => lock_path_key(cwd, args, &["path"]),
-        "search_replace" => lock_path_key(cwd, args, &["file_path", "path"]),
-        _ => MutationLockKey::None,
+    match &tool.origin {
+        ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
+        ToolOrigin::Builtin | ToolOrigin::SkillLoader => match tool.tool.id() {
+            "bash" | "kill_task" => MutationLockKey::Exclusive,
+            "write_file" => lock_path_key(cwd, args, &["path"]),
+            "search_replace" => lock_path_key(cwd, args, &["file_path", "path"]),
+            _ => MutationLockKey::None,
+        },
     }
 }
 
@@ -494,7 +498,26 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
         }
     };
 
-    let accesses = accesses_for(&ctx.cwd, &call.name, &args);
+    let snapshot = ctx.bridge.snapshot();
+    let Some(registered) = snapshot.get(&call.name) else {
+        return Preflight::Ready(ExecutedCall::terminal(
+            &call.name,
+            InvocationOutcome::Failed,
+            format!("unknown tool: {}", call.name),
+        ));
+    };
+    let prepared = match registered.prepare_access(&ctx.cwd, args) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Preflight::Ready(ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Failed,
+                error.to_string(),
+            ));
+        }
+    };
+    let PreparedInvocation::ToolArgs(args) = prepared.invocation;
+    let accesses = prepared.accesses;
     let enforceability = (call.name == "bash")
         .then(|| ctx.policy.bash_verdict())
         .flatten();
@@ -523,7 +546,7 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
     let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
     let preview = permission_preview(&tool_ctx, &call.id, &call.name, &args).await;
     let summary = preview.summary.clone();
-    let grant = grant_for(&ctx.cwd, &call.name, &args);
+    let grant = grant_for_registered(&ctx.cwd, &registered, &args);
 
     let forced_ask = matches!(verdict, Some(PolicyVerdict::Ask(_))) && !ctx.permission.bypass();
     let decision = match &verdict {
@@ -551,7 +574,7 @@ async fn preflight_one(call: &ToolCall, ctx: &TurnCtx, cancel: &CancellationToke
 
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
-            lock_key: mutation_lock_key(&ctx.cwd, &call.name, &args),
+            lock_key: mutation_lock_key(&registered, &ctx.cwd, &args),
             call: call.clone(),
             args,
             accesses,
@@ -798,7 +821,7 @@ fn discovery_targets(
         match access {
             ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => paths.push(path.clone()),
             ToolAccess::Read(None) => paths.push(ctx.cwd.clone()),
-            ToolAccess::Bash(_) => {}
+            ToolAccess::Bash(_) | ToolAccess::Mcp { .. } => {}
         }
     }
     if name == "bash" {

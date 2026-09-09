@@ -25,3 +25,4 @@ nanobuild-types = { path = "../nanobuild-types" }
 schemars = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
+toml = { workspace = true }

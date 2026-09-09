@@ -264,7 +264,7 @@ async fn turn_ctx(
 }
 
 fn mvp_with(tools: impl IntoIterator<Item = FixtureTool>) -> Arc<ToolBridge> {
-    let mut bridge = ToolBridge::mvp();
+    let mut bridge = ToolBridge::new();
     for tool in tools {
         bridge.register(tool);
     }

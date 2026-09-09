@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -6,6 +7,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::paths::{normalize_path, resolve_path};
+use crate::registry::{RegisteredTool, ToolOrigin};
 
 pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "read_file",
@@ -23,16 +25,56 @@ pub fn is_edit_tool(name: &str) -> bool {
     matches!(name, "write_file" | "search_replace")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum PermissionGrant {
-    Path { tool: String, path: String },
-    Command { command: String },
+    Path {
+        tool: String,
+        path: String,
+    },
+    Command {
+        command: String,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        config_fingerprint: String,
+    },
+}
+
+impl fmt::Debug for PermissionGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path { tool, path } => f
+                .debug_struct("Path")
+                .field("tool", tool)
+                .field("path", path)
+                .finish(),
+            Self::Command { command } => {
+                f.debug_struct("Command").field("command", command).finish()
+            }
+            Self::McpTool { server, tool, .. } => f
+                .debug_struct("McpTool")
+                .field("server", server)
+                .field("tool", tool)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum GrantKey {
-    Path { tool: String, path: String },
-    Command { command: String },
+    Path {
+        tool: String,
+        path: String,
+    },
+    Command {
+        command: String,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        config_fingerprint: String,
+    },
 }
 
 impl GrantKey {
@@ -44,6 +86,15 @@ impl GrantKey {
             },
             PermissionGrant::Command { command } => GrantKey::Command {
                 command: command.clone(),
+            },
+            PermissionGrant::McpTool {
+                server,
+                tool,
+                config_fingerprint,
+            } => GrantKey::McpTool {
+                server: server.clone(),
+                tool: tool.clone(),
+                config_fingerprint: config_fingerprint.clone(),
             },
         }
     }
@@ -66,6 +117,25 @@ pub fn grant_for(cwd: &Path, name: &str, args: &serde_json::Value) -> Option<Per
                 command: command.to_string(),
             }),
         _ => None,
+    }
+}
+
+pub fn grant_for_registered(
+    cwd: &Path,
+    tool: &RegisteredTool,
+    args: &serde_json::Value,
+) -> Option<PermissionGrant> {
+    match &tool.origin {
+        ToolOrigin::Mcp {
+            server,
+            tool: raw,
+            config_fingerprint,
+        } => Some(PermissionGrant::McpTool {
+            server: server.clone(),
+            tool: raw.clone(),
+            config_fingerprint: config_fingerprint.clone(),
+        }),
+        ToolOrigin::Builtin | ToolOrigin::SkillLoader => grant_for(cwd, tool.tool.id(), args),
     }
 }
 

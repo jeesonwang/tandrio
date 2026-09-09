@@ -24,6 +24,7 @@ pub enum RuleTool {
     Bash,
     Edit,
     Read,
+    Mcp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -34,11 +35,12 @@ pub struct PermissionRule {
     pub pattern: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolAccess {
     Bash(String),
     Edit(PathBuf),
     Read(Option<PathBuf>),
+    Mcp { server: String, tool: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +136,7 @@ struct CompiledRule {
     tool: RuleTool,
     path_matchers: Vec<GlobMatcher>,
     command_matcher: Option<GlobMatcher>,
+    mcp_matcher: Option<GlobMatcher>,
     raw_pattern: Option<String>,
 }
 
@@ -319,6 +322,7 @@ impl PermissionPolicy {
                 ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
                 ToolAccess::Read(Some(path)) => self.evaluate_path_inner(path, cwd, RuleTool::Read),
                 ToolAccess::Read(None) => self.evaluate_pathless(RuleTool::Read),
+                ToolAccess::Mcp { server, tool } => self.evaluate_mcp(server, tool),
             };
             verdict = combine_verdicts(verdict, ev.verdict);
             ask_matches.extend(ev.ask_matches);
@@ -419,6 +423,38 @@ impl PermissionPolicy {
         }
     }
 
+    fn evaluate_mcp(&self, server: &str, tool: &str) -> PolicyEvaluation {
+        let qualified = format!("{server}__{tool}");
+        let mut verdict = None;
+        for (index, rule) in self.rules.iter().enumerate() {
+            if !tool_applies(rule.tool, RuleTool::Mcp) {
+                continue;
+            }
+            if !mcp_rule_matches(rule, &qualified) {
+                continue;
+            }
+            match rule.action {
+                RuleAction::Deny => {
+                    verdict = Some(PolicyVerdict::Deny(rule_reason(rule, index, "denied")));
+                }
+                RuleAction::Ask => {
+                    if !matches!(verdict, Some(PolicyVerdict::Deny(_))) {
+                        verdict = Some(PolicyVerdict::Ask(rule_reason(rule, index, "ask")));
+                    }
+                }
+                RuleAction::Allow => {
+                    if verdict.is_none() {
+                        verdict = Some(PolicyVerdict::Allow);
+                    }
+                }
+            }
+        }
+        PolicyEvaluation {
+            verdict,
+            ask_matches: Vec::new(),
+        }
+    }
+
     fn evaluate_bash(&self, command: &str) -> Option<PolicyVerdict> {
         match split_shell_commands(command) {
             None => {
@@ -489,6 +525,7 @@ fn compile_rule(index: usize, rule: &PermissionRule) -> Result<CompiledRule, Pol
             tool: rule.tool,
             path_matchers: Vec::new(),
             command_matcher: None,
+            mcp_matcher: None,
             raw_pattern: None,
         });
     };
@@ -499,6 +536,7 @@ fn compile_rule(index: usize, rule: &PermissionRule) -> Result<CompiledRule, Pol
     };
     let mut path_matchers = Vec::new();
     let mut command_matcher = None;
+    let mut mcp_matcher = None;
     if matches!(rule.tool, RuleTool::Read | RuleTool::Edit | RuleTool::Any) {
         path_matchers.push(
             GlobBuilder::new(pattern)
@@ -528,11 +566,21 @@ fn compile_rule(index: usize, rule: &PermissionRule) -> Result<CompiledRule, Pol
                 .compile_matcher(),
         );
     }
+    if matches!(rule.tool, RuleTool::Mcp | RuleTool::Any) {
+        mcp_matcher = Some(
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(map_err)?
+                .compile_matcher(),
+        );
+    }
     Ok(CompiledRule {
         action: rule.action,
         tool: rule.tool,
         path_matchers,
         command_matcher,
+        mcp_matcher,
         raw_pattern: Some(pattern.to_string()),
     })
 }
@@ -575,6 +623,16 @@ fn command_rule_matches(rule: &CompiledRule, command: &str) -> bool {
             .command_matcher
             .as_ref()
             .is_some_and(|matcher| matcher.is_match(command)),
+    }
+}
+
+fn mcp_rule_matches(rule: &CompiledRule, qualified: &str) -> bool {
+    match &rule.raw_pattern {
+        None => true,
+        Some(_) => rule
+            .mcp_matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.is_match(qualified)),
     }
 }
 

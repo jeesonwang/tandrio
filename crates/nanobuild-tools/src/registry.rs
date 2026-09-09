@@ -1,11 +1,32 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use nanobuild_types::ToolSpec;
 
 use crate::dispatch::ErasedTool;
+use crate::rules::{accesses_for, ToolAccess};
 use crate::tool::{ToolContext, ToolRunResult};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrepareError {
+    #[error("invalid tool arguments: {message}")]
+    InvalidArguments { message: String },
+    #[error("unsupported access metadata: {message}")]
+    UnsupportedAccess { message: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum PreparedInvocation {
+    ToolArgs(serde_json::Value),
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedAccess {
+    pub accesses: Vec<ToolAccess>,
+    pub invocation: PreparedInvocation,
+}
 
 const MAX_TOOL_NAME_LEN: usize = 64;
 
@@ -65,6 +86,28 @@ impl fmt::Debug for RegisteredTool {
             .field("origin", &self.origin)
             .field("access", &self.access)
             .finish()
+    }
+}
+
+impl RegisteredTool {
+    pub fn prepare_access(
+        &self,
+        cwd: &Path,
+        args: serde_json::Value,
+    ) -> Result<PreparedAccess, PrepareError> {
+        let accesses = match &self.origin {
+            ToolOrigin::Mcp { server, tool, .. } => vec![ToolAccess::Mcp {
+                server: server.clone(),
+                tool: tool.clone(),
+            }],
+            ToolOrigin::Builtin | ToolOrigin::SkillLoader => {
+                accesses_for(cwd, self.tool.id(), &args)
+            }
+        };
+        Ok(PreparedAccess {
+            accesses,
+            invocation: PreparedInvocation::ToolArgs(args),
+        })
     }
 }
 
