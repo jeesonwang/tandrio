@@ -15,7 +15,7 @@ use nanobuild_shell::{
 };
 use nanobuild_tools::AtomicPermission;
 use nanobuild_types::{ApiBackend, ConversationResponse, ProviderScope};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
 fn test_wiring() -> SessionWiring {
@@ -821,6 +821,145 @@ async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
         }
         other => panic!("expected reconnect error event, got {other:?}"),
     }
+    spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn skills_reload_completion_during_running_turn_does_not_publish_until_idle() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let ops = ExtensionOps::hanging_skills_reload();
+    let (sampler, probe) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("done", vec![]),
+        }],
+    }]);
+    let spawned = spawn_with_ops(ops.clone(), sampler, probe).await;
+    let catalog_before = spawned.ops.skills();
+    let published_before = spawned.ops.skills_published();
+
+    let submitted = spawned.handle.submit_skills_reload();
+    wait_until(|| spawned.ops.skills_reload_started() >= 1).await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "live-turn".into(),
+        text: "hello".into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn must start sampling while reload is still hanging");
+
+    spawned.ops.release_skills_reload();
+    let published_during_turn = timeout(Duration::from_millis(300), async {
+        loop {
+            if spawned.ops.skills_published() > published_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        published_during_turn.is_err(),
+        "reload completion must not publish a catalog to a live turn"
+    );
+    assert!(
+        Arc::ptr_eq(&catalog_before, &spawned.ops.skills()),
+        "live turn must keep the catalog snapshot it started with"
+    );
+
+    release.notify_one();
+    let outcome = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("turn completion")
+        .expect("turn dropped");
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    wait_until(|| spawned.ops.skills_published() > published_before).await;
+    let result = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("reload completion")
+        .expect("reload dropped");
+    assert_eq!(result, Ok(()));
+    assert!(
+        !Arc::ptr_eq(&catalog_before, &spawned.ops.skills()),
+        "idle actor must apply the held reload"
+    );
+    spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn cancel_during_turn_does_not_publish_held_skills_reload() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let ops = ExtensionOps::hanging_skills_reload();
+    let (sampler, probe) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("done", vec![]),
+        }],
+    }]);
+    let spawned = spawn_with_ops(ops.clone(), sampler, probe).await;
+    let published_before = spawned.ops.skills_published();
+
+    let submitted = spawned.handle.submit_skills_reload();
+    wait_until(|| spawned.ops.skills_reload_started() >= 1).await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "cancel-turn".into(),
+        text: "hello".into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn must start sampling");
+
+    spawned.ops.release_skills_reload();
+    timeout(Duration::from_millis(200), async {
+        loop {
+            if spawned.ops.skills_published() > published_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .ok();
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Cancel {
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack")
+        .expect("cancel dropped");
+    let outcome = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("turn completion")
+        .expect("turn dropped");
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    let result = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("reload completion")
+        .expect("reload dropped");
+    assert_eq!(result, Err("cancelled".into()));
+    assert_eq!(
+        spawned.ops.skills_published(),
+        published_before,
+        "cancel must not publish a reload that completed during the cancelled turn"
+    );
+    let _ = release;
     spawned.handle.send(SessionCommand::Shutdown);
 }
 

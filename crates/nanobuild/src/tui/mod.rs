@@ -128,7 +128,10 @@ impl SessionView for NullView {
 
     fn set_cancelling(&mut self) {}
 
-    fn set_queue(&mut self, _queue: &PromptQueueView) {}
+    fn set_queue(&mut self, queue: &PromptQueueView) {
+        self.transcript
+            .set_running_prompt_id(queue.running_prompt_id.clone());
+    }
 
     fn set_model(&mut self, _model: &str) {}
 

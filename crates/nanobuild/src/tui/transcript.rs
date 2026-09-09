@@ -120,6 +120,7 @@ pub struct TranscriptModel {
     turn_started: Option<Instant>,
     thought_started: Option<Instant>,
     pending_permission: Option<EntryId>,
+    running_prompt_id: Option<String>,
 }
 
 impl Default for TranscriptModel {
@@ -133,6 +134,7 @@ impl Default for TranscriptModel {
             turn_started: None,
             thought_started: None,
             pending_permission: None,
+            running_prompt_id: None,
         }
     }
 }
@@ -354,11 +356,15 @@ impl TranscriptModel {
             } => {
                 self.append_tool_output(call_id, name, text);
             }
+            SessionEvent::PromptQueueState {
+                running_prompt_id, ..
+            } => {
+                self.running_prompt_id = running_prompt_id.clone();
+            }
             SessionEvent::StreamStarted
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
-            | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. } => {}
@@ -422,22 +428,24 @@ impl TranscriptModel {
         display: Option<ToolDisplayData>,
     ) {
         if call_id.is_none() && name == "load_skill" {
-            let pending_id = match self.latest_pending_user_skill_mut() {
-                Some(TranscriptEntry::User {
-                    id,
-                    skill: Some(skill),
-                    ..
-                }) => {
-                    skill.phase = Some(InvocationPhase::AwaitingPermission);
-                    Some(*id)
+            if let Some(prompt_id) = self.running_prompt_id.clone() {
+                let pending_id = match self.user_skill_mut(&prompt_id) {
+                    Some(TranscriptEntry::User {
+                        id,
+                        skill: Some(skill),
+                        ..
+                    }) if skill.outcome.is_none() => {
+                        skill.phase = Some(InvocationPhase::AwaitingPermission);
+                        Some(*id)
+                    }
+                    _ => None,
+                };
+                if let Some(id) = pending_id {
+                    self.pending_permission = Some(id);
+                    self.bump_revision();
                 }
-                _ => None,
-            };
-            if let Some(id) = pending_id {
-                self.pending_permission = Some(id);
-                self.bump_revision();
-                return;
             }
+            return;
         }
         if let Some(call_id) = call_id {
             if let Some(index) = self.tool_index_by_call_id(call_id) {
@@ -530,6 +538,7 @@ impl TranscriptModel {
         self.pending_permission = None;
         self.turn_started = None;
         self.thought_started = None;
+        self.running_prompt_id = None;
 
         let mut results = HashMap::new();
         for item in items {
@@ -880,17 +889,8 @@ impl TranscriptModel {
         self.entries.get_mut(index)
     }
 
-    fn latest_pending_user_skill_mut(&mut self) -> Option<&mut TranscriptEntry> {
-        let index = self.entries.iter().rposition(|entry| {
-            matches!(
-                entry,
-                TranscriptEntry::User {
-                    skill: Some(skill),
-                    ..
-                } if skill.outcome.is_none()
-            )
-        })?;
-        self.entries.get_mut(index)
+    pub(crate) fn set_running_prompt_id(&mut self, prompt_id: Option<String>) {
+        self.running_prompt_id = prompt_id;
     }
 
     fn apply_skill_invocation_updated(
@@ -4788,5 +4788,123 @@ mod tests {
         assert!(rendered.contains("/review src"), "{rendered}");
         assert!(!rendered.contains('\u{7}'), "{rendered}");
         assert!(!rendered.contains("STORED_BODY"), "{rendered}");
+    }
+
+    #[test]
+    fn user_skill_ask_binds_to_running_prompt_not_later_skill() {
+        let mut t = TranscriptModel::default();
+        t.echo_skill_user("pA", "alpha", "/skill alpha", now());
+        t.apply_event(
+            &SessionEvent::PromptQueueState {
+                running_prompt_id: Some("pA".into()),
+                queued_count: 0,
+            },
+            now(),
+            tick(),
+        );
+        t.echo_skill_user("pB", "beta", "/skill beta", now());
+        assert_eq!(t.entries().len(), 2);
+
+        t.set_permission_ask("load_skill", "Read skill alpha");
+        assert_eq!(
+            t.entries().len(),
+            2,
+            "Ask must update the running skill row, not push a Tool card"
+        );
+        match t.entries() {
+            [TranscriptEntry::User {
+                prompt_id: Some(a_id),
+                text: a_text,
+                skill: Some(skill_a),
+                ..
+            }, TranscriptEntry::User {
+                prompt_id: Some(b_id),
+                skill: Some(skill_b),
+                ..
+            }] => {
+                assert_eq!(a_id, "pA");
+                assert_eq!(b_id, "pB");
+                assert_eq!(a_text, "/skill alpha");
+                assert_eq!(skill_a.phase, Some(InvocationPhase::AwaitingPermission));
+                assert_eq!(skill_a.outcome, None);
+                assert_ne!(skill_b.phase, Some(InvocationPhase::AwaitingPermission));
+                assert_eq!(skill_b.outcome, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        let rendered_a = render_entry(&t.entries()[0], 80).join("\n");
+        let rendered_b = render_entry(&t.entries()[1], 80).join("\n");
+        assert!(rendered_a.contains("/skill alpha"), "{rendered_a}");
+        assert_eq!(
+            rendered_a.matches("/skill alpha").count(),
+            1,
+            "Ask must not duplicate the original command: {rendered_a}"
+        );
+        assert!(!rendered_a.contains("/skill beta"), "{rendered_a}");
+        assert!(rendered_b.contains("/skill beta"), "{rendered_b}");
+        assert!(!rendered_a.contains("load_skill"), "{rendered_a}");
+        assert!(!rendered_b.contains("load_skill"), "{rendered_b}");
+
+        t.permission_resolved(false);
+        assert_eq!(
+            t.entries().len(),
+            2,
+            "deny must keep the two User rows and not add a Tool card"
+        );
+        match t.entries() {
+            [TranscriptEntry::User {
+                prompt_id: Some(a_id),
+                skill: Some(skill_a),
+                ..
+            }, TranscriptEntry::User {
+                prompt_id: Some(b_id),
+                skill: Some(skill_b),
+                ..
+            }] => {
+                assert_eq!(a_id, "pA");
+                assert_eq!(b_id, "pB");
+                assert_eq!(skill_a.outcome, Some(InvocationOutcome::Denied));
+                assert_eq!(skill_b.outcome, None);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let mut only = TranscriptModel::default();
+        only.echo_skill_user("pA", "alpha", "/skill alpha", now());
+        only.apply_event(
+            &SessionEvent::PromptQueueState {
+                running_prompt_id: Some("pA".into()),
+                queued_count: 0,
+            },
+            now(),
+            tick(),
+        );
+        only.set_permission_ask("load_skill", "Read skill alpha");
+        assert_eq!(only.entries().len(), 1);
+        only.permission_resolved(false);
+        assert_eq!(
+            only.entries().len(),
+            1,
+            "deny/cancel must not push a fake load_skill Tool card"
+        );
+        match &only.entries()[0] {
+            TranscriptEntry::User {
+                skill: Some(skill), ..
+            } => assert_eq!(skill.outcome, Some(InvocationOutcome::Denied)),
+            other => panic!("{other:?}"),
+        }
+        let denied = render_entry(&only.entries()[0], 80).join("\n");
+        assert!(denied.contains("/skill alpha"), "{denied}");
+        assert_eq!(denied.matches("/skill alpha").count(), 1, "{denied}");
+        assert!(!denied.contains("load_skill"), "{denied}");
+
+        let mut empty = TranscriptModel::default();
+        empty.set_permission_ask("load_skill", "Read skill missing");
+        assert!(
+            empty.entries().is_empty(),
+            "load_skill Ask without a current User skill must not fake a Tool card"
+        );
+        empty.permission_resolved(false);
+        assert!(empty.entries().is_empty());
     }
 }

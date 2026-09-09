@@ -41,6 +41,7 @@ struct InFlightSkillsReload {
     #[allow(dead_code)]
     join: JoinHandle<()>,
     respond_to: oneshot::Sender<Result<(), String>>,
+    pending_result: Option<Result<Arc<SkillCatalog>, String>>,
 }
 
 pub(crate) struct SessionActor {
@@ -182,18 +183,20 @@ impl SessionActor {
     }
 
     fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
-        let Some(run) = self.running.as_mut() else {
+        if let Some(run) = self.running.as_mut() {
+            run.cancel.cancel();
+            if let Some(id) = self.turn_ctx.current_request_id.lock().unwrap().clone() {
+                self.turn_ctx.sampler.cancel(&id);
+            }
+            self.turn_ctx.bridge.kill_foreground_bash();
+            run.cancel_acks.push(respond_to);
+        } else {
             self.cancel_extension_op();
             self.cancel_skills_reload();
             let _ = respond_to.send(());
             return;
-        };
-        run.cancel.cancel();
-        if let Some(id) = self.turn_ctx.current_request_id.lock().unwrap().clone() {
-            self.turn_ctx.sampler.cancel(&id);
         }
-        self.turn_ctx.bridge.kill_foreground_bash();
-        run.cancel_acks.push(respond_to);
+        self.cancel_skills_reload();
     }
 
     async fn shutdown_running(&mut self) {
@@ -461,12 +464,18 @@ impl SessionActor {
             cancel,
             join,
             respond_to,
+            pending_result: None,
         });
     }
 
     fn cancel_skills_reload(&mut self) {
-        if let Some(op) = self.skills_reload.as_ref() {
-            op.cancel.cancel();
+        let Some(op) = self.skills_reload.as_mut() else {
+            return;
+        };
+        op.cancel.cancel();
+        if op.pending_result.is_some() {
+            let op = self.skills_reload.take().expect("pending skills reload");
+            let _ = op.respond_to.send(Err("cancelled".into()));
         }
     }
 
@@ -483,8 +492,44 @@ impl SessionActor {
         if !matches {
             return;
         }
+        if self.skills_reload.as_ref().is_some_and(|op| {
+            op.epoch != epoch || op.epoch != self.epoch || op.cancel.is_cancelled()
+        }) {
+            let op = self.skills_reload.take().expect("matched skills reload");
+            let _ = op.respond_to.send(Err("cancelled".into()));
+            return;
+        }
+        if self.running.is_some() {
+            if let Some(op) = self.skills_reload.as_mut() {
+                op.pending_result = Some(result);
+            }
+            return;
+        }
         let op = self.skills_reload.take().expect("matched skills reload");
-        if op.epoch != epoch || op.epoch != self.epoch || op.cancel.is_cancelled() {
+        self.finish_skills_reload(op, result);
+    }
+
+    fn flush_pending_skills_reload(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(result) = self
+            .skills_reload
+            .as_mut()
+            .and_then(|op| op.pending_result.take())
+        else {
+            return;
+        };
+        let op = self.skills_reload.take().expect("pending skills reload");
+        self.finish_skills_reload(op, result);
+    }
+
+    fn finish_skills_reload(
+        &mut self,
+        op: InFlightSkillsReload,
+        result: Result<Arc<SkillCatalog>, String>,
+    ) {
+        if op.epoch != self.epoch || op.cancel.is_cancelled() {
             let _ = op.respond_to.send(Err("cancelled".into()));
             return;
         }
@@ -806,6 +851,7 @@ impl SessionActor {
                         for ack in run.cancel_acks.drain(..) {
                             let _ = ack.send(());
                         }
+                        self.flush_pending_skills_reload();
                         self.start_next_queued();
                         self.publish_queue_state();
                     }

@@ -2586,6 +2586,8 @@ impl SessionView for TuiView {
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
         self.queued = queue.queued_count;
+        self.transcript
+            .set_running_prompt_id(queue.running_prompt_id.clone());
         self.dirty = true;
     }
 
