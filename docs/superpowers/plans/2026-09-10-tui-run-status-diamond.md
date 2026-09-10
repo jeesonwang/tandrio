@@ -6,7 +6,7 @@
 
 **Architecture:** 只改 TUI 绘制。`tool_label("bash")` 返回 `Run`；bash 标题不再拼状态后缀；`HeaderPresentation.status_diamond` 让 bash 的 `ToolIndicator` 按 `ToolStatus` 上色并在运行中走现有蓝色波纹；`apply_tool_frame` 给 `│` 固定 `DIM`。不改 transcript、工具执行或 session 协议。
 
-**Tech Stack:** Rust、ratatui / crossterm、现有 `nanobuild` 二进制 crate 单元测试；不新增依赖。
+**Tech Stack:** Rust、ratatui / crossterm、`nanobuild` library crate（`src/lib.rs`）单元测试；不新增依赖。
 
 **Spec:** [2026-09-10-tui-run-status-diamond-design.md](../specs/2026-09-10-tui-run-status-diamond-design.md)。执行前完整阅读。
 
@@ -21,6 +21,7 @@
 - 运行动画用现有 `running_wave_color`，不是终端闪烁，也不是品红。
 - 不改 `TranscriptEntry`、工具协议、输出预算、默认开合。
 - 下列路径均相对仓库根目录。每任务提交前确认暂存 diff 只含该任务；不要 `git add .`。
+- TUI 测试在 **library**（`src/lib.rs` 的 `mod tui`），命令一律 `cargo test -p nanobuild --lib -- <filter>`。不要用 `--bin nanobuild`：那个 target 是 0 条测试，过滤会空过并显示通过。
 
 ## 文件分工
 
@@ -47,7 +48,7 @@
 
 - [ ] **Step 1: 写失败测试**
 
-在 `crates/nanobuild/src/tui/render.rs` 的 `tests` 模块、`tool_label` 附近（约 1131 行对应的测试区，或该文件已有 `tool_label` 测试旁）加入：
+在 `crates/nanobuild/src/tui/render.rs` 底部 `#[cfg(test)] mod tests`（约 2177 行，已有 `use super::*;`）加入：
 
 ```rust
 #[test]
@@ -61,7 +62,7 @@ fn tool_label_bash_is_run() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild tool_label_bash_is_run -- --nocapture
+cargo test -p nanobuild --lib -- tool_label_bash_is_run --nocapture
 ```
 
 Expected: FAIL，实际值 `"Bash"`，期望 `"Run"`。
@@ -125,7 +126,7 @@ Expected: 只剩工具名上下文（若还有展示断言，一并改掉）。
 - [ ] **Step 5: 跑相关测试**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tool_label_bash_is_run activity_unselected_tool_output_is_not_dimmed collapsed_tool_renders_header_only permission_card_keeps_footer
+cargo test -p nanobuild --lib -- tool_label_bash_is_run activity_unselected_tool_output_is_not_dimmed collapsed_tool_renders_header_only permission_card_keeps_footer
 ```
 
 Expected: PASS。
@@ -133,7 +134,7 @@ Expected: PASS。
 再跑 TUI 模块，避免漏改：
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tui::
+cargo test -p nanobuild --lib -- tui::
 ```
 
 Expected: PASS。若失败，看断言里的 `"Bash"` 并改成 `"Run"`，不要改生产逻辑去迁就旧文案。
@@ -192,9 +193,7 @@ fn bash_headers_omit_running_and_failed_suffixes() {
     let failed = bash_entry("fail\n$ false", "exit: 1", false);
     let failed_lines = render_entry(&failed.entries()[0], 80);
     assert!(
-        failed_lines
-            .iter()
-            .any(|line| line.contains("Run") && !line.contains("failed")),
+        failed_lines[0].contains("Run") && !failed_lines[0].contains("failed"),
         "failed bash header must drop the failed suffix: {failed_lines:?}"
     );
     assert!(
@@ -206,10 +205,12 @@ fn bash_headers_omit_running_and_failed_suffixes() {
 
 `bash_entry` 已在同文件测试模块中。把现有依赖后缀的断言改成新契约（本步骤一起改，否则 Task 2 实现后它们会红）：
 
-- `collapsed_tool_renders_header_only`：`ends_with(" running")` 改为 `contains("Run") && !contains("running")`
+- `collapsed_tool_renders_header_only`：`ends_with(" running")` 改为 `contains("Run") && !lines[0].contains("running")`
 - `long_command_output_keeps_head_and_tail_with_hidden_line_count`：同样去掉 `ends_with(" running")`
-- `expanded_bash_keeps_nonzero_exit_line`：去掉 `ends_with(" failed")`，改为 `contains("Run") && !contains("failed")`
+- `expanded_bash_keeps_nonzero_exit_line`：去掉 `ends_with(" failed")`，改为标题行 `contains("Run") && !contains("failed")`（`exit: 1` 仍在正文）
 - `cancelled_bash_without_description_collapse_hides_script`：`contains("failed")` 改为 `!contains("failed")`，仍要求 `contains("Run")`
+- `cancelled_bash_without_description_expand_shows_command_in_body`：`header[0].contains("failed")` 改为 `header[0].contains("Run") && !header[0].contains("failed")`。这条计划初版漏了，不改会在本任务实现后失败。
+- `running_tool_returns_to_waiting_animation_until_turn_ends`（`app.rs`）：`buffer_row(...).contains("running")` 目前依赖 bash 标题后缀。改成 `contains("cargo test")`，不要改成 `contains("Run")`（状态行 `Running …` 会误匹配）。
 
 在 `crates/nanobuild/src/tui/app.rs` 增加对照，证明其它工具后缀还在（实现前这条应已通过，实现后也必须通过）：
 
@@ -242,7 +243,7 @@ fn edit_headers_keep_running_and_failed_suffixes() {
         call_id: "e1".into(),
         name: "search_replace".into(),
         ok: false,
-        outcome: nanobuild_types::InvocationOutcome::Failed,
+        outcome: InvocationOutcome::Failed,
         summary: "secret.rs".into(),
         preview: String::new(),
         preview_truncated: false,
@@ -260,10 +261,34 @@ fn edit_headers_keep_running_and_failed_suffixes() {
 
 `app.rs` 测试模块已有 `use nanobuild_types::InvocationOutcome;`，直接用 `InvocationOutcome::Failed`。
 
+Search 走 `tool_header_spans` 而不是 `painted_tool_status_header`，加一条对照以免改错函数：
+
+```rust
+#[test]
+fn search_headers_keep_running_suffix() {
+    let mut t = TranscriptModel::default();
+    t.apply_event(
+        &SessionEvent::ToolStarted {
+            call_id: "g1".into(),
+            name: "grep".into(),
+            summary: "needle".into(),
+            display: None,
+        },
+        chrono::Local::now(),
+        std::time::Instant::now(),
+    );
+    let lines = render_entry(&t.entries()[0], 80);
+    assert!(
+        lines[0].contains("Search") && lines[0].ends_with(" running"),
+        "grep still uses tool_header_spans suffixes: {lines:?}"
+    );
+}
+```
+
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- bash_headers_omit_running_and_failed_suffixes cancelled_bash_without_description_collapse_hides_script --nocapture
+cargo test -p nanobuild --lib -- bash_headers_omit_running_and_failed_suffixes cancelled_bash_without_description --nocapture
 ```
 
 Expected: FAIL，标题仍含 `running` 或 `failed`。
@@ -309,13 +334,13 @@ fn painted_tool_status_header(
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- bash_headers_omit_running_and_failed_suffixes collapsed_tool_renders_header_only expanded_bash_keeps_nonzero_exit_line cancelled_bash_without_description edit_headers_keep_running_and_failed_suffixes
+cargo test -p nanobuild --lib -- bash_headers_omit_running_and_failed_suffixes collapsed_tool_renders_header_only expanded_bash_keeps_nonzero_exit_line cancelled_bash_without_description edit_headers_keep_running_and_failed_suffixes search_headers_keep_running_suffix running_tool_returns_to_waiting_animation
 ```
 
 Expected: PASS。
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tui::
+cargo test -p nanobuild --lib -- tui::
 ```
 
 Expected: PASS。
@@ -355,7 +380,12 @@ pub(crate) struct HeaderPresentation {
 
 - [ ] **Step 1: 加字段、补字面量、写失败测试（先不上色）**
 
-给 `HeaderPresentation` 增加 `status_diamond: bool`。所有现有结构体字面量先填 `false`：`render.rs` 活动组头、`annotate_card_lines` 三支、`app.rs` 里 3 处 compose 测试。`annotate_card_lines` 的 bash 分支本步骤也先写 `false`。
+给 `HeaderPresentation` 增加 `status_diamond: bool`。现有字面量一共 7 处，全部先填 `false`：
+
+- `render.rs`：`render_activity_group` 组头；`annotate_card_lines` 的 Tool / Thought / User-skill 三支
+- `app.rs` 测试：`activity_unselected_status_is_not_dimmed`、`activity_expanded_group_header_stays_bright_when_unselected`、`activity_running_and_failed_keep_status_colors_together`
+
+本步骤 bash 的 `annotate_card_lines` 也先写 `false`（上色在 Step 3）。漏一处会编不过。
 
 在 `crates/nanobuild/src/tui/app.rs` 的 `tests` 加入（与现有 `compose_style` 测试放一起）：
 
@@ -497,7 +527,7 @@ fn unselected_finished_bash_diamond_is_green() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- bash_diamond_uses_status_color_when_unselected bash_diamond_keeps_status_color_when_selected unselected_finished_bash_diamond_is_green --nocapture
+cargo test -p nanobuild --lib -- bash_diamond_uses_status_color_when_unselected bash_diamond_keeps_status_color_when_selected unselected_finished_bash_diamond_is_green --nocapture
 ```
 
 Expected: FAIL。未实现时未选中菱形是 `DIM`，选中是 `FG`。
@@ -541,13 +571,13 @@ let running_wave = matches!(line_style, LineStyle::ToolHeader(ToolStatus::Runnin
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- bash_diamond_ readonly_diamond_stays_dim_when_unselected unselected_finished_bash_diamond_is_green activity_unselected_tool_output_is_not_dimmed
+cargo test -p nanobuild --lib -- bash_diamond_ readonly_diamond_stays_dim_when_unselected unselected_finished_bash_diamond_is_green activity_unselected_tool_output_is_not_dimmed
 ```
 
 Expected: PASS。`activity_unselected_tool_output_is_not_dimmed` 仍断言 `Run` 动词为 `DIM`。
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tui::
+cargo test -p nanobuild --lib -- tui::
 ```
 
 Expected: PASS。
@@ -575,12 +605,30 @@ EOF
 
 - [ ] **Step 1: 改现有失败测试并补对照**
 
-把 `tool_frame_status_colors` 改成断言三种状态的轨都是 `DIM`：
+把 `tool_frame_status_colors` 整函数改成下面这样（构造保持原样，只改颜色断言）：
 
 ```rust
 #[test]
 fn tool_frame_status_colors() {
-    // ... 现有 failed / ok / running 三个 TuiView 构造保持不变 ...
+    let mut failed = TuiView::headless_for_test(80, 24);
+    failed.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "失败\n$ false".into(),
+        display: None,
+    });
+    failed.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        ok: false,
+        outcome: InvocationOutcome::Failed,
+        summary: "失败\n$ false".into(),
+        preview: "boom\n".into(),
+        preview_truncated: false,
+        display: None,
+    });
+    expand_first_tool(&mut failed);
+    failed.draw().expect("draw failed tool");
     let failed_rails = tool_rail_colors(&failed);
     assert!(
         failed_rails.len() >= 3,
@@ -592,6 +640,25 @@ fn tool_frame_status_colors() {
         "failed rails must stay dim: {failed_rails:?}"
     );
 
+    let mut ok = TuiView::headless_for_test(80, 24);
+    ok.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "成功\n$ true".into(),
+        display: None,
+    });
+    ok.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "成功\n$ true".into(),
+        preview: "done\n".into(),
+        preview_truncated: false,
+        display: None,
+    });
+    expand_first_tool(&mut ok);
+    ok.draw().expect("draw ok tool");
     let header = buffer_row(&ok, find_row(&ok, "Run").expect("ok header"));
     assert!(
         !header.contains(" ok"),
@@ -603,6 +670,19 @@ fn tool_frame_status_colors() {
         "completed rails must stay dim: {ok_rails:?}"
     );
 
+    let mut running = TuiView::headless_for_test(80, 24);
+    running.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "运行\n$ cargo test".into(),
+        display: None,
+    });
+    running.apply_event(&SessionEvent::ToolOutputDelta {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        text: "compiling\n".into(),
+    });
+    running.tick(Instant::now());
     let running_rails = tool_rail_colors(&running);
     assert!(
         running_rails.len() >= 3,
@@ -684,7 +764,7 @@ fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none --nocapture
+cargo test -p nanobuild --lib -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none --nocapture
 ```
 
 Expected: FAIL。失败轨仍是红，成功轨仍是 `BRANCH`，运行轨仍波动。
@@ -720,13 +800,13 @@ fn apply_tool_frame(
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none unselected_finished_bash_diamond_is_green bash_diamond_
+cargo test -p nanobuild --lib -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none unselected_finished_bash_diamond_is_green bash_diamond_
 ```
 
 Expected: PASS。菱形颜色测试不得因改轨而失败。
 
 ```bash
-cargo test -p nanobuild --bin nanobuild -- tui::
+cargo test -p nanobuild --lib -- tui::
 ```
 
 Expected: PASS。
@@ -748,7 +828,9 @@ EOF
 | --- | --- |
 | `tool_label` → `Run`；权限卡、复制一致 | Task 1 |
 | bash 无 `running` / `failed` / `ok` | Task 2（`ok` 本就没有，回归保留） |
-| Edit / Search 后缀保留 | Task 2 对照测试 |
+| Edit / Search 后缀保留 | Task 2 `edit_headers_keep_running_and_failed_suffixes` + `search_headers_keep_running_suffix` |
+| 取消 bash 标题无 `failed` | Task 2 两条 `cancelled_bash_without_description_*` |
+| 运行中 bash 不再靠 `running` 后缀证明可见 | Task 2 更新 `running_tool_returns_to_waiting_animation_until_turn_ends` |
 | 仅 bash 菱形三态色，未选中也生效 | Task 3 |
 | 选中菱形不改 `FG` | Task 3 |
 | 运行蓝波纹、非闪烁 | Task 3 |
