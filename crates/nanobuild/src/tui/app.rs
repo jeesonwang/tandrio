@@ -2998,6 +2998,16 @@ fn compose_header_style(
     if matches!(span.role, SpanRole::ToolRunning) {
         return compose_status_style(rgb(RUNNING), span);
     }
+    if header.status_diamond && span.role == SpanRole::ToolIndicator {
+        if let LineStyle::ToolHeader(status) = line {
+            let color = match status {
+                ToolStatus::Ok => rgb(OK),
+                ToolStatus::Failed => rgb(FAILED),
+                ToolStatus::Running => rgb(RUNNING),
+            };
+            return compose_status_style(color, span);
+        }
+    }
     if !matches!(line, LineStyle::ToolHeader(_)) {
         let mut style = compose_body_style(line, span);
         if span.role == SpanRole::ToolIndicator {
@@ -3141,9 +3151,8 @@ fn paint_entry_line(
     }
     let header = line.header;
     let line_style = line.style;
-    let running_wave = selected
-        && header.is_some()
-        && matches!(line_style, LineStyle::ToolHeader(ToolStatus::Running));
+    let running_wave = matches!(line_style, LineStyle::ToolHeader(ToolStatus::Running))
+        && header.is_some_and(|header| selected || header.status_diamond);
     let mut spans: Vec<Span> = line
         .spans
         .into_iter()
@@ -6791,6 +6800,7 @@ mod tests {
             readonly: true,
             expanded: false,
             group: false,
+            status_diamond: false,
         });
         let path = SpanStyle {
             role: SpanRole::ToolPath,
@@ -6849,6 +6859,7 @@ mod tests {
             readonly: true,
             expanded: true,
             group: true,
+            status_diamond: false,
         });
         let label = SpanStyle {
             role: SpanRole::Plain,
@@ -6879,6 +6890,7 @@ mod tests {
             readonly: true,
             expanded: false,
             group: true,
+            status_diamond: false,
         });
         let running = SpanStyle {
             role: SpanRole::ToolRunning,
@@ -6909,6 +6921,130 @@ mod tests {
         assert!(
             !failed_style.add_modifier.contains(Modifier::DIM),
             "FAILED must not inherit dim"
+        );
+    }
+
+    fn bash_status_header() -> HeaderPresentation {
+        HeaderPresentation {
+            readonly: false,
+            expanded: true,
+            group: false,
+            status_diamond: true,
+        }
+    }
+
+    fn paint_bash_diamond(status: ToolStatus, selected: bool, tick: u64) -> Color {
+        let line = PaintedLine {
+            spans: vec![crate::tui::PaintedSpan {
+                text: "◆".into(),
+                style: SpanStyle {
+                    role: SpanRole::ToolIndicator,
+                    ..SpanStyle::default()
+                },
+                source_range: None,
+            }],
+            timestamp: None,
+            style: LineStyle::ToolHeader(status),
+            anchor: AnchorPoint::Header,
+            anchor_entry_id: None,
+            selectable: None,
+            frame: ToolFrame::None,
+            background: None,
+            target: None,
+            header: Some(bash_status_header()),
+        };
+        let painted = paint_entry_line(line, 8, tick, selected);
+        painted.spans[0].style.fg.expect("diamond fg")
+    }
+
+    #[test]
+    fn bash_diamond_uses_status_color_when_unselected() {
+        assert_eq!(paint_bash_diamond(ToolStatus::Ok, false, 0), rgb(OK));
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Failed, false, 0),
+            rgb(FAILED)
+        );
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Running, false, 0),
+            running_wave_color(0)
+        );
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Running, false, TOOL_ANIMATION_STEPS / 2),
+            running_wave_color(TOOL_ANIMATION_STEPS / 2)
+        );
+        assert_ne!(
+            paint_bash_diamond(ToolStatus::Running, false, 0),
+            paint_bash_diamond(ToolStatus::Running, false, TOOL_ANIMATION_STEPS / 2),
+            "unselected running diamond must wave"
+        );
+    }
+
+    #[test]
+    fn bash_diamond_keeps_status_color_when_selected() {
+        assert_eq!(paint_bash_diamond(ToolStatus::Ok, true, 0), rgb(OK));
+        assert_eq!(paint_bash_diamond(ToolStatus::Failed, true, 0), rgb(FAILED));
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Running, true, TOOL_ANIMATION_STEPS / 2),
+            running_wave_color(TOOL_ANIMATION_STEPS / 2)
+        );
+    }
+
+    #[test]
+    fn readonly_diamond_stays_dim_when_unselected() {
+        let header = Some(HeaderPresentation {
+            readonly: true,
+            expanded: false,
+            group: false,
+            status_diamond: false,
+        });
+        let indicator = SpanStyle {
+            role: SpanRole::ToolIndicator,
+            ..SpanStyle::default()
+        };
+        assert_eq!(
+            compose_style(
+                LineStyle::ToolHeader(ToolStatus::Ok),
+                &indicator,
+                header,
+                false
+            )
+            .fg,
+            Some(rgb(DIM))
+        );
+    }
+
+    #[test]
+    fn unselected_finished_bash_diamond_is_green() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "echo body".into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "echo body".into(),
+            preview: "unique-bash-body\n".into(),
+            preview_truncated: false,
+            display: None,
+        });
+        v.draw().expect("draw bash");
+        let title_y = find_row(&v, "Run").expect("bash title");
+        assert_eq!(
+            fg_of_text(&v, title_y, "◆"),
+            rgb(OK),
+            "unselected bash diamond is OK green\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            fg_of_text(&v, title_y, "Run"),
+            rgb(DIM),
+            "unselected Run verb stays muted\n{}",
+            v.test_backend()
         );
     }
 
@@ -6980,19 +7116,6 @@ mod tests {
         let style = compose_style(LineStyle::ToolOutput, &span, None, false);
         assert_eq!(style.fg, Some(rgb(DIM)));
         assert!(!style.add_modifier.contains(Modifier::DIM));
-    }
-
-    #[test]
-    fn successful_bash_dims_only_marker_and_omits_ok_suffix() {
-        let line = paint_tool_status("◆ Run  cargo test".into(), " ok", rgb(OK));
-
-        assert_eq!(line.spans.len(), 3);
-        assert_eq!(line.spans[0].content.as_ref(), "◆");
-        assert_eq!(line.spans[0].style.fg, Some(rgb(DIM)));
-        assert_eq!(line.spans[1].content.as_ref(), " Run");
-        assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
-        assert_eq!(line.spans[2].content.as_ref(), "  cargo test");
-        assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
     }
 
     #[test]

@@ -103,6 +103,7 @@ pub(crate) struct HeaderPresentation {
     pub readonly: bool,
     pub expanded: bool,
     pub group: bool,
+    pub status_diamond: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +323,7 @@ pub(crate) fn render_activity_group(
         readonly: true,
         expanded,
         group: true,
+        status_diamond: false,
     });
     header_line.anchor = AnchorPoint::Header;
     header_line.anchor_entry_id = Some(group_id);
@@ -544,11 +546,13 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             readonly: is_readonly_tool(name),
             expanded: !*collapsed,
             group: false,
+            status_diamond: name == "bash",
         }),
         TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
             readonly: false,
             expanded: !*collapsed,
             group: false,
+            status_diamond: false,
         }),
         TranscriptEntry::User {
             skill: Some(skill), ..
@@ -556,6 +560,7 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             readonly: false,
             expanded: !skill.collapsed,
             group: false,
+            status_diamond: false,
         }),
         _ => None,
     };
