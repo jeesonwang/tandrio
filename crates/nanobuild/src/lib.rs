@@ -130,7 +130,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
                 _ => skill_home.as_ref().map(|dir| dir.join(".nanobuild")),
             };
-            wiring.with_skill_roots(skill_user_dir, skill_home)
+            wiring.with_skill_roots(skill_user_dir, skill_home, config_dir)
         }
         Err(err) => {
             print_config_error(&err);

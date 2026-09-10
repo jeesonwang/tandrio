@@ -43,6 +43,7 @@ fn roots_for(
         git_root: git_root.map(Path::to_path_buf),
         user_dir: user_dir.map(Path::to_path_buf),
         home: home.map(Path::to_path_buf),
+        config_dir: None,
     }
 }
 
@@ -334,18 +335,52 @@ fn depth_limit_fails_the_root_without_partial_success() {
         dir = dir.join(format!("d{i}"));
     }
     write_skill(&dir, "deep", "too-deep");
-    let err = discover(
+    let catalog = discover(
         &roots_for(&repo, Some(&repo), None, None),
         &SkillsConfig::default(),
     )
-    .unwrap_err();
-    match err {
-        SkillError::Limit(message) => {
-            assert!(message.contains("depth"), "{message}");
-            assert!(message.contains(".nanobuild/skills"), "{message}");
-        }
-        other => panic!("expected Limit, got {other:?}"),
+    .expect("other skills must not be wiped by a root limit");
+    assert!(catalog.get("deep").is_none());
+    assert!(
+        catalog.get("ok").is_none(),
+        "limited root must not partial-publish"
+    );
+    assert!(
+        catalog
+            .diagnostics()
+            .iter()
+            .any(|d| d.kind == SkillDiagnosticKind::Limit && d.message.contains("depth")),
+        "{:?}",
+        catalog.diagnostics()
+    );
+}
+
+#[test]
+fn sibling_root_survives_depth_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let mut dir = repo.join(".nanobuild").join("skills");
+    for i in 0..=MAX_SKILL_DEPTH {
+        dir = dir.join(format!("d{i}"));
     }
+    write_skill(&dir, "deep", "too-deep");
+    write_skill(&repo.join(".agents").join("skills"), "review", "kept");
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig::default(),
+    )
+    .expect("sibling root must survive");
+    assert_eq!(desc(&catalog, "review"), "kept");
+    assert!(catalog.get("deep").is_none());
+    assert!(
+        catalog
+            .diagnostics()
+            .iter()
+            .any(|d| d.kind == SkillDiagnosticKind::Limit),
+        "{:?}",
+        catalog.diagnostics()
+    );
 }
 
 #[test]
@@ -381,18 +416,20 @@ fn entry_limit_fails_the_root() {
     for i in 0..=MAX_SKILL_ENTRIES_PER_ROOT {
         fs::write(skills.join(format!("f{i}.txt")), "x").unwrap();
     }
-    let err = discover(
+    let catalog = discover(
         &roots_for(&repo, Some(&repo), None, None),
         &SkillsConfig::default(),
     )
-    .unwrap_err();
-    match err {
-        SkillError::Limit(message) => {
-            assert!(message.contains("entries"), "{message}");
-            assert!(message.contains(".nanobuild/skills"), "{message}");
-        }
-        other => panic!("expected Limit, got {other:?}"),
-    }
+    .expect("entry limit is a root diagnostic");
+    assert!(catalog.is_empty());
+    assert!(
+        catalog
+            .diagnostics()
+            .iter()
+            .any(|d| d.kind == SkillDiagnosticKind::Limit && d.message.contains("entries")),
+        "{:?}",
+        catalog.diagnostics()
+    );
 }
 
 #[test]
@@ -405,21 +442,20 @@ fn oversized_file_fails_the_root() {
     let mut body = String::from("---\nname: review\ndescription: big\n---\n");
     body.extend(std::iter::repeat_n('x', MAX_SKILL_FILE_BYTES));
     fs::write(skill_dir.join("SKILL.md"), body).unwrap();
-    let err = discover(
+    let catalog = discover(
         &roots_for(&repo, Some(&repo), None, None),
         &SkillsConfig::default(),
     )
-    .unwrap_err();
-    match err {
-        SkillError::Limit(message) => {
-            assert!(
-                message.contains("bytes") || message.contains("size"),
-                "{message}"
-            );
-            assert!(message.contains(".nanobuild/skills"), "{message}");
-        }
-        other => panic!("expected Limit, got {other:?}"),
-    }
+    .expect("oversized file is a diagnostic");
+    assert!(catalog.get("review").is_none());
+    assert!(
+        catalog.diagnostics().iter().any(|d| {
+            d.kind == SkillDiagnosticKind::Limit
+                && (d.message.contains("bytes") || d.message.contains("size"))
+        }),
+        "{:?}",
+        catalog.diagnostics()
+    );
 }
 
 #[test]
@@ -549,6 +585,29 @@ fn hash_uses_complete_bounded_bytes() {
     )
     .unwrap();
     assert_eq!(catalog.resolve("review").unwrap().hash, expected);
+}
+
+#[test]
+fn relative_paths_resolve_against_config_dir_not_user_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let user_dir = tmp.path().join("user");
+    let config_dir = tmp.path().join("config");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_skill(&user_dir.join("team-skills"), "wrong", "from-user-dir");
+    write_skill(&config_dir.join("team-skills"), "review", "from-config-dir");
+    let mut roots = roots_for(&repo, Some(&repo), Some(&user_dir), None);
+    roots.config_dir = Some(config_dir);
+    let catalog = discover(
+        &roots,
+        &SkillsConfig {
+            paths: vec!["team-skills".into()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(desc(&catalog, "review"), "from-config-dir");
+    assert!(catalog.get("wrong").is_none());
 }
 
 #[test]

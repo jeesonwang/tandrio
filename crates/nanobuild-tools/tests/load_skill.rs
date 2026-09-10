@@ -89,6 +89,7 @@ fn catalog_at(cwd: &Path, config: SkillsConfig) -> nanobuild_skills::SkillCatalo
             git_root: None,
             user_dir: None,
             home: None,
+            config_dir: None,
         },
         &config,
     )

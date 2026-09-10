@@ -43,6 +43,7 @@ fn catalog_at(cwd: &Path, config: SkillsConfig) -> nanobuild_skills::SkillCatalo
             git_root: None,
             user_dir: None,
             home: None,
+            config_dir: None,
         },
         &config,
     )
@@ -80,6 +81,17 @@ fn missing_arguments_token_appends_args() {
 fn empty_args_do_not_append() {
     let text = expand_template("body only", "", Path::new("/skills/review")).unwrap();
     assert_eq!(text, "body only");
+}
+
+#[test]
+fn arguments_index_token_stays_literal() {
+    let text = expand_template(
+        "Run $ARGUMENTS[0] then $ARGUMENTS",
+        "HEAD",
+        Path::new("/skills/review"),
+    )
+    .unwrap();
+    assert_eq!(text, "Run $ARGUMENTS[0] then HEAD");
 }
 
 #[test]

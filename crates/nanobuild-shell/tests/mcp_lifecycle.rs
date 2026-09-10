@@ -356,6 +356,49 @@ async fn cancel_hanging_list_changed_refresh() {
 }
 
 #[tokio::test]
+async fn notify_during_refresh_does_not_block_sampling() {
+    let mut changed = stdio("docs");
+    changed
+        .env
+        .insert("FIXTURE_MODE".into(), "notify_during_refresh".into());
+    let (sampler, probe) = scripted_handle(vec![completed_text("sampled")]);
+    let mut spawned = spawn_with(servers([changed]), sampler, probe).await;
+    wait_until(|| spawned.handle.extension_snapshot().in_flight.is_none()).await;
+    wait_until(|| spawned.handle.extension_snapshot().dirty).await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "notify".into(),
+        text: "hi".into(),
+        respond_to: tx,
+    });
+    recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::TurnPreparing {
+                step: TurnPreparation::RefreshCatalog,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        timeout(Duration::from_secs(8), rx)
+            .await
+            .expect("continuous list_changed must not stall prepare_turn")
+            .expect("dropped"),
+        TurnOutcome::Completed {
+            final_text: "sampled".into()
+        }
+    );
+    assert!(
+        spawned.probe.submits.load(Ordering::SeqCst) >= 1,
+        "model request count must be > 0 after a bounded catalog refresh"
+    );
+    spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn next_prompt_after_idle_dirty_refreshes_generation() {
     let mut changed = stdio("docs");
     changed
@@ -591,6 +634,150 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
         "cancelled reload must not call replace_mcp_tools at generation {applied}"
     );
     assert!(bridge.contains("docs__echo"));
+    let _ = runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_interrupts_reconnect_handshake_before_startup_timeout() {
+    let mut hang = stdio("docs");
+    hang.env.insert("FIXTURE_MODE".into(), "hang_list".into());
+    hang.startup_timeout_sec = 8;
+    let runtime = Arc::new(nanobuild_mcp::McpRuntime::with_startup_limits(
+        servers([hang]),
+        std::env::temp_dir(),
+        4,
+        Duration::from_secs(1),
+    ));
+    let _ = runtime.initialize(CancellationToken::new()).await;
+    assert_eq!(
+        runtime.snapshot().statuses.get("docs"),
+        Some(&McpServerStatus::Failed)
+    );
+    let ops = ExtensionOps::from_runtime(Arc::clone(&runtime));
+    let cancel = CancellationToken::new();
+    let worker = {
+        let ops = ops.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            ops.run_reconnect_or_reload(ExtensionOperationKind::Reconnect, &cancel, Some("docs"))
+                .await
+        })
+    };
+    wait_until(|| runtime.snapshot().statuses.get("docs") == Some(&McpServerStatus::Connecting))
+        .await;
+    cancel.cancel();
+    let result = timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("cancelled reconnect must not wait for startup timeout")
+        .expect("join");
+    assert_eq!(result, Err("cancelled".into()));
+    assert_ne!(
+        runtime.snapshot().statuses.get("docs"),
+        Some(&McpServerStatus::Connecting)
+    );
+    let _ = runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn prompt_during_reconnect_waits_for_extensions() {
+    let mut delayed = stdio("docs");
+    delayed.env.insert("LIST_DELAY_MS".into(), "800".into());
+    delayed.startup_timeout_sec = 10;
+    let (sampler, probe) = scripted_handle(vec![completed_text("after-reconnect")]);
+    let mut spawned = spawn_with(servers([delayed]), sampler, probe).await;
+    wait_until(|| {
+        spawned
+            .handle
+            .mcp_status()
+            .iter()
+            .any(|server| server.name == "docs" && server.status == McpServerStatus::Ready)
+    })
+    .await;
+    assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
+
+    let submitted = spawned.handle.submit_mcp_reconnect("docs".into());
+    wait_until(|| {
+        spawned
+            .handle
+            .mcp_status()
+            .iter()
+            .any(|server| server.name == "docs" && server.status == McpServerStatus::Connecting)
+    })
+    .await;
+
+    let (tx, rx) = oneshot::channel();
+    spawned.handle.send(SessionCommand::Prompt {
+        prompt_id: "during-reconnect".into(),
+        text: "hi".into(),
+        respond_to: tx,
+    });
+    recv_until(&mut spawned.events, |event| {
+        matches!(
+            event,
+            SessionEvent::TurnPreparing {
+                step: TurnPreparation::WaitForExtensions,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        spawned.probe.submits.load(Ordering::SeqCst),
+        0,
+        "prompt must not sample against the closed reconnect snapshot"
+    );
+    timeout(Duration::from_secs(8), submitted.completion)
+        .await
+        .expect("reconnect completion timed out")
+        .expect("reconnect completion dropped")
+        .expect("reconnect");
+    assert_eq!(
+        timeout(Duration::from_secs(8), rx).await.unwrap().unwrap(),
+        TurnOutcome::Completed {
+            final_text: "after-reconnect".into()
+        }
+    );
+    assert!(spawned.probe.submits.load(Ordering::SeqCst) >= 1);
+    spawned.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn reload_continues_after_one_server_fails() {
+    let mut bad = stdio("bad");
+    bad.env.insert("FIXTURE_MODE".into(), "hang_list".into());
+    bad.startup_timeout_sec = 1;
+    let runtime = Arc::new(nanobuild_mcp::McpRuntime::new(
+        servers([stdio("ok"), bad]),
+        std::env::temp_dir(),
+    ));
+    let _ = runtime.initialize(CancellationToken::new()).await;
+    let pids_before = runtime.child_pids();
+    assert_eq!(
+        pids_before.len(),
+        1,
+        "only the healthy server should be live"
+    );
+    let ops = ExtensionOps::from_runtime(Arc::clone(&runtime));
+    let result = ops
+        .run_reconnect_or_reload(
+            ExtensionOperationKind::Reload,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    let snap = runtime.snapshot();
+    assert_eq!(
+        snap.statuses.get("ok"),
+        Some(&McpServerStatus::Ready),
+        "healthy server must reconnect even if a sibling fails: {snap:?}"
+    );
+    let pids_after = runtime.child_pids();
+    assert_eq!(pids_after.len(), 1);
+    assert_ne!(
+        pids_before, pids_after,
+        "ok must still be reconnected after a sibling failure"
+    );
     let _ = runtime.shutdown().await;
 }
 

@@ -1610,19 +1610,19 @@ async fn dispatch_input(
             }
             let had_ask = active_ask.is_some();
             let connecting = handle.extension_snapshot().in_flight.is_some();
-            let busy = cancellable_busy(queue, compact_rx) || had_ask || connecting;
+            let extension_busy = connecting || mcp_rx.is_some() || skills_rx.is_some();
+            let busy = cancellable_busy(queue, compact_rx) || had_ask || extension_busy;
             if !busy && !view.input_is_empty() {
                 view.clear_input();
             } else if let Some(code) = handle_ctrl_c(
                 handle,
                 active_ask,
                 cancel_ack,
-                cancellable_busy(queue, compact_rx) || connecting,
+                cancellable_busy(queue, compact_rx) || extension_busy,
             ) {
                 return Some(code);
             } else {
                 if had_ask {
-                    view.permission_resolved(false);
                     view.set_permission_ask(None);
                 }
                 if had_ask || queue.busy() {
@@ -1891,6 +1891,12 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::McpReconnect(server)) => {
+            if session_busy(queue, compact_rx, rewind_rx)
+                || handle.extension_snapshot().in_flight.is_some()
+            {
+                view.system("busy", SystemKind::Error);
+                return None;
+            }
             let submitted = handle.submit_mcp_reconnect(server.clone());
             *mcp_rx = Some(submitted.completion);
             view.system(&format!("reconnecting {server}"), SystemKind::Info);
@@ -1901,6 +1907,12 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::SkillsReload) => {
+            if session_busy(queue, compact_rx, rewind_rx)
+                || handle.extension_snapshot().in_flight.is_some()
+            {
+                view.system("busy", SystemKind::Error);
+                return None;
+            }
             let submitted = handle.submit_skills_reload();
             *skills_rx = Some(submitted.completion);
             view.system("reloading skills", SystemKind::Info);

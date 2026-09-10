@@ -33,6 +33,7 @@ pub struct SessionWiring {
     pub skills: SkillsConfig,
     pub skill_user_dir: Option<PathBuf>,
     pub skill_home: Option<PathBuf>,
+    pub skill_config_dir: Option<PathBuf>,
 }
 
 impl SessionWiring {
@@ -45,6 +46,7 @@ impl SessionWiring {
             skills: SkillsConfig::default(),
             skill_user_dir: None,
             skill_home: None,
+            skill_config_dir: None,
         }
     }
 
@@ -72,9 +74,11 @@ impl SessionWiring {
         mut self,
         skill_user_dir: Option<PathBuf>,
         skill_home: Option<PathBuf>,
+        skill_config_dir: Option<PathBuf>,
     ) -> Self {
         self.skill_user_dir = skill_user_dir;
         self.skill_home = skill_home;
+        self.skill_config_dir = skill_config_dir;
         self
     }
 }
@@ -120,6 +124,7 @@ fn finish_session(
             wiring.skills,
             wiring.skill_user_dir,
             wiring.skill_home,
+            wiring.skill_config_dir,
         );
         let ops = match runtime.mcp {
             Some(mcp) => ExtensionOps::from_runtime(mcp),

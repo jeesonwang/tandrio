@@ -19,6 +19,7 @@ pub struct DiscoveryRoots {
     pub git_root: Option<PathBuf>,
     pub user_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
 }
 
 struct ScanRoot {
@@ -44,7 +45,9 @@ pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCa
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
-        collect_from_root(root, &mut candidates, &mut diagnostics)?;
+        if let Err(error) = collect_from_root(root, &mut candidates, &mut diagnostics) {
+            diagnostics.push(skill_error_diagnostic(&root.path, error));
+        }
     }
     resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
 }
@@ -73,7 +76,11 @@ fn collect_scan_roots(
     if let Some(home) = &roots.home {
         push_root(&mut out, home.join(".agents").join("skills"), &mut priority);
     }
-    let base = roots.user_dir.as_deref().unwrap_or(roots.cwd.as_path());
+    let base = roots
+        .config_dir
+        .as_deref()
+        .or(roots.user_dir.as_deref())
+        .unwrap_or(roots.cwd.as_path());
     for raw in &config.paths {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
         push_root(&mut out, path, &mut priority);
@@ -140,7 +147,11 @@ fn resolve_ignore(
     config: &SkillsConfig,
     roots: &DiscoveryRoots,
 ) -> Result<Vec<PathBuf>, SkillError> {
-    let base = roots.user_dir.as_deref().unwrap_or(roots.cwd.as_path());
+    let base = roots
+        .config_dir
+        .as_deref()
+        .or(roots.user_dir.as_deref())
+        .unwrap_or(roots.cwd.as_path());
     let mut out = Vec::new();
     for raw in &config.ignore {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
@@ -266,7 +277,13 @@ fn ingest_file(
         return Ok(());
     }
 
-    let bytes = read_bounded(&canonical, &root.source)?;
+    let bytes = match read_bounded(&canonical, &root.source) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            diagnostics.push(skill_error_diagnostic(&canonical, error));
+            return Ok(());
+        }
+    };
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
         Err(_) => {
@@ -412,10 +429,31 @@ fn resolve_catalog(
         skills.insert(name, candidate.info);
     }
 
-    Ok(SkillCatalog {
+    let mut catalog = SkillCatalog {
         skills,
         diagnostics,
-    })
+    };
+    if let Err(SkillError::Limit(message)) = catalog.model_listing() {
+        catalog.diagnostics.push(SkillDiagnostic {
+            path: PathBuf::from("<catalog>"),
+            kind: SkillDiagnosticKind::Limit,
+            message,
+        });
+    }
+    Ok(catalog)
+}
+
+fn skill_error_diagnostic(path: &Path, error: SkillError) -> SkillDiagnostic {
+    let (kind, message) = match error {
+        SkillError::Limit(message) => (SkillDiagnosticKind::Limit, message),
+        SkillError::Io(message) => (SkillDiagnosticKind::Io, message),
+        other => (SkillDiagnosticKind::Io, other.to_string()),
+    };
+    SkillDiagnostic {
+        path: path.to_path_buf(),
+        kind,
+        message,
+    }
 }
 
 fn path_to_unix(path: &Path) -> String {

@@ -187,9 +187,31 @@ impl Slot {
     }
 }
 
+enum TaskOutcome {
+    Finished(Box<ExecutedCall>),
+    Panic,
+}
+
 struct Completion {
     index: usize,
-    result: Result<ExecutedCall, tokio::task::JoinError>,
+    result: TaskOutcome,
+}
+
+struct PanicNotify {
+    index: usize,
+    done_tx: mpsc::UnboundedSender<Completion>,
+    disarmed: bool,
+}
+
+impl Drop for PanicNotify {
+    fn drop(&mut self) {
+        if !self.disarmed && std::thread::panicking() {
+            let _ = self.done_tx.send(Completion {
+                index: self.index,
+                result: TaskOutcome::Panic,
+            });
+        }
+    }
 }
 
 struct UnattachedPump {
@@ -330,10 +352,16 @@ pub async fn execute_tool_calls(
                 let done_tx = done_tx.clone();
                 let tools = tools.clone();
                 coord.slots[index].handle = Some(tokio::spawn(async move {
+                    let mut panic_notify = PanicNotify {
+                        index,
+                        done_tx: done_tx.clone(),
+                        disarmed: false,
+                    };
                     let executed = execute_prepared(ctx_task, *prepared, cancel_task, tools).await;
+                    panic_notify.disarmed = true;
                     let _ = done_tx.send(Completion {
                         index,
-                        result: Ok(executed),
+                        result: TaskOutcome::Finished(Box::new(executed)),
                     });
                 }));
             }
@@ -422,19 +450,10 @@ impl Coordinator<'_> {
 
     fn apply_completion(&mut self, completion: Completion) {
         match completion.result {
-            Ok(executed) => self.finish_once(completion.index, executed),
-            Err(error) => {
-                let outcome = if error.is_panic() {
-                    InvocationOutcome::Failed
-                } else {
-                    InvocationOutcome::Cancelled
-                };
-                let content = if error.is_panic() {
-                    "tool task panicked"
-                } else {
-                    "cancelled"
-                };
-                let executed = self.slots[completion.index].mcp_terminal(outcome, content);
+            TaskOutcome::Finished(executed) => self.finish_once(completion.index, *executed),
+            TaskOutcome::Panic => {
+                let executed = self.slots[completion.index]
+                    .mcp_terminal(InvocationOutcome::Failed, "tool task panicked");
                 self.finish_once(completion.index, executed);
             }
         }
@@ -533,10 +552,18 @@ impl Coordinator<'_> {
                     self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
                 self.finish_once(index, executed);
             }
-            Err(error) => self.apply_completion(Completion {
-                index,
-                result: Err(error),
-            }),
+            Err(error) => {
+                if error.is_panic() {
+                    self.apply_completion(Completion {
+                        index,
+                        result: TaskOutcome::Panic,
+                    });
+                } else if !self.slots[index].finished {
+                    let executed =
+                        self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                    self.finish_once(index, executed);
+                }
+            }
         }
     }
 }

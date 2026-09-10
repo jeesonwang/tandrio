@@ -56,9 +56,34 @@ fn fail_refresh(name: &str) -> McpServerConfig {
     config
 }
 
+fn notify_during_refresh(name: &str) -> McpServerConfig {
+    let mut config = healthy(name);
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "notify_during_refresh".into());
+    config
+}
+
 fn bulk(name: &str, count: usize) -> McpServerConfig {
     let mut config = healthy(name);
     config.env.insert("FIXTURE_MODE".into(), "bulk".into());
+    config.env.insert("TOOL_COUNT".into(), count.to_string());
+    config
+}
+
+fn hang_refresh(name: &str) -> McpServerConfig {
+    let mut config = healthy(name);
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "hang_refresh".into());
+    config
+}
+
+fn grow_on_refresh(name: &str, count: usize) -> McpServerConfig {
+    let mut config = healthy(name);
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "grow_on_refresh".into());
     config.env.insert("TOOL_COUNT".into(), count.to_string());
     config
 }
@@ -142,8 +167,9 @@ async fn healthy_and_hang_respect_global_deadline() {
     assert_eq!(
         snap.statuses.get("stuck"),
         Some(&McpServerStatus::Failed),
-        "statuses={:?}",
-        snap.statuses
+        "statuses={:?} last_errors={:?}",
+        snap.statuses,
+        snap.last_errors
     );
     assert!(tool_names(&runtime).iter().any(|name| name == "ok__echo"));
     assert!(!tool_names(&runtime)
@@ -263,6 +289,98 @@ async fn refresh_dirty_increases_generation_and_failed_refresh_drops_that_server
                 if current == after.generation && attempted == before.generation
         ),
         "{lower:?}"
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn refresh_keeps_dirty_when_list_changed_arrives_during_wait() {
+    let runtime = McpRuntime::new(map([notify_during_refresh("docs")]), std::env::temp_dir());
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    wait_until(|| runtime.is_dirty()).await;
+    runtime.refresh_dirty().await.expect("refresh");
+    assert!(
+        runtime.is_dirty(),
+        "a list_changed received during refresh must keep the server dirty"
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn initialize_failure_preserves_last_error() {
+    let mut config = McpServerConfig::stdio("docs", "/no/such/nanobuild-mcp-server");
+    config.startup_timeout_sec = 2;
+    let runtime = McpRuntime::new(map([config]), std::env::temp_dir());
+    let _ = runtime.initialize(CancellationToken::new()).await;
+    let docs = runtime
+        .status_list()
+        .into_iter()
+        .find(|server| server.name == "docs")
+        .expect("docs status");
+    assert_eq!(docs.status, McpServerStatus::Failed);
+    let error = docs
+        .last_error
+        .expect("Failed initialize must keep last_error");
+    assert!(
+        !error.is_empty(),
+        "last_error must describe the spawn/handshake failure"
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn reconnect_honors_cancel_during_handshake() {
+    let mut config = hang_list("docs");
+    config.startup_timeout_sec = 8;
+    let runtime = McpRuntime::with_startup_limits(
+        map([config]),
+        std::env::temp_dir(),
+        4,
+        Duration::from_secs(1),
+    );
+    let _ = runtime.initialize(CancellationToken::new()).await;
+    assert_eq!(
+        runtime.snapshot().statuses.get("docs"),
+        Some(&McpServerStatus::Failed)
+    );
+
+    let cancel = CancellationToken::new();
+    let reconnect = {
+        let runtime = runtime.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { runtime.reconnect("docs", cancel).await })
+    };
+    wait_until(|| runtime.snapshot().statuses.get("docs") == Some(&McpServerStatus::Connecting))
+        .await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), reconnect)
+        .await
+        .expect("cancelled reconnect must not wait for startup timeout")
+        .expect("join");
+    assert!(
+        matches!(result, Err(nanobuild_mcp::McpError::Cancelled)),
+        "{result:?}"
+    );
+    let snap = runtime.snapshot();
+    assert_ne!(
+        snap.statuses.get("docs"),
+        Some(&McpServerStatus::Connecting),
+        "cancelled reconnect must not leave Connecting"
+    );
+    assert!(
+        snap.generation > 0,
+        "cancelled reconnect must bump generation so the bridge can drop dead adapters"
+    );
+    assert!(
+        snap.registrations.is_empty(),
+        "cancelled reconnect must not keep tools from the closed connection"
+    );
+    assert!(
+        !runtime.is_dirty(),
+        "cancelled reconnect must not leave a sticky dirty flag"
     );
     runtime.shutdown().await.expect("shutdown");
 }
@@ -433,6 +551,76 @@ async fn session_catalog_limit_fails_overflowing_server() {
     assert!(names.iter().any(|name| name == "alpha__t000"));
     assert!(names.iter().any(|name| name == "beta__t000"));
     assert!(!names.iter().any(|name| name.starts_with("omega__")));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn refresh_does_not_evict_unrelated_ready_servers() {
+    let runtime = McpRuntime::new(
+        map([
+            grow_on_refresh("alpha", 256),
+            bulk("beta", 1),
+            bulk("gamma", 256),
+        ]),
+        std::env::temp_dir(),
+    );
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    wait_until(|| runtime.is_dirty()).await;
+    assert_eq!(
+        runtime.snapshot().statuses.get("gamma"),
+        Some(&McpServerStatus::Ready)
+    );
+    runtime.refresh_dirty().await.expect("refresh");
+    let snap = runtime.snapshot();
+    assert_eq!(
+        snap.statuses.get("gamma"),
+        Some(&McpServerStatus::Ready),
+        "refreshing alpha must not take down gamma: {:?}",
+        snap.statuses
+    );
+    assert_ne!(
+        snap.statuses.get("alpha"),
+        Some(&McpServerStatus::Ready),
+        "the grown catalog that no longer fits leftover budget must be the one failed: {:?}",
+        snap.statuses
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cancelled_refresh_does_not_commit_or_drop_clients() {
+    let runtime = McpRuntime::new(
+        map([hang_refresh("alpha"), hang_refresh("beta")]),
+        std::env::temp_dir(),
+    );
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    wait_until(|| runtime.is_dirty()).await;
+    let before = runtime.snapshot();
+    let pids = runtime.child_pids();
+    let cancel = CancellationToken::new();
+    let refresh = {
+        let runtime = runtime.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { runtime.refresh_dirty_with_cancel(cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cancel.cancel();
+    let err = refresh.await.expect("join").expect_err("cancelled");
+    assert!(matches!(err, nanobuild_mcp::McpError::Cancelled), "{err:?}");
+    let after = runtime.snapshot();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.statuses.get("alpha"), Some(&McpServerStatus::Ready));
+    assert_eq!(after.statuses.get("beta"), Some(&McpServerStatus::Ready));
+    assert!(runtime.is_dirty());
+    for pid in pids {
+        assert!(process_alive(pid), "child {pid} must still be connected");
+    }
     runtime.shutdown().await.expect("shutdown");
 }
 

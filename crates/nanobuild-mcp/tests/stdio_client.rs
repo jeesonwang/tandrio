@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nanobuild_mcp::{
     config_fingerprint, render_result, McpClient, McpError, McpServerConfig, ResolvedSecrets,
@@ -12,11 +12,11 @@ use tokio_util::sync::CancellationToken;
 static REAP_MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn server_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nanobuild_mcp_fixture_server"))
+    nanobuild_mcp::fixture_server_bin()
 }
 
 fn fault_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nanobuild_mcp_fixture_fault"))
+    nanobuild_mcp::fixture_fault_bin()
 }
 
 fn stdio_config(name: &str, bin: PathBuf) -> McpServerConfig {
@@ -151,9 +151,89 @@ async fn initialize_lists_pages_and_calls_tools() {
     assert!(result.prompt_text.contains("via"));
 
     let pid = client.child_pid();
+    let started = Instant::now();
     client.shutdown().await.expect("shutdown");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "shutdown must close stdin before the 2s grace wait, took {:?}",
+        started.elapsed()
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!process_alive(pid), "child {pid} should be reaped");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_kills_process_group_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("sleep.pid");
+    let mut config = stdio_config("docs", server_bin());
+    config.env.insert(
+        "SPAWN_SLEEP_PID_FILE".into(),
+        pid_file.to_string_lossy().into_owned(),
+    );
+    let client = connect(config)
+        .await
+        .expect("connect fixture that spawned a sleep child");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let grandchild = loop {
+        if let Ok(body) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = body.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for spawned sleep pid");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        process_alive(grandchild),
+        "grandchild {grandchild} should still be running before shutdown"
+    );
+    client.shutdown().await.expect("shutdown");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_alive(grandchild) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !process_alive(grandchild),
+        "grandchild {grandchild} must die with the process group on a graceful shutdown"
+    );
+}
+
+#[tokio::test]
+async fn non_object_call_arguments_are_rejected_without_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.log");
+    let mut config = stdio_config("docs", server_bin());
+    config
+        .env
+        .insert("CALL_LOG".into(), log.to_string_lossy().into_owned());
+    let client = connect(config).await.expect("connect");
+    let err = client
+        .call("echo", serde_json::json!([1, 2]), CancellationToken::new())
+        .await
+        .expect_err("non-object arguments");
+    assert!(matches!(err, McpError::InvalidCatalog(_)), "{err:?}");
+    let body = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !body.lines().any(|line| line == "echo"),
+        "must not send tools/call: {body}"
+    );
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn hanging_list_times_out_as_timeout_not_transport() {
+    let mut config = stdio_config("docs", server_bin());
+    config.env.insert("FIXTURE_MODE".into(), "hang_list".into());
+    config.startup_timeout_sec = 1;
+    let err = connect(config).await.expect_err("hung list");
+    assert!(
+        matches!(err, McpError::Timeout),
+        "tools/list timeout must be Timeout, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -180,6 +260,52 @@ async fn hang_call_can_be_cancelled() {
         !process_alive(pid),
         "child {pid} should be reaped (no zombie)"
     );
+}
+
+#[tokio::test]
+async fn hang_call_sends_cancelled_notification_to_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.log");
+    let mut config = stdio_config("hang", server_bin());
+    config.env.insert("FIXTURE_MODE".into(), "hang".into());
+    config
+        .env
+        .insert("CALL_LOG".into(), log.to_string_lossy().into_owned());
+    let client = connect(config).await.expect("connect hang fixture");
+    let cancel = CancellationToken::new();
+    let call = {
+        let client = std::sync::Arc::clone(&client);
+        let cancel = cancel.clone();
+        tokio::spawn(async move { client.call("echo", serde_json::json!({}), cancel).await })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if log.exists() && std::fs::read_to_string(&log).unwrap().contains("echo") {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for tools/call");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("call should finish after cancel")
+        .expect("join");
+    assert!(matches!(err, Err(McpError::Cancelled)));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        if body.lines().any(|line| line == "cancelled") {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("server must receive notifications/cancelled, log={body}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -216,10 +342,7 @@ async fn oversized_fails_before_decode() {
     config.env.insert("FIXTURE_MODE".into(), "oversized".into());
     config.startup_timeout_sec = 3;
     let err = connect_expect_err_reaped(config).await;
-    assert!(
-        matches!(err, McpError::CatalogLimit(_) | McpError::Transport(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, McpError::CatalogLimit(_)), "{err:?}");
 }
 
 #[tokio::test]

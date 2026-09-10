@@ -108,6 +108,17 @@ mod tests {
     }
 
     #[test]
+    fn disabled_server_is_listed() {
+        let lines = format_mcp_status(&[McpServerInfo {
+            name: "docs".into(),
+            status: McpServerStatus::Disabled,
+            tool_count: 0,
+            last_error: None,
+        }]);
+        assert_eq!(lines, vec!["docs  disabled  0 tools".to_string()]);
+    }
+
+    #[test]
     fn empty_skills_explains_none_found() {
         assert_eq!(
             format_skills_status(&[], &[]),

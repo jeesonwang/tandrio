@@ -65,7 +65,7 @@ fn find_arguments(text: &str) -> Option<usize> {
         let follows_ident = text
             .as_bytes()
             .get(end)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'[');
         if !follows_ident {
             return Some(abs);
         }

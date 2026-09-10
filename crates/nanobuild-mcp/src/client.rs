@@ -7,14 +7,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nanobuild_tools::{RegisteredTool, RegistrationAccess, ToolOrigin};
-use rmcp::model::{CallToolRequestParams, ClientInfo, Implementation};
-use rmcp::service::{NotificationContext, RoleClient, RunningService, ServiceError};
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, CancelledNotification, CancelledNotificationParam,
+    ClientInfo, ClientRequest, Implementation, ServerResult,
+};
+use rmcp::service::{NotificationContext, PeerRequestOptions, RoleClient, RunningService};
 use rmcp::{ClientHandler, ServiceExt};
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::McpToolAdapter;
-use crate::catalog::{list_server_tools, CatalogEntry, IngestedTools};
+use crate::catalog::{list_server_tools, map_service_error, CatalogEntry, IngestedTools};
 use crate::config::{
     config_fingerprint, resolve_env_vars, resolve_http_config, McpError, McpServerConfig,
     ResolvedHttpConfig, ResolvedSecrets,
@@ -147,11 +150,27 @@ impl McpClient {
     }
 
     pub async fn refresh_tools(self: &Arc<Self>) -> Result<Vec<RegisteredTool>, McpError> {
-        if self.lifetime.is_cancelled() {
+        self.refresh_tools_with_cancel(&self.lifetime).await
+    }
+
+    pub async fn refresh_tools_with_cancel(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<RegisteredTool>, McpError> {
+        if self.lifetime.is_cancelled() || cancel.is_cancelled() {
             return Err(McpError::Cancelled);
         }
         let deadline = Instant::now() + self.startup_timeout;
-        let catalog = list_server_tools(&self.name, &self.peer, deadline).await?;
+        let catalog = list_server_tools(&self.name, &self.peer, deadline, cancel).await;
+        let catalog = match catalog {
+            Ok(catalog) => catalog,
+            Err(_) if self.limit_exceeded() => {
+                return Err(McpError::CatalogLimit(
+                    "RPC message exceeds 8 MiB before decode".into(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         self.store_catalog(catalog);
         self.registrations()
     }
@@ -165,19 +184,42 @@ impl McpClient {
         if self.lifetime.is_cancelled() || cancel.is_cancelled() {
             return Err(McpError::Cancelled);
         }
+        let arguments = match args {
+            serde_json::Value::Null => None,
+            serde_json::Value::Object(map) => Some(map),
+            other => {
+                return Err(McpError::InvalidCatalog(format!(
+                    "MCP tool arguments must be a JSON object, got {other}"
+                )));
+            }
+        };
         let mut params = CallToolRequestParams::new(raw_name.to_string());
-        params.arguments = args.as_object().cloned();
-        let call = self.peer.call_tool(params);
-        tokio::select! {
+        params.arguments = arguments;
+        let handle = self
+            .peer
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+                PeerRequestOptions::with_timeout(self.tool_timeout),
+            )
+            .await
+            .map_err(|err| map_service_error(self.limit_exceeded(), err))?;
+        let peer = handle.peer.clone();
+        let request_id = handle.id.clone();
+        let outcome = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(McpError::Cancelled),
-            _ = self.lifetime.cancelled() => Err(McpError::Cancelled),
-            result = tokio::time::timeout(self.tool_timeout, call) => {
-                match result {
-                    Ok(Ok(value)) => Ok(value),
-                    Ok(Err(err)) => Err(map_service_error(self.limit_exceeded(), err)),
-                    Err(_) => Err(McpError::Timeout),
-                }
+            _ = cancel.cancelled() => None,
+            _ = self.lifetime.cancelled() => None,
+            result = handle.await_response() => Some(result),
+        };
+        match outcome {
+            Some(Ok(ServerResult::CallToolResult(value))) => Ok(value),
+            Some(Ok(_)) => Err(McpError::Transport("unexpected tools/call response".into())),
+            Some(Err(err)) => Err(map_service_error(self.limit_exceeded(), err)),
+            None => {
+                tokio::spawn(async move {
+                    notify_request_cancelled(&peer, request_id, "cancelled").await;
+                });
+                Err(McpError::Cancelled)
             }
         }
     }
@@ -186,15 +228,19 @@ impl McpClient {
         self.list_changed.subscribe()
     }
 
+    pub fn list_changed_generation(&self) -> u64 {
+        *self.list_changed.borrow()
+    }
+
     pub async fn shutdown(&self) -> Result<(), McpError> {
         self.lifetime.cancel();
-        if let Some(guard) = &self.guard {
-            guard.reap().await;
-        }
         if let Some(mut service) = self.service.lock().await.take() {
             let _ = service
                 .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
                 .await;
+        }
+        if let Some(guard) = &self.guard {
+            guard.reap().await;
         }
         Ok(())
     }
@@ -273,7 +319,12 @@ async fn connect_stdio(
         }
     };
 
-    let catalog = match list_server_tools(&config.name, service.peer(), deadline).await {
+    let catalog = tokio::select! {
+        biased;
+        _ = lifetime.cancelled() => Err(McpError::Cancelled),
+        result = list_server_tools(&config.name, service.peer(), deadline, &lifetime) => result,
+    };
+    let catalog = match catalog {
         Ok(catalog) => catalog,
         Err(err) => {
             let mut service = service;
@@ -341,7 +392,12 @@ async fn connect_http(
         }
     };
 
-    let catalog = match list_server_tools(&config.name, service.peer(), deadline).await {
+    let catalog = tokio::select! {
+        biased;
+        _ = lifetime.cancelled() => Err(McpError::Cancelled),
+        result = list_server_tools(&config.name, service.peer(), deadline, &lifetime) => result,
+    };
+    let catalog = match catalog {
         Ok(catalog) => catalog,
         Err(err) => {
             let mut service = service;
@@ -376,32 +432,14 @@ async fn connect_http(
     }))
 }
 
-fn map_service_error(exceeded: bool, err: ServiceError) -> McpError {
-    if exceeded {
-        return McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into());
-    }
-    match err {
-        ServiceError::Timeout { .. } => McpError::Timeout,
-        ServiceError::Cancelled { .. } => McpError::Cancelled,
-        ServiceError::TransportSend(transport)
-            if auth_required_in_source(transport.error.as_ref()) =>
-        {
-            McpError::AuthRequired(transport.to_string())
-        }
-        other => McpError::Transport(other.to_string()),
-    }
-}
-
-fn auth_required_in_source(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if error
-            .downcast_ref::<rmcp::transport::streamable_http_client::AuthRequiredError>()
-            .is_some()
-        {
-            return true;
-        }
-        current = error.source();
-    }
-    false
+pub(crate) async fn notify_request_cancelled(
+    peer: &rmcp::service::Peer<RoleClient>,
+    request_id: rmcp::model::RequestId,
+    reason: &str,
+) {
+    let notification = CancelledNotification::new(CancelledNotificationParam::new(
+        Some(request_id),
+        Some(reason.to_string()),
+    ));
+    let _ = peer.send_notification(notification.into()).await;
 }

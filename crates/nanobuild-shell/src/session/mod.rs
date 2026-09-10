@@ -405,6 +405,20 @@ impl ExtensionOps {
         self.inner.in_flight_refresh.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn has_in_flight_extension_op(&self) -> bool {
+        self.inner
+            .in_flight_kind
+            .lock()
+            .expect("in_flight_kind")
+            .is_some()
+    }
+
+    pub(crate) fn should_wait_for_extensions(&self) -> bool {
+        self.has_in_flight_initialize()
+            || self.has_in_flight_refresh()
+            || self.has_in_flight_extension_op()
+    }
+
     pub(crate) fn note_wait_for_extensions(&self) {
         self.inner
             .wait_for_extensions
@@ -418,7 +432,7 @@ impl ExtensionOps {
         if !self.is_dirty() {
             return false;
         }
-        if self.has_in_flight_initialize() || self.has_in_flight_refresh() {
+        if self.should_wait_for_extensions() {
             return false;
         }
         self.inner.in_flight_refresh.store(true, Ordering::SeqCst);
@@ -488,7 +502,7 @@ impl ExtensionOps {
             .lock()
             .expect("skills_config")
             .enabled;
-        if enabled && catalog.has_model_invocable() {
+        if enabled && catalog.expose_load_skill() {
             bridge.set_skill_loader(Some(catalog));
         } else {
             bridge.set_skill_loader(None);
@@ -515,13 +529,14 @@ impl ExtensionOps {
         if snap.generation <= current {
             return;
         }
-        self.inner
-            .replace_mcp_generations
-            .lock()
-            .expect("replace_mcp_generations")
-            .push(snap.generation);
         match bridge.replace_mcp_tools(snap.generation, snap.registrations) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.inner
+                    .replace_mcp_generations
+                    .lock()
+                    .expect("replace_mcp_generations")
+                    .push(snap.generation);
+            }
             Err(nanobuild_tools::RegistrationError::StaleGeneration { .. }) => {}
             Err(_) => {}
         }
@@ -608,12 +623,13 @@ impl ExtensionOps {
         bridge: &ToolBridge,
     ) -> Result<(), String> {
         if let Some(runtime) = &self.inner.runtime {
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err("cancelled".into()),
-                _ = self.inner.lifetime.cancelled() => Err("cancelled".into()),
-                result = runtime.refresh_dirty() => result.map_err(|error| redact_status_error(&error.to_string())),
-            };
+            let result = runtime
+                .refresh_dirty_with_cancel(cancel.clone())
+                .await
+                .map_err(|error| match error {
+                    nanobuild_mcp::McpError::Cancelled => "cancelled".into(),
+                    other => redact_status_error(&other.to_string()),
+                });
             self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
             if runtime.snapshot().generation > bridge.snapshot().generation {
                 self.apply_mcp_tools(bridge);
@@ -684,16 +700,23 @@ impl ExtensionOps {
                         .map(|(name, _)| name)
                         .collect()
                 };
+                let mut errors = Vec::new();
                 for name in names {
                     if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
                         return Err("cancelled".into());
                     }
-                    runtime
-                        .reconnect(&name)
-                        .await
-                        .map_err(|error| redact_status_error(&error.to_string()))?;
+                    if let Err(error) = runtime.reconnect(&name, cancel.clone()).await {
+                        match error {
+                            nanobuild_mcp::McpError::Cancelled => return Err("cancelled".into()),
+                            other => errors.push(redact_status_error(&other.to_string())),
+                        }
+                    }
                 }
-                Ok(())
+                if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errors.join("; "))
+                }
             }
             ExtensionOperationKind::Initialize => unreachable!("initialize uses run_initialize"),
         }
@@ -705,7 +728,7 @@ impl ExtensionOps {
                 return Err("cancelled".into());
             }
             let notified = self.inner.progress.notified();
-            if !self.has_in_flight_initialize() && !self.has_in_flight_refresh() {
+            if !self.should_wait_for_extensions() {
                 return Ok(());
             }
             tokio::select! {

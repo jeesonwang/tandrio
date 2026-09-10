@@ -74,6 +74,8 @@ enum PrepareOutcome {
     Failed(String),
 }
 
+const MAX_PREPARE_CATALOG_REFRESHES: u32 = 1;
+
 async fn prepare_turn(
     prompt_id: &str,
     ctx: &TurnCtx,
@@ -86,33 +88,43 @@ async fn prepare_turn(
         return PrepareOutcome::Ready;
     }
 
-    if ctx.extensions.start_refresh_if_dirty() {
-        let _ = ctx.events.send(SessionEvent::TurnPreparing {
-            prompt_id: prompt_id.to_string(),
-            step: TurnPreparation::RefreshCatalog,
-        });
-        if let Err(error) = ctx.extensions.run_refresh(cancel, &ctx.bridge).await {
-            return if error == "cancelled" {
-                PrepareOutcome::Cancelled
-            } else {
-                PrepareOutcome::Failed(error)
-            };
+    let mut refreshes = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return PrepareOutcome::Cancelled;
         }
-    }
+        if refreshes < MAX_PREPARE_CATALOG_REFRESHES && ctx.extensions.start_refresh_if_dirty() {
+            refreshes += 1;
+            let _ = ctx.events.send(SessionEvent::TurnPreparing {
+                prompt_id: prompt_id.to_string(),
+                step: TurnPreparation::RefreshCatalog,
+            });
+            if let Err(error) = ctx.extensions.run_refresh(cancel, &ctx.bridge).await {
+                return if error == "cancelled" {
+                    PrepareOutcome::Cancelled
+                } else {
+                    PrepareOutcome::Failed(error)
+                };
+            }
+            continue;
+        }
 
-    if ctx.extensions.has_in_flight_initialize() || ctx.extensions.has_in_flight_refresh() {
-        ctx.extensions.note_wait_for_extensions();
-        let _ = ctx.events.send(SessionEvent::TurnPreparing {
-            prompt_id: prompt_id.to_string(),
-            step: TurnPreparation::WaitForExtensions,
-        });
-        if let Err(error) = ctx.extensions.wait_until_idle(cancel).await {
-            return if error == "cancelled" {
-                PrepareOutcome::Cancelled
-            } else {
-                PrepareOutcome::Failed(error)
-            };
+        if ctx.extensions.should_wait_for_extensions() {
+            ctx.extensions.note_wait_for_extensions();
+            let _ = ctx.events.send(SessionEvent::TurnPreparing {
+                prompt_id: prompt_id.to_string(),
+                step: TurnPreparation::WaitForExtensions,
+            });
+            if let Err(error) = ctx.extensions.wait_until_idle(cancel).await {
+                return if error == "cancelled" {
+                    PrepareOutcome::Cancelled
+                } else {
+                    PrepareOutcome::Failed(error)
+                };
+            }
+            continue;
         }
+        break;
     }
 
     if cancel.is_cancelled() {

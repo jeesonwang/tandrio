@@ -23,6 +23,8 @@ enum FixtureMode {
     FailRefresh,
     Bulk,
     SkipInvalid,
+    NotifyDuringRefresh,
+    GrowOnRefresh,
 }
 
 impl FixtureMode {
@@ -36,6 +38,8 @@ impl FixtureMode {
             Some("fail_refresh") => Self::FailRefresh,
             Some("bulk") => Self::Bulk,
             Some("skip_invalid") => Self::SkipInvalid,
+            Some("notify_during_refresh") => Self::NotifyDuringRefresh,
+            Some("grow_on_refresh") => Self::GrowOnRefresh,
             _ => Self::Normal,
         }
     }
@@ -101,10 +105,26 @@ fn append_call_log(name: &str) {
     }
 }
 
+fn maybe_spawn_sleep_child() {
+    let Ok(path) = std::env::var("SPAWN_SLEEP_PID_FILE") else {
+        return;
+    };
+    if let Ok(child) = std::process::Command::new("sleep").arg("60").spawn() {
+        let _ = std::fs::write(&path, child.id().to_string());
+        std::mem::forget(child);
+    }
+}
+
 impl FixtureServer {
     fn list_page(&self, cursor: Option<&str>) -> ListToolsResult {
         match (self.mode, cursor) {
             (FixtureMode::Bulk, _) => ListToolsResult::with_all_items(bulk_tools()),
+            (FixtureMode::GrowOnRefresh, _) if self.list_calls.load(Ordering::SeqCst) > 1 => {
+                ListToolsResult::with_all_items(bulk_tools())
+            }
+            (FixtureMode::GrowOnRefresh, _) => {
+                ListToolsResult::with_all_items(vec![echo_tool(), fail_tool()])
+            }
             (FixtureMode::SkipInvalid, _) => ListToolsResult::with_all_items(skip_invalid_tools()),
             (_, None) => {
                 let mut page = ListToolsResult::with_all_items(vec![echo_tool()]);
@@ -131,7 +151,11 @@ impl ServerHandler for FixtureServer {
         let mut builder = ServerCapabilities::builder().enable_tools();
         if matches!(
             self.mode,
-            FixtureMode::ListChanged | FixtureMode::HangRefresh | FixtureMode::FailRefresh
+            FixtureMode::ListChanged
+                | FixtureMode::HangRefresh
+                | FixtureMode::FailRefresh
+                | FixtureMode::NotifyDuringRefresh
+                | FixtureMode::GrowOnRefresh
         ) {
             builder = builder.enable_tool_list_changed();
         }
@@ -173,6 +197,9 @@ impl ServerHandler for FixtureServer {
                 FixtureMode::FailRefresh if round >= 1 => {
                     return Err(ErrorData::internal_error("refresh failed", None));
                 }
+                FixtureMode::NotifyDuringRefresh if round >= 1 => {
+                    let _ = context.peer.notify_tool_list_changed().await;
+                }
                 _ => {}
             }
             Ok(self.list_page(cursor.as_deref()))
@@ -189,6 +216,7 @@ impl ServerHandler for FixtureServer {
             append_call_log(request.name.as_ref());
             if mode == FixtureMode::Hang {
                 context.ct.cancelled().await;
+                append_call_log("cancelled");
                 return Ok(CallToolResult::error(vec![ContentBlock::text("hung")]).into());
             }
             match request.name.as_ref() {
@@ -214,7 +242,11 @@ impl ServerHandler for FixtureServer {
     ) -> impl Future<Output = ()> + Send + '_ {
         let notify = matches!(
             self.mode,
-            FixtureMode::ListChanged | FixtureMode::HangRefresh | FixtureMode::FailRefresh
+            FixtureMode::ListChanged
+                | FixtureMode::HangRefresh
+                | FixtureMode::FailRefresh
+                | FixtureMode::NotifyDuringRefresh
+                | FixtureMode::GrowOnRefresh
         );
         async move {
             if notify {
@@ -226,6 +258,7 @@ impl ServerHandler for FixtureServer {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    maybe_spawn_sleep_child();
     append_call_log("spawn");
     let server = FixtureServer {
         mode: FixtureMode::from_env(),

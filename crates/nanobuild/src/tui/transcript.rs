@@ -503,6 +503,9 @@ impl TranscriptModel {
             Some(TranscriptEntry::User {
                 skill: Some(skill), ..
             }) => {
+                if skill.outcome.is_some() {
+                    return;
+                }
                 skill.phase = None;
                 skill.outcome = Some(InvocationOutcome::Denied);
                 skill.error = Some("permission denied".into());
@@ -516,6 +519,9 @@ impl TranscriptModel {
                 display,
                 ..
             }) => {
+                if *status != ToolStatus::Running {
+                    return;
+                }
                 *status = ToolStatus::Failed;
                 if is_edit_tool(name, display) {
                     record_failed_edit(summary, output, display, "");
@@ -1858,6 +1864,38 @@ mod tests {
                 line_count: None,
                 preview: None,
             })),
+        }
+    }
+
+    #[test]
+    fn permission_resolved_does_not_overwrite_cancelled_tool() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "docs__echo".into(),
+                ok: false,
+                outcome: InvocationOutcome::Cancelled,
+                summary: "MCP · docs / echo · 取消".into(),
+                preview: "cancelled".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            Local::now(),
+            Instant::now(),
+        );
+        t.permission_resolved(false);
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                status, summary, ..
+            } => {
+                assert_eq!(*status, ToolStatus::Failed);
+                assert!(
+                    !summary.contains("拒绝"),
+                    "cancel must not be painted as deny: {summary}"
+                );
+            }
+            other => panic!("{other:?}"),
         }
     }
 

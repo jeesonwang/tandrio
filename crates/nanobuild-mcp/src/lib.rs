@@ -23,6 +23,7 @@ pub use runtime::{
 };
 
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 pub const MAX_RPC_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PAGES_PER_SERVER: usize = 100;
@@ -56,6 +57,19 @@ fn fixture_bin(env_key: &str, name: &str) -> PathBuf {
         }
     }
 
+    // Always ask Cargo; existence of a previous binary is not freshness.
+    ensure_fixture_bins();
+    if let Some(path) = find_fixture_bin(name) {
+        return path;
+    }
+
+    panic!(
+        "MCP fixture `{}` not found after auto-build. Run `cargo build -p nanobuild-mcp --bins --features fixture-server`.",
+        bin_name(name)
+    );
+}
+
+fn find_fixture_bin(name: &str) -> Option<PathBuf> {
     let exe = bin_name(name);
     let mut candidates = Vec::new();
     if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
@@ -63,14 +77,31 @@ fn fixture_bin(env_key: &str, name: &str) -> PathBuf {
     }
     let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
     push_profile_bins(&mut candidates, &workspace_target, &exe);
+    candidates.into_iter().find(|path| path.is_file())
+}
 
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return path;
-    }
-
-    panic!(
-        "MCP fixture `{exe}` not found. Run `cargo build -p nanobuild-mcp --bins --features fixture-server` first."
-    );
+fn ensure_fixture_bins() {
+    static BUILD: Once = Once::new();
+    BUILD.call_once(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--bins")
+            .arg("--features")
+            .arg("fixture-server")
+            .arg("--offline");
+        if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        match cmd.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => panic!("failed to auto-build MCP fixtures: {status}"),
+            Err(err) => panic!("failed to spawn cargo to build MCP fixtures: {err}"),
+        }
+    });
 }
 
 fn bin_name(name: &str) -> String {

@@ -1,8 +1,11 @@
 use std::collections::HashSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use rmcp::model::{ListToolsResult, PaginatedRequestParams, Tool};
-use rmcp::service::{Peer, RoleClient};
+use rmcp::model::{
+    ClientRequest, ListToolsRequest, ListToolsResult, PaginatedRequestParams, ServerResult, Tool,
+};
+use rmcp::service::{Peer, PeerRequestOptions, RoleClient, ServiceError};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::McpError;
 use crate::names::{is_name_segment, qualified_name};
@@ -72,6 +75,10 @@ pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<IngestedTools
             diagnostics.push(format!("skipped tool '{raw_name}': {err}"));
             continue;
         }
+        if !tool_is_model_visible(tool) {
+            diagnostics.push(format!("skipped tool '{raw_name}': app-only visibility"));
+            continue;
+        }
         let description = tool.description.as_deref().unwrap_or("").to_string();
         let schema = serde_json::Value::Object((*tool.input_schema).clone());
         let schema = match normalize_input_schema(schema) {
@@ -103,11 +110,15 @@ pub(crate) async fn list_server_tools(
     server: &str,
     peer: &Peer<RoleClient>,
     deadline: Instant,
+    cancel: &CancellationToken,
 ) -> Result<IngestedTools, McpError> {
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut collected = Vec::new();
     for page in 0..MAX_PAGES_PER_SERVER {
+        if cancel.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
         if Instant::now() >= deadline {
             return Err(McpError::Timeout);
         }
@@ -119,15 +130,13 @@ pub(crate) async fn list_server_tools(
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let page_result = tokio::time::timeout(
+        let page_result = list_tools_page(
+            peer,
+            Some(PaginatedRequestParams::default().with_cursor(cursor.clone())),
             remaining,
-            peer.list_tools(Some(
-                PaginatedRequestParams::default().with_cursor(cursor.clone()),
-            )),
+            cancel,
         )
-        .await
-        .map_err(|_| McpError::Timeout)?
-        .map_err(|err| McpError::Transport(err.to_string()))?;
+        .await?;
         collected.extend(page_result.tools.iter().cloned());
         if collected.len() > MAX_TOOLS_PER_SERVER {
             return Err(McpError::CatalogLimit(format!(
@@ -149,8 +158,92 @@ pub(crate) async fn list_server_tools(
     ingest_tools(server, &collected)
 }
 
+async fn list_tools_page(
+    peer: &Peer<RoleClient>,
+    params: Option<PaginatedRequestParams>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<ListToolsResult, McpError> {
+    if cancel.is_cancelled() {
+        return Err(McpError::Cancelled);
+    }
+    let handle = peer
+        .send_cancellable_request(
+            ClientRequest::ListToolsRequest(ListToolsRequest {
+                method: Default::default(),
+                params,
+                extensions: Default::default(),
+            }),
+            PeerRequestOptions::with_timeout(timeout),
+        )
+        .await
+        .map_err(|err| map_service_error(false, err))?;
+    let notify_peer = handle.peer.clone();
+    let request_id = handle.id.clone();
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = handle.await_response() => Some(result),
+    };
+    match outcome {
+        Some(Ok(ServerResult::ListToolsResult(result))) => Ok(result),
+        Some(Ok(_)) => Err(McpError::Transport("unexpected tools/list response".into())),
+        Some(Err(err)) => Err(map_service_error(false, err)),
+        None => {
+            tokio::spawn(async move {
+                crate::client::notify_request_cancelled(&notify_peer, request_id, "cancelled")
+                    .await;
+            });
+            Err(McpError::Cancelled)
+        }
+    }
+}
+
 fn next_cursor(page: &ListToolsResult) -> Option<String> {
     page.next_cursor.clone()
+}
+
+pub(crate) fn map_service_error(exceeded: bool, err: ServiceError) -> McpError {
+    if exceeded {
+        return McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into());
+    }
+    match err {
+        ServiceError::Timeout { .. } => McpError::Timeout,
+        ServiceError::Cancelled { .. } => McpError::Cancelled,
+        ServiceError::TransportSend(transport)
+            if auth_required_in_source(transport.error.as_ref()) =>
+        {
+            McpError::AuthRequired(transport.to_string())
+        }
+        other => McpError::Transport(other.to_string()),
+    }
+}
+
+fn auth_required_in_source(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<rmcp::transport::streamable_http_client::AuthRequiredError>()
+            .is_some()
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+fn tool_is_model_visible(tool: &Tool) -> bool {
+    let Some(meta) = tool.meta.as_ref() else {
+        return true;
+    };
+    match meta.0.get("ui").and_then(|ui| ui.get("visibility")) {
+        None => true,
+        Some(serde_json::Value::Array(items)) => {
+            items.iter().any(|item| item.as_str() == Some("model"))
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +291,32 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.contains("bad__name")),
+            "{:?}",
+            ingested.diagnostics
+        );
+    }
+
+    #[test]
+    fn app_only_visibility_is_skipped_and_diagnosed() {
+        let mut meta = rmcp::model::MetaObject::new();
+        meta.0
+            .insert("ui".into(), serde_json::json!({"visibility": ["app"]}));
+        let mut both = rmcp::model::MetaObject::new();
+        both.0.insert(
+            "ui".into(),
+            serde_json::json!({"visibility": ["model", "app"]}),
+        );
+        let tools = vec![
+            Tool::new("app_only", "hidden", empty_object_schema()).with_meta(meta),
+            Tool::new("echo", "ok", empty_object_schema()).with_meta(both),
+        ];
+        let ingested = ingest_tools("docs", &tools).unwrap();
+        assert_eq!(ingested.entries.len(), 1);
+        assert_eq!(ingested.entries[0].raw_name, "echo");
+        assert!(
+            ingested.diagnostics.iter().any(|diagnostic| {
+                diagnostic.contains("app_only") && diagnostic.contains("visibility")
+            }),
             "{:?}",
             ingested.diagnostics
         );

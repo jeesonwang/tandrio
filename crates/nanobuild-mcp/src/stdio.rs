@@ -113,6 +113,7 @@ pub(crate) fn spawn_stderr_drain(mut stderr: ChildStderr, tail: Arc<StderrTail>)
 pub(crate) struct ProcessGuard {
     child: Mutex<Option<Child>>,
     pid: u32,
+    reaped: AtomicBool,
 }
 
 impl ProcessGuard {
@@ -120,6 +121,7 @@ impl ProcessGuard {
         Arc::new(Self {
             child: Mutex::new(Some(child)),
             pid,
+            reaped: AtomicBool::new(false),
         })
     }
 
@@ -132,18 +134,29 @@ impl ProcessGuard {
         if let Some(mut child) = child {
             match tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS), child.wait()).await
             {
-                Ok(_) => return,
+                Ok(_) => {
+                    // Leader exited. Kill leftovers now, while the group id is
+                    // still reserved by any descendants, then mark reaped so
+                    // Drop cannot killpg a later-reused pid.
+                    kill_group(self.pid);
+                    self.reaped.store(true, Ordering::SeqCst);
+                    return;
+                }
                 Err(_) => {
                     kill_group(self.pid);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    self.reaped.store(true, Ordering::SeqCst);
                     return;
                 }
             }
         }
-        // Handle already taken by a concurrent close; still kill and wait for ESRCH.
+        if self.reaped.load(Ordering::SeqCst) {
+            return;
+        }
         kill_group(self.pid);
         wait_pid_gone(self.pid).await;
+        self.reaped.store(true, Ordering::SeqCst);
     }
 }
 

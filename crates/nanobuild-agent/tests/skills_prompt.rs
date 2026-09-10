@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 use nanobuild_agent::{
     render_skill_catalog, render_system_prompt, AgentBuilder, AgentDefinition, SKILL_CATALOG_BEGIN,
-    SKILL_CATALOG_END,
+    SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
 };
 use nanobuild_skills::{
     discover, DiscoveryRoots, SkillError, SkillsConfig, MAX_SKILL_DESCRIPTION_CHARS,
@@ -29,6 +29,7 @@ fn catalog_at(cwd: &Path) -> nanobuild_skills::SkillCatalog {
             git_root: None,
             user_dir: None,
             home: None,
+            config_dir: None,
         },
         &SkillsConfig::default(),
     )
@@ -92,6 +93,7 @@ fn render_skill_catalog_lists_model_skills_without_bodies() {
             git_root: None,
             user_dir: None,
             home: None,
+            config_dir: None,
         },
         &config,
     )
@@ -136,7 +138,7 @@ fn render_skill_catalog_escapes_markup_in_description() {
 }
 
 #[test]
-fn oversized_model_listing_continues_with_empty_catalog() {
+fn oversized_model_listing_disables_catalog_and_reports() {
     let tmp = tempdir().unwrap();
     let description = "审".repeat(MAX_SKILL_DESCRIPTION_CHARS);
     for i in 0..180 {
@@ -154,7 +156,22 @@ fn oversized_model_listing_continues_with_empty_catalog() {
     }
     let rendered = render_skill_catalog(&catalog);
     assert!(
-        rendered.is_empty(),
-        "limit must continue with an empty listing, got {rendered}"
+        rendered.contains(SKILL_CATALOG_DISABLED),
+        "limit must report disable, got {rendered}"
+    );
+    assert!(
+        !rendered.contains(SKILL_CATALOG_BEGIN),
+        "limit must not publish a partial listing: {rendered}"
+    );
+    assert!(
+        !catalog.expose_load_skill(),
+        "limit must not keep load_skill registered"
+    );
+    assert!(
+        catalog
+            .diagnostics()
+            .iter()
+            .any(|d| d.kind == nanobuild_skills::SkillDiagnosticKind::Limit),
+        "limit must be visible in /skills diagnostics"
     );
 }

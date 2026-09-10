@@ -2855,12 +2855,19 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
     assert_eq!(code, 0);
 }
 
-fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<AtomicUsize>) {
+fn spawn_hanging_reconnect_handle() -> (
+    SessionHandle,
+    SessionEventSender,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = session_event_channel();
     let inject = event_tx.clone();
     let reconnects = Arc::new(AtomicUsize::new(0));
     let reconnect_count = reconnects.clone();
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let cancel_count = cancels.clone();
     tokio::spawn(async move {
         let mut held = None;
         while let Some(cmd) = cmd_rx.recv().await {
@@ -2876,6 +2883,7 @@ fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<A
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to } => {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact { respond_to } => {
@@ -2912,6 +2920,7 @@ fn spawn_hanging_reconnect_handle() -> (SessionHandle, SessionEventSender, Arc<A
         ),
         inject,
         reconnects,
+        cancels,
     )
 }
 
@@ -2926,7 +2935,7 @@ fn poison_servers(name: &str) -> Vec<McpServerInfo> {
 
 #[tokio::test]
 async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
-    let (handle, _inject, reconnects) = spawn_hanging_reconnect_handle();
+    let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -3011,13 +3020,13 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
 
 #[tokio::test]
 async fn stale_epoch_mcp_status_after_clear_does_not_update_new_session() {
-    let (handle, inject, _) = spawn_hanging_reconnect_handle();
+    let (handle, inject, _, _) = spawn_hanging_reconnect_handle();
     let cleared = Arc::new(AtomicUsize::new(0));
     let factory_cleared = cleared.clone();
     let factory: SessionFactory = Arc::new(move |_| {
         let factory_cleared = factory_cleared.clone();
         Box::pin(async move {
-            let (next, _, _) = spawn_hanging_reconnect_handle();
+            let (next, _, _, _) = spawn_hanging_reconnect_handle();
             factory_cleared.fetch_add(1, Ordering::SeqCst);
             PreparedSession::from_handle(next).await
         })
@@ -3162,7 +3171,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
 
 #[tokio::test]
 async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
-    let (handle, _inject, reconnects) = spawn_hanging_reconnect_handle();
+    let (handle, _inject, reconnects, cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -3236,6 +3245,10 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
     .await
     .expect("keyboard, ticks, and ctrl-c must be handled before reload completes");
     assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+    assert!(
+        cancels.load(Ordering::SeqCst) >= 1,
+        "idle skills reload must be cancellable with Ctrl-C"
+    );
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(Duration::from_secs(2), ui)

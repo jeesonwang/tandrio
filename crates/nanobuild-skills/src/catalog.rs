@@ -62,6 +62,10 @@ impl SkillCatalog {
             .any(|skill| skill.enabled && !skill.disable_model_invocation)
     }
 
+    pub fn expose_load_skill(&self) -> bool {
+        self.has_model_invocable() && self.model_listing().is_ok()
+    }
+
     pub fn user_invocable(&self, name: &str) -> Option<&SkillInfo> {
         self.get(name)
             .filter(|skill| skill.enabled && skill.user_invocable)

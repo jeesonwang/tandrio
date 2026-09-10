@@ -29,24 +29,23 @@ impl ExtensionRuntime {
         skills_config: SkillsConfig,
         skill_user_dir: Option<PathBuf>,
         skill_home: Option<PathBuf>,
+        skill_config_dir: Option<PathBuf>,
     ) -> Self {
         let discovery_roots = DiscoveryRoots {
             git_root: git_root(&cwd),
             cwd,
             user_dir: skill_user_dir,
             home: skill_home,
+            config_dir: skill_config_dir,
         };
-        let skills = Arc::new(match discover(&discovery_roots, &skills_config) {
-            Ok(catalog) => catalog,
-            Err(error) => SkillCatalog::from_error(error),
-        });
-        let mcp = if configs.values().any(|config| config.enabled) {
+        let skills = Arc::new(discover_catalog(&discovery_roots, &skills_config));
+        let mcp = if configs.is_empty() {
+            None
+        } else {
             Some(Arc::new(McpRuntime::new(
                 configs,
                 discovery_roots.cwd.clone(),
             )))
-        } else {
-            None
         };
         Self {
             mcp,
@@ -59,4 +58,62 @@ impl ExtensionRuntime {
 
 pub fn skill_extension_context(catalog: &SkillCatalog) -> String {
     render_skill_catalog(catalog)
+}
+
+fn discover_catalog(roots: &DiscoveryRoots, config: &SkillsConfig) -> SkillCatalog {
+    let run = || match discover(roots, config) {
+        Ok(catalog) => catalog,
+        Err(error) => SkillCatalog::from_error(error),
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run)
+        }
+        _ => run(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanobuild_mcp::McpServerStatus;
+
+    fn disabled_http(name: &str) -> McpServerConfig {
+        let mut config = McpServerConfig::http(name, "http://127.0.0.1:9/mcp");
+        config.enabled = false;
+        config
+    }
+
+    #[test]
+    fn empty_configs_do_not_build_runtime() {
+        let runtime = ExtensionRuntime::new(
+            BTreeMap::new(),
+            PathBuf::from("/tmp"),
+            SkillsConfig::default(),
+            None,
+            None,
+            None,
+        );
+        assert!(runtime.mcp.is_none());
+    }
+
+    #[test]
+    fn all_disabled_servers_still_build_runtime() {
+        let mut configs = BTreeMap::new();
+        configs.insert("docs".into(), disabled_http("docs"));
+        let runtime = ExtensionRuntime::new(
+            configs,
+            PathBuf::from("/tmp"),
+            SkillsConfig::default(),
+            None,
+            None,
+            None,
+        );
+        let mcp = runtime.mcp.expect("runtime for configured servers");
+        let status = mcp.status_list();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].name, "docs");
+        assert_eq!(status[0].status, McpServerStatus::Disabled);
+        assert!(!mcp.has_enabled_servers());
+    }
 }

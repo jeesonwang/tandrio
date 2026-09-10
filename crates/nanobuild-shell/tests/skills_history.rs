@@ -46,6 +46,7 @@ fn catalog_at(cwd: &Path) -> SkillCatalog {
             git_root: None,
             user_dir: None,
             home: None,
+            config_dir: None,
         },
         &SkillsConfig::default(),
     )

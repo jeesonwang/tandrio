@@ -70,11 +70,13 @@ enum FixtureMode {
     Json,
     Sse,
     Unauthorized,
+    UnauthorizedList,
     Forbidden,
     Redirect,
     OversizedJson,
     OversizedSse,
     Disconnect,
+    DyingGet,
 }
 
 #[derive(Clone, Debug)]
@@ -158,18 +160,13 @@ async fn handle_connection(mut stream: TcpStream, state: FixtureState) -> io::Re
         .expect("recorded")
         .push(request.clone());
     match state.mode {
-        FixtureMode::Unauthorized => {
-            write_response(
-                &mut stream,
-                401,
-                "Unauthorized",
-                &[
-                    ("WWW-Authenticate", r#"Bearer realm="mcp""#),
-                    ("Content-Length", "0"),
-                ],
-                b"",
-            )
-            .await
+        FixtureMode::Unauthorized => write_unauthorized(&mut stream).await,
+        FixtureMode::UnauthorizedList => {
+            if rpc_method(&request) == "tools/list" {
+                write_unauthorized(&mut stream).await
+            } else {
+                write_mcp_response(&mut stream, &request, false, None).await
+            }
         }
         FixtureMode::Forbidden => {
             write_response(
@@ -200,9 +197,50 @@ async fn handle_connection(mut stream: TcpStream, state: FixtureState) -> io::Re
         }
         FixtureMode::OversizedJson => write_oversized_json(&mut stream, &request).await,
         FixtureMode::OversizedSse => write_oversized_sse(&mut stream, &request).await,
-        FixtureMode::Json => write_mcp_response(&mut stream, &request, false).await,
-        FixtureMode::Sse => write_mcp_response(&mut stream, &request, true).await,
+        FixtureMode::DyingGet => {
+            if request.method == "GET" {
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "text/event-stream")],
+                    b": ping\n\n",
+                )
+                .await?;
+                stream.shutdown().await
+            } else {
+                write_mcp_response(&mut stream, &request, false, Some("dying-session")).await
+            }
+        }
+        FixtureMode::Json => write_mcp_response(&mut stream, &request, false, None).await,
+        FixtureMode::Sse => write_mcp_response(&mut stream, &request, true, None).await,
     }
+}
+
+async fn write_unauthorized(stream: &mut TcpStream) -> io::Result<()> {
+    write_response(
+        stream,
+        401,
+        "Unauthorized",
+        &[
+            ("WWW-Authenticate", r#"Bearer realm="mcp""#),
+            ("Content-Length", "0"),
+        ],
+        b"",
+    )
+    .await
+}
+
+fn rpc_method(request: &RecordedRequest) -> String {
+    serde_json::from_slice::<serde_json::Value>(&request.body)
+        .ok()
+        .and_then(|payload| {
+            payload
+                .get("method")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 async fn write_oversized_json(stream: &mut TcpStream, request: &RecordedRequest) -> io::Result<()> {
@@ -265,6 +303,7 @@ async fn write_mcp_response(
     stream: &mut TcpStream,
     request: &RecordedRequest,
     sse: bool,
+    session_id: Option<&str>,
 ) -> io::Result<()> {
     if request.method == "GET" || request.method == "DELETE" {
         return write_response(
@@ -392,17 +431,14 @@ async fn write_mcp_response(
         .await
     } else {
         let length = encoded.len().to_string();
-        write_response(
-            stream,
-            200,
-            "OK",
-            &[
-                ("Content-Type", "application/json"),
-                ("Content-Length", length.as_str()),
-            ],
-            &encoded,
-        )
-        .await
+        let mut headers = vec![
+            ("Content-Type", "application/json"),
+            ("Content-Length", length.as_str()),
+        ];
+        if let Some(session_id) = session_id {
+            headers.push(("Mcp-Session-Id", session_id));
+        }
+        write_response(stream, 200, "OK", &headers, &encoded).await
     }
 }
 
@@ -625,6 +661,18 @@ async fn unauthorized_is_auth_required_without_retry() {
 }
 
 #[tokio::test]
+async fn tools_list_401_is_auth_required() {
+    let fixture = RunningFixture::spawn(FixtureMode::UnauthorizedList).await;
+    let err = connect(http_config(&fixture.url))
+        .await
+        .expect_err("tools/list 401");
+    assert!(
+        matches!(err, McpError::AuthRequired(_)),
+        "tools/list 401 must be AuthRequired, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn forbidden_is_not_login_required() {
     let fixture = RunningFixture::spawn(FixtureMode::Forbidden).await;
     let err = connect(http_config(&fixture.url)).await.expect_err("403");
@@ -671,9 +719,12 @@ async fn oversized_json_fails_before_decode() {
     let mut config = http_config(&fixture.url);
     config.startup_timeout_sec = 3;
     let err = connect(config).await.expect_err("oversized json");
+    assert!(matches!(err, McpError::CatalogLimit(_)), "{err:?}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
-        matches!(err, McpError::CatalogLimit(_) | McpError::Transport(_)),
-        "{err:?}"
+        fixture.hits() <= 2,
+        "oversize must not start an SSE reconnect storm: {}",
+        fixture.hits()
     );
 }
 
@@ -683,10 +734,36 @@ async fn oversized_sse_fails_before_decode() {
     let mut config = http_config(&fixture.url);
     config.startup_timeout_sec = 3;
     let err = connect(config).await.expect_err("oversized sse");
+    assert!(matches!(err, McpError::CatalogLimit(_)), "{err:?}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
-        matches!(err, McpError::CatalogLimit(_) | McpError::Transport(_)),
-        "{err:?}"
+        fixture.hits() <= 2,
+        "oversize must not start an SSE reconnect storm: {}",
+        fixture.hits()
     );
+}
+
+#[tokio::test]
+async fn dying_get_stream_does_not_reconnect_at_two_hertz() {
+    let fixture = RunningFixture::spawn(FixtureMode::DyingGet).await;
+    let token_key = format!("NANOBUILD_MCP_HTTP_DYING_{}", std::process::id());
+    std::env::set_var(&token_key, "dying-secret");
+    let mut config = http_config(&fixture.url);
+    config.bearer_token_env_var = Some(token_key.clone());
+    let client = connect(config).await.expect("connect despite dying GET");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let gets = fixture
+        .recorded()
+        .into_iter()
+        .filter(|request| request.method == "GET")
+        .count();
+    client.shutdown().await.expect("shutdown");
+    std::env::remove_var(&token_key);
+    assert!(
+        gets <= 6,
+        "exponential backoff must keep GET reconnects bounded over 3s, got {gets}"
+    );
+    assert!(gets >= 1, "the GET notification stream must be attempted");
 }
 
 #[tokio::test]

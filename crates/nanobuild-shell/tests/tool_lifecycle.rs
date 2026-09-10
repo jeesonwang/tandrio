@@ -935,6 +935,74 @@ async fn task_panic_emits_failed_once() {
     assert!(!results[0].1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_panic_finishes_while_sibling_is_still_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Notify::new());
+    let boom = FixtureTool::panicking("read_file");
+    let hang = FixtureTool::gated("grep", "slow", gate.clone());
+    let (ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        mvp_with([boom, hang]),
+    )
+    .await;
+    let exec = tokio::spawn(async move {
+        run_tool_calls(
+            vec![
+                tool_call("a", "read_file", r#"{"target_file":"x"}"#),
+                tool_call("b", "grep", r#"{}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    let mut events = Vec::new();
+    timeout(
+        Duration::from_secs(2),
+        recv_until(
+            &mut rx,
+            &mut events,
+            |event| matches!(event, SessionEvent::ToolFinished { call_id, .. } if call_id == "a"),
+        ),
+    )
+    .await
+    .expect("panic tool must finish without waiting for the sibling");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::ToolFinished {
+                call_id,
+                outcome: InvocationOutcome::Failed,
+                ..
+            } if call_id == "a"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            SessionEvent::ToolFinished { call_id, .. } if call_id == "b"
+        )),
+        "hanging sibling must still be running: {events:?}"
+    );
+    gate.notify_one();
+    let batch = timeout(Duration::from_secs(2), exec)
+        .await
+        .expect("batch should finish after sibling is released")
+        .expect("join");
+    assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+    let results = persisted_results(&chat).await;
+    assert!(
+        results
+            .iter()
+            .any(|(id, _, outcome, _)| id == "a" && *outcome == Some(InvocationOutcome::Failed)),
+        "{results:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_bash_finishes_while_pump_still_emits_deltas() {

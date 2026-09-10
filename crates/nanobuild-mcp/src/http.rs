@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,15 +24,76 @@ use sse_stream::{Sse, SseStream};
 use crate::config::{McpError, ResolvedHttpConfig};
 use crate::MAX_RPC_MESSAGE_BYTES;
 
+const STABLE_STREAM_THRESHOLD: Duration = Duration::from_secs(2);
+const BASE_DELAY: Duration = Duration::from_millis(500);
+const MAX_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct ThrottleState {
+    last_established: Option<tokio::time::Instant>,
+    consecutive_rapid: u32,
+}
+
+impl ThrottleState {
+    fn delay_for_attempt(attempt: u32) -> Duration {
+        let exp = attempt.saturating_sub(2).min(6);
+        (BASE_DELAY * 2u32.pow(exp)).min(MAX_DELAY)
+    }
+
+    fn plan_delay(&mut self, now: tokio::time::Instant) -> Option<Duration> {
+        let rapid = self
+            .last_established
+            .is_some_and(|at| now.saturating_duration_since(at) < STABLE_STREAM_THRESHOLD);
+        if rapid {
+            self.consecutive_rapid = self.consecutive_rapid.saturating_add(1);
+        } else {
+            self.consecutive_rapid = 0;
+        }
+        if self.consecutive_rapid < 2 {
+            None
+        } else {
+            Some(Self::delay_for_attempt(self.consecutive_rapid))
+        }
+    }
+
+    fn mark_established(&mut self, at: tokio::time::Instant) {
+        self.last_established = Some(at);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BoundedHttpClient {
     inner: reqwest::Client,
     exceeded: Arc<AtomicBool>,
+    throttle: Arc<Mutex<ThrottleState>>,
 }
 
 impl BoundedHttpClient {
     fn new(inner: reqwest::Client, exceeded: Arc<AtomicBool>) -> Self {
-        Self { inner, exceeded }
+        Self {
+            inner,
+            exceeded,
+            throttle: Arc::new(Mutex::new(ThrottleState::default())),
+        }
+    }
+
+    async fn throttle_get_stream(&self) {
+        let delay = {
+            let mut state = self.throttle.lock().unwrap_or_else(|err| err.into_inner());
+            state.plan_delay(tokio::time::Instant::now())
+        };
+        if let Some(delay) = delay {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+
+    fn mark_stream_established(&self) {
+        self.throttle
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .mark_established(tokio::time::Instant::now());
     }
 }
 
@@ -158,7 +219,8 @@ fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
 struct EventByteLimiter {
     max: usize,
     current: usize,
-    last_was_lf: bool,
+    last_was_break: bool,
+    pending_cr: bool,
 }
 
 impl EventByteLimiter {
@@ -166,31 +228,46 @@ impl EventByteLimiter {
         Self {
             max,
             current: 0,
-            last_was_lf: false,
+            last_was_break: false,
+            pending_cr: false,
         }
     }
 
     fn observe(&mut self, chunk: &[u8]) -> Result<(), ()> {
         for &byte in chunk {
-            if byte == b'\n' {
-                if self.last_was_lf {
-                    self.current = 0;
-                } else {
-                    self.current = self.current.saturating_add(1);
-                    if self.current > self.max {
-                        return Err(());
-                    }
-                }
-                self.last_was_lf = true;
-            } else {
-                self.last_was_lf = false;
-                self.current = self.current.saturating_add(1);
-                if self.current > self.max {
-                    return Err(());
-                }
-            }
+            self.observe_byte(byte)?;
         }
         Ok(())
+    }
+
+    fn observe_byte(&mut self, byte: u8) -> Result<(), ()> {
+        // SSE line breaks are LF, CR, or CRLF. CRLF is one terminator, so a
+        // pending CR plus LF must not look like two consecutive breaks.
+        if self.pending_cr && byte == b'\n' {
+            self.pending_cr = false;
+            return Ok(());
+        }
+        self.pending_cr = byte == b'\r';
+        if byte == b'\r' || byte == b'\n' {
+            if self.last_was_break {
+                self.current = 0;
+            } else {
+                self.add(1)?;
+            }
+            self.last_was_break = true;
+            return Ok(());
+        }
+        self.last_was_break = false;
+        self.add(1)
+    }
+
+    fn add(&mut self, n: usize) -> Result<(), ()> {
+        self.current = self.current.saturating_add(n);
+        if self.current > self.max {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -391,6 +468,13 @@ impl StreamableHttpClient for BoundedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        if self.exceeded.load(Ordering::SeqCst) {
+            return Err(StreamableHttpError::Io(limit_error()));
+        }
+        self.throttle_get_stream().await;
+        if self.exceeded.load(Ordering::SeqCst) {
+            return Err(StreamableHttpError::Io(limit_error()));
+        }
         let mut request = self
             .inner
             .get(uri.as_ref())
@@ -416,6 +500,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             return Err(StreamableHttpError::UnexpectedContentType(content_type));
         }
         let max_size = max_sse_event_size.min(MAX_RPC_MESSAGE_BYTES);
+        self.mark_stream_established();
         Ok(bounded_sse_stream(
             response.bytes_stream(),
             Arc::clone(&self.exceeded),
@@ -442,5 +527,113 @@ pub(crate) fn classify_http_init(
     match err {
         rmcp::service::ClientInitializeError::Cancelled => McpError::Cancelled,
         other => McpError::Transport(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EventByteLimiter, ThrottleState, BASE_DELAY, MAX_DELAY, STABLE_STREAM_THRESHOLD};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn rapid_sse_reconnects_use_exponential_backoff_capped_at_30s() {
+        let mut state = ThrottleState::default();
+        let start = tokio::time::Instant::now();
+        state.mark_established(start);
+        let now = start + Duration::from_millis(1);
+        assert_eq!(
+            state.plan_delay(now),
+            None,
+            "first rapid death reconnects immediately"
+        );
+        assert_eq!(
+            state.plan_delay(now),
+            Some(BASE_DELAY),
+            "second consecutive rapid death waits 500ms"
+        );
+        assert_eq!(state.plan_delay(now), Some(Duration::from_secs(1)));
+        assert_eq!(state.plan_delay(now), Some(Duration::from_secs(2)));
+        for _ in 0..8 {
+            let delay = state.plan_delay(now).expect("backoff continues");
+            assert!(delay <= MAX_DELAY, "{delay:?}");
+        }
+        assert_eq!(state.plan_delay(now), Some(MAX_DELAY));
+    }
+
+    #[tokio::test]
+    async fn stable_sse_streams_reset_backoff() {
+        let mut state = ThrottleState::default();
+        let start = tokio::time::Instant::now();
+        state.mark_established(start);
+        let rapid = start + Duration::from_millis(1);
+        assert_eq!(state.plan_delay(rapid), None);
+        assert_eq!(state.plan_delay(rapid), Some(BASE_DELAY));
+        let stable = rapid + STABLE_STREAM_THRESHOLD + Duration::from_millis(1);
+        state.mark_established(stable);
+        let later = stable + STABLE_STREAM_THRESHOLD + Duration::from_millis(1);
+        assert_eq!(state.plan_delay(later), None);
+        assert_eq!(state.plan_delay(later), None);
+    }
+
+    #[test]
+    fn lf_event_separators_reset_the_byte_count() {
+        let mut limiter = EventByteLimiter::new(32);
+        for _ in 0..8 {
+            limiter
+                .observe(b"data: hello\n\n")
+                .expect("each LF-delimited event is under the cap");
+        }
+    }
+
+    #[test]
+    fn crlf_event_separators_reset_the_byte_count() {
+        let mut limiter = EventByteLimiter::new(32);
+        for _ in 0..8 {
+            limiter
+                .observe(b"data: hello\r\n\r\n")
+                .expect("each CRLF-delimited event is under the cap");
+        }
+    }
+
+    #[test]
+    fn crlf_events_split_across_chunks_still_reset() {
+        let mut limiter = EventByteLimiter::new(32);
+        limiter.observe(b"data: hello\r\n").unwrap();
+        limiter.observe(b"\r\n").unwrap();
+        limiter.observe(b"data: hello\r").unwrap();
+        limiter.observe(b"\n\r\n").unwrap();
+        limiter
+            .observe(b"data: hello\r\n\r\n")
+            .expect("chunked CRLF events must not accumulate");
+    }
+
+    #[test]
+    fn a_single_oversize_crlf_event_still_fails() {
+        let mut limiter = EventByteLimiter::new(8);
+        let mut event = b"data: ".to_vec();
+        event.extend(std::iter::repeat_n(b'x', 16));
+        event.extend_from_slice(b"\r\n\r\n");
+        assert!(limiter.observe(&event).is_err());
+    }
+
+    #[test]
+    fn cr_event_separators_reset_the_byte_count() {
+        let mut limiter = EventByteLimiter::new(32);
+        for _ in 0..8 {
+            limiter
+                .observe(b"data: hello\r\r")
+                .expect("each CR-delimited event is under the cap");
+        }
+    }
+
+    #[test]
+    fn cr_events_split_across_chunks_still_reset() {
+        let mut limiter = EventByteLimiter::new(32);
+        limiter.observe(b"data: hello\r").unwrap();
+        limiter.observe(b"\r").unwrap();
+        limiter.observe(b"data: hello\r").unwrap();
+        limiter
+            .observe(b"\rdata: hello\r\r")
+            .expect("chunked CR events must not accumulate");
     }
 }
