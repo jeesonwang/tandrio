@@ -761,7 +761,7 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert('/');
         assert_eq!(box_.selected_slash().map(|e| e.command), Some("/help"));
-        box_.select_slash(8);
+        box_.select_slash(11);
         assert_eq!(box_.selected_slash().map(|e| e.command), Some("/exit"));
         assert_eq!(box_.buffer(), "/");
         box_.select_slash(2);

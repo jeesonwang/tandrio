@@ -29,7 +29,7 @@ impl PermissionHandle for HeadlessPermission {
         _summary: &str,
         _grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        PermissionDecision::Cancelled
+        PermissionDecision::Deny
     }
 
     fn set_bypass(&self, on: bool) {
@@ -57,5 +57,19 @@ impl PermissionHandle for HeadlessPermission {
             .lock()
             .expect("permission grants")
             .contains(grant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsatisfied_ask_returns_deny_not_cancelled() {
+        let permission = HeadlessPermission::new(false);
+        assert_eq!(
+            permission.request("docs__echo", "preview", None).await,
+            PermissionDecision::Deny
+        );
     }
 }

@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 chrono = { workspace = true }
 dirs = { workspace = true }
+nanobuild-skills = { path = "../nanobuild-skills" }
 nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }
 
 [dev-dependencies]
+nanobuild-skills = { path = "../nanobuild-skills" }
 tempfile = { workspace = true }

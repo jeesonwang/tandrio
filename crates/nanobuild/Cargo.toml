@@ -18,8 +18,10 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 nanobuild-agent = { path = "../nanobuild-agent" }
 nanobuild-chat = { path = "../nanobuild-chat" }
+nanobuild-mcp = { path = "../nanobuild-mcp" }
 nanobuild-sampler = { path = "../nanobuild-sampler" }
 nanobuild-shell = { path = "../nanobuild-shell" }
+nanobuild-skills = { path = "../nanobuild-skills" }
 nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }
 ratatui = { workspace = true }
@@ -38,8 +40,11 @@ vte = { workspace = true }
 clap = { workspace = true }
 nanobuild-agent = { path = "../nanobuild-agent" }
 nanobuild-chat = { path = "../nanobuild-chat" }
+nanobuild-mcp = { path = "../nanobuild-mcp" }
 nanobuild-sampler = { path = "../nanobuild-sampler", features = ["test-util"] }
 nanobuild-shell = { path = "../nanobuild-shell" }
+nanobuild-skills = { path = "../nanobuild-skills" }
+nanobuild-tools = { path = "../nanobuild-tools" }
 nanobuild-types = { path = "../nanobuild-types" }
 tempfile = { workspace = true }
 tokio = { workspace = true }

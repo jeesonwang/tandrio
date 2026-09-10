@@ -403,7 +403,9 @@ impl ScrollbackCache {
             target,
             interactive: matches!(
                 entry.snapshot,
-                TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+                TranscriptEntry::Thought { .. }
+                    | TranscriptEntry::Tool { .. }
+                    | TranscriptEntry::User { skill: Some(_), .. }
             ),
             interactive_header: line.interactive_header,
         })
@@ -427,7 +429,9 @@ impl ScrollbackCache {
                 None => {
                     if matches!(
                         entry.snapshot,
-                        TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. }
+                        TranscriptEntry::Thought { .. }
+                            | TranscriptEntry::Tool { .. }
+                            | TranscriptEntry::User { skill: Some(_), .. }
                     ) {
                         out.push(InteractionTarget::Member(entry.id));
                     }
@@ -984,6 +988,7 @@ mod tests {
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
+    use nanobuild_types::InvocationOutcome;
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -1065,6 +1070,11 @@ mod tests {
                 call_id: call_id.into(),
                 name: name.into(),
                 ok,
+                outcome: if ok {
+                    InvocationOutcome::Succeeded
+                } else {
+                    InvocationOutcome::Failed
+                },
                 summary: summary.into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -1106,6 +1116,7 @@ mod tests {
                 call_id: call_id.into(),
                 name: "list_dir".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: root.into(),
                 preview: root.into(),
                 preview_truncated: false,
@@ -1144,6 +1155,7 @@ mod tests {
                 call_id: call_id.into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: path.into(),
                 preview: content.into(),
                 preview_truncated: false,
@@ -1171,6 +1183,7 @@ mod tests {
                 call_id: name.into(),
                 name: name.into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: summary.into(),
                 preview: output.into(),
                 preview_truncated: false,
@@ -1281,6 +1294,7 @@ mod tests {
                 call_id: call_id.into(),
                 name: "grep".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "needle".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -2418,6 +2432,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "run\n$ echo".into(),
                 preview: output.into(),
                 preview_truncated: false,
@@ -2452,6 +2467,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "run\n$ echo".into(),
                 preview: output.into(),
                 preview_truncated: false,
@@ -2578,6 +2594,7 @@ mod tests {
                 call_id: "r1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "a.rs".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3213,6 +3230,7 @@ mod tests {
                 call_id: call_id.into(),
                 name: name.into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: name.into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3336,6 +3354,7 @@ mod tests {
                     call_id: "c".into(),
                     name: name.into(),
                     ok: true,
+                    outcome: InvocationOutcome::Succeeded,
                     summary: name.into(),
                     preview: String::new(),
                     preview_truncated: false,
@@ -3413,6 +3432,7 @@ mod tests {
                 call_id: "r1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "a.rs".into(),
                 preview: String::new(),
                 preview_truncated: false,

@@ -1,14 +1,19 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use nanobuild_types::ToolSpec;
 
 use ignore::gitignore::Gitignore;
 
 use crate::agents_md::AgentsMdTracker;
-use crate::dispatch::{ErasedTool, ToolAdapter};
+use nanobuild_skills::SkillCatalog;
+
+use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
+use crate::implementations::load_skill::LoadSkillTool;
+use crate::registry::{
+    RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
+};
 use crate::shell_state::ShellState;
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
@@ -48,7 +53,7 @@ impl BashRegistry {
 }
 
 pub struct ToolBridge {
-    tools: HashMap<String, Arc<dyn ErasedTool>>,
+    registry: RwLock<ToolSnapshot>,
     pub bash: Arc<BashRegistry>,
     pub tasks: Arc<TaskRegistry>,
     shell_state: Arc<Mutex<ShellState>>,
@@ -59,7 +64,7 @@ pub struct ToolBridge {
 impl ToolBridge {
     pub fn new() -> Self {
         Self {
-            tools: HashMap::new(),
+            registry: RwLock::new(ToolSnapshot::default()),
             bash: Arc::new(BashRegistry::new()),
             tasks: Arc::new(TaskRegistry::new()),
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
@@ -149,17 +154,68 @@ impl ToolBridge {
     }
 
     pub fn register<T: Tool>(&mut self, tool: T) {
-        let adapter = ToolAdapter(tool);
-        self.tools
-            .insert(adapter.id().to_string(), Arc::new(adapter));
+        let registered = RegisteredTool {
+            tool: Arc::new(ToolAdapter(tool)),
+            origin: ToolOrigin::Builtin,
+            access: RegistrationAccess::Builtin,
+        };
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry
+            .insert_host(registered)
+            .expect("register builtin tool");
+        *registry = next;
+    }
+
+    pub fn register_skill_loader(&mut self, catalog: Arc<SkillCatalog>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry
+            .insert_host(skill_loader_registration(catalog))
+            .expect("register skill loader");
+        *registry = next;
+    }
+
+    pub fn replace_skill_loader(&self, catalog: Arc<SkillCatalog>) {
+        self.set_skill_loader(Some(catalog));
+    }
+
+    pub fn set_skill_loader(&self, catalog: Option<Arc<SkillCatalog>>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = match catalog {
+            Some(catalog) => {
+                let registered = skill_loader_registration(catalog);
+                if registry.contains("load_skill") {
+                    registry.replace_skill_loader(registered)
+                } else {
+                    registry.insert_host(registered)
+                }
+            }
+            None => Ok(registry.clear_skill_loader()),
+        }
+        .expect("set skill loader");
+        *registry = next;
+    }
+
+    pub fn snapshot(&self) -> ToolSnapshot {
+        self.registry.read().expect("tool registry").clone()
+    }
+
+    pub fn replace_mcp_tools(
+        &self,
+        generation: u64,
+        tools: Vec<RegisteredTool>,
+    ) -> Result<(), RegistrationError> {
+        let mut registry = self.registry.write().expect("tool registry");
+        let next = registry.replace_mcp(generation, tools)?;
+        *registry = next;
+        Ok(())
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|tool| tool.definition()).collect()
+        self.registry.read().expect("tool registry").definitions()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.registry.read().expect("tool registry").contains(name)
     }
 
     pub async fn call(
@@ -169,14 +225,7 @@ impl ToolBridge {
         args_json: serde_json::Value,
         _call_id: &str,
     ) -> ToolRunResult {
-        match self.tools.get(name) {
-            Some(tool) => tool.call(ctx, args_json).await,
-            None => ToolRunResult::new(
-                false,
-                format!("unknown tool: {name}"),
-                format!("unknown tool: {name}"),
-            ),
-        }
+        self.snapshot().call(ctx, name, args_json).await
     }
 
     pub fn kill_foreground_bash(&self) {
@@ -191,5 +240,13 @@ impl ToolBridge {
 impl Default for ToolBridge {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn skill_loader_registration(catalog: Arc<SkillCatalog>) -> RegisteredTool {
+    RegisteredTool {
+        tool: Arc::new(ToolAdapter(LoadSkillTool::new(Arc::clone(&catalog)))),
+        origin: ToolOrigin::SkillLoader,
+        access: RegistrationAccess::Skill { catalog },
     }
 }

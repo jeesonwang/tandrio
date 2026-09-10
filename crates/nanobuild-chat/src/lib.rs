@@ -18,7 +18,7 @@ pub use persist::{ensure_private_session_dir, validate_jsonl_items};
 pub use session_id::{
     create_session_file, cwd_hash, latest_session_path, list_session_paths, sessions_dir,
 };
-pub use usage::{estimate_items_tokens, TokenLedger};
+pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {

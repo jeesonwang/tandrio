@@ -1,0 +1,59 @@
+[package]
+name = "nanobuild-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fixture-server = ["rmcp/server", "rmcp/transport-io"]
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = "1"
+futures = { workspace = true }
+http = "1"
+nanobuild-tools = { path = "../nanobuild-tools" }
+nanobuild-types = { path = "../nanobuild-types" }
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls",
+    "stream",
+] }
+rmcp = { version = "=3.2.0", default-features = false, features = [
+    "client",
+    "reqwest",
+    "transport-async-rw",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sse-stream = "0.2"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+nanobuild-tools = { path = "../nanobuild-tools" }
+rmcp = { version = "=3.2.0", default-features = false, features = ["client"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+
+[[bin]]
+name = "nanobuild_mcp_fixture_server"
+path = "src/bin/fixture_server.rs"
+required-features = ["fixture-server"]
+
+[[bin]]
+name = "nanobuild_mcp_fixture_fault"
+path = "src/bin/fixture_fault.rs"

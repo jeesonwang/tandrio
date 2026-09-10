@@ -2,10 +2,11 @@ use serde_json::Value;
 
 use crate::implementations::search_replace::{cap_hunks, structured_edit, SearchReplaceArgs};
 use crate::paths::{resolve_path, workspace_display_path};
+use crate::registry::RegisteredTool;
 use crate::tool::ToolContext;
 use crate::{
-    clamp_display_text, EditDisplay, EditKind, ExecuteDisplay, PermissionPreview, ToolDisplayData,
-    MAX_DISPLAY_BYTES,
+    clamp_display_text, mcp_display_from_origin, mcp_header_summary, EditDisplay, EditKind,
+    ExecuteDisplay, PermissionPreview, ToolDisplayData, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
 };
 
 pub async fn permission_preview(
@@ -41,6 +42,26 @@ pub async fn permission_preview(
     }
 }
 
+pub async fn permission_preview_for(
+    ctx: &ToolContext,
+    call_id: &str,
+    registered: &RegisteredTool,
+    args: &Value,
+) -> PermissionPreview {
+    if let Some(display) = mcp_display_from_origin(&registered.origin, args, None) {
+        let (server, tool) = match &display {
+            ToolDisplayData::Mcp(mcp) => (mcp.server.clone(), mcp.tool.clone()),
+            _ => unreachable!("mcp_display_from_origin returns Mcp"),
+        };
+        return PermissionPreview {
+            call_id: call_id.to_string(),
+            summary: mcp_header_summary(&server, &tool, MCP_STATUS_RUNNING),
+            display: Some(display),
+        };
+    }
+    permission_preview(ctx, call_id, registered.tool.id(), args).await
+}
+
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
     match name {
         "search_replace" => search_replace_summary(ctx, args).await,
@@ -66,6 +87,12 @@ pub fn tool_argument_summary(cwd: &std::path::Path, name: &str, args: &Value) ->
         "read_file" => Some(path_argument_summary(cwd, args, "target_file")),
         "list_dir" => Some(path_argument_summary(cwd, args, "target_directory")),
         "grep" => Some(grep_summary(cwd, args)),
+        "load_skill" => Some(
+            args.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
         _ => None,
     }
 }

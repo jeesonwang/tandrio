@@ -10,23 +10,28 @@ mod stationarity;
 pub mod tool_calls;
 pub mod turn;
 
-pub use commands::{RewindReport, SessionCommand, TurnOutcome};
+pub use commands::{
+    ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
+};
 pub use events::{
     session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender,
     SessionOperation, SubscribeError,
 };
-pub use handle::SessionHandle;
+pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use spawn::spawn;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use nanobuild_sampler::{SamplerHandle, SamplingEvent};
+use nanobuild_skills::{discover, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +64,8 @@ pub struct TurnCtx {
     pub max_turns: Option<u32>,
     /// Shared state used to coordinate rewind operations.
     pub rewind: Arc<RewindState>,
+    /// Session-level MCP/Skill fixture. Disabled unless tests declare enabled servers.
+    pub extensions: ExtensionOps,
 }
 
 pub struct RunningTurn {
@@ -78,7 +85,657 @@ impl TurnCtx {
         let Ok(ledger) = self.chat.usage_snapshot().await else {
             return;
         };
-        let used = ledger.effective_input_tokens(nanobuild_chat::estimate_items_tokens(&items));
+        let context = crate::skill_extension_context(&self.extensions.skills());
+        let estimate =
+            nanobuild_chat::estimate_items_tokens_with_extension_context(&items, &context);
+        let used = ledger.effective_input_tokens(estimate);
         let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionServerStatus {
+    Disabled,
+    Connecting,
+    Ready,
+    Failed,
+    AuthRequired,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionSnapshot {
+    pub epoch: u64,
+    pub generation: u64,
+    pub operation_id: Option<String>,
+    pub in_flight: Option<ExtensionOperationKind>,
+    pub status: ExtensionServerStatus,
+    pub dirty: bool,
+}
+
+struct ExtensionOpsInner {
+    runtime: Option<Arc<McpRuntime>>,
+    skills: Mutex<Arc<SkillCatalog>>,
+    skills_config: Mutex<SkillsConfig>,
+    skill_roots: Mutex<DiscoveryRoots>,
+    has_enabled_mcp: bool,
+    hang_initialize: bool,
+    hang_refresh: bool,
+    fail_refresh: bool,
+    epoch: AtomicU64,
+    generation: AtomicU64,
+    dirty: AtomicBool,
+    initialize_started: AtomicU64,
+    refresh_started: AtomicU64,
+    wait_for_extensions: AtomicU64,
+    in_flight_initialize: AtomicBool,
+    in_flight_refresh: AtomicBool,
+    status: Mutex<ExtensionServerStatus>,
+    operation_id: Mutex<Option<String>>,
+    in_flight_kind: Mutex<Option<ExtensionOperationKind>>,
+    progress: Notify,
+    release_initialize: Notify,
+    release_refresh: Notify,
+    lifetime: CancellationToken,
+    replace_mcp_generations: Mutex<Vec<u64>>,
+    hang_skills_reload: AtomicBool,
+    skills_reload_released: AtomicBool,
+    skills_reload_lock: Mutex<()>,
+    skills_reload_cv: Condvar,
+    skills_reload_started: AtomicU64,
+    skills_published: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct ExtensionOps {
+    inner: Arc<ExtensionOpsInner>,
+}
+
+impl ExtensionOps {
+    pub fn disabled() -> Self {
+        Self::new(false, false, false)
+    }
+
+    pub fn hanging_initialize() -> Self {
+        Self::new(true, true, false)
+    }
+
+    pub fn enabled() -> Self {
+        Self::new(true, false, false)
+    }
+
+    pub fn hanging_refresh() -> Self {
+        Self::new(true, false, true)
+    }
+
+    pub fn failing_refresh() -> Self {
+        Self::with_flags(true, false, false, true)
+    }
+
+    pub fn from_runtime(runtime: Arc<McpRuntime>) -> Self {
+        let enabled = runtime.has_enabled_servers();
+        Self::with_runtime(Some(runtime), enabled, false, false, false)
+    }
+
+    fn new(has_enabled_mcp: bool, hang_initialize: bool, hang_refresh: bool) -> Self {
+        Self::with_flags(has_enabled_mcp, hang_initialize, hang_refresh, false)
+    }
+
+    fn with_flags(
+        has_enabled_mcp: bool,
+        hang_initialize: bool,
+        hang_refresh: bool,
+        fail_refresh: bool,
+    ) -> Self {
+        Self::with_runtime(
+            None,
+            has_enabled_mcp,
+            hang_initialize,
+            hang_refresh,
+            fail_refresh,
+        )
+    }
+
+    fn with_runtime(
+        runtime: Option<Arc<McpRuntime>>,
+        has_enabled_mcp: bool,
+        hang_initialize: bool,
+        hang_refresh: bool,
+        fail_refresh: bool,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ExtensionOpsInner {
+                runtime,
+                skills: Mutex::new(Arc::new(SkillCatalog::default())),
+                skills_config: Mutex::new(SkillsConfig::default()),
+                skill_roots: Mutex::new(DiscoveryRoots::default()),
+                has_enabled_mcp,
+                hang_initialize,
+                hang_refresh,
+                fail_refresh,
+                epoch: AtomicU64::new(1),
+                generation: AtomicU64::new(0),
+                dirty: AtomicBool::new(false),
+                initialize_started: AtomicU64::new(0),
+                refresh_started: AtomicU64::new(0),
+                wait_for_extensions: AtomicU64::new(0),
+                in_flight_initialize: AtomicBool::new(false),
+                in_flight_refresh: AtomicBool::new(false),
+                status: Mutex::new(ExtensionServerStatus::Disabled),
+                operation_id: Mutex::new(None),
+                in_flight_kind: Mutex::new(None),
+                progress: Notify::new(),
+                release_initialize: Notify::new(),
+                release_refresh: Notify::new(),
+                lifetime: CancellationToken::new(),
+                replace_mcp_generations: Mutex::new(Vec::new()),
+                hang_skills_reload: AtomicBool::new(false),
+                skills_reload_released: AtomicBool::new(false),
+                skills_reload_lock: Mutex::new(()),
+                skills_reload_cv: Condvar::new(),
+                skills_reload_started: AtomicU64::new(0),
+                skills_published: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn hanging_skills_reload() -> Self {
+        let ops = Self::disabled();
+        ops.inner.hang_skills_reload.store(true, Ordering::SeqCst);
+        ops
+    }
+
+    pub fn release_skills_reload(&self) {
+        self.inner
+            .skills_reload_released
+            .store(true, Ordering::SeqCst);
+        self.inner.skills_reload_cv.notify_all();
+    }
+
+    pub fn skills_reload_started(&self) -> u64 {
+        self.inner.skills_reload_started.load(Ordering::SeqCst)
+    }
+
+    pub fn skills_published(&self) -> u64 {
+        self.inner.skills_published.load(Ordering::SeqCst)
+    }
+
+    pub fn has_enabled_mcp_servers(&self) -> bool {
+        self.inner.has_enabled_mcp
+    }
+
+    pub fn snapshot(&self) -> ExtensionSnapshot {
+        ExtensionSnapshot {
+            epoch: self.inner.epoch.load(Ordering::SeqCst),
+            generation: self.generation(),
+            operation_id: self
+                .inner
+                .operation_id
+                .lock()
+                .expect("operation_id")
+                .clone(),
+            in_flight: *self.inner.in_flight_kind.lock().expect("in_flight_kind"),
+            status: *self.inner.status.lock().expect("status"),
+            dirty: self.is_dirty(),
+        }
+    }
+
+    pub fn mcp_snapshot(&self) -> Option<nanobuild_mcp::McpRuntimeSnapshot> {
+        self.inner
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.snapshot())
+    }
+
+    pub fn mcp_status(&self) -> Vec<nanobuild_mcp::McpServerInfo> {
+        self.inner
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.status_list())
+            .unwrap_or_default()
+    }
+
+    pub fn mark_dirty(&self) {
+        if let Some(runtime) = &self.inner.runtime {
+            for (name, status) in runtime.snapshot().statuses {
+                if status == McpServerStatus::Ready {
+                    runtime.mark_dirty(&name);
+                }
+            }
+            return;
+        }
+        self.inner.dirty.store(true, Ordering::SeqCst);
+    }
+
+    fn is_dirty(&self) -> bool {
+        if let Some(runtime) = &self.inner.runtime {
+            runtime.is_dirty()
+        } else {
+            self.inner.dirty.load(Ordering::SeqCst)
+        }
+    }
+
+    pub fn initialize_started(&self) -> u64 {
+        self.inner.initialize_started.load(Ordering::SeqCst)
+    }
+
+    pub fn refresh_started(&self) -> u64 {
+        self.inner.refresh_started.load(Ordering::SeqCst)
+    }
+
+    pub fn wait_for_extensions_entered(&self) -> u64 {
+        self.inner.wait_for_extensions.load(Ordering::SeqCst)
+    }
+
+    pub fn mcp_replace_generations(&self) -> Vec<u64> {
+        self.inner
+            .replace_mcp_generations
+            .lock()
+            .expect("replace_mcp_generations")
+            .clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        if let Some(runtime) = &self.inner.runtime {
+            runtime.snapshot().generation
+        } else {
+            self.inner.generation.load(Ordering::SeqCst)
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_epoch(&self, epoch: u64) {
+        self.inner.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn shutdown_runtime(&self) {
+        self.inner.lifetime.cancel();
+        if let Some(runtime) = &self.inner.runtime {
+            let _ = runtime.shutdown().await;
+        }
+        self.force_clear_in_flight();
+    }
+
+    pub(crate) fn force_clear_in_flight(&self) {
+        self.inner
+            .in_flight_initialize
+            .store(false, Ordering::SeqCst);
+        self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = None;
+        *self.inner.operation_id.lock().expect("operation_id") = None;
+        let mut status = self.inner.status.lock().expect("status");
+        if *status == ExtensionServerStatus::Connecting {
+            *status = ExtensionServerStatus::Stopped;
+        }
+        self.inner.progress.notify_waiters();
+    }
+
+    pub(crate) fn begin_operation(
+        &self,
+        operation_id: &str,
+        kind: ExtensionOperationKind,
+        connecting: bool,
+        server: Option<&str>,
+    ) {
+        *self.inner.operation_id.lock().expect("operation_id") = Some(operation_id.to_string());
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = Some(kind);
+        if kind == ExtensionOperationKind::Initialize {
+            self.inner
+                .in_flight_initialize
+                .store(true, Ordering::SeqCst);
+            self.inner.initialize_started.fetch_add(1, Ordering::SeqCst);
+        }
+        if connecting {
+            if let Some(runtime) = &self.inner.runtime {
+                runtime.mark_connecting(server);
+            }
+            *self.inner.status.lock().expect("status") = ExtensionServerStatus::Connecting;
+        }
+        self.inner.progress.notify_waiters();
+    }
+
+    pub(crate) fn has_in_flight_initialize(&self) -> bool {
+        self.inner.in_flight_initialize.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_in_flight_refresh(&self) -> bool {
+        self.inner.in_flight_refresh.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_in_flight_extension_op(&self) -> bool {
+        self.inner
+            .in_flight_kind
+            .lock()
+            .expect("in_flight_kind")
+            .is_some()
+    }
+
+    pub(crate) fn should_wait_for_extensions(&self) -> bool {
+        self.has_in_flight_initialize()
+            || self.has_in_flight_refresh()
+            || self.has_in_flight_extension_op()
+    }
+
+    pub(crate) fn note_wait_for_extensions(&self) {
+        self.inner
+            .wait_for_extensions
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn start_refresh_if_dirty(&self) -> bool {
+        if !self.inner.has_enabled_mcp {
+            return false;
+        }
+        if !self.is_dirty() {
+            return false;
+        }
+        if self.should_wait_for_extensions() {
+            return false;
+        }
+        self.inner.in_flight_refresh.store(true, Ordering::SeqCst);
+        self.inner.refresh_started.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    pub fn skills(&self) -> Arc<SkillCatalog> {
+        self.inner.skills.lock().expect("skills").clone()
+    }
+
+    pub fn replace_skills(&self, catalog: Arc<SkillCatalog>) {
+        *self.inner.skills.lock().expect("skills") = catalog;
+        self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn configure_skills(
+        &self,
+        config: SkillsConfig,
+        roots: DiscoveryRoots,
+        catalog: Arc<SkillCatalog>,
+    ) {
+        *self.inner.skills_config.lock().expect("skills_config") = config;
+        *self.inner.skill_roots.lock().expect("skill_roots") = roots;
+        self.replace_skills(catalog);
+    }
+
+    pub fn skills_status(&self) -> Vec<SkillInfo> {
+        self.skills().skills().cloned().collect()
+    }
+
+    pub fn skills_diagnostics(&self) -> Vec<nanobuild_skills::SkillDiagnostic> {
+        self.skills().diagnostics().to_vec()
+    }
+
+    pub fn reload_skills(&self) -> Result<Arc<SkillCatalog>, String> {
+        self.inner
+            .skills_reload_started
+            .fetch_add(1, Ordering::SeqCst);
+        if self.inner.hang_skills_reload.load(Ordering::SeqCst) {
+            let mut guard = self.inner.skills_reload_lock.lock().expect("skills reload");
+            while !self.inner.skills_reload_released.load(Ordering::SeqCst) {
+                guard = self
+                    .inner
+                    .skills_reload_cv
+                    .wait(guard)
+                    .expect("skills reload");
+            }
+        }
+        let config = self
+            .inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .clone();
+        let roots = self.inner.skill_roots.lock().expect("skill_roots").clone();
+        discover(&roots, &config)
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn publish_skills(&self, bridge: &ToolBridge) {
+        let catalog = self.skills();
+        let enabled = self
+            .inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .enabled;
+        if enabled && catalog.expose_load_skill() {
+            bridge.set_skill_loader(Some(catalog));
+        } else {
+            bridge.set_skill_loader(None);
+        }
+    }
+
+    pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {
+        let tools = bridge.snapshot();
+        let skills = self.skills();
+        let extension_context = crate::skill_extension_context(&skills);
+        crate::ExtensionTurnSnapshot {
+            tools,
+            skills,
+            extension_context,
+        }
+    }
+
+    pub fn apply_mcp_tools(&self, bridge: &ToolBridge) {
+        let Some(runtime) = &self.inner.runtime else {
+            return;
+        };
+        let snap = runtime.snapshot();
+        let current = bridge.snapshot().generation;
+        if snap.generation <= current {
+            return;
+        }
+        match bridge.replace_mcp_tools(snap.generation, snap.registrations) {
+            Ok(()) => {
+                self.inner
+                    .replace_mcp_generations
+                    .lock()
+                    .expect("replace_mcp_generations")
+                    .push(snap.generation);
+            }
+            Err(nanobuild_tools::RegistrationError::StaleGeneration { .. }) => {}
+            Err(_) => {}
+        }
+    }
+
+    pub(crate) fn status_from_runtime(&self) -> Option<ExtensionServerStatus> {
+        let snap = self.mcp_snapshot()?;
+        if snap
+            .statuses
+            .values()
+            .any(|status| *status == McpServerStatus::Connecting)
+        {
+            return Some(ExtensionServerStatus::Connecting);
+        }
+        if snap
+            .statuses
+            .values()
+            .any(|status| *status == McpServerStatus::Ready)
+        {
+            return Some(ExtensionServerStatus::Ready);
+        }
+        if snap
+            .statuses
+            .values()
+            .any(|status| *status == McpServerStatus::AuthRequired)
+        {
+            return Some(ExtensionServerStatus::AuthRequired);
+        }
+        if snap
+            .statuses
+            .values()
+            .any(|status| *status == McpServerStatus::Failed)
+        {
+            return Some(ExtensionServerStatus::Failed);
+        }
+        if snap
+            .statuses
+            .values()
+            .any(|status| *status == McpServerStatus::Stopped)
+        {
+            return Some(ExtensionServerStatus::Stopped);
+        }
+        Some(ExtensionServerStatus::Disabled)
+    }
+
+    pub(crate) fn commit_completion(&self, status: ExtensionServerStatus, generation: u64) {
+        self.inner
+            .in_flight_initialize
+            .store(false, Ordering::SeqCst);
+        *self.inner.in_flight_kind.lock().expect("in_flight_kind") = None;
+        *self.inner.operation_id.lock().expect("operation_id") = None;
+        *self.inner.status.lock().expect("status") = status;
+        self.inner.generation.store(generation, Ordering::SeqCst);
+        self.inner.progress.notify_waiters();
+    }
+
+    pub(crate) async fn run_initialize(&self, cancel: &CancellationToken) -> Result<(), String> {
+        if let Some(runtime) = &self.inner.runtime {
+            return runtime
+                .initialize(cancel.clone())
+                .await
+                .map_err(|error| redact_status_error(&error.to_string()));
+        }
+        let cancelled = if self.inner.hang_initialize {
+            tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = self.inner.lifetime.cancelled() => true,
+                _ = self.inner.release_initialize.notified() => false,
+            }
+        } else {
+            cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
+        };
+
+        if cancelled {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn run_refresh(
+        &self,
+        cancel: &CancellationToken,
+        bridge: &ToolBridge,
+    ) -> Result<(), String> {
+        if let Some(runtime) = &self.inner.runtime {
+            let result = runtime
+                .refresh_dirty_with_cancel(cancel.clone())
+                .await
+                .map_err(|error| match error {
+                    nanobuild_mcp::McpError::Cancelled => "cancelled".into(),
+                    other => redact_status_error(&other.to_string()),
+                });
+            self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
+            if runtime.snapshot().generation > bridge.snapshot().generation {
+                self.apply_mcp_tools(bridge);
+            } else if result.is_err() {
+                self.inner.dirty.store(true, Ordering::SeqCst);
+            }
+            self.inner.progress.notify_waiters();
+            return result;
+        }
+        if self.inner.fail_refresh {
+            let cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
+            return self.finish_refresh(if cancelled {
+                Err("cancelled".into())
+            } else {
+                Err("refresh failed".into())
+            });
+        }
+        let cancelled = if self.inner.hang_refresh {
+            tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = self.inner.lifetime.cancelled() => true,
+                _ = self.inner.release_refresh.notified() => false,
+            }
+        } else {
+            cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
+        };
+        self.finish_refresh(if cancelled {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        })
+    }
+
+    fn finish_refresh(&self, result: Result<(), String>) -> Result<(), String> {
+        self.inner.in_flight_refresh.store(false, Ordering::SeqCst);
+        if result.is_ok() {
+            self.inner.dirty.store(false, Ordering::SeqCst);
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.inner.dirty.store(true, Ordering::SeqCst);
+        }
+        self.inner.progress.notify_waiters();
+        result
+    }
+
+    pub async fn run_reconnect_or_reload(
+        &self,
+        kind: ExtensionOperationKind,
+        cancel: &CancellationToken,
+        server: Option<&str>,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let Some(runtime) = &self.inner.runtime else {
+            return Ok(());
+        };
+        match kind {
+            ExtensionOperationKind::Reconnect | ExtensionOperationKind::Reload => {
+                let names: Vec<String> = if let Some(server) = server {
+                    vec![server.to_string()]
+                } else {
+                    runtime
+                        .snapshot()
+                        .statuses
+                        .into_iter()
+                        .filter(|(_, status)| *status != McpServerStatus::Disabled)
+                        .map(|(name, _)| name)
+                        .collect()
+                };
+                let mut errors = Vec::new();
+                for name in names {
+                    if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    if let Err(error) = runtime.reconnect(&name, cancel.clone()).await {
+                        match error {
+                            nanobuild_mcp::McpError::Cancelled => return Err("cancelled".into()),
+                            other => errors.push(redact_status_error(&other.to_string())),
+                        }
+                    }
+                }
+                if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errors.join("; "))
+                }
+            }
+            ExtensionOperationKind::Initialize => unreachable!("initialize uses run_initialize"),
+        }
+    }
+
+    pub(crate) async fn wait_until_idle(&self, cancel: &CancellationToken) -> Result<(), String> {
+        loop {
+            if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let notified = self.inner.progress.notified();
+            if !self.should_wait_for_extensions() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                _ = self.inner.lifetime.cancelled() => return Err("cancelled".into()),
+                _ = notified => {}
+            }
+        }
     }
 }

@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
 use nanobuild_types::{ConversationItem, TokenUsage};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::persist;
 use crate::usage::{
-    estimate_items_tokens, is_provider_output_item, meta_path_for, read_meta, write_meta_atomic,
-    SessionMeta, TokenLedger,
+    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
+    is_provider_output_item, meta_path_for, read_meta, write_meta_atomic, SessionMeta, TokenLedger,
 };
 use crate::{ChatError, ChatResult};
 
@@ -88,6 +89,7 @@ pub(crate) async fn run(
     let mut failed: Option<String> = None;
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
+    let mut extension_context = String::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -107,17 +109,20 @@ pub(crate) async fn run(
             ChatCommand::BuildRequest {
                 tools,
                 provider_scope,
+                extension_context: context,
                 reply,
             } => {
+                extension_context = context.clone();
                 let _ = reply.send(
                     repair_and_build(
                         &mut persistence,
                         &mut items,
-                        &ledger,
+                        &mut ledger,
                         &mut failed,
                         &rewind_pause,
                         tools,
                         provider_scope,
+                        context,
                     )
                     .await,
                 );
@@ -152,6 +157,7 @@ pub(crate) async fn run(
                     &mut meta_dirty,
                     &rewind_pause,
                     usage,
+                    &extension_context,
                 ));
             }
             ChatCommand::UsageSnapshot { reply } => {
@@ -166,6 +172,7 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut meta_dirty,
                     &rewind_pause,
+                    &extension_context,
                 ));
             }
             ChatCommand::ReseedForRewind { items: next, reply } => {
@@ -346,14 +353,16 @@ fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn repair_and_build(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
-    ledger: &TokenLedger,
+    ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     tools: Vec<nanobuild_types::ToolSpec>,
     provider_scope: nanobuild_types::ProviderScope,
+    extension_context: String,
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -364,10 +373,21 @@ async fn repair_and_build(
             return Err(err);
         }
     }
+    let mut request_items = items.clone();
+    attach_extension_context(&mut request_items, &extension_context);
+    ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     Ok(ChatRequest {
-        request: nanobuild_types::ConversationRequest::new(provider_scope, items.clone(), tools),
+        request: nanobuild_types::ConversationRequest::new(provider_scope, request_items, tools),
         ledger: ledger.clone(),
     })
+}
+
+fn extension_generation(context: &str) -> u64 {
+    if context.is_empty() {
+        return 0;
+    }
+    let digest = Sha256::digest(context.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,14 +400,20 @@ fn record_usage(
     meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
     usage: TokenUsage,
+    extension_context: &str,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    ledger.record_usage(&usage, estimate_items_tokens(items), items.len() as u64);
+    ledger.record_usage(
+        &usage,
+        estimate_items_tokens_with_extension_context(items, extension_context),
+        items.len() as u64,
+    );
     let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reseed_after_compaction(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
@@ -396,10 +422,14 @@ fn reseed_after_compaction(
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
+    extension_context: &str,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    ledger.reseed_after_compaction(estimate_items_tokens(items), items.len() as u64);
+    ledger.reseed_after_compaction(
+        estimate_items_tokens_with_extension_context(items, extension_context),
+        items.len() as u64,
+    );
     let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
     Ok(())
 }

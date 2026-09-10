@@ -8,6 +8,7 @@ mod paths;
 mod permission;
 mod presentation;
 mod preview;
+mod registry;
 pub mod rules;
 mod schema;
 mod serde_lenient;
@@ -26,20 +27,34 @@ pub use anchored::{
 pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
+pub use implementations::load_skill::LoadSkillTool;
+pub use nanobuild_skills::{
+    InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError,
+};
 pub use paths::{
     canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
 };
 pub use permission::{
-    grant_for, is_auto_allow, is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant,
-    PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
+    grant_for, grant_for_registered, is_auto_allow, is_edit_tool, AtomicPermission,
+    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
-    clamp_display_text, started_display, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
-    ExecuteDisplay, ListDisplay, ListRow, ReadDisplay, SearchDisplay, SearchGroup, SearchLine,
-    SearchLineKind, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus, MAX_DISPLAY_BYTES,
+    bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
+    mcp_header_summary, mcp_status_label, sanitize_display_text, sanitize_restored_display,
+    sanitize_skill_display, skill_header_summary, skill_status_label, started_display,
+    started_display_for, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ExecuteDisplay,
+    ListDisplay, ListRow, McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay, SearchGroup,
+    SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
+    ToolDisplayStatus, MAX_DISPLAY_BYTES, MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT,
+    SKILL_STATUS_LOADED, SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
-    history_summary, permission_preview, plain_text_preview, preview_summary, tool_argument_summary,
+    history_summary, permission_preview, permission_preview_for, plain_text_preview,
+    preview_summary, tool_argument_summary,
+};
+pub use registry::{
+    PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,
+    RegistrationError, ToolOrigin, ToolSnapshot,
 };
 pub use rules::{
     accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,

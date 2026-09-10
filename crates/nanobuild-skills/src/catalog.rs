@@ -1,0 +1,177 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::types::{
+    SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_MODEL_LISTING_BYTES,
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillCatalog {
+    pub(crate) skills: BTreeMap<String, SkillInfo>,
+    pub(crate) diagnostics: Vec<SkillDiagnostic>,
+}
+
+impl SkillCatalog {
+    pub fn from_error(error: SkillError) -> Self {
+        let (kind, message) = match error {
+            SkillError::Limit(message) => (SkillDiagnosticKind::Limit, message),
+            SkillError::Io(message) => (SkillDiagnosticKind::Io, message),
+            other => (SkillDiagnosticKind::Io, other.to_string()),
+        };
+        Self {
+            skills: BTreeMap::new(),
+            diagnostics: vec![SkillDiagnostic {
+                path: PathBuf::from("<discover>"),
+                kind,
+                message,
+            }],
+        }
+    }
+
+    pub fn resolve(&self, name: &str) -> Result<&SkillInfo, SkillError> {
+        match self.skills.get(name) {
+            Some(skill) if skill.enabled => Ok(skill),
+            Some(_) => Err(SkillError::Disabled(name.to_string())),
+            None => Err(SkillError::NotFound(name.to_string())),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&SkillInfo> {
+        self.skills.get(name)
+    }
+
+    pub fn skills(&self) -> impl Iterator<Item = &SkillInfo> {
+        self.skills.values()
+    }
+
+    pub fn diagnostics(&self) -> &[SkillDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn len(&self) -> usize {
+        self.skills.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty()
+    }
+
+    pub fn has_model_invocable(&self) -> bool {
+        self.skills
+            .values()
+            .any(|skill| skill.enabled && !skill.disable_model_invocation)
+    }
+
+    pub fn expose_load_skill(&self) -> bool {
+        self.has_model_invocable() && self.model_listing().is_ok()
+    }
+
+    pub fn user_invocable(&self, name: &str) -> Option<&SkillInfo> {
+        self.get(name)
+            .filter(|skill| skill.enabled && skill.user_invocable)
+    }
+
+    pub fn model_listing(&self) -> Result<String, SkillError> {
+        let mut out = String::new();
+        for skill in self.skills.values() {
+            if !skill.enabled || skill.disable_model_invocation {
+                continue;
+            }
+            let entry = format!(
+                "<skill>\n<name>{}</name>\n<description>{}</description>\n<source>{}</source>\n</skill>\n",
+                escape_listing_field(&skill.name),
+                escape_listing_field(&skill.description),
+                escape_listing_field(&skill.source),
+            );
+            if out.len().saturating_add(entry.len()) > MAX_MODEL_LISTING_BYTES {
+                return Err(SkillError::Limit(format!(
+                    "model skill listing exceeds {MAX_MODEL_LISTING_BYTES} bytes"
+                )));
+            }
+            out.push_str(&entry);
+        }
+        Ok(out)
+    }
+}
+
+fn escape_listing_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn info(
+        name: &str,
+        description: &str,
+        enabled: bool,
+        disable_model_invocation: bool,
+    ) -> SkillInfo {
+        SkillInfo {
+            name: name.into(),
+            description: description.into(),
+            path: PathBuf::from(format!("/{name}/SKILL.md")),
+            base_directory: PathBuf::from(format!("/{name}")),
+            source: "project".into(),
+            hash: "h".into(),
+            enabled,
+            user_invocable: true,
+            disable_model_invocation,
+            argument_hint: None,
+        }
+    }
+
+    #[test]
+    fn model_listing_filters_and_escapes() {
+        let mut catalog = SkillCatalog::default();
+        catalog.skills.insert(
+            "review".into(),
+            info("review", "break </skill_catalog> <script>", true, false),
+        );
+        catalog
+            .skills
+            .insert("off".into(), info("off", "disabled", false, false));
+        catalog
+            .skills
+            .insert("silent".into(), info("silent", "user only", true, true));
+        let listing = catalog.model_listing().unwrap();
+        assert!(listing.contains("<name>review</name>"));
+        assert!(listing.contains("project"));
+        assert!(!listing.contains("</skill_catalog>"));
+        assert!(!listing.contains("<script>"));
+        assert!(!listing.contains("off"));
+        assert!(!listing.contains("silent"));
+        assert!(!listing.contains("SECRET_BODY"));
+        assert!(catalog.has_model_invocable());
+        assert!(catalog.user_invocable("review").is_some());
+        assert!(catalog.user_invocable("silent").is_some());
+        assert!(catalog.user_invocable("off").is_none());
+    }
+
+    #[test]
+    fn model_listing_limit_rejects_oversized_catalog() {
+        let mut catalog = SkillCatalog::default();
+        let description = "x".repeat(400);
+        for i in 0..200 {
+            let name = format!("s{i:03}");
+            catalog
+                .skills
+                .insert(name.clone(), info(&name, &description, true, false));
+        }
+        assert!(matches!(catalog.model_listing(), Err(SkillError::Limit(_))));
+    }
+}

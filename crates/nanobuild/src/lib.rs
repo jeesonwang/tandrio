@@ -1,5 +1,8 @@
 mod cli;
 mod config;
+#[cfg(test)]
+mod extensions_e2e_tests;
+mod extensions_ui;
 mod headless;
 mod input;
 mod permission_headless;
@@ -10,13 +13,14 @@ mod session_ui_tests;
 mod tui;
 
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nanobuild_agent::{AgentDefinition, PermissionMode};
 use nanobuild_sampler::{derive_provider_scope, SamplerConfig};
 use nanobuild_shell::{AgentHost, SessionWiring};
 use nanobuild_tools::PermissionHandle;
+use nanobuild_types::ProviderScope;
 use tokio_util::sync::CancellationToken;
 
 pub use cli::{
@@ -24,11 +28,13 @@ pub use cli::{
     ResumeError,
 };
 pub use config::{
-    config_path, load_config, print_config_error, session_policy_from_app_config,
-    write_config_atomic, AppConfig, ConfigError, EnvSnapshot,
+    config_path, load_config, load_config_with_dir, print_config_error,
+    session_policy_from_app_config, write_config_atomic, AppConfig, ConfigDiagnostic, ConfigError,
+    EnvSnapshot,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
+pub use nanobuild_skills::SkillsConfig;
 pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
@@ -38,19 +44,45 @@ pub use session_ui::{
     SessionPickerEntry, SessionUiOptions,
 };
 
+pub fn session_wiring_from_app_config(
+    cfg: &AppConfig,
+    cwd: &Path,
+    provider_scope: ProviderScope,
+) -> Result<SessionWiring, ConfigError> {
+    let policy = session_policy_from_app_config(cfg, cwd)?;
+    Ok(SessionWiring::new(provider_scope)
+        .with_policy(policy)
+        .with_mcp_servers(cfg.mcp_servers.clone())
+        .with_skills(cfg.skills.clone()))
+}
+
+fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
+    for diagnostic in diagnostics {
+        eprintln!(
+            "mcp server '{}': {} ({})",
+            diagnostic.server, diagnostic.error, diagnostic.field
+        );
+    }
+}
+
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
-    let file = home.as_ref().and_then(|dir| {
-        let path = config_path(dir);
-        std::fs::read_to_string(path).ok()
-    });
-    let cfg = match load_config(&cli, &env, file.as_deref()) {
+    let (file, config_dir) = match home.as_ref() {
+        Some(dir) => {
+            let path = config_path(dir);
+            let parent = path.parent().map(PathBuf::from);
+            (std::fs::read_to_string(&path).ok(), parent)
+        }
+        None => (None, None),
+    };
+    let cfg = match load_config_with_dir(&cli, &env, file.as_deref(), config_dir.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
             print_config_error(&err);
             return 2;
         }
     };
+    print_mcp_diagnostics(&cfg.mcp_diagnostics);
 
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -91,14 +123,20 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 return 2;
             }
         };
-    let policy = match session_policy_from_app_config(&cfg, &cwd) {
-        Ok(policy) => policy,
+    let wiring = match session_wiring_from_app_config(&cfg, &cwd, provider_scope.clone()) {
+        Ok(wiring) => {
+            let skill_home = home.clone().or_else(dirs::home_dir);
+            let skill_user_dir = match std::env::var_os("NANOBUILD_HOME") {
+                Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
+                _ => skill_home.as_ref().map(|dir| dir.join(".nanobuild")),
+            };
+            wiring.with_skill_roots(skill_user_dir, skill_home, config_dir)
+        }
         Err(err) => {
             print_config_error(&err);
             return 2;
         }
     };
-    let wiring = SessionWiring::new(provider_scope.clone()).with_policy(policy);
     let sampler = SamplerConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,

@@ -64,6 +64,8 @@ pub async fn compact_chat(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     focus: Option<&str>,
+    tools: &nanobuild_tools::ToolSnapshot,
+    extension_context: &str,
 ) -> Result<CompactOutcome, ChatError> {
     let items = ctx.chat.items().await?;
     if !is_compactable(&items) {
@@ -76,8 +78,17 @@ pub async fn compact_chat(
     }
     let started_at = Instant::now();
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
-    let before_tokens = estimated_context_tokens(ctx).await?;
-    let result = compact_full_replace(ctx, cancel, focus, items, before_tokens).await;
+    let before_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
+    let result = compact_full_replace(
+        ctx,
+        cancel,
+        focus,
+        items,
+        before_tokens,
+        tools,
+        extension_context,
+    )
+    .await;
     drop(guard);
     if let Ok(CompactOutcome::Compacted {
         before_tokens,
@@ -93,10 +104,18 @@ pub async fn compact_chat(
     result
 }
 
-async fn estimated_context_tokens(ctx: &TurnCtx) -> Result<u64, ChatError> {
+async fn estimated_context_tokens(
+    ctx: &TurnCtx,
+    tools: &nanobuild_tools::ToolSnapshot,
+    extension_context: &str,
+) -> Result<u64, ChatError> {
     let chat_request = ctx
         .chat
-        .build_request(ctx.bridge.tool_definitions(), ctx.provider_scope.clone())
+        .build_request_with_extension_context(
+            tools.definitions(),
+            ctx.provider_scope.clone(),
+            extension_context.to_string(),
+        )
         .await?;
     let estimate = estimate_request_token_budget(&chat_request.request);
     Ok(chat_request
@@ -116,6 +135,8 @@ async fn compact_full_replace(
     focus: Option<&str>,
     items: Vec<ConversationItem>,
     before_tokens: u64,
+    tools: &nanobuild_tools::ToolSnapshot,
+    extension_context: &str,
 ) -> Result<CompactOutcome, ChatError> {
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
@@ -237,7 +258,7 @@ async fn compact_full_replace(
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
     ctx.emit_usage().await;
-    let after_tokens = estimated_context_tokens(ctx).await?;
+    let after_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     Ok(CompactOutcome::Compacted {
         before_tokens,
         after_tokens,

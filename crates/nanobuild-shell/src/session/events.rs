@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nanobuild_tools::ToolDisplayData;
+use nanobuild_types::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
 
+use super::commands::{ExtensionOperationKind, TurnPreparation};
 use super::TurnOutcome;
 
 // Tool streaming is a best-effort preview. Bound only those events so terminal
@@ -34,6 +36,16 @@ pub enum SessionEvent {
     Retrying {
         attempt: u32,
     },
+    ToolCallPrepared {
+        call_id: String,
+        name: String,
+        summary: String,
+        display: Option<ToolDisplayData>,
+    },
+    ToolPhaseChanged {
+        call_id: String,
+        phase: InvocationPhase,
+    },
     ToolStarted {
         call_id: String,
         name: String,
@@ -44,10 +56,18 @@ pub enum SessionEvent {
         call_id: String,
         name: String,
         ok: bool,
+        outcome: InvocationOutcome,
         summary: String,
         preview: String,
         preview_truncated: bool,
         display: Option<ToolDisplayData>,
+    },
+    SkillInvocationUpdated {
+        prompt_id: String,
+        phase: Option<InvocationPhase>,
+        outcome: Option<InvocationOutcome>,
+        display: Option<SkillInvocationDisplay>,
+        error: Option<String>,
     },
     ToolOutputDelta {
         call_id: String,
@@ -83,6 +103,48 @@ pub enum SessionEvent {
         before_tokens: u64,
         after_tokens: u64,
     },
+    ExtensionOperationUpdated {
+        operation_id: String,
+        epoch: u64,
+        generation: u64,
+        kind: ExtensionOperationKind,
+        in_flight: bool,
+        error: Option<String>,
+    },
+    McpServersUpdated {
+        epoch: u64,
+        operation_id: String,
+        generation: u64,
+        servers: Vec<nanobuild_mcp::McpServerInfo>,
+    },
+    TurnPreparing {
+        prompt_id: String,
+        step: TurnPreparation,
+    },
+}
+
+impl SessionEvent {
+    pub fn tool_finished(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        outcome: InvocationOutcome,
+        summary: impl Into<String>,
+        preview: impl Into<String>,
+        preview_truncated: bool,
+        display: Option<ToolDisplayData>,
+    ) -> Self {
+        let ok = outcome == InvocationOutcome::Succeeded;
+        Self::ToolFinished {
+            call_id: call_id.into(),
+            name: name.into(),
+            ok,
+            outcome,
+            summary: summary.into(),
+            preview: preview.into(),
+            preview_truncated,
+            display,
+        }
+    }
 }
 
 #[derive(Clone)]

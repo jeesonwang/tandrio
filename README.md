@@ -10,7 +10,9 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 
 - Session UI (fullscreen TUI: slash overlay, Tab complete, single-key permission, token header; requires a TTY) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
-- Eight tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow)
+- Eight built-in tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow). `load_skill` is added only when the catalog has at least one model-invocable skill
+- MCP stdio and Streamable HTTP servers from personal `~/.nanobuild/config.toml` (default Ask; `/mcp` lists status, `/mcp reconnect <server>` reconnects when idle)
+- Local skills from `.nanobuild/skills`, `.agents/skills`, `~/.nanobuild/skills`, and `~/.agents/skills` (`/skills` lists, `/skills reload` rescans when idle, `/skill <name> [args]` or `/<name>` invokes)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
@@ -67,7 +69,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. The header shows used / window tokens once usage arrives.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcp`, `/skills`, `/skill`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. The header shows used / window tokens once usage arrives.
 
 ## Configuration
 
@@ -98,14 +100,34 @@ auto_compact_threshold_percent = 85
 # Default: sensitive read/edit deny ON, write boundary ON, bash unrestricted (no OS sandbox).
 # [[permission.rules]]
 # action = "deny"          # default if omitted; tool = "read" with no pattern denies every read
-# tool = "bash"            # any / bash / edit / read
+# tool = "bash"            # any / bash / edit / read / mcp
 # pattern = "rm *"
+# [[permission.rules]]
+# tool = "mcp"
+# pattern = "docs__search"
+# action = "allow"
 # [permission]
 # disable_default_deny = false
 # [workspace]
 # writable_roots = ["/tmp/extra"]
 # enforce_boundary = true
 # bash_requires_sandbox = false  # true denies all bash when no OS sandbox exists, including --bypass
+
+# MCP servers are personal-config only (not repo .mcp.json). Each server must set command or url, not both.
+# Invalid servers are skipped with a diagnostic; valid neighbors still start.
+# [mcp_servers.files]
+# command = "node"
+# args = ["/absolute/path/server.js"]
+# cwd = "/absolute/path/workspace"   # relative cwd is resolved from the config file directory
+# enabled = true                     # default true
+# startup_timeout_sec = 10           # 1..=3600; default 10
+# tool_timeout_sec = 60              # 1..=3600; default 60
+# env = { MODE = "readonly" }
+# env_vars = ["FILES_TOKEN"]         # taken from the host environment; missing is that server's error
+# [mcp_servers.docs]
+# url = "https://mcp.example.com/mcp"
+# bearer_token_env_var = "DOCS_TOKEN"
+# headers = { "X-Tenant" = "example" }
 ```
 
 | Env | Default |
@@ -137,6 +159,52 @@ Provider opaque state (Messages thinking signatures, Responses raw output items)
 
 `/rewind` opens a picker of remaining user prompts and defaults to the latest. `/rewind [N]` skips the picker and confirms that `User.prompt_index` (starting at 1), not “the Nth remaining user”. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. A missing or compacted target is refused before confirmation. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
 
+### MCP
+
+MCP servers are declared only in the personal `~/.nanobuild/config.toml`. nanobuild does not auto-load repo `.mcp.json` or project configs in this release. Qualified tool names are `<server>__<tool>` (ASCII `[A-Za-z0-9_-]+` segments, no `__`, at most 64 characters). Default permission is Ask; `--accept-edits` does not auto-allow MCP; explicit Deny still beats `--bypass`. Headless `-p` never waits on stdin: an Ask that is not already allowed fails the tool.
+
+`/mcp` lists cached status, tool counts, and the last redacted error without starting a connection. `/mcp reconnect <server>` reconnects that server when the session is idle; a running turn or in-flight extension op returns `busy`. Connecting still accepts Ctrl-C. Status, errors, Debug, and JSONL persist files omit URL query, header values, env values, bearer tokens, and config fingerprints.
+
+First-ship limits: no OAuth / browser login, no legacy SSE, no MCP resources or prompts, no native multimodal forwarding. HTTP is Streamable HTTP only (`http`/`https`; https except loopback; no URL userinfo; no redirects; sampler headers/cookies/API keys are not reused). Session startup waits at most 30s with up to 4 concurrent connects; shutdown grace is 2s. External MCP side effects cannot be undone by `/rewind`.
+
+Joint automated verification (2026-09-09): `cargo test -p nanobuild-shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `nanobuild_mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcp` reconnect, `/skill review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
+
+### Skills
+
+Skills are directories with a `SKILL.md` file. nanobuild discovers them at session start and on `/skills reload`. Closer layers override farther ones; at the same layer `.nanobuild/skills` wins over `.agents/skills`. Scan order: cwd (and ancestors up to the git root), then `NANOBUILD_HOME/skills` (or `~/.nanobuild/skills`), `~/.agents/skills`, then `paths` from config. Explicit paths are relative to the personal config directory; `~/` expands to home.
+
+```toml
+# ~/.nanobuild/config.toml
+[skills]
+enabled = true
+paths = ["~/team-skills"]
+ignore = ["/absolute/path/team-skills/legacy"]
+disabled = ["deploy"]
+```
+
+`enabled = false` skips discovery: no catalog, no `load_skill` tool, and slash names stay unknown. `disabled` keeps the winner in the list but rejects both user and model invocation. `ignore` is a path-prefix filter before the name contest.
+
+Example `review/SKILL.md`:
+
+```markdown
+---
+name: review
+description: Review the current diff for bugs and missing tests.
+user-invocable: true
+disable-model-invocation: false
+---
+Read the diff in $ARGUMENTS.
+Use ${SKILL_DIR}/references/checklist.md if it exists.
+```
+
+Loading reads only that `SKILL.md` through the existing Read policy (explicit Deny still wins; Ask still prompts). It does not run scripts, switch models, or grant extra tools. `$ARGUMENTS` and `${SKILL_DIR}` are substituted once; command substitution stays literal.
+
+`/skills` lists name, description, source, enabled, and user/model eligibility plus diagnostics; it does not start a model turn. `/skills reload` rescans when idle and atomically adds or removes `load_skill` as model-invocable entries go 0↔N; a running turn returns `busy`. `/skill <name> [args]` is the explicit invoke path (use this for a skill named `help`). `/<name> [args]` works only after built-in commands miss, and only if that name is user-invocable. `/help` is always help.
+
+User slash keeps the typed command as `original_input` and sends the expanded body to the model as one User item. Load failures do not sample the model or persist the unread body; a notice is tied to that prompt id. Failed load notices are not written to JSONL in this release. `/clear` rediscovers the catalog; `/resume` uses the current catalog for new loads and does not rewrite saved skill bodies.
+
+Unsupported first-ship fields (`allowed-tools`, `model`, `effort`, `context`, `agent`, `hooks`, `paths`) are reported as unused and never grant tools, change models, or execute. No skill marketplace, file watcher, or positional/vendor tokens.
+
 ## Repository layout
 
 ```text
@@ -149,6 +217,8 @@ nanobuild/
 │   ├── nanobuild-types/
 │   ├── nanobuild-sampler/
 │   ├── nanobuild-tools/
+│   ├── nanobuild-mcp/
+│   ├── nanobuild-skills/
 │   ├── nanobuild-agent/
 │   ├── nanobuild-chat/
 │   ├── nanobuild-shell/
@@ -169,20 +239,23 @@ Library crates:
 
 ```text
 nanobuild-shell   → nanobuild-agent, nanobuild-chat, nanobuild-sampler,
-                    nanobuild-tools, nanobuild-types
+                    nanobuild-mcp, nanobuild-tools, nanobuild-types
+nanobuild-mcp     → nanobuild-tools, nanobuild-types
 nanobuild-agent   → nanobuild-tools, nanobuild-types
 nanobuild-tools   → nanobuild-types
 nanobuild-chat    → nanobuild-types
 nanobuild-sampler → nanobuild-types
 ```
 
-The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `types` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
+The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `types` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
 
 ```mermaid
 flowchart BT
   types[nanobuild-types]
   sampler[nanobuild-sampler] --> types
   tools[nanobuild-tools] --> types
+  mcp[nanobuild-mcp] --> tools
+  mcp --> types
   agent[nanobuild-agent] --> tools
   agent --> types
   chat[nanobuild-chat] --> types
@@ -191,12 +264,14 @@ flowchart BT
   shell --> sampler
   shell --> tools
   shell --> types
+  shell --> mcp
   bin[nanobuild] --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
   bin --> types
   bin --> tools
+  bin --> mcp
 ```
 
 `PermissionHandle` is defined in `nanobuild-tools`. The binary crate injects the interactive or headless implementation into `SessionActor`. That is why `nanobuild` depends on `tools` without forming a cycle.
@@ -208,6 +283,7 @@ flowchart BT
 | `nanobuild-types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
 | `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
 | `nanobuild-tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
+| `nanobuild-mcp` | MCP stdio/HTTP client, catalog, `McpRuntime` |
 | `nanobuild-agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
 | `nanobuild-chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
 | `nanobuild-shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |

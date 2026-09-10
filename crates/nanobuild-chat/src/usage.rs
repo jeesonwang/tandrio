@@ -10,6 +10,8 @@ pub struct TokenLedger {
     pub estimated_since_model: u64,
     pub last_usage_completeness: UsageCompleteness,
     pub usage_anchor_item_count: u64,
+    #[serde(default)]
+    pub extension_generation: u64,
 }
 
 impl TokenLedger {
@@ -31,6 +33,16 @@ impl TokenLedger {
         match self.authoritative_total {
             Some(total) => total.saturating_add(self.estimated_since_model),
             None => full_estimate,
+        }
+    }
+
+    pub fn invalidate_if_generation_changed(&mut self, generation: u64) {
+        if self.extension_generation == generation {
+            return;
+        }
+        self.extension_generation = generation;
+        if self.authoritative_total.is_some() {
+            self.clear_authoritative();
         }
     }
 
@@ -58,6 +70,7 @@ impl TokenLedger {
             estimated_since_model: 0,
             last_usage_completeness: UsageCompleteness::Missing,
             usage_anchor_item_count: items.len() as u64,
+            extension_generation: 0,
         }
     }
 
@@ -83,6 +96,33 @@ impl TokenLedger {
         self.estimated_since_model = 0;
         self.last_usage_completeness = UsageCompleteness::Missing;
         self.usage_anchor_item_count = 0;
+    }
+}
+
+pub fn estimate_items_tokens_with_extension_context(
+    items: &[ConversationItem],
+    extension_context: &str,
+) -> u64 {
+    if extension_context.is_empty() {
+        return estimate_items_tokens(items);
+    }
+    let mut items = items.to_vec();
+    attach_extension_context(&mut items, extension_context);
+    estimate_items_tokens(&items)
+}
+
+pub(crate) fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_context: &str) {
+    if extension_context.is_empty() {
+        return;
+    }
+    match items.first_mut() {
+        Some(ConversationItem::System(system)) => {
+            if !system.content.is_empty() {
+                system.content.push_str("\n\n");
+            }
+            system.content.push_str(extension_context);
+        }
+        _ => items.insert(0, ConversationItem::system(extension_context.to_string())),
     }
 }
 
@@ -390,6 +430,36 @@ mod tests {
         assert_eq!(rewound.last_usage_completeness, UsageCompleteness::Missing);
         assert_eq!(rewound.usage_anchor_item_count, 1);
         assert_eq!(ledger.authoritative_total, Some(10_000));
+    }
+
+    #[test]
+    fn generation_change_falls_back_to_full_estimate() {
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(100),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            80,
+            2,
+        );
+        assert_eq!(ledger.effective_input_tokens(999), 100);
+        ledger.invalidate_if_generation_changed(7);
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(ledger.effective_input_tokens(500), 500);
+        ledger.record_usage(
+            &TokenUsage {
+                total_tokens: Some(100),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            80,
+            2,
+        );
+        ledger.invalidate_if_generation_changed(7);
+        assert_eq!(ledger.authoritative_total, Some(100));
+        assert_eq!(ledger.effective_input_tokens(999), 100);
     }
 
     #[test]

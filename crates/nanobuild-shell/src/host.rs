@@ -1,10 +1,16 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::session::{self, session_event_channel, RewindState, SessionHandle, TurnCtx};
+use crate::extensions::ExtensionRuntime;
+use crate::session::{
+    self, session_event_channel, ExtensionOps, RewindState, SessionHandle, TurnCtx,
+};
 use nanobuild_agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use nanobuild_chat::ChatStateHandle;
+use nanobuild_mcp::McpServerConfig;
 use nanobuild_sampler::{SamplerConfig, SamplerHandle};
+use nanobuild_skills::SkillsConfig;
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::ProviderScope;
 
@@ -22,6 +28,12 @@ pub enum HostError {
 pub struct SessionWiring {
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub extension_ops: ExtensionOps,
+    pub skills: SkillsConfig,
+    pub skill_user_dir: Option<PathBuf>,
+    pub skill_home: Option<PathBuf>,
+    pub skill_config_dir: Option<PathBuf>,
 }
 
 impl SessionWiring {
@@ -29,11 +41,44 @@ impl SessionWiring {
         Self {
             provider_scope,
             policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            extension_ops: ExtensionOps::disabled(),
+            skills: SkillsConfig::default(),
+            skill_user_dir: None,
+            skill_home: None,
+            skill_config_dir: None,
         }
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_mcp_servers(mut self, mcp_servers: BTreeMap<String, McpServerConfig>) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+
+    pub fn with_extension_ops(mut self, extension_ops: ExtensionOps) -> Self {
+        self.extension_ops = extension_ops;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: SkillsConfig) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_skill_roots(
+        mut self,
+        skill_user_dir: Option<PathBuf>,
+        skill_home: Option<PathBuf>,
+        skill_config_dir: Option<PathBuf>,
+    ) -> Self {
+        self.skill_user_dir = skill_user_dir;
+        self.skill_home = skill_home;
+        self.skill_config_dir = skill_config_dir;
         self
     }
 }
@@ -72,6 +117,27 @@ fn finish_session(
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
+    let extensions = {
+        let runtime = ExtensionRuntime::new(
+            wiring.mcp_servers,
+            cwd.clone(),
+            wiring.skills,
+            wiring.skill_user_dir,
+            wiring.skill_home,
+            wiring.skill_config_dir,
+        );
+        let ops = match runtime.mcp {
+            Some(mcp) => ExtensionOps::from_runtime(mcp),
+            None => wiring.extension_ops,
+        };
+        ops.configure_skills(
+            runtime.skills_config,
+            runtime.discovery_roots,
+            Arc::clone(&runtime.skills),
+        );
+        ops.publish_skills(&built.bridge);
+        ops
+    };
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -85,6 +151,7 @@ fn finish_session(
         events: event_tx,
         max_turns,
         rewind,
+        extensions,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }

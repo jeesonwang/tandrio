@@ -2217,6 +2217,9 @@ impl TuiView {
         match self.transcript.entry(id) {
             Some(TranscriptEntry::Thought { collapsed, .. })
             | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
+            Some(TranscriptEntry::User {
+                skill: Some(skill), ..
+            }) => Some(skill.collapsed),
             _ => None,
         }
     }
@@ -2459,6 +2462,13 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.return_to_bottom();
+        self.transcript
+            .echo_skill_user(prompt_id, name, original_input, Local::now());
+        self.dirty = true;
+    }
+
     fn begin_turn(&mut self) {
         let now = Instant::now();
         self.transcript.begin_turn(now);
@@ -2521,6 +2531,11 @@ impl SessionView for TuiView {
             Some(nanobuild_tools::ToolDisplayData::Execute(display)) => {
                 Some(display.command.clone())
             }
+            Some(nanobuild_tools::ToolDisplayData::Mcp(mcp))
+                if !mcp.arguments_preview.is_empty() =>
+            {
+                Some(mcp.arguments_preview.clone())
+            }
             _ => None,
         };
         if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &preview.display {
@@ -2571,6 +2586,8 @@ impl SessionView for TuiView {
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
         self.queued = queue.queued_count;
+        self.transcript
+            .set_running_prompt_id(queue.running_prompt_id.clone());
         self.dirty = true;
     }
 
@@ -3543,6 +3560,7 @@ mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use nanobuild_types::InvocationOutcome;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -3613,6 +3631,7 @@ mod tests {
             call_id: call_id.into(),
             name: name.into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: summary.into(),
             preview: String::new(),
             preview_truncated: false,
@@ -3689,6 +3708,7 @@ mod tests {
             call_id: call_id.into(),
             name: "read_file".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: path.into(),
             preview: content.into(),
             preview_truncated: false,
@@ -3710,6 +3730,7 @@ mod tests {
             call_id: call_id.into(),
             name: "grep".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: pattern.into(),
             preview: String::new(),
             preview_truncated: false,
@@ -3958,6 +3979,7 @@ mod tests {
             call_id: "s1".into(),
             name: "grep".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: r#""unique-pattern" in crates/src (2 matches)"#.into(),
             preview: String::new(),
             preview_truncated: false,
@@ -4017,6 +4039,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "echo body".into(),
             preview: "unique-bash-body\n".into(),
             preview_truncated: false,
@@ -4404,6 +4427,7 @@ mod tests {
             call_id: "b1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "echo unique-bash-body".into(),
             preview: "unique-bash-body\n".into(),
             preview_truncated: false,
@@ -4428,6 +4452,7 @@ mod tests {
             call_id: "e1".into(),
             name: "search_replace".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "src/edit.rs".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -4598,6 +4623,7 @@ mod tests {
             call_id: "e1".into(),
             name: "search_replace".into(),
             ok: false,
+            outcome: InvocationOutcome::Failed,
             summary: "docs/CHANGELOG.md".into(),
             preview: "cancelled by user".into(),
             preview_truncated: false,
@@ -6217,6 +6243,7 @@ mod tests {
             call_id: "c1".into(),
             name: "grep".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "19 matches".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -6471,6 +6498,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "exit 0".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -6502,6 +6530,7 @@ mod tests {
             call_id: "fast".into(),
             name: "read_file".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "done".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -6523,6 +6552,7 @@ mod tests {
             call_id: "slow".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "done".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -6645,6 +6675,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "exit 0".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -6972,6 +7003,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             ok: false,
+            outcome: InvocationOutcome::Failed,
             summary: "失败\n$ false".into(),
             preview: "boom\n".into(),
             preview_truncated: false,
@@ -7001,6 +7033,7 @@ mod tests {
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "成功\n$ true".into(),
             preview: "done\n".into(),
             preview_truncated: false,
@@ -7099,6 +7132,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "查看当前 git 状态，了解有哪些更改\n$ git status".into(),
             preview: preview.into(),
             preview_truncated: false,
@@ -7114,6 +7148,7 @@ Untracked files:
             call_id: "c2".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "查看修改的文件统计\n$ git diff --stat".into(),
             preview: " crates/nanobuild/src/tui/render.rs | 12 +++++++++++-\n".into(),
             preview_truncated: false,
@@ -7170,7 +7205,7 @@ Untracked files:
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),
             name: "bash".into(),
-            ok: true,
+            ok: true, outcome: InvocationOutcome::Succeeded,
             summary: "查看差异\n$ git diff".into(),
             preview: "diff --git a/card.rs b/card.rs\n--- a/card.rs\n+++ b/card.rs\n@@ -1 +1 @@\n-old\n+new\n context\n".into(),
             preview_truncated: false,
@@ -7233,6 +7268,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "检查\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
             preview: "diff --git a/card.rs b/card.rs\n".into(),
             preview_truncated: false,
@@ -7285,6 +7321,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "查看 card.rs 的更改\n$ git diff crates/nanobuild/src/tui/card.rs".into(),
             preview: "diff --git a/card.rs b/card.rs\n+added line\n".into(),
             preview_truncated: false,
@@ -7992,6 +8029,7 @@ Untracked files:
                 call_id: format!("wheel-{i}"),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "统计提交数量".into(),
                 preview: "20\n".into(),
                 preview_truncated: false,
@@ -9224,6 +9262,7 @@ Untracked files:
             call_id: "r1".into(),
             name: "read_file".into(),
             ok: false,
+            outcome: InvocationOutcome::Failed,
             summary: "src/secret.rs".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -9904,6 +9943,7 @@ Untracked files:
             call_id: "c1".into(),
             name: "bash".into(),
             ok: true,
+            outcome: InvocationOutcome::Succeeded,
             summary: "exit 0".into(),
             preview: String::new(),
             preview_truncated: false,
@@ -10161,5 +10201,263 @@ Untracked files:
         assert!(v.input_is_empty());
         v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
         assert_eq!(v.input.buffer(), "hi");
+    }
+
+    fn mcp_display(
+        result: &str,
+        truncated: bool,
+        unknown: bool,
+    ) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+            version: 1,
+            server: "docs".into(),
+            tool: "search".into(),
+            arguments_preview: r#"{"q":"中文查询很长很长很长"}"#.into(),
+            arguments_truncated: false,
+            result_preview: result.into(),
+            result_truncated: truncated,
+            result_unknown: unknown,
+        })
+    }
+
+    fn apply_mcp(
+        v: &mut TuiView,
+        call_id: &str,
+        summary: &str,
+        display: nanobuild_tools::ToolDisplayData,
+        finished: Option<(InvocationOutcome, &str)>,
+    ) {
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: call_id.into(),
+            name: "docs__search".into(),
+            summary: summary.into(),
+            display: Some(display.clone()),
+        });
+        if let Some((outcome, preview)) = finished {
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: call_id.into(),
+                name: "docs__search".into(),
+                ok: outcome == InvocationOutcome::Succeeded,
+                outcome,
+                summary: String::new(),
+                preview: preview.into(),
+                preview_truncated: false,
+                display: Some(display),
+            });
+        }
+    }
+
+    #[test]
+    fn mcp_expand_then_update_keeps_fold_and_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        apply_mcp(
+            &mut v,
+            "c1",
+            "MCP · docs / search · 执行中",
+            mcp_display("", false, false),
+            None,
+        );
+        let id = tool_id(&v, "c1");
+        v.transcript.set_collapsed(id, false);
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        let scroll = v.scroll;
+        apply_mcp(
+            &mut v,
+            "c1",
+            "MCP · docs / search · 成功",
+            mcp_display(r#"{"hits":[{"title":"中文"}]} "#, false, false),
+            Some((InvocationOutcome::Succeeded, r#"{"hits":1}"#)),
+        );
+        match &v.transcript.entries()[0] {
+            TranscriptEntry::Tool {
+                id: card_id,
+                collapsed: false,
+                summary,
+                display: Some(nanobuild_tools::ToolDisplayData::Mcp(mcp)),
+                ..
+            } => {
+                assert_eq!(*card_id, id);
+                assert_eq!(summary, "MCP · docs / search · 成功");
+                assert!(mcp.result_preview.contains("hits"));
+            }
+            other => panic!("{other:?}"),
+        }
+        v.sync_scrollback();
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.scroll, scroll);
+        assert!(painted_has(&v, "中文"));
+        assert!(painted_has(&v, nanobuild_tools::MCP_REWIND_NOTE));
+    }
+
+    #[test]
+    fn mcp_relayout_keeps_scroll_anchor_across_widths() {
+        for width in [40_u16, 80, 120] {
+            let mut v = TuiView::headless_for_test(width, 24);
+            apply_mcp(
+                &mut v,
+                "c1",
+                "MCP · docs / search · 成功",
+                mcp_display("{\"hits\":1}", true, false),
+                Some((InvocationOutcome::Succeeded, "{\"hits\":1}")),
+            );
+            let id = tool_id(&v, "c1");
+            v.transcript.set_collapsed(id, false);
+            v.focus = Focus::Scrollback;
+            v.selection = Some(InteractionTarget::Member(id));
+            v.sync_scrollback();
+            let _ = v.draw();
+            assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+            assert!(
+                buffer_has(&v, "MCP") || painted_has(&v, "MCP"),
+                "width {width} missing MCP header"
+            );
+        }
+    }
+
+    fn skill_display(body: &str) -> nanobuild_tools::ToolDisplayData {
+        nanobuild_tools::ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+            version: 1,
+            name: "review".into(),
+            source: "project".into(),
+            base_directory: "/repo/.nanobuild/skills/review".into(),
+            args_preview: "src".into(),
+            body_preview: body.into(),
+            body_truncated: false,
+        })
+    }
+
+    #[test]
+    fn skill_expand_then_update_keeps_fold_and_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "load_skill".into(),
+            summary: "Skill · review · 加载中".into(),
+            display: Some(skill_display("")),
+        });
+        let id = tool_id(&v, "c1");
+        v.transcript.set_collapsed(id, false);
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        let scroll = v.scroll;
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "load_skill".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: String::new(),
+            preview: "Check".into(),
+            preview_truncated: false,
+            display: Some(skill_display("Check the 中文 diff.")),
+        });
+        match &v.transcript.entries()[0] {
+            TranscriptEntry::Tool {
+                id: card_id,
+                collapsed: false,
+                summary,
+                ..
+            } => {
+                assert_eq!(*card_id, id);
+                assert_eq!(summary, "Skill · review · 已加载");
+            }
+            other => panic!("{other:?}"),
+        }
+        v.sync_scrollback();
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.scroll, scroll);
+        assert!(painted_has(&v, "中文"));
+    }
+
+    #[test]
+    fn skill_relayout_keeps_scroll_anchor_across_widths() {
+        for width in [40_u16, 80, 120] {
+            let mut v = TuiView::headless_for_test(width, 24);
+            v.apply_event(&SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "load_skill".into(),
+                summary: "Skill · review · 已加载".into(),
+                display: Some(skill_display("preview")),
+            });
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "load_skill".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: String::new(),
+                preview: "preview".into(),
+                preview_truncated: false,
+                display: Some(skill_display("preview")),
+            });
+            let id = tool_id(&v, "c1");
+            v.transcript.set_collapsed(id, false);
+            v.focus = Focus::Scrollback;
+            v.selection = Some(InteractionTarget::Member(id));
+            v.sync_scrollback();
+            let _ = v.draw();
+            assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+            assert!(
+                buffer_has(&v, "Skill") || painted_has(&v, "Skill"),
+                "width {width} missing Skill header"
+            );
+        }
+    }
+
+    #[test]
+    fn user_skill_is_foldable_and_replace_items_clears_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_skill_user("p1", "review", "/review src");
+        v.apply_event(&SessionEvent::SkillInvocationUpdated {
+            prompt_id: "p1".into(),
+            phase: None,
+            outcome: Some(InvocationOutcome::Succeeded),
+            display: Some(nanobuild_types::SkillInvocationDisplay {
+                version: 1,
+                name: "review".into(),
+                source: "project".into(),
+                base_directory: "/repo".into(),
+                original_input: "/review src".into(),
+                args_preview: "src".into(),
+                body_preview: "preview".into(),
+                body_truncated: false,
+            }),
+            error: None,
+        });
+        let id = v.transcript.interactive_ids()[0];
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        v.handle_crossterm(key_code(KeyCode::Right));
+        match v.transcript.entry(id) {
+            Some(TranscriptEntry::User {
+                skill: Some(skill), ..
+            }) => assert!(!skill.collapsed),
+            other => panic!("{other:?}"),
+        }
+        v.replace_items(&[ConversationItem::User(nanobuild_types::UserItem {
+            content: "body".into(),
+            images: Vec::new(),
+            prompt_index: Some(1),
+            skill_invocation: Some(nanobuild_types::SkillInvocationDisplay {
+                version: 1,
+                name: "review".into(),
+                source: "project".into(),
+                base_directory: "/repo".into(),
+                original_input: "/review src".into(),
+                args_preview: "src".into(),
+                body_preview: "preview".into(),
+                body_truncated: false,
+            }),
+        })]);
+        assert!(v.selection.is_none(), "rewind/replace must clear focus");
+        assert!(v.anchor.is_none());
+        let rendered = crate::tui::render::render_entry(&v.transcript.entries()[0], 80).join("\n");
+        assert!(rendered.contains("/review src"), "{rendered}");
+        assert!(rendered.contains("已加载"), "{rendered}");
+        assert!(!rendered.contains("body"), "{rendered}");
     }
 }

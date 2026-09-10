@@ -3,10 +3,44 @@ use std::path::PathBuf;
 use nanobuild_chat::rewind::{CheckpointTaint, Conflict};
 use tokio::sync::oneshot;
 
+use super::ExtensionServerStatus;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionOperationKind {
+    Initialize,
+    Reconnect,
+    Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPreparation {
+    WaitForExtensions,
+    RefreshCatalog,
+    LoadUserSkill,
+}
+
+pub enum TurnRequest {
+    Prompt {
+        text: String,
+    },
+    Skill {
+        name: String,
+        args: String,
+        original_input: String,
+    },
+}
+
 pub enum SessionCommand {
     Prompt {
         prompt_id: String,
         text: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    SkillPrompt {
+        prompt_id: String,
+        name: String,
+        args: String,
+        original_input: String,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
     Cancel {
@@ -25,6 +59,33 @@ pub enum SessionCommand {
     },
     Delete {
         respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Reconnect {
+        operation_id: String,
+        server: Option<String>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Reload {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SkillsReload {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SkillsReloadCompleted {
+        operation_id: String,
+        epoch: u64,
+        result: Result<std::sync::Arc<nanobuild_skills::SkillCatalog>, String>,
+    },
+    ExtensionCompleted {
+        operation_id: String,
+        epoch: u64,
+        generation: u64,
+        kind: ExtensionOperationKind,
+        result: Result<(), String>,
+        status: ExtensionServerStatus,
+        next_generation: u64,
     },
     Shutdown,
 }

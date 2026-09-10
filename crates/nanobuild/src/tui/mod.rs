@@ -46,6 +46,10 @@ pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
 
 pub trait SessionView: Send {
     fn echo_user(&mut self, text: &str);
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        let _ = (prompt_id, name);
+        self.echo_user(original_input);
+    }
     fn begin_turn(&mut self);
     fn apply_event(&mut self, event: &SessionEvent);
     fn system(&mut self, text: &str, kind: SystemKind);
@@ -90,9 +94,17 @@ impl SessionView for NullView {
         self.transcript.echo_user(text, Local::now());
     }
 
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.transcript
+            .echo_skill_user(prompt_id, name, original_input, Local::now());
+    }
+
     fn begin_turn(&mut self) {}
 
-    fn apply_event(&mut self, _event: &SessionEvent) {}
+    fn apply_event(&mut self, event: &SessionEvent) {
+        self.transcript
+            .apply_event(event, Local::now(), Instant::now());
+    }
 
     fn system(&mut self, text: &str, kind: SystemKind) {
         self.transcript.system(text, kind);
@@ -116,7 +128,10 @@ impl SessionView for NullView {
 
     fn set_cancelling(&mut self) {}
 
-    fn set_queue(&mut self, _queue: &PromptQueueView) {}
+    fn set_queue(&mut self, queue: &PromptQueueView) {
+        self.transcript
+            .set_running_prompt_id(queue.running_prompt_id.clone());
+    }
 
     fn set_model(&mut self, _model: &str) {}
 

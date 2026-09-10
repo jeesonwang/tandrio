@@ -2,11 +2,25 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use nanobuild_tools::{PermissionHandle, SessionPolicy};
-use nanobuild_types::ConversationItem;
+use nanobuild_skills::SkillInfo;
+use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
+use nanobuild_types::{ConversationItem, ToolSpec};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{SessionCommand, SessionEventReceiver, SubscribeError};
+use super::{
+    ExtensionOps, ExtensionSnapshot, SessionCommand, SessionEventReceiver, SubscribeError,
+    TurnOutcome,
+};
+
+pub struct SubmittedOperation {
+    pub operation_id: String,
+    pub completion: oneshot::Receiver<Result<(), String>>,
+}
+
+pub struct SubmittedSkill {
+    pub prompt_id: String,
+    pub completion: oneshot::Receiver<Result<TurnOutcome, String>>,
+}
 
 pub struct SessionHandle {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
@@ -17,6 +31,8 @@ pub struct SessionHandle {
     #[allow(dead_code)]
     permission: Arc<dyn PermissionHandle>,
     policy: SessionPolicy,
+    extensions: ExtensionOps,
+    bridge: Option<Arc<ToolBridge>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -46,11 +62,23 @@ impl SessionHandle {
             session_path,
             permission,
             policy: SessionPolicy::default(),
+            extensions: ExtensionOps::disabled(),
+            bridge: None,
         }
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub(crate) fn with_extensions(mut self, extensions: ExtensionOps) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    pub(crate) fn with_bridge(mut self, bridge: Arc<ToolBridge>) -> Self {
+        self.bridge = Some(bridge);
         self
     }
 
@@ -92,5 +120,138 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::Delete { respond_to: tx });
         rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub fn extension_snapshot(&self) -> ExtensionSnapshot {
+        self.extensions.snapshot()
+    }
+
+    pub fn mcp_snapshot(&self) -> Option<nanobuild_mcp::McpRuntimeSnapshot> {
+        self.extensions.mcp_snapshot()
+    }
+
+    pub fn mcp_status(&self) -> Vec<nanobuild_mcp::McpServerInfo> {
+        self.extensions.mcp_status()
+    }
+
+    pub fn skills_status(&self) -> Vec<SkillInfo> {
+        self.extensions.skills_status()
+    }
+
+    pub fn skills_diagnostics(&self) -> Vec<nanobuild_skills::SkillDiagnostic> {
+        self.extensions.skills_diagnostics()
+    }
+
+    pub fn tool_definitions(&self) -> Vec<ToolSpec> {
+        self.bridge
+            .as_ref()
+            .map(|bridge| bridge.tool_definitions())
+            .unwrap_or_default()
+    }
+
+    pub fn submit_skill(
+        &self,
+        name: String,
+        args: String,
+        original_input: String,
+    ) -> SubmittedSkill {
+        let prompt_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        let cmd = SessionCommand::SkillPrompt {
+            prompt_id: prompt_id.clone(),
+            name,
+            args,
+            original_input,
+            respond_to: tx,
+        };
+        if self.cmd_tx.send(cmd).is_err() {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let _ = failed_tx.send(Err("session actor closed".into()));
+            return SubmittedSkill {
+                prompt_id,
+                completion: failed_rx,
+            };
+        }
+        let (out_tx, out_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            match rx.await {
+                Ok(outcome) => {
+                    let _ = out_tx.send(Ok(outcome));
+                }
+                Err(_) => {
+                    let _ = out_tx.send(Err("session actor closed".into()));
+                }
+            }
+        });
+        SubmittedSkill {
+            prompt_id,
+            completion: out_rx,
+        }
+    }
+
+    pub fn submit_skills_reload(&self) -> SubmittedOperation {
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        let cmd = SessionCommand::SkillsReload {
+            operation_id: operation_id.clone(),
+            respond_to: tx,
+        };
+        if self.cmd_tx.send(cmd).is_err() {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let _ = failed_tx.send(Err("session actor closed".into()));
+            return SubmittedOperation {
+                operation_id,
+                completion: failed_rx,
+            };
+        }
+        SubmittedOperation {
+            operation_id,
+            completion: rx,
+        }
+    }
+
+    pub fn submit_reconnect(&self) -> SubmittedOperation {
+        self.submit_mcp_reconnect_inner(None)
+    }
+
+    pub fn submit_mcp_reconnect(&self, server: String) -> SubmittedOperation {
+        self.submit_mcp_reconnect_inner(Some(server))
+    }
+
+    pub fn submit_reload(&self) -> SubmittedOperation {
+        self.submit_extension_op(false, None)
+    }
+
+    fn submit_mcp_reconnect_inner(&self, server: Option<String>) -> SubmittedOperation {
+        self.submit_extension_op(true, server)
+    }
+
+    fn submit_extension_op(&self, reconnect: bool, server: Option<String>) -> SubmittedOperation {
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        let cmd = if reconnect {
+            SessionCommand::Reconnect {
+                operation_id: operation_id.clone(),
+                server,
+                respond_to: tx,
+            }
+        } else {
+            SessionCommand::Reload {
+                operation_id: operation_id.clone(),
+                respond_to: tx,
+            }
+        };
+        if self.cmd_tx.send(cmd).is_err() {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let _ = failed_tx.send(Err("session actor closed".into()));
+            return SubmittedOperation {
+                operation_id,
+                completion: failed_rx,
+            };
+        }
+        SubmittedOperation {
+            operation_id,
+            completion: rx,
+        }
     }
 }

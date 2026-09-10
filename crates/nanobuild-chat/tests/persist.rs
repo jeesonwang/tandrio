@@ -229,6 +229,7 @@ async fn build_request_order_is_system_then_history() {
         tool_call_id: "c1".into(),
         content: "data".into(),
         display: None,
+        outcome: None,
     })
     .await
     .unwrap();

@@ -29,6 +29,13 @@ pub struct ScriptedProbe {
     pub submits: Arc<AtomicU32>,
     pub subscriptions: Arc<AtomicU32>,
     pub active_requests: Arc<AtomicU32>,
+    pub requests: Arc<Mutex<Vec<ConversationRequest>>>,
+}
+
+impl ScriptedProbe {
+    pub fn captured_requests(&self) -> Vec<ConversationRequest> {
+        self.requests.lock().expect("scripted requests").clone()
+    }
 }
 
 pub fn scripted_handle(scripts: Vec<ScriptedResponse>) -> (SamplerHandle, ScriptedProbe) {
@@ -49,10 +56,12 @@ pub fn scripted_handle_with_limits(
     let submits = Arc::new(AtomicU32::new(0));
     let subscriptions = Arc::new(AtomicU32::new(0));
     let active_requests = Arc::new(AtomicU32::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
     let probe = ScriptedProbe {
         submits: submits.clone(),
         subscriptions: subscriptions.clone(),
         active_requests: active_requests.clone(),
+        requests: requests.clone(),
     };
     let handle = SamplerHandle {
         cmd_tx: cmd_tx.clone(),
@@ -71,6 +80,7 @@ pub fn scripted_handle_with_limits(
         scripts,
         submits,
         active_requests,
+        requests,
     ));
     (handle, probe)
 }
@@ -82,6 +92,7 @@ async fn scripted_actor(
     scripts: Vec<ScriptedResponse>,
     submits: Arc<AtomicU32>,
     active_requests: Arc<AtomicU32>,
+    requests: Arc<Mutex<Vec<ConversationRequest>>>,
 ) {
     let mut scripts: VecDeque<ScriptedResponse> = scripts.into();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
@@ -96,6 +107,10 @@ async fn scripted_actor(
             } => {
                 submits.fetch_add(1, Ordering::SeqCst);
                 active_requests.fetch_add(1, Ordering::SeqCst);
+                requests
+                    .lock()
+                    .expect("scripted requests")
+                    .push(request.clone());
                 let cancel = CancellationToken::new();
                 if pending_cancels.remove(&request_id) {
                     cancel.cancel();

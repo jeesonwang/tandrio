@@ -2,6 +2,7 @@ pub mod bash;
 pub mod grep;
 pub mod kill_task;
 pub mod list_dir;
+pub mod load_skill;
 pub mod read_file;
 pub mod search_replace;
 pub mod task_output;

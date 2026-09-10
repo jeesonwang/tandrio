@@ -9,6 +9,7 @@ async-trait = { workspace = true }
 globset = { workspace = true }
 ignore = { workspace = true }
 libc = "0.2"
+nanobuild-skills = { path = "../nanobuild-skills" }
 nanobuild-types = { path = "../nanobuild-types" }
 regex = { workspace = true }
 schemars = { workspace = true }

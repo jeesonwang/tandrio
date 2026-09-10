@@ -183,6 +183,11 @@ fn body_expanded(entries: &[TranscriptEntry], id: EntryId) -> bool {
             collapsed,
             ..
         } if *entry_id == id => !*collapsed,
+        TranscriptEntry::User {
+            id: entry_id,
+            skill: Some(skill),
+            ..
+        } if *entry_id == id => !skill.collapsed,
         _ => false,
     })
 }
@@ -217,6 +222,7 @@ mod tests {
 
     use chrono::Local;
     use nanobuild_shell::{SessionEvent, TurnOutcome};
+    use nanobuild_types::InvocationOutcome;
 
     use super::super::transcript::{EntryId, TranscriptEntry, TranscriptModel};
     use super::*;
@@ -280,6 +286,11 @@ mod tests {
                 call_id: call_id.into(),
                 name: name.into(),
                 ok,
+                outcome: if ok {
+                    InvocationOutcome::Succeeded
+                } else {
+                    InvocationOutcome::Failed
+                },
                 summary: if ok { "ok" } else { "failed" }.into(),
                 preview: "body".into(),
                 preview_truncated: false,
@@ -324,6 +335,9 @@ mod tests {
                 | TranscriptEntry::Tool {
                     collapsed: flag, ..
                 } => *flag = collapsed,
+                TranscriptEntry::User {
+                    skill: Some(skill), ..
+                } => skill.collapsed = collapsed,
                 _ => {}
             }
         }
@@ -356,6 +370,8 @@ mod tests {
             "get_task_output",
             "kill_task",
             "unknown_tool",
+            "docs__search",
+            "load_skill",
         ] {
             let mut model = TranscriptModel::default();
             start_tool(&mut model, "a", "read_file");
@@ -384,6 +400,33 @@ mod tests {
         );
         start_tool(&mut assistant, "c", "read_file");
         assert_group_then_singles(assistant.entries(), "assistant");
+
+        let mut skill_boundary = TranscriptModel::default();
+        start_tool(&mut skill_boundary, "a", "read_file");
+        start_tool(&mut skill_boundary, "b", "load_skill");
+        start_tool(&mut skill_boundary, "c", "read_file");
+        let skill_units = scan_activity(skill_boundary.entries());
+        assert_eq!(skill_units.len(), 3, "read → Skill → read");
+        assert!(matches!(skill_units[0], ActivityUnit::Single(0)));
+        assert!(matches!(skill_units[1], ActivityUnit::Single(1)));
+        assert!(matches!(skill_units[2], ActivityUnit::Single(2)));
+
+        let mut mcp_boundary = TranscriptModel::default();
+        start_tool(&mut mcp_boundary, "a", "read_file");
+        start_tool(&mut mcp_boundary, "b", "docs__search");
+        start_tool(&mut mcp_boundary, "c", "read_file");
+        let mcp_units = scan_activity(mcp_boundary.entries());
+        assert_eq!(mcp_units.len(), 3, "read → MCP → read");
+        assert!(matches!(mcp_units[0], ActivityUnit::Single(0)));
+        assert!(matches!(mcp_units[1], ActivityUnit::Single(1)));
+        assert!(matches!(mcp_units[2], ActivityUnit::Single(2)));
+
+        let mut grouped_then_skill = TranscriptModel::default();
+        start_tool(&mut grouped_then_skill, "a", "read_file");
+        start_tool(&mut grouped_then_skill, "b", "read_file");
+        start_tool(&mut grouped_then_skill, "c", "load_skill");
+        start_tool(&mut grouped_then_skill, "d", "read_file");
+        assert_group_then_singles(grouped_then_skill.entries(), "read-read-skill-read");
 
         let mut system = TranscriptModel::default();
         start_tool(&mut system, "a", "read_file");

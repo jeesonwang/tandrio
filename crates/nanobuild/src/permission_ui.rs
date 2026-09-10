@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,27 @@ pub struct PermissionAsk {
     pub preview: Option<PermissionPreview>,
     pub grant: Option<PermissionGrant>,
     pub reply: oneshot::Sender<PermissionDecision>,
+}
+
+impl PermissionAsk {
+    pub fn display_name(&self) -> String {
+        match &self.grant {
+            Some(PermissionGrant::McpTool { server, tool, .. }) => {
+                format!("{server} / {tool}")
+            }
+            _ => self.name.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for PermissionAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PermissionAsk")
+            .field("name", &self.name)
+            .field("summary", &self.summary)
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct InteractivePermission {
@@ -141,5 +163,30 @@ impl InteractivePermission {
             return PermissionDecision::Cancelled;
         }
         rx.await.unwrap_or(PermissionDecision::Cancelled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanobuild_tools::PermissionGrant;
+
+    #[test]
+    fn mcp_permission_ask_displays_server_and_tool_without_fingerprint() {
+        let (reply, _rx) = oneshot::channel();
+        let ask = PermissionAsk {
+            name: "docs__search".into(),
+            summary: "q".into(),
+            preview: None,
+            grant: Some(PermissionGrant::McpTool {
+                server: "docs".into(),
+                tool: "search".into(),
+                config_fingerprint: "secret-fingerprint".into(),
+            }),
+            reply,
+        };
+        assert_eq!(ask.display_name(), "docs / search");
+        let debug = format!("{ask:?}");
+        assert!(!debug.contains("secret-fingerprint"), "{debug}");
     }
 }

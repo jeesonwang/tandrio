@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
-use nanobuild_tools::{workspace_display_path, EditDisplay, EditKind, ToolDisplayData};
+use nanobuild_tools::{
+    skill_header_summary, workspace_display_path, EditDisplay, EditKind, ToolDisplayData,
+    SKILL_STATUS_LOADING,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -11,6 +14,10 @@ use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::tool_display::{render_tool_body, RenderToolContext, RenderToolMember, ToolLogicalLine};
+use super::transcript::{
+    sanitize_user_visible, skill_display_from_invocation, user_skill_summary,
+    user_skill_tool_status, UserSkillState,
+};
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
@@ -220,15 +227,9 @@ pub(crate) fn render_entry_painted_with_members(
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
     let mut lines = match snapshot {
-        TranscriptEntry::User { text, time, .. } => painted_timed(
-            text,
-            time.as_deref(),
-            width,
-            LineStyle::User,
-            SpanStyle::default(),
-            Some(0),
-            true,
-        ),
+        TranscriptEntry::User {
+            text, time, skill, ..
+        } => painted_user(text, time.as_deref(), skill.as_ref(), width),
         TranscriptEntry::Assistant { text, time, .. } => {
             painted_assistant(text, time.as_deref(), width)
         }
@@ -467,6 +468,12 @@ fn painted_collapsed_tool_header(
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
     }
+    if let Some(header) = mcp_header_text(summary, display) {
+        return painted_mcp_header(&header, status, width);
+    }
+    if let Some(header) = skill_header_text(summary, display) {
+        return painted_mcp_header(&header, status, width);
+    }
     let header = tool_header_text(name, summary, display, true, cwd);
     if name == "bash" {
         return painted_tool_status_header(name, &header, status, true, width);
@@ -489,6 +496,12 @@ fn painted_one_line_tool_header(
 ) -> Vec<PaintedLine> {
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
+    }
+    if let Some(header) = mcp_header_text(summary, display) {
+        return painted_mcp_header(&header, status, width);
+    }
+    if let Some(header) = skill_header_text(summary, display) {
+        return painted_mcp_header(&header, status, width);
     }
     let header = tool_header_text(name, summary, display, collapsed, cwd);
     if name == "bash" {
@@ -521,6 +534,7 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
         TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. } => {
             Some(InteractionTarget::Member(entry.id()))
         }
+        TranscriptEntry::User { skill: Some(_), .. } => Some(InteractionTarget::Member(entry.id())),
         _ => None,
     };
     let header = match entry {
@@ -536,11 +550,26 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             expanded: !*collapsed,
             group: false,
         }),
+        TranscriptEntry::User {
+            skill: Some(skill), ..
+        } => Some(HeaderPresentation {
+            readonly: false,
+            expanded: !skill.collapsed,
+            group: false,
+        }),
         _ => None,
     };
     for line in lines {
         if line.target.is_none() {
-            line.target = target;
+            match entry {
+                TranscriptEntry::User { skill: Some(_), .. }
+                    if matches!(line.style, LineStyle::ToolHeader(_) | LineStyle::ToolOutput) =>
+                {
+                    line.target = target;
+                }
+                TranscriptEntry::User { .. } => {}
+                _ => line.target = target,
+            }
         }
         if line.anchor_entry_id.is_none() {
             line.anchor_entry_id = Some(entry.id());
@@ -554,6 +583,9 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
 fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
     match entry {
         TranscriptEntry::Tool { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
+        TranscriptEntry::User { skill: Some(_), .. } => {
+            matches!(line.style, LineStyle::ToolHeader(_))
+        }
         TranscriptEntry::Thought { .. } => {
             matches!(line.anchor, AnchorPoint::Header)
                 && !line
@@ -1440,6 +1472,10 @@ fn painted_tool(
     let title_width = width.saturating_sub(title_frame.cols()).max(1);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
         painted_edit_header(name, edit, status, false, title_width, cwd)
+    } else if let Some(mcp_header) = mcp_header_text(summary, display) {
+        painted_mcp_header(&mcp_header, status, title_width)
+    } else if let Some(skill_header) = skill_header_text(summary, display) {
+        painted_mcp_header(&skill_header, status, title_width)
     } else if name == "bash" {
         painted_tool_status_header(name, &header, status, false, title_width)
     } else {
@@ -1470,7 +1506,88 @@ fn clips_tool_output(name: &str, display: Option<&ToolDisplayData>) -> bool {
     if matches!(display, Some(ToolDisplayData::Edit(edit)) if !edit.hunks.is_empty()) {
         return false;
     }
+    if matches!(
+        display,
+        Some(ToolDisplayData::Mcp(_)) | Some(ToolDisplayData::Skill(_))
+    ) {
+        return false;
+    }
     !matches!(name, "list_dir" | "read_file" | "grep")
+}
+
+fn mcp_header_text(summary: &str, display: Option<&ToolDisplayData>) -> Option<String> {
+    let ToolDisplayData::Mcp(mcp) = display? else {
+        return None;
+    };
+    if !summary.is_empty() {
+        return Some(summary.to_string());
+    }
+    Some(format!("MCP · {} / {}", mcp.server, mcp.tool))
+}
+
+fn skill_header_text(summary: &str, display: Option<&ToolDisplayData>) -> Option<String> {
+    let ToolDisplayData::Skill(skill) = display? else {
+        return None;
+    };
+    if !summary.is_empty() {
+        return Some(summary.to_string());
+    }
+    Some(skill_header_summary(&skill.name, SKILL_STATUS_LOADING))
+}
+
+fn painted_user(
+    text: &str,
+    time: Option<&str>,
+    skill: Option<&UserSkillState>,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let visible = sanitize_user_visible(text);
+    let mut lines = painted_timed(
+        &visible,
+        time,
+        width,
+        LineStyle::User,
+        SpanStyle::default(),
+        Some(0),
+        true,
+    );
+    if let Some(skill) = skill {
+        lines.extend(painted_user_skill(skill, width));
+    }
+    lines
+}
+
+fn painted_user_skill(skill: &UserSkillState, width: usize) -> Vec<PaintedLine> {
+    let status = user_skill_tool_status(skill);
+    let header = user_skill_summary(skill);
+    let mut lines = painted_mcp_header(&header, status, width);
+    if skill.collapsed {
+        return lines;
+    }
+    let owned = skill.display.as_ref().map(skill_display_from_invocation);
+    let display = owned.clone().map(ToolDisplayData::Skill);
+    let error = skill.error.as_deref().unwrap_or("");
+    let body = render_tool_body(RenderToolContext {
+        name: "load_skill",
+        display: display.as_ref(),
+        members: &[],
+        output: error,
+        output_base_offset: 0,
+        output_truncated: false,
+        width,
+        cwd: None,
+    });
+    for line in body.lines {
+        lines.extend(wrap_logical_line(&line, width).into_iter().map(|row| {
+            framed_tool_body_line(row.spans, row.joiner, status, true, ToolFrame::None)
+        }));
+    }
+    lines
+}
+
+fn painted_mcp_header(header: &str, status: ToolStatus, width: usize) -> Vec<PaintedLine> {
+    let spans = vec![indicator_span(), md_plain(" "), md_plain(header)];
+    painted_single_header(spans, status, width)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2066,6 +2183,7 @@ mod tests {
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
+    use nanobuild_types::{ConversationItem, InvocationOutcome};
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
@@ -2114,7 +2232,7 @@ mod tests {
         for event in [
             SessionEvent::ToolStarted { call_id: "edit".into(), name: "search_replace".into(),
                 summary: "/workspace/progress.md\n--- progress.md\n+++ progress.md\n@@ legacy @@\n+legacy-preview".into(), display: None },
-            SessionEvent::ToolFinished { call_id: "edit".into(), name: "search_replace".into(), ok: true,
+            SessionEvent::ToolFinished { call_id: "edit".into(), name: "search_replace".into(), ok: true, outcome: InvocationOutcome::Succeeded,
                 summary: "updated progress.md".into(), preview: "updated progress.md".into(),
                 preview_truncated: false, display: Some(data) },
         ] {
@@ -2560,6 +2678,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: ". (2 entries)".into(),
                 preview: "a.rs\nb.rs".into(),
                 preview_truncated: false,
@@ -2630,6 +2749,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "src/tui/tool.rs (131-170 of 195)".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -2661,6 +2781,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "grep".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "19 matches".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -2709,6 +2830,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "list_dir".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: ". (12 entries)".into(),
                 preview: (0..12)
                     .map(|i| format!("dir-{i}/\n"))
@@ -2919,6 +3041,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "查看最近提交，了解提交风格\n$ git log --oneline -3".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3014,6 +3137,11 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok,
+                outcome: if ok {
+                    InvocationOutcome::Succeeded
+                } else {
+                    InvocationOutcome::Failed
+                },
                 summary: summary.into(),
                 preview: preview.into(),
                 preview_truncated: false,
@@ -3318,6 +3446,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     ok: true,
+                    outcome: InvocationOutcome::Succeeded,
                     summary: "query".into(),
                     preview: preview.into(),
                     preview_truncated: false,
@@ -3400,6 +3529,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "grep".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "19 matches".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3537,6 +3667,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     ok: true,
+                    outcome: InvocationOutcome::Succeeded,
                     summary: "query".into(),
                     preview: preview.into(),
                     preview_truncated: false,
@@ -3752,6 +3883,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "暂存所有更改并提交\n$ git add -A && git commit -m \"feat: x\"".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3861,6 +3993,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: name.into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: name.into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -3922,6 +4055,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "get_task_output".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "legacy".into(),
                 preview: "plain task output".into(),
                 preview_truncated: false,
@@ -4237,6 +4371,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "src/app.rs (1-3 of 3)".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -4281,6 +4416,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 ok: true,
+                outcome: InvocationOutcome::Succeeded,
                 summary: "中文目录/👨‍👩‍👧‍👦.rs (1-8 of 8)".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -4395,6 +4531,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     ok: false,
+                    outcome: InvocationOutcome::Failed,
                     summary: String::new(),
                     preview: error.into(),
                     preview_truncated: false,
@@ -4411,5 +4548,175 @@ diff --git a/script.sql b/script.sql
                 "failed write showed uncommitted content"
             );
         }
+    }
+
+    fn mcp_entry(summary: &str, collapsed: bool, result: &str, truncated: bool) -> TranscriptEntry {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "docs__search".into(),
+                summary: summary.into(),
+                display: Some(ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+                    version: 1,
+                    server: "docs".into(),
+                    tool: "search".into(),
+                    arguments_preview: r#"{"q":"中文查询"}"#.into(),
+                    arguments_truncated: false,
+                    result_preview: result.into(),
+                    result_truncated: truncated,
+                    result_unknown: false,
+                })),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.set_collapsed(t.entries()[0].id(), collapsed);
+        t.entries()[0].clone()
+    }
+
+    #[test]
+    fn mcp_header_fits_narrow_and_wide_columns() {
+        let entry = mcp_entry("MCP · docs / search · 执行中", true, "", false);
+        for width in [40, 80, 120] {
+            let painted = render_entry_painted(&entry, width);
+            assert_eq!(painted.len(), 1, "collapsed MCP wrapped at {width}");
+            let visual = painted_text(&painted[0]);
+            assert!(
+                display_cols(&visual) <= width,
+                "width {width} overflowed: {visual:?}"
+            );
+            assert!(visual.contains("MCP"), "{visual}");
+            assert!(visual.contains("docs"), "{visual}");
+            assert!(!visual.contains("docs__search"), "{visual}");
+            assert!(!visual.contains(" running"), "{visual}");
+            if let Some(selectable) = painted[0].selectable.as_ref() {
+                assert!(
+                    !selectable.text.contains('◆'),
+                    "copy included decoration at {width}: {:?}",
+                    selectable.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_copy_excludes_frame_and_keeps_result_text() {
+        let entry = mcp_entry("MCP · docs / search · 成功", false, r#"{"hits":1}"#, false);
+        let painted = render_entry_painted(&entry, 80);
+        let text = painted
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("中文查询"), "{text}");
+        assert!(text.contains("hits"), "{text}");
+        assert!(text.contains(nanobuild_tools::MCP_REWIND_NOTE), "{text}");
+        let copied = copy_painted(&painted, 0, painted.len() - 1);
+        assert!(!copied.contains('◆'), "{copied}");
+        assert!(!copied.contains('│'), "{copied}");
+        assert!(copied.contains("hits"), "{copied}");
+    }
+
+    fn skill_entry(summary: &str, collapsed: bool, body: &str, truncated: bool) -> TranscriptEntry {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "load_skill".into(),
+                summary: summary.into(),
+                display: Some(ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+                    version: 1,
+                    name: "review".into(),
+                    source: "project".into(),
+                    base_directory: "/very/long/path/.nanobuild/skills/review".into(),
+                    args_preview: r#"中文  "quoted"   extra"#.into(),
+                    body_preview: body.into(),
+                    body_truncated: truncated,
+                })),
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.set_collapsed(t.entries()[0].id(), collapsed);
+        t.entries()[0].clone()
+    }
+
+    #[test]
+    fn skill_header_fits_narrow_and_wide_columns() {
+        let entry = skill_entry("Skill · review · 已加载", true, "", false);
+        for width in [40, 80, 120] {
+            let painted = render_entry_painted(&entry, width);
+            assert_eq!(painted.len(), 1, "collapsed Skill wrapped at {width}");
+            let visual = painted_text(&painted[0]);
+            assert!(
+                display_cols(&visual) <= width,
+                "width {width} overflowed: {visual:?}"
+            );
+            assert!(visual.contains("Skill"), "{visual}");
+            assert!(visual.contains("review"), "{visual}");
+            assert!(!visual.contains("load_skill"), "{visual}");
+            if let Some(selectable) = painted[0].selectable.as_ref() {
+                assert!(
+                    !selectable.text.contains('◆'),
+                    "copy included decoration at {width}: {:?}",
+                    selectable.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skill_copy_excludes_frame_and_keeps_preview() {
+        let entry = skill_entry(
+            "Skill · review · 已加载",
+            false,
+            "Check the 中文 diff.",
+            true,
+        );
+        let painted = render_entry_painted(&entry, 80);
+        let text = painted
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("中文"), "{text}");
+        assert!(text.contains("quoted"), "{text}");
+        assert!(text.contains("… truncated"), "{text}");
+        let copied = copy_painted(&painted, 0, painted.len() - 1);
+        assert!(!copied.contains('◆'), "{copied}");
+        assert!(copied.contains("Check the 中文 diff."), "{copied}");
+    }
+
+    #[test]
+    fn user_skill_command_is_copyable_without_body() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[ConversationItem::User(nanobuild_types::UserItem {
+            content: "B".repeat(200 * 1024),
+            images: Vec::new(),
+            prompt_index: Some(1),
+            skill_invocation: Some(nanobuild_types::SkillInvocationDisplay {
+                version: 1,
+                name: "review".into(),
+                source: "project".into(),
+                base_directory: "/repo".into(),
+                original_input: "/review src".into(),
+                args_preview: "src".into(),
+                body_preview: "preview-only".into(),
+                body_truncated: false,
+            }),
+        })]);
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let text = painted
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("/review src"), "{text}");
+        assert!(text.contains("Skill · review · 已加载"), "{text}");
+        assert!(!text.contains("preview-only"), "{text}");
+        let copied = copy_painted(&painted, 0, 0);
+        assert!(copied.contains("/review src"), "{copied}");
+        assert!(!copied.contains("preview-only"), "{copied}");
     }
 }
