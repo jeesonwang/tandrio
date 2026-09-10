@@ -933,24 +933,16 @@ async fn context_overflow_compacts_once_then_resamples() {
 
 #[tokio::test]
 async fn compact_sample_failure_leaves_history_and_fails_overflow() {
-    let (h, _, chat) = spawn_session_with_chat(vec![
-        ScriptedResponse::Events(vec![SamplingEvent::Error {
-            request_id: String::new(),
-            error: context_overflow_error(),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Error {
-            request_id: String::new(),
-            error: context_overflow_error(),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Error {
-            request_id: String::new(),
-            error: context_overflow_error(),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Error {
-            request_id: String::new(),
-            error: context_overflow_error(),
-        }]),
-    ])
+    let (h, _, chat) = spawn_session_with_chat(
+        (0..6)
+            .map(|_| {
+                ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: context_overflow_error(),
+                }])
+            })
+            .collect(),
+    )
     .await;
     seed_user_turns(&chat, 5).await;
     let outcome = prompt_and_wait(&h, "p1", "go").await;

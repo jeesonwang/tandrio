@@ -1,9 +1,9 @@
 # nanobuild 压缩改为 full-replace
 
-日期：2026-09-09  
-状态：已审阅，已实现  
-范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。  
-取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。  
+日期：2026-09-09
+状态：已审阅，已实现
+范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。
+取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。
 参考：grok-build `xai-grok-compaction::code_compaction`；Codex `codex-rs/core/src/compact.rs`。
 
 ## 背景
@@ -188,7 +188,7 @@ Incorporate this context into the relevant sections.
 2. **缩预算**（现 `[1, 2, 4]`）：用 `base_budget / divisor` 从 **最近** 往回截展平片段；若截点落在 `Tool result` 行，向前跳过直到非 tool-result（与现 `format_prefix` 孤儿 tool 规则相同）。
 3. **Lossy**：所有 `ToolResult` / assistant 内 tool call arguments 换成 stub，只保留 User、Assistant 文本、System、Reminder。再按基预算的 70% 截。
 
-每个阶梯内，瞬时错误（空流、5xx、timeout）和退化摘要最多 `max_attempts = 3`，间隔 3s（`cfg!(test)` 为 0）。overflow **不计入** attempt，只换下一阶梯并重置该阶梯计数。三阶都 overflow：确定性失败。最坏采样次数 3 阶 × 3 次。
+每个阶梯内，瞬时错误（空流、5xx、timeout）和退化摘要最多 `max_attempts = 3`，间隔 3s（`cfg!(test)` 为 0）。overflow **不计入**瞬时失败重试次数：Budget 阶段依次尝试 1、1/2、1/4 预算，每次换档重置重试计数；其它阶段或 Budget 档位耗尽时进入下一阶段。所有档位都 overflow：确定性失败。最多 5 个输入档位 × 3 次采样。
 
 `cfg!(test)` 只作用于 `cargo test --lib`。`tests/*.rs` 集成测试编译 shell crate 时没有 `cfg(test)`，禁止用「短摘要 / Transport 错误 × 3」做集成用例（会实睡或 scripted 脚本耗尽后 `HangUntilCancel`）。三次退化做成 lib 单测；集成失败用例用阶梯 overflow。
 

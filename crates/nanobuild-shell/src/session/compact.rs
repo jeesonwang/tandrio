@@ -132,7 +132,11 @@ async fn compact_full_replace(
         CompactLadder::Budget,
         CompactLadder::Lossy,
     ] {
-        for attempt in 0..MAX_SUMMARY_ATTEMPTS {
+        let mut budget_steps = COMPACT_INPUT_STEPS.into_iter();
+        let mut divisor = budget_steps.next().expect("nonempty compact budgets");
+        let mut attempt = 0;
+        while attempt < MAX_SUMMARY_ATTEMPTS {
+            attempt += 1;
             if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
             }
@@ -142,9 +146,7 @@ async fn compact_full_replace(
                     stub_oldest_tool_results(&mut working, max_bytes);
                     flattened_text(&working)
                 }
-                CompactLadder::Budget => {
-                    format_prefix(&working, base_budget / COMPACT_INPUT_STEPS[attempt])
-                }
+                CompactLadder::Budget => format_prefix(&working, base_budget / divisor),
                 CompactLadder::Lossy => {
                     format_prefix(&lossy_copy(&working), base_budget.saturating_mul(7) / 10)
                 }
@@ -177,6 +179,13 @@ async fn compact_full_replace(
                 }
                 SampleOut::Error(error) if error.is_context_overflow_hint() => {
                     last_error = Some(error.to_string());
+                    if matches!(stage, CompactLadder::Budget) {
+                        if let Some(next_divisor) = budget_steps.next() {
+                            divisor = next_divisor;
+                            attempt = 0;
+                            continue;
+                        }
+                    }
                     break;
                 }
                 SampleOut::Response(response) => {
@@ -372,7 +381,7 @@ pub(crate) fn format_compact_summary(raw: &str) -> String {
                 let end = start + rel + "</analysis>".len();
                 result.replace_range(start..end, "");
             }
-            None => break,
+            None => return String::new(),
         }
     }
 
@@ -618,9 +627,22 @@ mod tests {
     }
 
     #[test]
+    fn unterminated_leading_analysis_is_degenerate() {
+        for prefix in ["<analysis>", "<summary>\n<analysis>"] {
+            let raw = format!("{prefix}{}", "unfinished reasoning ".repeat(30));
+            assert!(is_degenerate_summary(&raw));
+        }
+        let literal = format!(
+            "<summary>Useful summary {} <analysis> is a literal tag.</summary>",
+            "x".repeat(500)
+        );
+        assert!(!is_degenerate_summary(&literal));
+    }
+
+    #[test]
     fn short_summary_is_degenerate() {
         assert!(is_degenerate_summary("ok"));
-        assert!(is_degenerate_summary(&"<summary>ok</summary>".to_string()));
+        assert!(is_degenerate_summary("<summary>ok</summary>"));
         let long = "x".repeat(MIN_SUMMARY_SEED_CHARS);
         assert!(!is_degenerate_summary(&long));
     }
@@ -770,6 +792,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unterminated_analysis_fails_closed_without_rewriting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(
+            (0..9)
+                .map(|_| {
+                    completed_text(&format!("<analysis>{}", "unfinished reasoning ".repeat(30)))
+                })
+                .collect(),
+        );
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("u1".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+        })
+        .await
+        .unwrap();
+        let before = chat.items().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        let result = timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("compact oneshot timed out")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "degenerate summaries must fail closed: {result:?}"
+        );
+        assert_eq!(chat.items().await.unwrap(), before);
+        assert!(!before.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+        assert!(!chat.items().await.unwrap().iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+    }
+
+    #[tokio::test]
+    async fn overflow_reaches_quarter_budget_before_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let mut scripts: Vec<_> = (0..3)
+            .map(|_| {
+                ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: context_overflow_error(),
+                }])
+            })
+            .collect();
+        scripts.push(completed_text(&"valid summary ".repeat(50)));
+        let (sampler, probe) = scripted_handle(scripts);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 2, "previous work").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
+        let items = chat.items().await.unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(
+            matches!(&items[2], ConversationItem::SystemReminder(r) if r.content.contains("valid summary"))
+        );
+    }
+
+    #[tokio::test]
     async fn auto_compact_failure_suppresses_retry_and_samples_uncompressed() {
         let dir = tempfile::tempdir().unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
@@ -783,6 +900,8 @@ mod tests {
         };
         let (sampler, probe) = scripted_handle_with_limits(
             vec![
+                overflow_event(),
+                overflow_event(),
                 overflow_event(),
                 overflow_event(),
                 overflow_event(),
@@ -820,6 +939,6 @@ mod tests {
             item,
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
-        assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 6);
     }
 }

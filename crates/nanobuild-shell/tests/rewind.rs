@@ -385,6 +385,10 @@ async fn read_file_of_oversized_file_does_not_block_unrelated_rewind() {
                 tool_call("c3", "write_file", r#"{"path":"note.txt","content":"v2"}"#),
             ],
         ),
+        completed_text(&format!(
+            "<summary>{}</summary>",
+            "Read big.txt and wrote note.txt to v2. ".repeat(20)
+        )),
         completed_text("read then edit"),
     ])
     .await;
