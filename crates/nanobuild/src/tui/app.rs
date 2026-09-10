@@ -3230,18 +3230,16 @@ fn centered_label_line(label: &str, width: usize, style: Style) -> Line<'static>
 fn apply_tool_frame(
     spans: Vec<Span<'static>>,
     frame: ToolFrame,
-    animation_tick: u64,
+    _animation_tick: u64,
 ) -> Vec<Span<'static>> {
-    let ToolFrame::Rail { status, indent } = frame else {
+    let ToolFrame::Rail { indent, .. } = frame else {
         return spans;
     };
-    let color = match status {
-        ToolStatus::Running => running_wave_color(animation_tick),
-        ToolStatus::Failed => rgb(FAILED),
-        ToolStatus::Ok => rgb(BRANCH),
-    };
     let mut out = Vec::with_capacity(spans.len() + 2);
-    out.push(Span::styled("│".to_string(), Style::default().fg(color)));
+    out.push(Span::styled(
+        "│".to_string(),
+        Style::default().fg(rgb(DIM)),
+    ));
     if indent > 0 {
         out.push(Span::raw(" ".repeat(indent as usize)));
     }
@@ -7184,8 +7182,8 @@ mod tests {
             failed.test_backend()
         );
         assert!(
-            failed_rails.iter().all(|(_, color)| *color == rgb(FAILED)),
-            "failed rails should stay red through the frame: {failed_rails:?}"
+            failed_rails.iter().all(|(_, color)| *color == rgb(DIM)),
+            "failed rails must stay dim: {failed_rails:?}"
         );
 
         let mut ok = TuiView::headless_for_test(80, 24);
@@ -7214,8 +7212,8 @@ mod tests {
         );
         let ok_rails = tool_rail_colors(&ok);
         assert!(
-            ok_rails.iter().all(|(_, color)| *color == rgb(BRANCH)),
-            "completed rails should use the branch purple: {ok_rails:?}"
+            ok_rails.iter().all(|(_, color)| *color == rgb(DIM)),
+            "completed rails must stay dim: {ok_rails:?}"
         );
 
         let mut running = TuiView::headless_for_test(80, 24);
@@ -7237,15 +7235,66 @@ mod tests {
             "running frame should include title, command, and output\n{}",
             running.test_backend()
         );
-        let expected = running_rails[0].1;
-        assert_ne!(
-            expected,
-            rgb(BRANCH),
-            "running rails should animate, not stay purple"
-        );
         assert!(
-            running_rails.iter().all(|(_, color)| *color == expected),
-            "running rails should share the wave color: {running_rails:?}"
+            running_rails.iter().all(|(_, color)| *color == rgb(DIM)),
+            "running rails must stay dim, not wave: {running_rails:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
+        let mut edit = TuiView::headless_for_test(80, 24);
+        edit.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            summary: "card.rs".into(),
+            display: None,
+        });
+        edit.apply_event(&SessionEvent::ToolFinished {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "card.rs".into(),
+            preview: "diff --git a/card.rs b/card.rs\n+ok\n".into(),
+            preview_truncated: false,
+            display: None,
+        });
+        expand_first_tool(&mut edit);
+        edit.draw().expect("draw edit");
+        let y = find_row(&edit, "Edit").expect("edit header");
+        assert!(
+            buffer_row(&edit, y).contains('│'),
+            "expanded edit keeps a rail\n{}",
+            edit.test_backend()
+        );
+        assert_eq!(fg_of_text(&edit, y, "│"), rgb(DIM));
+
+        let mut bash = TuiView::headless_for_test(80, 24);
+        bash.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "echo hi".into(),
+            display: None,
+        });
+        bash.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "echo hi".into(),
+            preview: "hi\n".into(),
+            preview_truncated: false,
+            display: None,
+        });
+        let id = bash.transcript.interactive_ids()[0];
+        bash.transcript.set_collapsed(id, true);
+        bash.draw().expect("draw collapsed bash");
+        let y = find_row(&bash, "Run").expect("bash title");
+        assert!(
+            !buffer_row(&bash, y).contains('│'),
+            "collapsed bash has no rail\n{}",
+            bash.test_backend()
         );
     }
 
