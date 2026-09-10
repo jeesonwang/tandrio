@@ -2032,11 +2032,11 @@ mod tests {
                 .selected_text(TextSelection {
                     anchor: header_label,
                     head: cache
-                        .text_point(tool_start, 7, true)
+                        .text_point(tool_start, 6, true)
                         .expect("header label end"),
                 })
                 .as_deref(),
-            Some("Bash"),
+            Some("Run"),
             "header copy omits the indicator"
         );
         assert_eq!(
@@ -2066,7 +2066,7 @@ mod tests {
             })
             .expect("cross-card copy");
         assert!(copied.contains("prompt"), "{copied:?}");
-        assert!(copied.contains("Bash"), "{copied:?}");
+        assert!(copied.contains("Run"), "{copied:?}");
         assert!(copied.contains("tool output"), "{copied:?}");
         assert!(
             !copied.contains('◆') && !copied.contains('│'),

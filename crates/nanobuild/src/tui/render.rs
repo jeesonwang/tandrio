@@ -1135,7 +1135,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "grep" => "Search",
         "write_file" => "Write",
         "search_replace" => "Edit",
-        "bash" => "Bash",
+        "bash" => "Run",
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
         _ => name,
@@ -2391,7 +2391,7 @@ mod tests {
         let lines = render_entry_painted(&cancelled_bash_without_description(true), 80);
         assert_eq!(lines.len(), 1, "{lines:?}");
         let text = painted_text(&lines[0]);
-        assert!(text.contains("Bash"), "{text}");
+        assert!(text.contains("Run"), "{text}");
         assert!(text.contains("failed"), "{text}");
         assert!(
             !text.contains("echo rowN") && !text.contains("+++"),
@@ -2719,7 +2719,7 @@ mod tests {
         );
 
         let lines = render_transcript(&t, 80);
-        assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
+        assert!(lines[0].contains("Run") && lines[0].ends_with(" running"));
         assert!(lines
             .iter()
             .any(|line| line.trim_start_matches('│').trim() == "… +4 lines"));
@@ -3010,7 +3010,7 @@ mod tests {
         t.set_collapsed(id, true);
         let lines = render_entry(&t.entries()[0], 80);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("Bash") && lines[0].ends_with(" running"));
+        assert!(lines[0].contains("Run") && lines[0].ends_with(" running"));
         assert!(!lines.iter().any(|line| line.contains("line-0")));
     }
 
@@ -3066,7 +3066,7 @@ mod tests {
             "command leaked into header: {header_text:?}"
         );
         assert!(
-            header_text.contains("Bash") && !header_text.contains(" ok"),
+            header_text.contains("Run") && !header_text.contains(" ok"),
             "successful bash should not show an ok suffix: {header_text:?}"
         );
         assert_eq!(
@@ -3836,7 +3836,7 @@ diff --git a/script.sql b/script.sql
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Bash") && !line.contains(" ok")),
+                .any(|line| line.contains("Run") && !line.contains(" ok")),
             "header missing: {lines:?}"
         );
         assert!(
@@ -3856,7 +3856,7 @@ diff --git a/script.sql b/script.sql
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Bash") && line.ends_with(" failed")),
+                .any(|line| line.contains("Run") && line.ends_with(" failed")),
             "failed bash should keep the failed suffix: {lines:?}"
         );
         assert!(
@@ -3898,7 +3898,7 @@ diff --git a/script.sql b/script.sql
         };
         t.set_collapsed(id, true);
         let lines = render_entry(&t.entries()[0], 80);
-        assert_eq!(lines, ["◆ Bash  暂存所有更改并提交"]);
+        assert_eq!(lines, ["◆ Run  暂存所有更改并提交"]);
         assert!(!lines.iter().any(|line| line.contains("git add")));
     }
 
@@ -4718,5 +4718,12 @@ diff --git a/script.sql b/script.sql
         let copied = copy_painted(&painted, 0, 0);
         assert!(copied.contains("/review src"), "{copied}");
         assert!(!copied.contains("preview-only"), "{copied}");
+    }
+
+    #[test]
+    fn tool_label_bash_is_run() {
+        assert_eq!(tool_label("bash"), "Run");
+        assert_eq!(tool_label("search_replace"), "Edit");
+        assert_eq!(tool_label("read_file"), "Read");
     }
 }

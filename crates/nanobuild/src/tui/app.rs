@@ -4046,10 +4046,10 @@ mod tests {
             display: None,
         });
         v.draw().expect("draw bash");
-        let title_y = find_row(&v, "Bash").expect("bash title");
+        let title_y = find_row(&v, "Run").expect("bash title");
         let body_y = find_row(&v, "unique-bash-body").expect("bash body");
         assert_eq!(
-            fg_of_text(&v, title_y, "Bash"),
+            fg_of_text(&v, title_y, "Run"),
             rgb(DIM),
             "unselected bash title is muted\n{}",
             v.test_backend()
@@ -4436,7 +4436,7 @@ mod tests {
         let _ = bash.draw();
         assert!(
             painted_has(&bash, "unique-bash-body"),
-            "default Bash must include body at {width}x{height}: {:?}",
+            "default Run must include body at {width}x{height}: {:?}",
             painted_texts(&bash)
         );
 
@@ -6941,12 +6941,12 @@ mod tests {
 
     #[test]
     fn successful_bash_dims_only_marker_and_omits_ok_suffix() {
-        let line = paint_tool_status("◆ Bash  cargo test".into(), " ok", rgb(OK));
+        let line = paint_tool_status("◆ Run  cargo test".into(), " ok", rgb(OK));
 
         assert_eq!(line.spans.len(), 3);
         assert_eq!(line.spans[0].content.as_ref(), "◆");
         assert_eq!(line.spans[0].style.fg, Some(rgb(DIM)));
-        assert_eq!(line.spans[1].content.as_ref(), " Bash");
+        assert_eq!(line.spans[1].content.as_ref(), " Run");
         assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
         assert_eq!(line.spans[2].content.as_ref(), "  cargo test");
         assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
@@ -6972,7 +6972,7 @@ mod tests {
 
     fn tool_rail_colors(v: &TuiView) -> Vec<(u16, Color)> {
         let buf = v.test_backend().buffer();
-        let start = find_row(v, "Bash").expect("tool header");
+        let start = find_row(v, "Run").expect("tool header");
         let mut colors = Vec::new();
         for y in start..buf.area().height {
             let row = buffer_row(v, y);
@@ -7041,7 +7041,7 @@ mod tests {
         });
         expand_first_tool(&mut ok);
         ok.draw().expect("draw ok tool");
-        let header = buffer_row(&ok, find_row(&ok, "Bash").expect("ok header"));
+        let header = buffer_row(&ok, find_row(&ok, "Run").expect("ok header"));
         assert!(
             !header.contains(" ok"),
             "successful tools must not show a green ok: {header:?}"
@@ -7180,7 +7180,7 @@ Untracked files:
             );
             if trimmed.ends_with(".md") {
                 assert!(
-                    trimmed.contains("Bash") || trimmed.contains('/'),
+                    trimmed.contains("Run") || trimmed.contains('/'),
                     "collapsed view left a path fragment on row {y}: {trimmed:?}\n{}",
                     v.test_backend()
                 );
@@ -7329,7 +7329,7 @@ Untracked files:
         });
         v.draw().expect("draw narrow tool");
         assert_no_horizontal_overflow(&v);
-        let header = find_row(&v, "Bash").expect("header");
+        let header = find_row(&v, "Run").expect("header");
         assert!(
             buffer_row(&v, header).contains('│'),
             "narrow titles must keep a rail column\n{}",
@@ -7958,7 +7958,7 @@ Untracked files:
         v.set_permission_ask(Some(("bash", &summary)));
         let _ = v.draw();
         assert!(buffer_has(&v, "Permission required"));
-        assert!(buffer_has(&v, "Bash"));
+        assert!(buffer_has(&v, "Run"));
         assert!(buffer_has(&v, "Allow"));
         let body = v.card_layout.as_ref().expect("permission card").body;
         let in_card_body = |v: &TuiView, body: Rect, needle: &str| {
@@ -8230,7 +8230,7 @@ Untracked files:
 
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
-        let header_y = find_row(&v, "Bash").expect("permission or tool label");
+        let header_y = find_row(&v, "Run").expect("permission or tool label");
         v.handle_crossterm(mouse_down(2, header_y));
         assert_eq!(
             v.focus,
@@ -8357,7 +8357,7 @@ Untracked files:
             "tiny permission title\n{}",
             perm.test_backend()
         );
-        assert!(buffer_has(&perm, "Bash"));
+        assert!(buffer_has(&perm, "Run"));
         assert!(
             buffer_has(&perm, "Allow") || buffer_has(&perm, "(●) 1."),
             "tiny permission actions\n{}",
@@ -8416,7 +8416,7 @@ Untracked files:
         let _ = mid.draw();
         assert!(buffer_has(&mid, "Permission"));
         assert!(
-            buffer_has(&mid, "Bash") || buffer_has(&mid, "(●) 1. Allow") || buffer_has(&mid, "(●)")
+            buffer_has(&mid, "Run") || buffer_has(&mid, "(●) 1. Allow") || buffer_has(&mid, "(●)")
         );
         assert!(
             (0..mid.test_backend().buffer().area().height)
@@ -8840,7 +8840,7 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("scrollback draw");
 
-        let row = find_row(&v, "Bash").expect("selected tool row");
+        let row = find_row(&v, "Run").expect("selected tool row");
         let buffer = v.test_backend().buffer();
         assert!(
             (0..buffer.area().width).any(|x| buffer[(x, row)].bg == rgb(SELECT_BG)),
@@ -9123,7 +9123,7 @@ Untracked files:
             }
         )));
 
-        let header_y = find_row(&v, "Bash").expect("tool header");
+        let header_y = find_row(&v, "Run").expect("tool header");
         v.handle_crossterm(mouse_down(2, header_y));
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
@@ -9996,7 +9996,7 @@ Untracked files:
         let _ = mid.draw();
         assert_no_horizontal_overflow(&mid);
         assert!(
-            buffer_has(&mid, "Permission") || buffer_has(&mid, "Bash"),
+            buffer_has(&mid, "Permission") || buffer_has(&mid, "Run"),
             "40x10 must keep required permission rows\n{}",
             mid.test_backend()
         );
