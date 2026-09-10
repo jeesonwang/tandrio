@@ -6664,7 +6664,7 @@ mod tests {
         });
         v.tick(started);
         assert!(v.needs_frame());
-        assert!((0..12).any(|row| buffer_row(&v, row).contains("running")));
+        assert!((0..12).any(|row| buffer_row(&v, row).contains("cargo test")));
         let first_tick = v.animation_tick;
 
         v.tick(started + TOOL_ANIMATION_INTERVAL);
@@ -6691,6 +6691,49 @@ mod tests {
         });
         v.tick(started + TOOL_ANIMATION_INTERVAL * 3);
         assert!(!v.needs_frame());
+    }
+
+    #[test]
+    fn edit_headers_keep_running_and_failed_suffixes() {
+        let mut running = TuiView::headless_for_test(80, 24);
+        running.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            summary: "progress.md".into(),
+            display: None,
+        });
+        running.draw().expect("draw running edit");
+        let header = buffer_row(&running, find_row(&running, "Edit").expect("edit"));
+        assert!(
+            header.contains("running"),
+            "non-bash tools keep the running suffix\n{}",
+            running.test_backend()
+        );
+
+        let mut failed = TuiView::headless_for_test(80, 24);
+        failed.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            summary: "secret.rs".into(),
+            display: None,
+        });
+        failed.apply_event(&SessionEvent::ToolFinished {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            ok: false,
+            outcome: InvocationOutcome::Failed,
+            summary: "secret.rs".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: None,
+        });
+        failed.draw().expect("draw failed edit");
+        let header = buffer_row(&failed, find_row(&failed, "Edit").expect("edit"));
+        assert!(
+            header.contains("failed"),
+            "non-bash tools keep the failed suffix\n{}",
+            failed.test_backend()
+        );
     }
 
     #[test]

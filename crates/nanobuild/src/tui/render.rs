@@ -1295,17 +1295,12 @@ fn painted_tool_status_header(
     collapsed: bool,
     width: usize,
 ) -> Vec<PaintedLine> {
-    let suffix = match status {
-        ToolStatus::Running => " running",
-        ToolStatus::Ok => "",
-        ToolStatus::Failed => " failed",
-    };
     let prefix = if header.is_empty() {
         format!("◆ {}", tool_label(name))
     } else {
         format!("◆ {}  ", tool_label(name))
     };
-    let reserved = display_cols(&prefix) + display_cols(suffix);
+    let reserved = display_cols(&prefix);
     let body = if collapsed {
         truncate_middle(header, width.saturating_sub(reserved))
     } else {
@@ -1316,12 +1311,10 @@ fn painted_tool_status_header(
         leading.push(md_plain("  "));
         leading.push(md_plain(body));
     }
-    let trailing = status_suffix_span(status).into_iter().collect::<Vec<_>>();
     if collapsed {
-        let spans: Vec<MdSpan> = leading.into_iter().chain(trailing).collect();
-        painted_single_header(spans, status, width)
+        painted_single_header(leading, status, width)
     } else {
-        wrap_header_keeping_trailing(leading, trailing, width, status)
+        wrap_header_keeping_trailing(leading, Vec::new(), width, status)
     }
 }
 
@@ -2392,7 +2385,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         let text = painted_text(&lines[0]);
         assert!(text.contains("Run"), "{text}");
-        assert!(text.contains("failed"), "{text}");
+        assert!(!text.contains("failed"), "{text}");
         assert!(
             !text.contains("echo rowN") && !text.contains("+++"),
             "collapsed bash title must not dump the script: {text}"
@@ -2414,8 +2407,8 @@ mod tests {
             .map(painted_text)
             .collect();
         assert!(
-            header[0].contains("failed"),
-            "failed must stay on the first header line: {header:?}"
+            header[0].contains("Run") && !header[0].contains("failed"),
+            "failed bash header must drop the failed suffix: {header:?}"
         );
         assert!(
             header.iter().all(|line| !line.contains('$')),
@@ -2719,7 +2712,7 @@ mod tests {
         );
 
         let lines = render_transcript(&t, 80);
-        assert!(lines[0].contains("Run") && lines[0].ends_with(" running"));
+        assert!(lines[0].contains("Run") && !lines[0].contains("running"));
         assert!(lines
             .iter()
             .any(|line| line.trim_start_matches('│').trim() == "… +4 lines"));
@@ -3010,7 +3003,7 @@ mod tests {
         t.set_collapsed(id, true);
         let lines = render_entry(&t.entries()[0], 80);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("Run") && lines[0].ends_with(" running"));
+        assert!(lines[0].contains("Run") && !lines[0].contains("running"));
         assert!(!lines.iter().any(|line| line.contains("line-0")));
     }
 
@@ -3850,14 +3843,71 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
+    fn bash_headers_omit_running_and_failed_suffixes() {
+        let running = {
+            let mut t = TranscriptModel::default();
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    summary: "build".into(),
+                    display: None,
+                },
+                chrono::Local::now(),
+                std::time::Instant::now(),
+            );
+            render_entry(&t.entries()[0], 80)
+        };
+        assert!(
+            running[0].contains("Run") && running[0].contains("build"),
+            "{running:?}"
+        );
+        assert!(
+            !running[0].contains("running") && !running[0].contains("failed"),
+            "running bash must not use a text suffix: {running:?}"
+        );
+
+        let failed = bash_entry("fail\n$ false", "exit: 1", false);
+        let failed_lines = render_entry(&failed.entries()[0], 80);
+        assert!(
+            failed_lines[0].contains("Run") && !failed_lines[0].contains("failed"),
+            "failed bash header must drop the failed suffix: {failed_lines:?}"
+        );
+        assert!(
+            failed_lines.iter().any(|line| line.contains("exit: 1")),
+            "nonzero exit stays in the body: {failed_lines:?}"
+        );
+    }
+
+    #[test]
+    fn search_headers_keep_running_suffix() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "g1".into(),
+                name: "grep".into(),
+                summary: "needle".into(),
+                display: None,
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        let lines = render_entry(&t.entries()[0], 80);
+        assert!(
+            lines[0].contains("Search") && lines[0].ends_with(" running"),
+            "grep still uses tool_header_spans suffixes: {lines:?}"
+        );
+    }
+
+    #[test]
     fn expanded_bash_keeps_nonzero_exit_line() {
         let t = bash_entry("fail\n$ false", "exit: 1", false);
         let lines = render_entry(&t.entries()[0], 80);
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Run") && line.ends_with(" failed")),
-            "failed bash should keep the failed suffix: {lines:?}"
+                .any(|line| line.contains("Run") && !line.contains("failed")),
+            "failed bash header must drop the failed suffix: {lines:?}"
         );
         assert!(
             lines.iter().any(|line| line.contains("exit: 1")),
