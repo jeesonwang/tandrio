@@ -14,7 +14,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use nanobuild_mcp::McpServerStatus;
 use nanobuild_shell::SessionEvent;
+use nanobuild_skills::{SkillDiagnostic, SkillInfo};
 use nanobuild_types::ConversationItem;
 use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
@@ -52,8 +54,10 @@ use super::{
 use super::{
     turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, TOOL_OUTPUT,
 };
+use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
 use crate::session_ui::{
-    DeleteOverlay, InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+    DeleteOverlay, InputEvent, McpsOverlay, McpsOverlayRow, PromptQueueView, RewindOverlay,
+    SessionPickerEntry, SkillsOverlay, SkillsOverlayItem, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -194,6 +198,8 @@ pub struct TuiView {
     session_picker: Option<SessionPickerState>,
     rewind: Option<RewindOverlay>,
     delete: Option<DeleteOverlay>,
+    mcps: Option<McpsOverlay>,
+    skills: Option<SkillsOverlay>,
     follow: bool,
     scroll: usize,
     focus: Focus,
@@ -297,6 +303,8 @@ impl TuiView {
             session_picker: None,
             rewind: None,
             delete: None,
+            mcps: None,
+            skills: None,
             follow: true,
             scroll: 0,
             focus: Focus::Input,
@@ -390,7 +398,9 @@ impl TuiView {
                 if self.permission.is_some()
                     || self.delete.is_some()
                     || self.rewind.is_some()
-                    || self.session_picker.is_some() =>
+                    || self.session_picker.is_some()
+                    || self.mcps.is_some()
+                    || self.skills.is_some() =>
             {
                 None
             }
@@ -411,7 +421,13 @@ impl TuiView {
             && self.delete.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
+            && self.mcps.is_none()
+            && self.skills.is_none()
             && self.input.overlay_open()
+    }
+
+    fn mcps_or_skills_open(&self) -> bool {
+        self.mcps.is_some() || self.skills.is_some()
     }
 
     fn cancel_esc_arm(&mut self) {
@@ -484,6 +500,14 @@ impl TuiView {
         if self.session_picker.is_some() {
             self.cancel_esc_arm();
             return self.handle_session_picker_key(key);
+        }
+        if self.mcps.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_mcps_overlay_key(key);
+        }
+        if self.skills.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_skills_overlay_key(key);
         }
         if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_slash();
@@ -775,6 +799,116 @@ impl TuiView {
         }
     }
 
+    fn handle_mcps_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up => {
+                self.move_mcps_selection(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.move_mcps_selection(1);
+                None
+            }
+            KeyCode::Esc => {
+                self.mcps = None;
+                None
+            }
+            KeyCode::Enter => {
+                self.toggle_mcps_expanded();
+                None
+            }
+            KeyCode::Char('r' | 'R') => self.mcps_reconnect_selected(),
+            KeyCode::PageUp | KeyCode::PageDown => None,
+            _ => None,
+        }
+    }
+
+    fn handle_skills_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up => {
+                self.move_skills_selection(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.move_skills_selection(1);
+                None
+            }
+            KeyCode::Esc => {
+                self.skills = None;
+                None
+            }
+            KeyCode::Enter => self.skills_invoke_selected(),
+            KeyCode::Char(' ') => self.skills_toggle_selected(),
+            KeyCode::Char('r' | 'R') => Some(InputEvent::SkillsReload),
+            KeyCode::PageUp | KeyCode::PageDown => None,
+            _ => None,
+        }
+    }
+
+    fn move_mcps_selection(&mut self, delta: i32) {
+        if let Some(overlay) = self.mcps.as_mut() {
+            move_list_selection(&mut overlay.selected, overlay.servers.len(), delta);
+        }
+    }
+
+    fn move_skills_selection(&mut self, delta: i32) {
+        if let Some(overlay) = self.skills.as_mut() {
+            move_list_selection(&mut overlay.selected, overlay.items.len(), delta);
+        }
+    }
+
+    fn toggle_mcps_expanded(&mut self) {
+        let Some(overlay) = self.mcps.as_mut() else {
+            return;
+        };
+        let Some(name) = overlay
+            .servers
+            .get(overlay.selected)
+            .map(|server| server.name.clone())
+        else {
+            return;
+        };
+        if !overlay.expanded.remove(&name) {
+            overlay.expanded.insert(name);
+        }
+    }
+
+    fn mcps_reconnect_selected(&self) -> Option<InputEvent> {
+        let overlay = self.mcps.as_ref()?;
+        overlay
+            .servers
+            .get(overlay.selected)
+            .map(|server| InputEvent::McpsReconnect {
+                server: server.name.clone(),
+            })
+    }
+
+    fn skills_invoke_selected(&mut self) -> Option<InputEvent> {
+        let overlay = self.skills.as_ref()?;
+        let SkillsOverlayItem::Skill(skill) = overlay.items.get(overlay.selected)? else {
+            return None;
+        };
+        let line = format!("/skills {}", skill.name);
+        self.skills = None;
+        Some(InputEvent::Line(line))
+    }
+
+    fn skills_toggle_selected(&self) -> Option<InputEvent> {
+        let overlay = self.skills.as_ref()?;
+        match overlay.items.get(overlay.selected) {
+            Some(SkillsOverlayItem::Skill(skill)) => Some(InputEvent::SkillsToggle {
+                name: skill.name.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -849,6 +983,7 @@ impl TuiView {
         if self.delete.is_some()
             || self.rewind.is_some()
             || self.session_picker.is_some()
+            || self.mcps_or_skills_open()
             || self.slash_card_open()
         {
             return;
@@ -1114,6 +1249,14 @@ impl TuiView {
             state.move_selection(dir);
             return;
         }
+        if self.mcps.is_some() {
+            self.move_mcps_selection(dir);
+            return;
+        }
+        if self.skills.is_some() {
+            self.move_skills_selection(dir);
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 
@@ -1286,6 +1429,12 @@ impl TuiView {
             .as_ref()
             .map(|state| state.entries.len())
             .unwrap_or(0);
+        let mcps_rows = self.mcps.as_ref().map(mcps_overlay_row_count).unwrap_or(0);
+        let skills_rows = self
+            .skills
+            .as_ref()
+            .map(skills_overlay_row_count)
+            .unwrap_or(0);
         let rewind_rows = match &self.rewind {
             Some(RewindOverlay::Picker { points, .. }) => points.len(),
             Some(RewindOverlay::Confirm { .. }) => 2,
@@ -1317,7 +1466,9 @@ impl TuiView {
             slash_rows: picker_rows
                 .max(slash_entries.len())
                 .max(rewind_rows)
-                .max(delete_rows),
+                .max(delete_rows)
+                .max(mcps_rows)
+                .max(skills_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -1358,6 +1509,8 @@ impl TuiView {
             && self.delete.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
+            && self.mcps.is_none()
+            && self.skills.is_none()
             && !slash_open;
         let cue_line = cue_visible.then(|| {
             centered_label_line(
@@ -1497,6 +1650,48 @@ impl TuiView {
                 scroll,
             ));
             card_selected = Some(selected);
+        } else if let Some(overlay) = self.mcps.as_ref().filter(|_| screen.card.height > 0) {
+            let (body, selected_line) = mcps_overlay_lines(overlay, inner_w);
+            card_title = mcps_overlay_title(overlay);
+            card_body_lines = body;
+            let selected = selected_line.unwrap_or(0);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = selected_line;
+        } else if let Some(overlay) = self.skills.as_ref().filter(|_| screen.card.height > 0) {
+            let home = dirs::home_dir();
+            let (body, selected_line) =
+                skills_overlay_lines(overlay, inner_w, &self.cwd, home.as_deref());
+            card_title = skills_overlay_title(overlay);
+            card_body_lines = body;
+            let selected = selected_line.unwrap_or(0);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = selected_line;
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -1530,7 +1725,9 @@ impl TuiView {
             && self.permission.is_none()
             && self.delete.is_none()
             && self.rewind.is_none()
-            && self.session_picker.is_none();
+            && self.session_picker.is_none()
+            && self.mcps.is_none()
+            && self.skills.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -1870,6 +2067,24 @@ impl TuiView {
                         }
                         self.dirty = true;
                     }
+                } else if let Some(overlay) = self.mcps.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if let Some(server) = mcps_server_index_at_line(overlay, idx) {
+                            overlay.selected = server;
+                            self.dirty = true;
+                        }
+                    }
+                } else if let Some(overlay) = self.skills.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if !overlay.items.is_empty() && idx < overlay.items.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
                 } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
@@ -1884,6 +2099,7 @@ impl TuiView {
         if self.permission.is_some()
             || self.delete.is_some()
             || self.session_picker.is_some()
+            || self.mcps_or_skills_open()
             || self.slash_card_open()
         {
             return None;
@@ -1921,6 +2137,7 @@ impl TuiView {
             || self.slash_card_open()
             || self.delete.is_some()
             || self.rewind.is_some()
+            || self.mcps_or_skills_open()
             || self.confirmation_area.contains(pos)
             || (self.cue_area.height > 0 && self.cue_area.contains(pos))
             || self.input_area.contains(pos)
@@ -1941,6 +2158,7 @@ impl TuiView {
             || self.delete.is_some()
             || self.rewind.is_some()
             || self.session_picker.is_some()
+            || self.mcps_or_skills_open()
         {
             return false;
         }
@@ -2703,6 +2921,67 @@ impl SessionView for TuiView {
         });
         self.dirty = true;
     }
+
+    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
+        self.cancel_esc_arm();
+        self.mcps = match overlay {
+            None => None,
+            Some(mut overlay) => {
+                let old_name = self
+                    .mcps
+                    .as_ref()
+                    .and_then(|old| old.servers.get(old.selected).map(|row| row.name.clone()));
+                let incoming_name = overlay
+                    .servers
+                    .get(overlay.selected)
+                    .map(|row| row.name.clone());
+                let retain_name = old_name.or(incoming_name);
+                overlay.selected = retain_overlay_selection(
+                    retain_name.as_deref(),
+                    overlay.servers.iter().map(|row| row.name.clone()),
+                );
+                let keep_expanded = self
+                    .mcps
+                    .as_ref()
+                    .map(|old| old.expanded.clone())
+                    .unwrap_or_else(|| overlay.expanded.clone());
+                overlay.expanded = keep_expanded
+                    .into_iter()
+                    .filter(|name| overlay.servers.iter().any(|row| &row.name == name))
+                    .collect();
+                self.skills = None;
+                Some(overlay)
+            }
+        };
+        self.dirty = true;
+        true
+    }
+
+    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        self.cancel_esc_arm();
+        self.skills = match overlay {
+            None => None,
+            Some(mut overlay) => {
+                let old_name = self
+                    .skills
+                    .as_ref()
+                    .and_then(|old| old.items.get(old.selected).map(skills_overlay_item_key));
+                let incoming_name = overlay
+                    .items
+                    .get(overlay.selected)
+                    .map(skills_overlay_item_key);
+                let retain_name = old_name.or(incoming_name);
+                overlay.selected = retain_overlay_selection(
+                    retain_name.as_deref(),
+                    overlay.items.iter().map(skills_overlay_item_key),
+                );
+                self.mcps = None;
+                Some(overlay)
+            }
+        };
+        self.dirty = true;
+        true
+    }
 }
 
 impl Drop for TuiView {
@@ -2833,6 +3112,308 @@ fn rewind_card_rows(overlay: &RewindOverlay, inner_width: usize) -> Vec<Line<'st
             selection_row("No", "", *selected == 1, inner_width, false),
         ],
     }
+}
+
+fn retain_overlay_selection(old_name: Option<&str>, names: impl Iterator<Item = String>) -> usize {
+    let names: Vec<String> = names.collect();
+    old_name
+        .and_then(|name| names.iter().position(|candidate| candidate == name))
+        .unwrap_or(0)
+}
+
+fn move_list_selection(selected: &mut usize, len: usize, delta: i32) {
+    if len == 0 {
+        *selected = 0;
+    } else if delta < 0 {
+        *selected = if *selected == 0 {
+            len - 1
+        } else {
+            *selected - 1
+        };
+    } else if delta > 0 {
+        *selected = (*selected + 1) % len;
+    }
+}
+
+fn skills_overlay_item_key(item: &SkillsOverlayItem) -> String {
+    match item {
+        SkillsOverlayItem::Skill(skill) => skill.name.clone(),
+        SkillsOverlayItem::Diagnostic(diagnostic) => {
+            format!("d:{}", diagnostic.path.display())
+        }
+    }
+}
+
+fn mcps_overlay_row_count(overlay: &McpsOverlay) -> usize {
+    if overlay.servers.is_empty() {
+        2
+    } else {
+        overlay
+            .servers
+            .iter()
+            .map(|server| {
+                1 + if overlay.expanded.contains(&server.name) {
+                    server.tools.len().max(1)
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+}
+
+fn skills_overlay_row_count(overlay: &SkillsOverlay) -> usize {
+    if overlay.items.is_empty() {
+        2
+    } else {
+        overlay.items.len()
+    }
+}
+
+fn mcps_overlay_title(overlay: &McpsOverlay) -> String {
+    if overlay.servers.is_empty() {
+        "MCP servers · ↑/↓ · Enter tools · r reconnect · Esc".into()
+    } else {
+        format!("MCP servers · {} configured", overlay.servers.len())
+    }
+}
+
+fn skills_overlay_title(overlay: &SkillsOverlay) -> String {
+    if overlay.items.is_empty() {
+        return "Skills · ↑/↓ · Enter run · Space toggle · r reload · Esc".into();
+    }
+    let ready = overlay
+        .items
+        .iter()
+        .filter(|item| matches!(item, SkillsOverlayItem::Skill(skill) if skill.enabled))
+        .count();
+    let diagnostics = overlay
+        .items
+        .iter()
+        .filter(|item| matches!(item, SkillsOverlayItem::Diagnostic(_)))
+        .count();
+    let mut title = format!("Skills · {ready} ready");
+    if diagnostics > 0 {
+        title.push_str(&format!(" · {diagnostics} diagnostic"));
+    }
+    title.push_str(" · ↑/↓ · Enter run · Space toggle · r reload · Esc");
+    title
+}
+
+fn mcp_status_label(status: McpServerStatus) -> &'static str {
+    match status {
+        McpServerStatus::Disabled => "disabled",
+        McpServerStatus::Connecting => "connecting",
+        McpServerStatus::Ready => "ready",
+        McpServerStatus::Failed => "failed",
+        McpServerStatus::AuthRequired => "auth required",
+        McpServerStatus::Stopped => "stopped",
+    }
+}
+
+fn mcp_status_color(status: McpServerStatus) -> (u8, u8, u8) {
+    match status {
+        McpServerStatus::Ready => OK,
+        McpServerStatus::Connecting => RUNNING,
+        McpServerStatus::AuthRequired => WRITING,
+        McpServerStatus::Failed => FAILED,
+        McpServerStatus::Disabled | McpServerStatus::Stopped => DIM,
+    }
+}
+
+fn dim_overlay_line(text: &str, inner_width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        truncate_ellipsis(text, inner_width),
+        Style::default().fg(rgb(DIM)),
+    ))
+}
+
+fn push_overlay_span(
+    spans: &mut Vec<Span<'static>>,
+    used: &mut usize,
+    inner_width: usize,
+    text: &str,
+    color: (u8, u8, u8),
+) {
+    if used.saturating_add(1) >= inner_width {
+        return;
+    }
+    let budget = inner_width.saturating_sub(used.saturating_add(1));
+    let text = truncate_ellipsis(text, budget);
+    if text.is_empty() {
+        return;
+    }
+    *used = used
+        .saturating_add(1)
+        .saturating_add(UnicodeWidthStr::width(text.as_str()));
+    spans.push(Span::styled(
+        format!(" {text}"),
+        Style::default().fg(rgb(color)),
+    ));
+}
+
+fn mcps_server_line(row: &McpsOverlayRow, inner_width: usize) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let name = truncate_ellipsis(&row.name, inner_width);
+    let mut spans = vec![Span::styled(name.clone(), Style::default().fg(rgb(BRANCH)))];
+    let mut used = UnicodeWidthStr::width(name.as_str());
+    push_overlay_span(
+        &mut spans,
+        &mut used,
+        inner_width,
+        mcp_status_label(row.status),
+        mcp_status_color(row.status),
+    );
+    push_overlay_span(
+        &mut spans,
+        &mut used,
+        inner_width,
+        &format!("{} tools", row.tool_count),
+        DIM,
+    );
+    if let Some(error) = &row.last_error {
+        push_overlay_span(&mut spans, &mut used, inner_width, error, DIM);
+    }
+    Line::from(spans)
+}
+
+fn mcps_overlay_lines(
+    overlay: &McpsOverlay,
+    inner_width: usize,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    if overlay.servers.is_empty() {
+        return (
+            vec![
+                dim_overlay_line("No MCP servers configured", inner_width),
+                dim_overlay_line(
+                    "Add [mcp_servers.<name>] in ~/.nanobuild/config.toml",
+                    inner_width,
+                ),
+            ],
+            None,
+        );
+    }
+    let mut lines = Vec::new();
+    let mut selected_line = None;
+    for (idx, server) in overlay.servers.iter().enumerate() {
+        if idx == overlay.selected {
+            selected_line = Some(lines.len());
+        }
+        lines.push(mcps_server_line(server, inner_width));
+        if overlay.expanded.contains(&server.name) {
+            if server.tools.is_empty() {
+                lines.push(dim_overlay_line("  no tools", inner_width));
+            } else {
+                for tool in &server.tools {
+                    lines.push(dim_overlay_line(&format!("  {tool}"), inner_width));
+                }
+            }
+        }
+    }
+    (lines, selected_line)
+}
+
+fn mcps_server_index_at_line(overlay: &McpsOverlay, line: usize) -> Option<usize> {
+    let mut current = 0usize;
+    for (idx, server) in overlay.servers.iter().enumerate() {
+        if current == line {
+            return Some(idx);
+        }
+        current = current.saturating_add(1);
+        if overlay.expanded.contains(&server.name) {
+            current = current.saturating_add(server.tools.len().max(1));
+        }
+        if current > line {
+            return None;
+        }
+    }
+    None
+}
+
+fn skills_skill_line(
+    skill: &SkillInfo,
+    inner_width: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Line<'static> {
+    let label = format!("{}  {}", skill.name, skill_badge(skill));
+    if inner_width < 40 {
+        return plain_selection_row_with_detail(&label, "", inner_width, false);
+    }
+    let source = compact_source(Path::new(&skill.source), cwd, home);
+    let used = UnicodeWidthStr::width(label.as_str())
+        .saturating_add(1)
+        .saturating_add(UnicodeWidthStr::width(source.as_str()));
+    let desc_budget = inner_width.saturating_sub(used.saturating_add(1)).min(60);
+    let desc = truncate_ellipsis(&skill.description, desc_budget);
+    let detail = if desc.is_empty() {
+        source
+    } else {
+        format!("{source}  {desc}")
+    };
+    plain_selection_row_with_detail(&label, &detail, inner_width, true)
+}
+
+fn skills_diagnostic_line(
+    diagnostic: &SkillDiagnostic,
+    inner_width: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Line<'static> {
+    let kind = diagnostic_kind_label(diagnostic.kind);
+    let mut parts = Vec::new();
+    if let Some(parent) = diagnostic
+        .path
+        .parent()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+    {
+        if !parent.is_empty() {
+            parts.push(parent);
+        }
+    }
+    parts.push(kind.to_string());
+    let message = diagnostic.message.trim();
+    if !message.is_empty() && !message.eq_ignore_ascii_case(kind) {
+        parts.push(message.to_string());
+    }
+    let label = parts.join("  ");
+    let detail = compact_source(&diagnostic.path, cwd, home);
+    plain_selection_row_with_detail(&label, &detail, inner_width, inner_width >= 40)
+}
+
+fn skills_overlay_lines(
+    overlay: &SkillsOverlay,
+    inner_width: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    if overlay.items.is_empty() {
+        return (
+            vec![
+                dim_overlay_line("No skills found", inner_width),
+                dim_overlay_line(
+                    "Place SKILL.md under .nanobuild/skills, .agents/skills, or ~/.nanobuild/skills",
+                    inner_width,
+                ),
+            ],
+            None,
+        );
+    }
+    let lines = overlay
+        .items
+        .iter()
+        .map(|item| match item {
+            SkillsOverlayItem::Skill(skill) => skills_skill_line(skill, inner_width, cwd, home),
+            SkillsOverlayItem::Diagnostic(diagnostic) => {
+                skills_diagnostic_line(diagnostic, inner_width, cwd, home)
+            }
+        })
+        .collect();
+    let selected = overlay.selected.min(overlay.items.len().saturating_sub(1));
+    (lines, Some(selected))
 }
 
 fn rewind_confirm_title(preview: &str, width: usize) -> String {
@@ -3236,10 +3817,7 @@ fn apply_tool_frame(
         return spans;
     };
     let mut out = Vec::with_capacity(spans.len() + 2);
-    out.push(Span::styled(
-        "│".to_string(),
-        Style::default().fg(rgb(DIM)),
-    ));
+    out.push(Span::styled("│".to_string(), Style::default().fg(rgb(DIM))));
     if indent > 0 {
         out.push(Span::raw(" ".repeat(indent as usize)));
     }
@@ -3568,6 +4146,7 @@ mod tests {
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use nanobuild_types::InvocationOutcome;
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -8434,6 +9013,79 @@ Untracked files:
         }]));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn mcps_overlay_lists_servers_and_reconnects_selected() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let overlay = McpsOverlay {
+            servers: vec![McpsOverlayRow {
+                name: "docs".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 2,
+                last_error: None,
+                tools: vec!["echo".into(), "search".into()],
+            }],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        };
+        assert!(v.set_mcps_overlay(Some(overlay)));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "MCP servers"));
+        assert!(buffer_has(&v, "docs"));
+        assert!(buffer_has(&v, "ready"));
+        assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "echo"));
+        assert!(matches!(
+            v.handle_crossterm(key('r')),
+            Some(InputEvent::McpsReconnect { ref server }) if server == "docs"
+        ));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "MCP servers"));
+    }
+
+    #[test]
+    fn skills_overlay_enter_invokes_and_space_toggles() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let skill = SkillInfo {
+            name: "review".into(),
+            description: "Review the diff.".into(),
+            path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
+            base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
+            source: "/repo/.nanobuild/skills".into(),
+            hash: "h".into(),
+            enabled: true,
+            user_invocable: true,
+            disable_model_invocation: false,
+            argument_hint: None,
+        };
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![SkillsOverlayItem::Skill(skill)],
+            selected: 0,
+        })));
+        assert!(matches!(
+            v.handle_crossterm(key(' ')),
+            Some(InputEvent::SkillsToggle { ref name }) if name == "review"
+        ));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(ref s)) if s == "/skills review"
+        ));
+    }
+
+    #[test]
+    fn mcps_overlay_swallows_space_and_paste() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        }));
+        assert!(v.handle_crossterm(key(' ')).is_none());
+        assert!(v.handle_crossterm(Event::Paste("secret".into())).is_none());
+        assert!(!buffer_has(&v, "secret"));
     }
 
     #[test]
