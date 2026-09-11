@@ -1777,7 +1777,7 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
         .into_iter()
         .filter(|path| path != current)
         .filter_map(|path| {
-            let title = nanobuild_chat::first_user_preview(&path)?;
+            let title = nanobuild_chat::session_picker_title(&path)?;
             let modified = std::fs::metadata(&path)
                 .and_then(|meta| meta.modified())
                 .unwrap_or(now);
