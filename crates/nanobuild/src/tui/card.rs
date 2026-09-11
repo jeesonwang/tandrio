@@ -12,6 +12,54 @@ use super::{wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_HOVER, SLASH_
 pub(crate) const MAX_BODY_ROWS: usize = 8;
 pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
 const ACCENT_BAR: &str = "┃";
+const SCROLLBAR_TRACK: &str = "│";
+const SCROLLBAR_THUMB: &str = "█";
+
+pub(crate) fn scrollbar_thumb(selected: usize, n: usize, view: usize) -> Option<(usize, usize)> {
+    if n <= view {
+        return None;
+    }
+    let thumb_h = view.saturating_mul(view).saturating_div(n).max(1);
+    let thumb_y = if n > 1 {
+        selected
+            .min(n.saturating_sub(1))
+            .saturating_mul(view.saturating_sub(thumb_h))
+            / n.saturating_sub(1)
+    } else {
+        0
+    };
+    Some((thumb_y, thumb_h))
+}
+
+pub(crate) fn overlay_inner_width(width: usize, n: usize) -> usize {
+    if scrollbar_thumb(0, n, MAX_BODY_ROWS).is_some() {
+        width.saturating_sub(1)
+    } else {
+        width
+    }
+}
+
+pub(crate) fn paint_overlay_scrollbar(frame: &mut Frame<'_>, body: Rect, thumb: (usize, usize)) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let x = body.right().saturating_sub(1);
+    let (thumb_y, thumb_h) = thumb;
+    let thumb_end = thumb_y.saturating_add(thumb_h);
+    let buf = frame.buffer_mut();
+    for row in 0..body.height as usize {
+        let y = body.y.saturating_add(row as u16);
+        let on_thumb = row >= thumb_y && row < thumb_end;
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(if on_thumb {
+                SCROLLBAR_THUMB
+            } else {
+                SCROLLBAR_TRACK
+            });
+            cell.set_style(Style::default().fg(rgb(if on_thumb { FG } else { DIM })));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PermissionChoice {
@@ -1589,6 +1637,21 @@ mod tests {
         assert_eq!(screen.cue.height, 0);
         assert_eq!(screen.status.height, 1);
         assert_eq!(screen.input.height, 3);
+    }
+
+    #[test]
+    fn scrollbar_absent_when_eight_or_fewer() {
+        assert_eq!(scrollbar_thumb(0, 8, 8), None);
+        assert_eq!(scrollbar_thumb(0, 7, 8), None);
+    }
+
+    #[test]
+    fn scrollbar_present_when_nine() {
+        let (y, h) = scrollbar_thumb(0, 9, 8).unwrap();
+        assert_eq!(y, 0);
+        assert!(h >= 1);
+        let (y2, _) = scrollbar_thumb(8, 9, 8).unwrap();
+        assert!(y2 > y);
     }
 
     #[test]

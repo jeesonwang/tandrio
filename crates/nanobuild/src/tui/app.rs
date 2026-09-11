@@ -31,10 +31,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
-    allocate_screen, layout_card, layout_permission_card, permission_digit_index,
-    permission_option_line, permission_title, plain_selection_row, plain_selection_row_with_detail,
-    render_card, render_permission_card, selection_row, slash_row, wrap_card_lines, CardLayout,
-    LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
+    allocate_screen, layout_card, layout_permission_card, overlay_inner_width,
+    paint_overlay_scrollbar, permission_digit_index, permission_option_line, permission_title,
+    plain_selection_row, plain_selection_row_with_detail, render_card, render_permission_card,
+    scrollbar_thumb, selection_row, slash_row, wrap_card_lines, CardLayout, LayoutMode,
+    LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
     PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
@@ -1893,6 +1894,7 @@ impl TuiView {
         let mut card_selected = None;
         let mut card_hovered = None;
         let mut card_is_permission = false;
+        let mut card_scrollbar = None;
         if self.permission.is_some() && screen.card.height > 0 {
             let perm_inner = screen.card.width.saturating_sub(3) as usize;
             let body_scroll = self
@@ -1937,6 +1939,8 @@ impl TuiView {
                 format!("Resume session · “{}”", state.query)
             };
             let visible = state.visible_entries();
+            let n = visible.len();
+            let content_w = overlay_inner_width(inner_w, n);
             card_body_lines = if visible.is_empty() {
                 vec![Line::from(Span::styled(
                     "No matching sessions",
@@ -1949,12 +1953,13 @@ impl TuiView {
                         plain_selection_row_with_detail(
                             &entry.title,
                             &entry.detail,
-                            inner_w,
+                            content_w,
                             show_detail,
                         )
                     })
                     .collect()
             };
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -1983,8 +1988,14 @@ impl TuiView {
                 RewindOverlay::Picker { selected, .. }
                 | RewindOverlay::Confirm { selected, .. } => *selected,
             };
+            let n = match overlay {
+                RewindOverlay::Picker { points, .. } => points.len(),
+                RewindOverlay::Confirm { .. } => 2,
+            };
+            let content_w = overlay_inner_width(inner_w, n);
             card_title = rewind_card_title(overlay, inner_w);
-            card_body_lines = rewind_card_rows(overlay, inner_w);
+            card_body_lines = rewind_card_rows(overlay, content_w);
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -2005,6 +2016,8 @@ impl TuiView {
             let show_detail = screen.mode != LayoutMode::SlashTiny;
             card_title = "Help".to_string();
             let rows = help_overlay_rows(&state.session_id);
+            let n = rows.len();
+            let content_w = overlay_inner_width(inner_w, n);
             card_body_lines = rows
                 .iter()
                 .map(|row| {
@@ -2014,10 +2027,11 @@ impl TuiView {
                             Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
                         ))
                     } else {
-                        slash_row(&row.label, &row.detail, false, inner_w, show_detail)
+                        slash_row(&row.label, &row.detail, false, content_w, show_detail)
                     }
                 })
                 .collect();
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -2034,9 +2048,12 @@ impl TuiView {
             ));
             card_selected = Some(selected);
         } else if let Some(overlay) = self.mcps.as_ref().filter(|_| screen.card.height > 0) {
-            let (body, selected_line) = mcps_overlay_lines(overlay, inner_w);
+            let n = mcps_overlay_row_count(overlay);
+            let content_w = overlay_inner_width(inner_w, n);
+            let (body, selected_line) = mcps_overlay_lines(overlay, content_w);
             card_title = mcps_overlay_title(overlay);
             card_body_lines = body;
+            card_scrollbar = scrollbar_thumb(selected_line.unwrap_or(0), n, MAX_BODY_ROWS);
             let selected = selected_line.unwrap_or(0);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
@@ -2055,10 +2072,13 @@ impl TuiView {
             card_selected = selected_line;
         } else if let Some(overlay) = self.skills.as_ref().filter(|_| screen.card.height > 0) {
             let home = dirs::home_dir();
+            let n = skills_overlay_row_count(overlay);
+            let content_w = overlay_inner_width(inner_w, n);
             let (body, selected_line) =
-                skills_overlay_lines(overlay, inner_w, &self.cwd, home.as_deref());
+                skills_overlay_lines(overlay, content_w, &self.cwd, home.as_deref());
             card_title = skills_overlay_title(overlay);
             card_body_lines = body;
+            card_scrollbar = scrollbar_thumb(selected_line.unwrap_or(0), n, MAX_BODY_ROWS);
             let selected = selected_line.unwrap_or(0);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
@@ -2123,6 +2143,7 @@ impl TuiView {
         let cursor_col = input_layout.cursor_col;
         debug_assert!(screen.heights_sum() <= self.height);
         let draw_card = card_layout.clone();
+        let draw_scrollbar = card_scrollbar;
         let draw_status = if screen.status.height > 0 {
             status_line
         } else {
@@ -2234,6 +2255,9 @@ impl TuiView {
                         &card_footer_lines,
                         card_selected,
                     );
+                    if let Some(thumb) = draw_scrollbar {
+                        paint_overlay_scrollbar(f, layout.body, thumb);
+                    }
                 }
             }
             if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
@@ -6883,6 +6907,76 @@ mod tests {
         );
     }
 
+    fn card_body_gutter_cells(v: &TuiView) -> Vec<(String, Color)> {
+        let body = v.card_layout.as_ref().expect("card").body;
+        assert!(
+            body.width > 0 && body.height > 0,
+            "card body must be visible\n{}",
+            v.test_backend()
+        );
+        let x = body.x.saturating_add(body.width.saturating_sub(1));
+        let buf = v.test_backend().buffer();
+        (0..body.height)
+            .map(|row| {
+                let cell = &buf[(x, body.y.saturating_add(row))];
+                (cell.symbol().to_string(), cell.fg)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn help_overlay_scrollbar_when_more_than_eight_rows() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let n = help_overlay_rows("sess-1").len();
+        assert!(n > 8, "help overlay must overflow the eight-row body");
+        let gutter = card_body_gutter_cells(&v);
+        assert_eq!(gutter.len(), MAX_BODY_ROWS);
+        assert!(
+            gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
+            "body right column must hold the scrollbar\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            gutter[0].1,
+            rgb(FG),
+            "thumb starts at the top when selected=0\n{}",
+            v.test_backend()
+        );
+
+        let last = n.saturating_sub(1);
+        for _ in 0..n {
+            if v.help.as_ref().is_some_and(|state| state.selected >= last) {
+                break;
+            }
+            assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        }
+        assert_eq!(v.help.as_ref().map(|state| state.selected), Some(last));
+        let _ = v.draw();
+        let gutter = card_body_gutter_cells(&v);
+        assert!(
+            gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
+            "body right column must keep the scrollbar after paging\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            gutter.last().map(|(_, fg)| *fg),
+            Some(rgb(FG)),
+            "thumb moves down when selection is at the end\n{}",
+            v.test_backend()
+        );
+        assert_ne!(
+            gutter[0].1,
+            rgb(FG),
+            "top of the track is not the thumb at the last row\n{}",
+            v.test_backend()
+        );
+    }
+
     #[test]
     fn help_overlay_lists_shortcuts_and_esc_closes() {
         let mut v = TuiView::headless_for_test(80, 24);
@@ -10034,6 +10128,29 @@ Untracked files:
         }]));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn resume_picker_has_no_gutter_with_seven_rows() {
+        let entries: Vec<SessionPickerEntry> = (0..7)
+            .map(|i| SessionPickerEntry {
+                path: PathBuf::from(format!("/tmp/s{i}.jsonl")),
+                title: format!("S{i}"),
+                detail: String::new(),
+            })
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&entries));
+        let _ = v.draw();
+        let gutter = card_body_gutter_cells(&v);
+        assert_eq!(gutter.len(), 7);
+        assert!(
+            gutter
+                .iter()
+                .all(|(sym, _)| sym.trim().is_empty() || *sym == " "),
+            "seven rows must not draw a gutter character on the last body column\n{}",
+            v.test_backend()
+        );
     }
 
     fn resume_entries() -> [SessionPickerEntry; 3] {
