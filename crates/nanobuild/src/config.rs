@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nanobuild_mcp::{
@@ -57,6 +57,20 @@ pub struct ConfigDiagnostic {
     pub error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub context_window: Option<u64>,
+    pub max_completion_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCatalogLoad {
+    pub entries: Vec<ModelCatalogEntry>,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("missing API key")]
@@ -112,6 +126,8 @@ struct FileConfig {
     api_key: Option<String>,
     model: Option<String>,
     #[serde(default)]
+    models: Vec<ModelFileEntry>,
+    #[serde(default)]
     extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     env_http_headers: BTreeMap<String, String>,
@@ -132,6 +148,15 @@ struct FileConfig {
     mcp_servers: BTreeMap<String, toml::Value>,
     #[serde(default)]
     skills: SkillsConfig,
+}
+
+#[derive(Deserialize)]
+struct ModelFileEntry {
+    #[serde(default)]
+    id: String,
+    name: Option<String>,
+    context_window: Option<u64>,
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -168,6 +193,72 @@ fn default_enforce_boundary() -> bool {
 
 pub fn config_path(home: &Path) -> PathBuf {
     home.join(".nanobuild").join("config.toml")
+}
+
+/// Load `[[models]]` from `path`. Missing file or empty catalog → `current_model`.
+pub fn load_model_catalog(path: &Path, current_model: &str) -> Result<ModelCatalogLoad, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(fallback_model_catalog(current_model));
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let file: FileConfig = toml::from_str(&raw).map_err(|_| "invalid TOML".to_string())?;
+    model_catalog_from_file(file.models, current_model)
+}
+
+fn fallback_model_catalog(current_model: &str) -> ModelCatalogLoad {
+    ModelCatalogLoad {
+        entries: vec![ModelCatalogEntry {
+            id: current_model.to_string(),
+            name: current_model.to_string(),
+            context_window: None,
+            max_completion_tokens: None,
+        }],
+        warnings: Vec::new(),
+    }
+}
+
+fn model_catalog_from_file(
+    models: Vec<ModelFileEntry>,
+    current_model: &str,
+) -> Result<ModelCatalogLoad, String> {
+    if models.is_empty() {
+        return Ok(fallback_model_catalog(current_model));
+    }
+
+    let mut entries: Vec<ModelCatalogEntry> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut warned = BTreeSet::new();
+    for model in models {
+        let Some(id) = nonempty(Some(&model.id)) else {
+            continue;
+        };
+        let name = model
+            .name
+            .as_deref()
+            .and_then(|name| nonempty(Some(name)))
+            .unwrap_or_else(|| id.clone());
+        let entry = ModelCatalogEntry {
+            id: id.clone(),
+            name,
+            context_window: model.context_window,
+            max_completion_tokens: model.max_completion_tokens,
+        };
+        if let Some(existing) = entries.iter_mut().find(|item| item.id == id) {
+            if warned.insert(id.clone()) {
+                warnings.push(format!("duplicate model id: {id}"));
+            }
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        return Err("no valid model ids".into());
+    }
+    Ok(ModelCatalogLoad { entries, warnings })
 }
 
 pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {

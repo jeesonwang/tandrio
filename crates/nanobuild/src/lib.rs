@@ -28,9 +28,10 @@ pub use cli::{
     ResumeError,
 };
 pub use config::{
-    config_path, load_config, load_config_with_dir, print_config_error,
+    config_path, load_config, load_config_with_dir, load_model_catalog, print_config_error,
     session_policy_from_app_config, write_config_atomic, write_skills_disabled, AppConfig,
-    ConfigDiagnostic, ConfigError, EnvSnapshot, SkillsDisabledError,
+    ConfigDiagnostic, ConfigError, EnvSnapshot, ModelCatalogEntry, ModelCatalogLoad,
+    SkillsDisabledError,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
