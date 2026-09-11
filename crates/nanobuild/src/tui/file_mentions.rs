@@ -1,0 +1,377 @@
+#![allow(dead_code)] // wired from input overlay on Task 3
+
+use std::fs;
+use std::path::{Component, Path};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const MAX_MENTION_FILES: usize = 5000;
+const GIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+const SKIP_DIR_NAMES: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "dist",
+    "build",
+    "__pycache__",
+];
+
+pub fn list_mention_files(cwd: &Path) -> (Vec<String>, bool) {
+    match list_git_mention_files(cwd) {
+        Some(result) => result,
+        None => walk_mention_files(cwd),
+    }
+}
+
+pub fn filter_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<&'a str> {
+    let needle = mention_filter_needle(needle);
+    if needle.is_empty() {
+        return files.iter().map(String::as_str).collect();
+    }
+    let needle = needle.to_lowercase();
+    files
+        .iter()
+        .filter(|path| path.to_lowercase().contains(&needle))
+        .map(String::as_str)
+        .collect()
+}
+
+pub fn mention_filter_needle(text: &str) -> &str {
+    let rest = text.strip_prefix('@').unwrap_or(text);
+    strip_trailing_range(rest)
+}
+
+fn strip_trailing_range(rest: &str) -> &str {
+    let Some((path, suffix)) = rest.rsplit_once(':') else {
+        return rest;
+    };
+    if path.is_empty() {
+        return rest;
+    }
+    if parse_range_suffix(suffix).is_some() {
+        path
+    } else {
+        rest
+    }
+}
+
+fn parse_range_suffix(suffix: &str) -> Option<(u32, Option<u32>)> {
+    if let Some((start, end)) = suffix.split_once('-') {
+        let start = parse_line_number(start)?;
+        let end = parse_line_number(end)?;
+        if start < 1 || end < start {
+            return None;
+        }
+        Some((start, Some(end)))
+    } else {
+        let start = parse_line_number(suffix)?;
+        if start < 1 {
+            return None;
+        }
+        Some((start, None))
+    }
+}
+
+fn parse_line_number(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
+    let output = run_git_timeout(cwd, &["ls-files", "-co", "--exclude-standard", "--", "."])?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for line in stdout.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let posix = to_posix(line);
+        if !is_relative_under_cwd(&posix) {
+            continue;
+        }
+        if cwd.join(line).is_dir() {
+            continue;
+        }
+        if files.len() >= MAX_MENTION_FILES {
+            truncated = true;
+            break;
+        }
+        files.push(posix);
+    }
+    Some((files, truncated))
+}
+
+fn to_posix(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn is_relative_under_cwd(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn run_git_timeout(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let cwd = cwd.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(&args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        let _ = tx.send(output);
+    });
+    match rx.recv_timeout(GIT_TIMEOUT) {
+        Ok(Ok(out)) if out.status.success() => Some(out),
+        _ => None,
+    }
+}
+
+fn walk_mention_files(cwd: &Path) -> (Vec<String>, bool) {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut stack = vec![cwd.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_dot = name.starts_with('.');
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if is_dot || SKIP_DIR_NAMES.contains(&name.as_ref()) {
+                    continue;
+                }
+                if files.len() >= MAX_MENTION_FILES {
+                    truncated = true;
+                    break;
+                }
+                stack.push(entry.path());
+                continue;
+            }
+            if !file_type.is_file() || is_dot {
+                continue;
+            }
+            if files.len() >= MAX_MENTION_FILES {
+                truncated = true;
+                break;
+            }
+            if let Some(rel) = relative_posix(cwd, &entry.path()) {
+                files.push(rel);
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    (files, truncated)
+}
+
+fn relative_posix(cwd: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(cwd).ok()?;
+    let posix = rel.to_string_lossy().replace('\\', "/");
+    is_relative_under_cwd(&posix).then_some(posix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn git_init(dir: &Path) {
+        git(dir, &["init"]);
+        git(dir, &["config", "user.email", "t@example.com"]);
+        git(dir, &["config", "user.name", "t"]);
+        let excludes = dir.join(".git/info/empty-excludes");
+        fs::write(&excludes, "").unwrap();
+        git(
+            dir,
+            &[
+                "config",
+                "core.excludesFile",
+                excludes.to_str().expect("utf-8 path"),
+            ],
+        );
+    }
+
+    #[test]
+    fn git_repo_lists_untracked_and_omits_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git_init(p);
+        fs::create_dir(p.join("src")).unwrap();
+        fs::write(p.join("src/hello.rs"), "fn main() {}\n").unwrap();
+        fs::write(p.join(".gitignore"), "ignored_secret.bin\n").unwrap();
+        git(p, &["add", "src/hello.rs", ".gitignore"]);
+        fs::write(p.join("untracked_note.rs"), "note\n").unwrap();
+        fs::write(p.join("ignored_secret.bin"), "nope\n").unwrap();
+
+        let (files, truncated) = list_mention_files(p);
+        assert!(!truncated);
+        assert!(
+            files.contains(&"src/hello.rs".to_string()),
+            "tracked file missing: {files:?}"
+        );
+        assert!(
+            files.contains(&"untracked_note.rs".to_string()),
+            "untracked file missing: {files:?}"
+        );
+        assert!(
+            files.contains(&".gitignore".to_string()),
+            "tracked dotfile missing: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f == "ignored_secret.bin"),
+            "ignored file present: {files:?}"
+        );
+    }
+
+    #[test]
+    fn non_git_tree_skips_node_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fs::create_dir(p.join("src")).unwrap();
+        fs::write(p.join("src/lib.rs"), "x\n").unwrap();
+        fs::write(p.join("readme.txt"), "hi\n").unwrap();
+        fs::create_dir(p.join("node_modules")).unwrap();
+        fs::write(p.join("node_modules/x"), "pkg\n").unwrap();
+        fs::create_dir(p.join("target")).unwrap();
+        fs::write(p.join("target/out"), "o\n").unwrap();
+        fs::create_dir(p.join("dist")).unwrap();
+        fs::write(p.join("dist/a"), "a\n").unwrap();
+        fs::create_dir(p.join("build")).unwrap();
+        fs::write(p.join("build/a"), "a\n").unwrap();
+        fs::create_dir(p.join("__pycache__")).unwrap();
+        fs::write(p.join("__pycache__/a"), "a\n").unwrap();
+        fs::create_dir(p.join(".venv")).unwrap();
+        fs::write(p.join(".venv/a"), "a\n").unwrap();
+        fs::write(p.join(".hidden"), "dot\n").unwrap();
+
+        let (files, truncated) = list_mention_files(p);
+        assert!(!truncated);
+        assert!(
+            files.contains(&"src/lib.rs".to_string()),
+            "workspace file missing: {files:?}"
+        );
+        assert!(
+            files.contains(&"readme.txt".to_string()),
+            "workspace file missing: {files:?}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|f| f == "node_modules/x" || f.contains("node_modules")),
+            "node_modules/x present: {files:?}"
+        );
+        assert!(!files.iter().any(|f| f.contains("target")));
+        assert!(!files.iter().any(|f| f.contains("dist")));
+        assert!(!files.iter().any(|f| f.contains("build")));
+        assert!(!files.iter().any(|f| f.contains("__pycache__")));
+        assert!(!files.iter().any(|f| f.contains(".venv")));
+        assert!(!files.iter().any(|f| f == ".hidden" || f.starts_with('.')));
+    }
+
+    #[test]
+    fn git_subdir_cwd_keeps_only_files_under_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git_init(p);
+        fs::create_dir(p.join("nested")).unwrap();
+        fs::write(p.join("outer.rs"), "o\n").unwrap();
+        fs::write(p.join("nested/inner.rs"), "i\n").unwrap();
+        git(p, &["add", "outer.rs", "nested/inner.rs"]);
+
+        let (files, truncated) = list_mention_files(&p.join("nested"));
+        assert!(!truncated);
+        assert!(
+            files.contains(&"inner.rs".to_string()),
+            "cwd-relative file missing: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains("outer")),
+            "file outside cwd present: {files:?}"
+        );
+    }
+
+    #[test]
+    fn list_mention_files_caps_at_5000() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for i in 0..5001 {
+            fs::write(p.join(format!("f{i:04}")), b"x").unwrap();
+        }
+        let (files, truncated) = list_mention_files(p);
+        assert!(truncated);
+        assert_eq!(files.len(), 5000);
+    }
+
+    #[test]
+    fn filter_mention_files_matches_case_insensitive_substring() {
+        let files = vec![
+            "src/Main.rs".to_string(),
+            "lib.rs".to_string(),
+            "README.md".to_string(),
+        ];
+        assert_eq!(filter_mention_files(&files, "main"), vec!["src/Main.rs"]);
+        assert_eq!(
+            filter_mention_files(&files, "@"),
+            vec!["src/Main.rs", "lib.rs", "README.md"]
+        );
+    }
+
+    #[test]
+    fn mention_filter_needle_strips_at_and_trailing_range() {
+        assert_eq!(mention_filter_needle("@src/a.rs:2-3"), "src/a.rs");
+        assert_eq!(mention_filter_needle("src/a.rs:10"), "src/a.rs");
+        assert_eq!(mention_filter_needle("@src/a.rs:foo"), "src/a.rs:foo");
+        assert_eq!(mention_filter_needle("@src/a.rs:0-1"), "src/a.rs:0-1");
+        assert_eq!(mention_filter_needle("@"), "");
+        let files = vec!["src/a.rs".to_string(), "lib.rs".to_string()];
+        assert_eq!(
+            filter_mention_files(&files, "@src/a.rs:2-3"),
+            vec!["src/a.rs"]
+        );
+    }
+}
