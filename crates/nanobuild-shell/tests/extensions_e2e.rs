@@ -909,9 +909,10 @@ async fn startup_cancel_observes_zero_samples_and_reaps() {
     .await;
     wait_until(|| !pids_matching(&spawned.marker).is_empty()).await;
     let (tx, rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
     timeout(Duration::from_secs(3), rx)
         .await
         .expect("cancel ack")
@@ -950,9 +951,10 @@ async fn tool_cancel_does_not_retry_rpc() {
     .await;
     wait_until(|| count_log(&spawned.log, "echo") >= 1).await;
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(3), ack_rx)
         .await
         .expect("cancel ack")
@@ -1036,9 +1038,10 @@ async fn stale_refresh_generation_stays_until_next_turn() {
     .await;
     wait_until(|| count_log(&spawned.log, "list") > lists_before).await;
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(3), ack_rx)
         .await
         .expect("cancel ack")

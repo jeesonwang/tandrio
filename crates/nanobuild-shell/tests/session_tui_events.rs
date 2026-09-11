@@ -314,6 +314,7 @@ async fn operation_compact_cancel_emits_started_finished_pair() {
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     handle.send(SessionCommand::Cancel {
+        drop_queue: true,
         respond_to: cancel_tx,
     });
     timeout(Duration::from_secs(2), cancel_rx)

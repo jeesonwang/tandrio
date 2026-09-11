@@ -450,7 +450,10 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
     .expect("read_file should finish before hang");
 
     let (ctx, crx) = oneshot::channel();
-    h.send(SessionCommand::Cancel { respond_to: ctx });
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ctx,
+    });
     let outcome = timeout(Duration::from_secs(5), prx)
         .await
         .expect("prompt oneshot timed out")

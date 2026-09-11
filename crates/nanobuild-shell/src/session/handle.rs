@@ -98,6 +98,27 @@ impl SessionHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    pub fn queue_remove(&self, prompt_id: String) {
+        self.send(SessionCommand::QueueRemove { prompt_id });
+    }
+
+    pub fn queue_reorder(&self, prompt_id: String, delta: i32) {
+        self.send(SessionCommand::QueueReorder { prompt_id, delta });
+    }
+
+    pub fn queue_take(&self, prompt_id: String) -> oneshot::Receiver<Option<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::QueueTake {
+            prompt_id,
+            respond_to: tx,
+        });
+        rx
+    }
+
+    pub fn queue_send_now(&self, prompt_id: String) {
+        self.send(SessionCommand::QueueSendNow { prompt_id });
+    }
+
     pub fn subscribe(&self) -> Result<SessionEventReceiver, SubscribeError> {
         self.event_rx
             .lock()

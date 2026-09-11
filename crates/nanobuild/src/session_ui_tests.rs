@@ -303,7 +303,7 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Delete { respond_to } => {
@@ -328,6 +328,12 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -360,7 +366,7 @@ fn spawn_latched_handle_at(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -414,6 +420,12 @@ fn spawn_latched_handle_at(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2031,7 +2043,7 @@ fn spawn_latched_compact_handle(
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::error("compact is already running"));
                 }
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
@@ -2060,6 +2072,12 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2277,7 +2295,7 @@ fn spawn_latched_rewind_handle_at(
                     }
                     let _ = respond_to.send(report.clone());
                 }
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
@@ -2309,6 +2327,12 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2957,7 +2981,7 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact {
@@ -2979,6 +3003,12 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3010,7 +3040,7 @@ fn spawn_latched_counted_handle(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -3049,6 +3079,12 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3077,7 +3113,7 @@ fn spawn_gated_delete_handle(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Shutdown => {
@@ -3117,6 +3153,12 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -3143,7 +3185,7 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Prompt { respond_to, .. }
@@ -3171,6 +3213,12 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3201,7 +3249,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     shutdown.fetch_add(1, Ordering::SeqCst);
                     break;
                 }
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Prompt { respond_to, .. }
@@ -3230,6 +3278,12 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3569,7 +3623,7 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact {
@@ -3591,6 +3645,12 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3721,7 +3781,7 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
@@ -3744,6 +3804,12 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -4077,7 +4143,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact { respond_to, .. } => {
@@ -4096,6 +4162,12 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}

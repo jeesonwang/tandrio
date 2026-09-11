@@ -165,9 +165,10 @@ async fn cancel_ends_hanging_initialize_without_user_prompt() {
     assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
 
     let (tx, rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
     timeout(Duration::from_secs(2), rx)
         .await
         .expect("cancel ack timed out")
@@ -284,9 +285,10 @@ async fn cancel_during_turn_preparation_does_not_sample() {
     assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
 
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(2), ack_rx)
         .await
         .expect("cancel ack timed out")
@@ -434,9 +436,10 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
     assert!(first_refresh >= 1);
 
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(2), ack_rx)
         .await
         .expect("cancel ack timed out")
@@ -622,9 +625,10 @@ async fn stale_epoch_completion_does_not_commit_ready() {
     assert_eq!(after.operation_id, snap.operation_id);
 
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(2), ack_rx)
         .await
         .expect("cancel ack timed out")
@@ -670,9 +674,10 @@ async fn stale_generation_completion_does_not_commit_or_clear_current_op() {
     assert_eq!(after.operation_id, snap.operation_id);
 
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(2), ack_rx)
         .await
         .expect("cancel ack timed out")
@@ -939,6 +944,7 @@ async fn cancel_during_turn_does_not_publish_held_skills_reload() {
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
         respond_to: cancel_tx,
     });
     timeout(Duration::from_secs(2), cancel_rx)
@@ -980,9 +986,10 @@ async fn cancelled_skills_reload_does_not_publish_catalog() {
     wait_until(|| spawned.ops.skills_reload_started() >= 1).await;
 
     let (tx, rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
     timeout(Duration::from_secs(2), rx)
         .await
         .expect("cancel ack")

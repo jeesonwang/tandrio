@@ -121,7 +121,10 @@ async fn sequential_turns_reuse_the_single_sampler_subscription() {
 async fn cancel_without_turn_acks_immediately() {
     let h = spawn_stub_session().await;
     let (tx, rx) = oneshot::channel();
-    h.send(SessionCommand::Cancel { respond_to: tx });
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
     rx.await.unwrap();
 }
 

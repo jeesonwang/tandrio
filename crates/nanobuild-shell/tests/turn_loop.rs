@@ -15,8 +15,8 @@ use nanobuild_sampler::{
     ScriptedResponse,
 };
 use nanobuild_shell::{
-    AgentHost, QueuedKind, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
-    SessionWiring, TurnOutcome,
+    AgentHost, QueuedKind, QueuedPromptView, SessionCommand, SessionEvent, SessionEventReceiver,
+    SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use nanobuild_tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -244,6 +244,35 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
         .await
         .expect("prompt oneshot timed out")
         .unwrap()
+}
+
+fn gated_until_cancel(started: Arc<Notify>) -> ScriptedResponse {
+    ScriptedResponse::Gated {
+        started,
+        release: Arc::new(Notify::new()),
+        events: vec![completed_event("unused")],
+    }
+}
+
+async fn wait_queue_state(
+    ev: &mut SessionEventReceiver,
+    pred: impl Fn(&Option<String>, &[QueuedPromptView]) -> bool,
+) -> (Option<String>, Vec<QueuedPromptView>) {
+    loop {
+        let event = timeout(Duration::from_secs(2), ev.recv())
+            .await
+            .expect("queue state timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued,
+        } = event
+        {
+            if pred(&running_prompt_id, &queued) {
+                return (running_prompt_id, queued);
+            }
+        }
+    }
 }
 
 async fn recv_until_ended(ev: &mut SessionEventReceiver) -> Vec<SessionEvent> {
@@ -1171,6 +1200,7 @@ async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
+        drop_queue: true,
         respond_to: cancel_tx,
     });
     timeout(Duration::from_secs(2), cancel_rx)
@@ -1290,6 +1320,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
         .expect("compact sampling should start");
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
+        drop_queue: true,
         respond_to: cancel_tx,
     });
     let outcome = timeout(Duration::from_secs(5), prompt_rx)
@@ -1529,6 +1560,390 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
     let _ = timeout(Duration::from_secs(5), a_rx).await;
     let _ = timeout(Duration::from_secs(5), b_rx).await;
     let _ = timeout(Duration::from_secs(5), c_rx).await;
+}
+
+#[tokio::test]
+async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
+    let started_c = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+        completed_text("from-a"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (a_tx, mut a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        respond_to: a_tx,
+    });
+    let (b_tx, mut b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C")
+            && queued.len() == 2
+            && queued[0].prompt_id == "A"
+            && queued[1].prompt_id == "B"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+
+    let c_outcome = timeout(Duration::from_secs(5), c_rx)
+        .await
+        .expect("C oneshot timed out")
+        .unwrap();
+    assert_eq!(c_outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("B should start after send-now");
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("B") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("B"));
+    assert_eq!(queued[0].prompt_id, "A");
+    assert_eq!(queued[0].text, "first-queued");
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn cancel_drop_queue_true_cancels_running_and_queued() {
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        respond_to: a_tx,
+    });
+    let (b_tx, b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: cancel_tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx)
+            .await
+            .expect("B oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx)
+            .await
+            .expect("C oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.is_empty()
+    })
+    .await;
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_take_returns_text_and_decrements_count() {
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, mut c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        respond_to: a_tx,
+    });
+    let (b_tx, mut b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+
+    let (take_tx, take_rx) = oneshot::channel();
+    h.send(SessionCommand::QueueTake {
+        prompt_id: "A".into(),
+        respond_to: take_tx,
+    });
+    let taken = timeout(Duration::from_secs(2), take_rx)
+        .await
+        .expect("take oneshot timed out")
+        .unwrap();
+    assert_eq!(taken, Some("first-queued".into()));
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("C"));
+    assert_eq!(queued[0].prompt_id, "B");
+    assert!(matches!(
+        c_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (s_tx, s_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s_tx,
+    });
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "plain".into(),
+        respond_to: a_tx,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C")
+            && queued.len() == 2
+            && queued[0].prompt_id == "S"
+            && queued[1].prompt_id == "A"
+    })
+    .await;
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+    assert_eq!(queued[0].text, "/skill review src");
+
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: 1,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[0].prompt_id == "A" && queued[1].prompt_id == "S"
+    })
+    .await;
+    assert_eq!(queued[1].kind, QueuedKind::Skill);
+    assert_eq!(queued[1].text, "/skill review src");
+
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: 1,
+    });
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: -1,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[0].prompt_id == "S" && queued[1].prompt_id == "A"
+    })
+    .await;
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "A".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(queued[0].prompt_id, "S");
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+
+    let (take_tx, take_rx) = oneshot::channel();
+    h.send(SessionCommand::QueueTake {
+        prompt_id: "S".into(),
+        respond_to: take_tx,
+    });
+    let taken = timeout(Duration::from_secs(2), take_rx)
+        .await
+        .expect("take oneshot timed out")
+        .unwrap();
+    assert_eq!(taken, Some("/skill review src".into()));
+    assert_eq!(
+        timeout(Duration::from_secs(2), s_rx)
+            .await
+            .expect("S oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.is_empty()
+    })
+    .await;
+
+    let (s2_tx, s2_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S2".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s2_tx,
+    });
+    let (a2_tx, mut a2_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A2".into(),
+        text: "after-skill".into(),
+        respond_to: a2_tx,
+    });
+    wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "S2"
+            && queued[0].kind == QueuedKind::Skill
+            && queued[1].prompt_id == "A2"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "S2".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx)
+            .await
+            .expect("C oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let mut saw_skill_prepare = false;
+    let mut a2_still_queued = false;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
+        match &event {
+            SessionEvent::TurnPreparing {
+                prompt_id,
+                step: TurnPreparation::LoadUserSkill,
+            } if prompt_id == "S2" => {
+                saw_skill_prepare = true;
+            }
+            SessionEvent::PromptQueueState {
+                running_prompt_id,
+                queued,
+            } if running_prompt_id.as_deref() == Some("S2") => {
+                a2_still_queued = queued.iter().any(|item| item.prompt_id == "A2");
+            }
+            _ => {}
+        }
+        if saw_skill_prepare && a2_still_queued {
+            break;
+        }
+    }
+    assert!(
+        saw_skill_prepare,
+        "send-now must start the queued skill request"
+    );
+    assert!(a2_still_queued, "remaining prompt must stay queued");
+    assert!(matches!(
+        a2_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let _ = timeout(Duration::from_secs(2), s2_rx).await;
+    h.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]

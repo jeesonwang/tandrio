@@ -1675,7 +1675,10 @@ async fn session_is_empty(handle: &SessionHandle) -> bool {
 
 async fn wait_cancel_ack(handle: &SessionHandle) {
     let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Cancel { respond_to: tx });
+    handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
     let _ = rx.await;
 }
 
@@ -2017,7 +2020,10 @@ enum AfterCancel {
 fn request_cancel(handle: &SessionHandle, cancel_ack: &mut Option<oneshot::Receiver<()>>) {
     if cancel_ack.is_none() {
         let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Cancel { respond_to: tx });
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            respond_to: tx,
+        });
         *cancel_ack = Some(rx);
     }
 }
@@ -2790,7 +2796,10 @@ fn handle_ctrl_c(
     };
     if had_ask || turn_running {
         let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Cancel { respond_to: tx });
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            respond_to: tx,
+        });
         *cancel_ack = Some(rx);
     }
     None

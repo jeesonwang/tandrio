@@ -175,9 +175,10 @@ async fn cancel_hanging_initialize_without_prompt() {
     .await;
 
     let (tx, rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
     timeout(Duration::from_secs(3), rx)
         .await
         .expect("cancel ack")
@@ -236,9 +237,10 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
         respond_to: queued_tx,
     });
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(3), ack_rx)
         .await
         .expect("cancel ack")
@@ -258,9 +260,10 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
 
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(3), ack_rx)
         .await
         .expect("initialize cancel ack")
@@ -314,9 +317,10 @@ async fn cancel_hanging_list_changed_refresh() {
     })
     .await;
     let (ack_tx, ack_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ack_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ack_tx,
+    });
     timeout(Duration::from_secs(3), ack_rx)
         .await
         .expect("cancel ack")
