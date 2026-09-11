@@ -14,7 +14,7 @@
 - Depends on chrome scrollbar helper `scrollbar_thumb`. If chrome is not merged yet, draw these cards with `MAX_BODY_ROWS` and no gutter; chrome’s later wiring will pick them up the same way as help/resume.
 - Do not fetch `{base_url}/models` for the picker. `model_discovery` still only fills the **selected** model's window.
 - Do not write `config.toml` on switch. No Ctrl+M (TTY maps it to Enter).
-- Overlay group: copy / status / model / rename / queue are mutually exclusive. This plan only adds the first three. Insert them into `modal_overlay_open` after skills, before slash.
+- Overlay group: copy / status / model / rename / queue are mutually exclusive. This plan only adds the first three. For **each** new overlay, update all of: `modal_overlay_open`, `slash_card_open` (must stay false while these are open), `dispatch_key` (after skills), `footer_context_hint`, `allocate_screen` `slash_rows: … .max(copy_rows).max(status_rows).max(model_rows)` (forgetting this clips the card to 0), paste swallow, `begin_text_selection` early return, `input_focused`, outside-click swallow. Insert after skills, before slash.
 - Slash order after this plan (rename/queue still missing): `… /skills /copy /status /model /exit`
 - Busy = `PromptQueueView::busy` or compact/rewind/skills reload.
 
@@ -78,12 +78,12 @@ pub struct ModelCatalogLoad {
 - Produces:
 
 ```rust
-SlashCommand::Copy { last: bool }, // /copy and /copy last => last true for both opening the same card
+SlashCommand::Copy, // /copy and /copy last both open the same card (newest focused)
 SlashCommand::Status,
 SlashCommand::Model { id: Option<String> },
 ```
 
-`/copy last` → `Copy`. `/copy foo` → `InvalidUsage { command: "/copy", usage: "/copy [last]" }`.
+`/copy` and `/copy last` → `Copy`. `/copy foo` → `InvalidUsage { command: "/copy", usage: "/copy [last]" }`.
 `/status` extra args → `InvalidUsage { command: "/status", usage: "/status" }`.
 `/model` → `Model { id: None }`. `/model grok-3` → `Model { id: Some("grok-3") }`. Two tokens after command → InvalidUsage `/model [id]`.
 
@@ -107,7 +107,7 @@ SlashCommand::Model { id: Option<String> },
 - Modify: `crates/nanobuild-shell/src/session/commands.rs` (`SessionCommand::SetModel { model, context_window, max_completion_tokens, respond_to: oneshot::Sender<Result<(), String>> }`)
 - Modify: `crates/nanobuild-shell/src/session/actor.rs` (busy → `Err("busy")`; else update `turn_ctx` provider_scope.model and sampler)
 - Modify: `crates/nanobuild-shell/src/session/handle.rs` (public `set_model` wrapper)
-- Modify: `crates/nanobuild-shell/src/session/mod.rs` (`TurnCtx` must expose mutable provider_scope — today it is cloned into turns; store `Arc<Mutex<ProviderScope>>` **only if** needed. Prefer: TurnCtx already has sampler + a provider_scope field; update the field on the actor's turn_ctx.)
+- Modify: `crates/nanobuild-shell/src/session/mod.rs` / actor — `TurnCtx.provider_scope` is already a field; update it on the actor. Running turns already cloned it.
 - Test: `crates/nanobuild-shell/tests/turn_loop.rs` or a focused session test: idle SetModel then next prompt uses new model id in the encoded request; busy SetModel returns `busy`.
 
 **Interfaces:**
@@ -116,7 +116,9 @@ SlashCommand::Model { id: Option<String> },
 
 Look up where `TurnCtx` stores `ProviderScope` (likely `turn_ctx.provider_scope`). Update it in the actor mailbox thread. `build_request` must read the updated scope.
 
-If sampler `config` is `Option<SamplerConfig>` set only after `DiscoveryFinished`, `UpdateModel` must queue until config exists, then apply (same as Submit waits).
+`TurnCtx.provider_scope` is an owned `ProviderScope` on the session actor (not `Arc<Mutex<_>>`). Running turns receive a clone at `start_turn`; SetModel only affects the **next** turn. Do not wrap it in a mutex.
+
+Sampler `config` is `None` until `DiscoveryFinished`. `UpdateModel` must queue if `config` is still `None`. When `DiscoveryFinished` arrives, apply any **pending** `UpdateModel` **after** storing `discovered` so startup discovery cannot revert a user switch (patch `discovered.model` / `provider_scope.model` and optional window fields, then `config = Some(discovered)`).
 
 - [ ] **Step 1: Failing test** — after SetModel, `ConversationRequest.model` on the next sample is the new id.
 

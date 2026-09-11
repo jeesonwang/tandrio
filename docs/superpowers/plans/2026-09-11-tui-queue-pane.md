@@ -50,6 +50,8 @@ pub struct QueuedPromptView {
 
 `PromptQueueView { running_prompt_id, queued: Vec<...> }` with `queued_count()` / `busy()` helpers. Footer still uses `queued.len()`.
 
+`TuiApp::set_queue` today only stores `queued_count: usize`. Change it to keep `Vec<QueuedPromptView>` (or the whole `PromptQueueView`). `QueuePane { selected }` reads that vec — do not keep a second copy of prompt text in the pane.
+
 - [ ] **Step 1: Failing compile** after changing the struct — update tests to `queued: vec![]` / `queued: vec![...]`. Add a unit test that `publish_queue_state` after enqueue includes `text` and FIFO order.
 
 - [ ] **Step 2: Workspace compile FAIL then fix matches**
@@ -109,7 +111,7 @@ Use the existing scripted sampler / turn_loop harness.
 **Files:**
 - Modify: `crates/nanobuild/src/input.rs`, `tui/slash.rs` (`SlashCommand::Queue`)
 - Modify: `crates/nanobuild/src/tui/mod.rs` `set_queue_pane(Option<QueuePane>) -> bool`
-- Modify: `crates/nanobuild/src/tui/app.rs` — pane in the copy/status/model/rename group; keys per spec; footer hint; close when `queued` becomes empty
+- Modify: `crates/nanobuild/src/tui/app.rs` — pane in the copy/status/model/rename group; keys per spec; footer hint; close when `queued` becomes empty. Also `slash_rows.max(queue_rows)`, `modal_overlay_open`, click/paste swallow, `input_focused`, `begin_text_selection`.
 - Modify: `crates/nanobuild/src/session_ui.rs` — `/queue` empty → toast `queue empty`; NullView prints `1. preview` FIFO
 - Test: `app.rs`, `session_ui_tests.rs`
 

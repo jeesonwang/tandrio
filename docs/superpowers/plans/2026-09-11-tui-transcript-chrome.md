@@ -26,7 +26,7 @@
 **Files:**
 - Modify: `crates/nanobuild-types/src/conversation.rs` (`UserItem`, `AssistantItem`, `user` / `indexed_user` / `assistant` helpers)
 - Modify: `crates/nanobuild-chat/Cargo.toml` (add `chrono = { workspace = true }`)
-- Modify: `crates/nanobuild-chat/src/persist.rs` (`push`)
+- Modify: `crates/nanobuild-chat/src/actor.rs` (`push` — stamp **before** `persistence.append`; there is no `persist::push`. Serializer is `write_item`.)
 - Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/nanobuild-shell/src/session/turn.rs`, `compact.rs`, `crates/nanobuild-chat/src/session_preview.rs` tests, `crates/nanobuild/src/tui/{app,transcript,render}.rs` tests, `crates/nanobuild-types/tests/*.rs`, `crates/nanobuild-shell/tests/skills_history.rs`
 
 **Interfaces:**
@@ -42,7 +42,7 @@ In `crates/nanobuild-chat/src/persist.rs` tests, after an append through `ChatSt
 async fn push_user_message_writes_created_at() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
-    let chat = ChatStateHandle::create(&path, "sys").await.unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
     chat.push_user_message("hi".into()).await.unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(raw.contains(r#""created_at":"#), "{raw}");
@@ -61,7 +61,15 @@ fn old_user_json_without_created_at_still_loads() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild-chat --lib persist::tests::push_user_message_writes_created_at persist::tests::old_user_json_without_created_at_still_loads -- --nocapture`
+Run **one filter per invocation** (cargo only accepts a single TESTNAME):
+
+`cargo test -p nanobuild-chat --lib push_user_message_writes_created_at -- --nocapture`
+
+then
+
+`cargo test -p nanobuild-chat --lib old_user_json_without_created_at_still_loads -- --nocapture`
+
+Put the tokio test on `ChatStateHandle` in `handle.rs` or `persist.rs` tests that already use the handle — not a fictional `ChatStateHandle::create`.
 
 Expected: compile fail (no `created_at`) or test fail (no field in JSON).
 
@@ -73,7 +81,7 @@ Expected: compile fail (no `created_at`) or test fail (no field in JSON).
 pub created_at: Option<String>,
 ```
 
-Helpers set `created_at: None`. In persist `push`, before serialize:
+Helpers set `created_at: None`. In `actor::push`, stamp a **local** `item` before `persistence.append(&item)` so memory and disk match:
 
 ```rust
 fn stamp_created_at(item: &mut ConversationItem) {
@@ -90,9 +98,7 @@ Fill every struct literal with `created_at: None` (or `..` if you add Default �
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test -p nanobuild-chat --lib persist::tests::push_user_message_writes_created_at persist::tests::old_user_json_without_created_at_still_loads -- --nocapture`
-
-Expected: PASS. Then `cargo test --workspace --lib` and fix remaining struct literals.
+Run the two filters separately. Expected: PASS. Then `cargo test --workspace --lib` and fix remaining struct literals.
 
 - [ ] **Step 5: Commit**
 
@@ -115,21 +121,29 @@ git commit -m "feat(chat): stamp created_at on persisted user and assistant rows
 
 - [ ] **Step 1: Write failing tests**
 
+Do **not** hard-code `2026-09-11T07:04:00Z` against a local calendar day — UTC vs local can flip the date. Use a Local `now`, convert that instant to UTC RFC3339 (`Z`) for “today”, and `now - 36 hours` for “other day”:
+
 ```rust
 #[test]
 fn replay_clock_today_is_hh_mm() {
     let now = chrono::Local.with_ymd_and_hms(2026, 9, 11, 15, 4, 0).unwrap();
-    let raw = "2026-09-11T07:04:00Z"; // adjust offset in assertion via format_replay_clock
-    let shown = format_replay_clock(raw, now).unwrap();
-    assert!(shown.chars().filter(|c| *c == ':').count() == 1);
+    let raw = now
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let shown = format_replay_clock(&raw, now).unwrap();
+    assert_eq!(shown.chars().filter(|c| *c == ':').count(), 1);
     assert!(!shown.contains('-'));
 }
 
 #[test]
 fn replay_clock_other_day_is_mm_dd_hh_mm() {
     let now = chrono::Local.with_ymd_and_hms(2026, 9, 11, 15, 4, 0).unwrap();
-    let shown = format_replay_clock("2026-09-10T07:04:00Z", now).unwrap();
-    assert!(shown.contains('-'));
+    let earlier = now - chrono::TimeDelta::hours(36);
+    let raw = earlier
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let shown = format_replay_clock(&raw, now).unwrap();
+    assert!(shown.contains('-'), "{shown}");
 }
 
 #[test]
@@ -221,7 +235,7 @@ Make `SUMMARY_BUDGET_RESERVE_TOKENS` public and re-export. `paint_header` splits
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test -p nanobuild --lib tui::app::tests::token_usage_style tui::app::tests::header -- --nocapture`
+Run: `cargo test -p nanobuild --lib token_usage_style -- --nocapture` then `cargo test -p nanobuild --lib header -- --nocapture` (one filter each).
 
 Expected: PASS. Existing `header.contains("12K")` still passes.
 

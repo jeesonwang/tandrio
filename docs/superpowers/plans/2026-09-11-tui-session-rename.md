@@ -24,7 +24,7 @@
 **Files:**
 - Modify: `crates/nanobuild-types/src/conversation.rs`
 - Modify: `crates/nanobuild-types/src/conversation/{chat_completions,messages,responses}.rs` (`SessionMeta(_) => None` / continue)
-- Modify: `crates/nanobuild-shell/src/session/compact.rs` `format_item` → empty string or skip
+- Modify: `crates/nanobuild-shell/src/session/compact.rs` — `format_item` must **omit** `SessionMeta` (do not emit an empty string; `pieces.join("\n")` would leave blank lines in the summarizer prompt). Filter metas out of the prefix text iterator.
 - Modify: `crates/nanobuild/src/tui/transcript.rs` match arm: ignore
 - Modify: rewind candidate builder in `session_ui.rs` (skip)
 - Test: types encode test with a meta row in the middle; transcript replace_items does not panic; compact format does not contain the title text
@@ -50,7 +50,7 @@ JSON: `{"type":"session_meta","title":"Fix picker wrap","manual":true}` and `{"t
 
 - [ ] **Step 2: FAIL (non-exhaustive matches)**
 
-- [ ] **Step 3: Add the variant and `_`/`SessionMeta` arms everywhere the compiler points.** `format_item(SessionMeta(_))` returns `String::new()` and compact skip empty pieces.
+- [ ] **Step 3: Add the variant and `SessionMeta` arms everywhere the compiler points.** `format_item` skips meta (no empty piece). Encoders: `SessionMeta(_) => None` / continue. Transcript/rewind: ignore.
 
 - [ ] **Step 4: `cargo test --workspace --lib` PASS**
 
@@ -116,7 +116,7 @@ JSON: `{"type":"session_meta","title":"Fix picker wrap","manual":true}` and `{"t
 **Files:**
 - Modify: `crates/nanobuild/src/tui/mod.rs` `set_rename_overlay(...) -> bool`
 - Modify: `crates/nanobuild/src/session_ui.rs` `RenameOverlay { buffer, cursor }` prefilled with `session_picker_title` of current path (or first user in memory)
-- Modify: `crates/nanobuild/src/tui/app.rs` — group with copy/status/model; **Paste writes the title buffer**; Enter empty = close no write; Enter nonempty = emit a line `/rename {buffer}` or a dedicated `InputEvent::Rename(String)` so session_ui appends. Prefer `InputEvent::Line(format!("/rename {title}"))` after validating nonempty.
+- Modify: `crates/nanobuild/src/tui/app.rs` — group with copy/status/model; **Paste writes the title buffer**; Enter empty = close no write; Enter nonempty = `InputEvent::Line(format!("/rename {title}"))`. Also `slash_rows.max(rename_rows)` in `allocate_screen`, `modal_overlay_open`, click/paste/`input_focused` (paste is the exception: do **not** swallow).
 - Test: empty Enter does not append; Paste is not swallowed (unlike copy)
 
 - [ ] **Step 1: Failing tests**

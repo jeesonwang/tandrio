@@ -23,7 +23,7 @@
 ### Task 1: Mention parse + attach reader
 
 **Files:**
-- Create: `crates/nanobuild-shell/src/session/mentions.rs` (or `crates/nanobuild-tools/src/mentions.rs` if you need it from TUI without shell cycles — TUI already depends on shell. Prefer `nanobuild-tools` if headless `-p` goes through shell turn anyway. Put helpers in `nanobuild-shell/src/session/mentions.rs` and `pub(crate) use` them from turn.rs. TUI listing can live in `crates/nanobuild/src/tui/file_mentions.rs` separately.)
+- Create: `crates/nanobuild-shell/src/session/mentions.rs` (`parse_file_mentions`, `attach_mentions`). `mod mentions` in `session/mod.rs`. Call from `turn.rs` only. TUI file listing is a separate module: `crates/nanobuild/src/tui/file_mentions.rs`.
 - Test: `mentions.rs`
 
 **Interfaces:**
@@ -113,7 +113,7 @@ Omit `lines` when no range.
 - Token = `@` + non-whitespace run containing the cursor
 - Slash prefix (`is_slash_prefix`) suppresses mention overlay
 
-- [ ] **Step 1: Failing tests** — type `@src` opens list; Tab inserts `@src/main.rs` (use a temp cwd on the view); Backspace once removes the whole chip; Esc leaves `@src`; empty input `↑` still history
+- [ ] **Step 1: Failing tests** — type `@src` opens list; Tab inserts `@src/main.rs` (use a temp cwd on the view); Backspace once removes the whole chip; Esc leaves `@src`. Empty input `↑` stays input-history unless the queue pane (later plan) has items.
 
 - [ ] **Step 2: FAIL**
 
@@ -130,11 +130,10 @@ Omit `lines` when no range.
 **Files:**
 - Modify: `crates/nanobuild-shell/src/session/turn.rs` after persisting the User with **original** text, when building the sample request, clone items and append attach blocks to **that** User's `content` (the last user with this prompt_index) **in the request only**
 - Headless `-p` uses the same path
-- Toast skips via `SessionEvent::Error` or a lightweight notice — TUI already shows `Error { message }` as toast in some paths. Prefer a dedicated `SessionEvent::Notice { text }` **only if** Error would look like a failure. Check how MCP toasts work. If Error paints as a red system line, add `SessionEvent::Toast { text: String }` consumed by session_ui → `view` toast. Keep it small: reuse existing toast channel from session_ui when skips nonempty (`skipped binary: path`).
+- After `build_request_with_extension_context` in `turn.rs` (~line 464), clone `req.items`, find the User with this `prompt_index` (the one just pushed), append `"\n\n" + blocks` to that item's `content` **on the request only**. Persist already wrote the original `@path`.
+- Skips: add `SessionEvent::Notice { text: String }`. `TuiApp::apply_event` / session_ui: `Notice` → `view.toast(text, 2s)`. Do **not** use `SessionEvent::Error` — `apply_event` forwards it into transcript, not a toast.
 
-Inspect `SessionEvent::Error` handling in `session_ui.rs`. If it dumps into transcript, do **not** use it. session_ui can toast from a new event or from turn completion side-channel. Simplest: return skips on `PreparedTurnInput` and have session_ui… but turn is inside the actor. Emit `SessionEvent::Notice { text }` and in `TuiApp::apply_event` / session_ui `apply_event`, if Notice → `view` toast. Add the event.
-
-- Test: `crates/nanobuild-shell/tests/turn_loop.rs` or types encode: persisted JSONL User.content is `@src/a.rs`; encoded request user content contains `<attached_file path="src/a.rs">`. Second turn with a new user does not include the first file block.
+- Test: persisted JSONL User.content is `@src/a.rs`; encoded/submitted request user content contains `<attached_file path="src/a.rs">`. Second turn with a new user does not include the first file block.
 
 - [ ] **Step 1: Failing integration test** with a temp file
 
