@@ -25,7 +25,8 @@ use nanobuild_shell::{
 use nanobuild_skills::{discover, DiscoveryRoots, SkillsConfig};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
+    ToolCall,
 };
 
 fn test_wiring() -> SessionWiring {
@@ -625,6 +626,225 @@ fn parse_slash_commands() {
         ParsedInput::Prompt(_)
     )); // 前导空格不当命令
     assert!(matches!(parse_input("hello"), ParsedInput::Prompt(s) if s == "hello"));
+}
+
+fn last_session_meta(path: &std::path::Path) -> Option<SessionMetaItem> {
+    let text = std::fs::read_to_string(path).unwrap();
+    text.lines()
+        .rev()
+        .find_map(|line| match serde_json::from_str(line) {
+            Ok(ConversationItem::SessionMeta(meta)) => Some(meta),
+            _ => None,
+        })
+}
+
+async fn wait_for_recorded(texts: &Arc<Mutex<Vec<String>>>, expected: &str) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if texts
+                .lock()
+                .expect("recorded")
+                .iter()
+                .any(|text| text == expected)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected:?}"));
+}
+
+#[tokio::test]
+async fn rename_title_appends_session_meta_and_toasts() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx
+        .send(InputEvent::Line("/rename Fix picker wrap".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    assert_eq!(
+        last_session_meta(&path),
+        Some(SessionMetaItem {
+            title: Some("Fix picker wrap".into()),
+            manual: true,
+        })
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_reset_appends_null_title() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx
+        .send(InputEvent::Line("/rename Fix picker wrap".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    input_tx
+        .send(InputEvent::Line("/rename --reset".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "title reset").await;
+    assert_eq!(
+        last_session_meta(&path),
+        Some(SessionMetaItem {
+            title: None,
+            manual: false,
+        })
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_bare_does_not_append() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/rename".into())).unwrap();
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(last_session_meta(&path), None);
+    assert!(
+        !toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "renamed" || text == "title reset"),
+        "bare /rename must not persist"
+    );
+    assert!(
+        !systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .any(|text| text.contains("unknown command: /rename")),
+        "bare /rename is a known command"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_is_allowed_while_busy() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, cwd) = spawn_scripted(
+        vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("ok", vec![]),
+            }],
+        }],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, Some("hello".into())).await;
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    input_tx
+        .send(InputEvent::Line("/rename Fix picker wrap".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    assert_eq!(
+        last_session_meta(&path),
+        Some(SessionMetaItem {
+            title: Some("Fix picker wrap".into()),
+            manual: true,
+        })
+    );
+    assert!(
+        !systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .chain(toasts.lock().expect("toasts").iter())
+            .any(|text| text.contains("busy")),
+        "/rename must not toast busy"
+    );
+
+    release.notify_one();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_truncates_title_to_preview_chars() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+    let title = "R".repeat(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS + 8);
+
+    input_tx
+        .send(InputEvent::Line(format!("/rename {title}")))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    assert_eq!(
+        last_session_meta(&path).and_then(|meta| meta.title),
+        Some("R".repeat(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS))
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use nanobuild_types::{ConversationItem, SessionMetaItem, UserItem};
 
 const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
 const SESSION_PREVIEW_MAX_LINES: usize = 64;
-const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
+pub const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
 
 /// True when the conversation contains a User turn with non-whitespace text or images.
 pub fn conversation_has_user_turn(items: &[ConversationItem]) -> bool {

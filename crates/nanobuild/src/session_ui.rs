@@ -15,7 +15,7 @@ use nanobuild_shell::{
 };
 use nanobuild_skills::{SkillDiagnostic, SkillInfo};
 use nanobuild_tools::PermissionDecision;
-use nanobuild_types::ConversationItem;
+use nanobuild_types::{ConversationItem, SessionMetaItem};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{
@@ -1716,6 +1716,56 @@ async fn apply_model_id(
     }
 }
 
+async fn handle_rename_command(
+    handle: &SessionHandle,
+    title: Option<String>,
+    reset: bool,
+    view: &mut dyn SessionView,
+) {
+    if reset {
+        persist_session_meta(
+            handle,
+            SessionMetaItem {
+                title: None,
+                manual: false,
+            },
+            "title reset",
+            view,
+        )
+        .await;
+        return;
+    }
+    let Some(title) = title.filter(|title| !title.is_empty()) else {
+        return;
+    };
+    let title: String = title
+        .chars()
+        .take(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS)
+        .collect();
+    persist_session_meta(
+        handle,
+        SessionMetaItem {
+            title: Some(title),
+            manual: true,
+        },
+        "renamed",
+        view,
+    )
+    .await;
+}
+
+async fn persist_session_meta(
+    handle: &SessionHandle,
+    meta: SessionMetaItem,
+    toast: &str,
+    view: &mut dyn SessionView,
+) {
+    match handle.push_item(ConversationItem::SessionMeta(meta)).await {
+        Ok(()) => view.toast(toast, Duration::from_secs(2)),
+        Err(err) => view.system(&format!("rename failed: {err}"), SystemKind::Error),
+    }
+}
+
 fn show_help(view: &mut dyn SessionView, session_id: &str) {
     if view.set_help_overlay(Some(HelpOverlay {
         session_id: session_id.to_string(),
@@ -2877,6 +2927,9 @@ async fn handle_line(
                 view,
             )
             .await;
+        }
+        ParsedInput::Slash(SlashCommand::Rename { title, reset }) => {
+            handle_rename_command(handle, title, reset, view).await;
         }
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(

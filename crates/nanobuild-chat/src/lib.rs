@@ -25,6 +25,7 @@ pub use session_id::{
 };
 pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview, session_picker_title,
+    SESSION_PREVIEW_TITLE_CHARS,
 };
 pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
 

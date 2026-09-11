@@ -821,6 +821,11 @@ mod tests {
         box_.move_slash(1);
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/rename")
+        );
+        box_.move_slash(1);
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/always-approve")
         );
         box_.move_slash(1);

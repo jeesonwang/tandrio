@@ -157,6 +157,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [id]",
     },
     SlashEntry {
+        command: "/rename",
+        help: "Rename this session",
+        tab: "/rename ",
+        ghost: " [title | --reset]",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit",
@@ -315,7 +321,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 14);
+        assert_eq!(slash_matches("/").len(), 15);
     }
 
     #[test]
@@ -325,18 +331,19 @@ mod tests {
         let copy = names.iter().position(|c| *c == "/copy").expect("/copy");
         let status = names.iter().position(|c| *c == "/status").expect("/status");
         let model = names.iter().position(|c| *c == "/model").expect("/model");
+        let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
-            skills < copy && copy < status && status < model && model < exit,
+            skills < copy && copy < status && status < model && model < rename && rename < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
     }
 
     #[test]
     fn slash_fuzzy_matches_command_subsequence_and_help() {
         let names: Vec<_> = slash_matches("/ae").iter().map(|e| e.command).collect();
-        assert_eq!(names, vec!["/always-approve", "/accept-edits"]);
+        assert_eq!(names, vec!["/always-approve", "/accept-edits", "/rename"]);
         let skip: Vec<_> = slash_matches("/skip").iter().map(|e| e.command).collect();
         assert_eq!(skip, vec!["/always-approve"]);
         assert!(slash_matches("/a")
@@ -426,6 +433,12 @@ mod tests {
                     "/model ",
                     " [id]"
                 ),
+                (
+                    "/rename",
+                    "Rename this session",
+                    "/rename ",
+                    " [title | --reset]"
+                ),
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
@@ -455,6 +468,9 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.label == "/model" && row.detail.contains("Switch model")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/rename" && row.detail.contains("Rename this session")));
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
@@ -497,6 +513,7 @@ mod tests {
             vec![
                 "/resume".to_string(),
                 "/rewind".to_string(),
+                "/rename".to_string(),
                 "/always-approve".to_string(),
                 "/review".to_string()
             ]
@@ -520,6 +537,7 @@ mod tests {
             sample_skill("copy", true, true, None, "must not collide"),
             sample_skill("status", true, true, None, "must not collide"),
             sample_skill("model", true, true, None, "must not collide"),
+            sample_skill("rename", true, true, None, "must not collide"),
             sample_skill("off", false, true, None, "disabled"),
             sample_skill("silent", true, false, None, "model only"),
         ];
