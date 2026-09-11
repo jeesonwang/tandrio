@@ -43,7 +43,31 @@ fn create_session_file_with(
 }
 
 pub fn latest_session_path(dir: &Path) -> io::Result<Option<PathBuf>> {
-    Ok(list_session_paths(dir)?.into_iter().next())
+    Ok(list_session_paths(dir)?
+        .into_iter()
+        .find(|path| crate::session_preview::first_user_preview(path).is_some()))
+}
+
+/// Human relative time for session picker rows. Buckets match Grok Build.
+pub fn format_time_ago(modified: SystemTime, now: SystemTime) -> String {
+    let Ok(elapsed) = now.duration_since(modified) else {
+        return "just now".into();
+    };
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3_600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3_600)
+    } else {
+        let days = secs / 86_400;
+        if days < 30 {
+            format!("{days}d ago")
+        } else {
+            format!("{}mo ago", days / 30)
+        }
+    }
 }
 
 /// Newest first. Same ranking as `latest_session_path`: mtime (ms), then filename.
@@ -116,7 +140,55 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{create_session_file_with, list_session_paths, select_latest};
+    use super::{
+        create_session_file_with, format_time_ago, latest_session_path, list_session_paths,
+        select_latest,
+    };
+
+    #[test]
+    fn format_time_ago_uses_grok_buckets() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            format_time_ago(now + Duration::from_secs(5), now),
+            "just now"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(59), now),
+            "just now"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(60), now),
+            "1m ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(59 * 60), now),
+            "59m ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(60 * 60), now),
+            "1h ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(23 * 3600), now),
+            "23h ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(24 * 3600), now),
+            "1d ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(29 * 86400), now),
+            "29d ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(30 * 86400), now),
+            "1mo ago"
+        );
+        assert_eq!(
+            format_time_ago(now - Duration::from_secs(90 * 86400), now),
+            "3mo ago"
+        );
+    }
 
     #[test]
     fn forced_uuid_collision_retries_without_overwriting() {
@@ -199,5 +271,37 @@ mod tests {
         std::fs::write(dir.path().join("older.jsonl"), "").unwrap();
         let listed = list_session_paths(dir.path()).unwrap();
         assert_eq!(listed, vec![session]);
+    }
+
+    #[tokio::test]
+    async fn latest_session_path_skips_sessions_without_user_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_id = Uuid::now_v7();
+        let used_id = loop {
+            let id = Uuid::now_v7();
+            if id != empty_id {
+                break id;
+            }
+        };
+        let used = dir.path().join(format!("{used_id}.jsonl"));
+        let empty = dir.path().join(format!("{empty_id}.jsonl"));
+        let chat = crate::handle::ChatStateHandle::spawn(used.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("keep me".into()).await.unwrap();
+        drop(chat);
+        let later = loop {
+            std::thread::sleep(Duration::from_millis(2));
+            std::fs::write(&empty, "{\"schema_version\":2}\n").unwrap();
+            let listed = list_session_paths(dir.path()).unwrap();
+            if listed.first() == Some(&empty) {
+                break listed;
+            }
+        };
+        assert_eq!(later, vec![empty, used.clone()]);
+        assert_eq!(
+            latest_session_path(dir.path()).unwrap().as_ref(),
+            Some(&used)
+        );
     }
 }

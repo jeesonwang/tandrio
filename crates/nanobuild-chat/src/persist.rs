@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::{self, BufRead, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nanobuild_types::ConversationItem;
 use serde::Serialize;
@@ -43,6 +43,28 @@ struct SchemaHeader {
 pub fn ensure_private_session_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)?;
     tighten_dir_mode(path)
+}
+
+/// JSONL plus usage / rewind sidecars that belong to one session file.
+pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 4] {
+    [
+        crate::usage::meta_path_for(session_path),
+        crate::rewind::rewind_points_path(session_path),
+        crate::rewind_txn::rewind_txn_path(session_path),
+        session_path.to_path_buf(),
+    ]
+}
+
+/// Unlink a session JSONL and its sidecars. Missing files are ignored.
+pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
+    for path in session_artifact_paths(session_path) {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Create/truncate a session artifact at `0600` (Unix). Windows: platform ACL.
@@ -794,6 +816,21 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(meta_mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn remove_session_artifacts_deletes_jsonl_and_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(crate::usage::meta_path_for(&path), "{}").unwrap();
+        std::fs::write(crate::rewind::rewind_points_path(&path), "[]").unwrap();
+        std::fs::write(crate::rewind_txn::rewind_txn_path(&path), "{}").unwrap();
+        remove_session_artifacts(&path).await.unwrap();
+        for leftover in session_artifact_paths(&path) {
+            assert!(!leftover.exists(), "{}", leftover.display());
+        }
+        remove_session_artifacts(&path).await.unwrap();
     }
 
     #[test]

@@ -271,18 +271,7 @@ async fn delete_session(
     );
     drop(closed);
 
-    for path in [
-        crate::usage::meta_path_for(&session_path),
-        crate::rewind::rewind_points_path(&session_path),
-        crate::rewind_txn::rewind_txn_path(&session_path),
-        session_path,
-    ] {
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+    persist::remove_session_artifacts(&session_path).await?;
     Ok(())
 }
 

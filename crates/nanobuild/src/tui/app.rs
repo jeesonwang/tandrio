@@ -44,14 +44,13 @@ use super::{
     render_footer, render_header, shorten_cwd, slash_matches, tool_label, AnchorPoint, EntryId,
     Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
     SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus,
-    TranscriptEntry, TranscriptModel, WordStyle, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG, WRITING,
+    TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS,
+    BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG,
+    DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER,
+    TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
-use super::{
-    turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING, TOOL_OUTPUT,
-};
+use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::session_ui::{
     DeleteOverlay, InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
 };
@@ -100,6 +99,8 @@ struct PendingEsc {
 struct SessionPickerState {
     entries: Vec<SessionPickerEntry>,
     selected: usize,
+    query: String,
+    pending_delete: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,22 +123,88 @@ impl SessionPickerState {
         (!entries.is_empty()).then(|| Self {
             entries: entries.to_vec(),
             selected: 0,
+            query: String::new(),
+            pending_delete: false,
         })
     }
 
+    fn title_matches(title: &str, query: &str) -> bool {
+        query.is_empty() || title.to_lowercase().contains(&query.to_lowercase())
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| Self::title_matches(&entry.title, &self.query))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn visible_entries(&self) -> Vec<&SessionPickerEntry> {
+        self.visible_indices()
+            .into_iter()
+            .filter_map(|index| self.entries.get(index))
+            .collect()
+    }
+
+    fn selected_path(&self) -> Option<PathBuf> {
+        let index = *self.visible_indices().get(self.selected)?;
+        self.entries.get(index).map(|entry| entry.path.clone())
+    }
+
+    fn clamp_selected(&mut self) {
+        let n = self.visible_indices().len();
+        self.selected = if n == 0 { 0 } else { self.selected.min(n - 1) };
+    }
+
     fn move_selection(&mut self, delta: i32) {
-        let len = self.entries.len();
-        if len == 0 {
+        self.pending_delete = false;
+        let n = self.visible_indices().len();
+        if n == 0 {
             self.selected = 0;
-        } else if delta < 0 {
-            self.selected = if self.selected == 0 {
-                len - 1
-            } else {
-                self.selected - 1
-            };
-        } else if delta > 0 {
-            self.selected = (self.selected + 1) % len;
+            return;
         }
+        let last = n.saturating_sub(1) as i32;
+        self.selected = (self.selected as i32).saturating_add(delta).clamp(0, last) as usize;
+    }
+
+    fn select_visible_index(&mut self, idx: usize) {
+        self.pending_delete = false;
+        let n = self.visible_indices().len();
+        self.selected = if n == 0 { 0 } else { idx.min(n - 1) };
+    }
+
+    fn push_query_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        self.pending_delete = false;
+        self.query.push(ch);
+        self.clamp_selected();
+    }
+
+    fn push_query(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if filtered.is_empty() {
+            return;
+        }
+        self.pending_delete = false;
+        self.query.push_str(&filtered);
+        self.clamp_selected();
+    }
+
+    fn backspace_query(&mut self) {
+        self.pending_delete = false;
+        if self.query.pop().is_some() {
+            self.clamp_selected();
+        }
+    }
+
+    fn clear_query(&mut self) {
+        self.pending_delete = false;
+        self.query.clear();
+        self.selected = 0;
     }
 }
 
@@ -372,6 +439,7 @@ impl TuiView {
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
                 self.cancel_esc_arm();
+                self.session_picker = None;
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
@@ -386,11 +454,14 @@ impl TuiView {
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
+            Event::Paste(text) if self.session_picker.is_some() => {
+                if let Some(state) = self.session_picker.as_mut() {
+                    state.push_query(&text);
+                }
+                None
+            }
             Event::Paste(_)
-                if self.permission.is_some()
-                    || self.delete.is_some()
-                    || self.rewind.is_some()
-                    || self.session_picker.is_some() =>
+                if self.permission.is_some() || self.delete.is_some() || self.rewind.is_some() =>
             {
                 None
             }
@@ -741,19 +812,28 @@ impl TuiView {
             return None;
         }
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 if let Some(state) = self.session_picker.as_mut() {
                     state.move_selection(-1);
                 }
                 None
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
                 if let Some(state) = self.session_picker.as_mut() {
                     state.move_selection(1);
                 }
                 None
             }
             KeyCode::Esc => {
+                let state = self.session_picker.as_mut()?;
+                if state.pending_delete {
+                    state.pending_delete = false;
+                    return None;
+                }
+                if !state.query.is_empty() {
+                    state.clear_query();
+                    return None;
+                }
                 self.session_picker = None;
                 None
             }
@@ -765,10 +845,67 @@ impl TuiView {
                 let path = self
                     .session_picker
                     .as_ref()
-                    .and_then(|state| state.entries.get(state.selected))
-                    .map(|entry| entry.path.clone());
+                    .and_then(SessionPickerState::selected_path)?;
                 self.session_picker = None;
-                path.map(InputEvent::ResumeSession)
+                Some(InputEvent::ResumeSession(path))
+            }
+            KeyCode::Backspace => {
+                if let Some(state) = self.session_picker.as_mut() {
+                    if state.pending_delete {
+                        state.pending_delete = false;
+                    } else {
+                        state.backspace_query();
+                    }
+                }
+                None
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some(state) = self.session_picker.as_mut() {
+                    if state.selected_path().is_some() {
+                        state.pending_delete = true;
+                    }
+                }
+                None
+            }
+            KeyCode::Char('y' | 'Y')
+                if self
+                    .session_picker
+                    .as_ref()
+                    .is_some_and(|state| state.pending_delete) =>
+            {
+                if self.replace_pending {
+                    if let Some(state) = self.session_picker.as_mut() {
+                        state.pending_delete = false;
+                    }
+                    self.toast("session operation in progress", Duration::from_secs(2));
+                    return None;
+                }
+                let path = self.session_picker.as_mut().and_then(|state| {
+                    state.pending_delete = false;
+                    state.selected_path()
+                });
+                path.map(InputEvent::DeleteListedSession)
+            }
+            KeyCode::Char('n' | 'N')
+                if self
+                    .session_picker
+                    .as_ref()
+                    .is_some_and(|state| state.pending_delete) =>
+            {
+                if let Some(state) = self.session_picker.as_mut() {
+                    state.pending_delete = false;
+                }
+                None
+            }
+            KeyCode::Char(ch) => {
+                if let Some(state) = self.session_picker.as_mut() {
+                    if state.pending_delete {
+                        state.pending_delete = false;
+                        return None;
+                    }
+                    state.push_query_char(ch);
+                }
+                None
             }
             KeyCode::PageUp | KeyCode::PageDown => None,
             _ => None,
@@ -1439,19 +1576,32 @@ impl TuiView {
         {
             let selected = state.selected;
             let show_detail = screen.mode != LayoutMode::SlashTiny;
-            card_title = "Resume session · ↑/↓ select · Enter · Esc".to_string();
-            card_body_lines = state
-                .entries
-                .iter()
-                .map(|entry| {
-                    plain_selection_row_with_detail(
-                        &entry.title,
-                        &entry.detail,
-                        inner_w,
-                        show_detail,
-                    )
-                })
-                .collect();
+            card_title = if state.pending_delete {
+                "Delete this session? · y / n".to_string()
+            } else if state.query.is_empty() {
+                "Resume session · type to filter · d delete".to_string()
+            } else {
+                format!("Resume session · “{}”", state.query)
+            };
+            let visible = state.visible_entries();
+            card_body_lines = if visible.is_empty() {
+                vec![Line::from(Span::styled(
+                    "No matching sessions",
+                    Style::default().fg(rgb(DIM)),
+                ))]
+            } else {
+                visible
+                    .iter()
+                    .map(|entry| {
+                        plain_selection_row_with_detail(
+                            &entry.title,
+                            &entry.detail,
+                            inner_w,
+                            show_detail,
+                        )
+                    })
+                    .collect()
+            };
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -1466,7 +1616,7 @@ impl TuiView {
                 0,
                 scroll,
             ));
-            card_selected = Some(selected);
+            card_selected = (!visible.is_empty()).then_some(selected);
         } else if let Some(overlay) = self.delete.as_ref().filter(|_| screen.card.height > 0) {
             let selected = match overlay {
                 DeleteOverlay::Confirm { selected } => *selected,
@@ -1842,7 +1992,7 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        state.selected = idx.min(state.entries.len().saturating_sub(1));
+                        state.select_visible_index(idx);
                         self.dirty = true;
                     }
                 } else if let Some(overlay) = self.delete.as_mut() {
@@ -3001,8 +3151,10 @@ fn compose_header_style(
     if header.status_diamond && span.role == SpanRole::ToolIndicator {
         if let LineStyle::ToolHeader(status) = line {
             let color = match status {
-                ToolStatus::Ok => rgb(OK),
-                ToolStatus::Failed => rgb(FAILED),
+                ToolStatus::Ok if selected || header.expanded => rgb(ACCENT_SUCCESS),
+                ToolStatus::Ok => dim_accent(ACCENT_SUCCESS),
+                ToolStatus::Failed if selected || header.expanded => rgb(ACCENT_ERROR),
+                ToolStatus::Failed => dim_accent(ACCENT_ERROR),
                 ToolStatus::Running => rgb(RUNNING),
             };
             return compose_status_style(color, span);
@@ -3015,7 +3167,7 @@ fn compose_header_style(
         }
         return style;
     }
-    let bright = selected || (header.group && header.expanded);
+    let bright = selected || (header.expanded && (header.group || header.status_diamond));
     if !bright {
         return Style::default().fg(rgb(DIM));
     }
@@ -3056,7 +3208,7 @@ fn compose_body_style(line: LineStyle, span: &SpanStyle) -> Style {
         LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
         LineStyle::Heading => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
         LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
-        LineStyle::ToolOutput => Style::default().fg(rgb(FG)),
+        LineStyle::ToolOutput => Style::default().fg(rgb(TOOL_OUTPUT)),
         LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(DIM)),
         LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
         LineStyle::Plain => Style::default().fg(rgb(FG)),
@@ -3236,10 +3388,7 @@ fn apply_tool_frame(
         return spans;
     };
     let mut out = Vec::with_capacity(spans.len() + 2);
-    out.push(Span::styled(
-        "│".to_string(),
-        Style::default().fg(rgb(DIM)),
-    ));
+    out.push(Span::styled("│".to_string(), Style::default().fg(rgb(DIM))));
     if indent > 0 {
         out.push(Span::raw(" ".repeat(indent as usize)));
     }
@@ -3374,6 +3523,18 @@ fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
         spans.push(Span::styled(suffix.to_string(), Style::default().fg(color)));
     }
     Line::from(spans)
+}
+
+fn dim_accent(accent: (u8, u8, u8)) -> Color {
+    Color::Rgb(
+        dim_channel(ACCENT_BLEND_BG.0, accent.0),
+        dim_channel(ACCENT_BLEND_BG.1, accent.1),
+        dim_channel(ACCENT_BLEND_BG.2, accent.2),
+    )
+}
+
+fn dim_channel(base: u8, original: u8) -> u8 {
+    (base as f32 * 0.5 + original as f32 * 0.5).round() as u8
 }
 
 fn running_wave_color(animation_tick: u64) -> Color {
@@ -4034,7 +4195,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_unselected_tool_output_is_not_dimmed() {
+    fn expanded_run_card_keeps_bright_title_and_dim_output() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
@@ -4057,14 +4218,14 @@ mod tests {
         let body_y = find_row(&v, "unique-bash-body").expect("bash body");
         assert_eq!(
             fg_of_text(&v, title_y, "Run"),
-            rgb(DIM),
-            "unselected bash title is muted\n{}",
+            rgb(FG),
+            "default-expanded Run title stays primary\n{}",
             v.test_backend()
         );
         assert_eq!(
             fg_of_text(&v, body_y, "unique-bash-body"),
-            rgb(FG),
-            "tool output must keep primary FG\n{}",
+            rgb(TOOL_OUTPUT),
+            "command output is secondary, like Codex\n{}",
             v.test_backend()
         );
     }
@@ -6922,16 +7083,25 @@ mod tests {
         );
     }
 
-    fn bash_status_header() -> HeaderPresentation {
+    fn bash_status_header(expanded: bool) -> HeaderPresentation {
         HeaderPresentation {
             readonly: false,
-            expanded: true,
+            expanded,
             group: false,
             status_diamond: true,
         }
     }
 
     fn paint_bash_diamond(status: ToolStatus, selected: bool, tick: u64) -> Color {
+        paint_bash_diamond_at(status, selected, tick, true)
+    }
+
+    fn paint_bash_diamond_at(
+        status: ToolStatus,
+        selected: bool,
+        tick: u64,
+        expanded: bool,
+    ) -> Color {
         let line = PaintedLine {
             spans: vec![crate::tui::PaintedSpan {
                 text: "◆".into(),
@@ -6949,7 +7119,7 @@ mod tests {
             frame: ToolFrame::None,
             background: None,
             target: None,
-            header: Some(bash_status_header()),
+            header: Some(bash_status_header(expanded)),
         };
         let painted = paint_entry_line(line, 8, tick, selected);
         painted.spans[0].style.fg.expect("diamond fg")
@@ -6957,10 +7127,35 @@ mod tests {
 
     #[test]
     fn bash_diamond_uses_status_color_when_unselected() {
-        assert_eq!(paint_bash_diamond(ToolStatus::Ok, false, 0), rgb(OK));
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Ok, false, 0),
+            Color::Rgb(0x50, 0xB4, 0x8C),
+            "expanded unselected success diamond stays full Oscura teal"
+        );
+        assert_eq!(
+            paint_bash_diamond_at(ToolStatus::Ok, false, 0, false),
+            Color::Rgb(0x2A, 0x5C, 0x48),
+            "collapsed unselected success diamond is 50% blended toward #030304"
+        );
+        assert_ne!(
+            paint_bash_diamond_at(ToolStatus::Ok, false, 0, false),
+            rgb(DIM),
+            "dimmed success diamond must still read as green, not DIM"
+        );
         assert_eq!(
             paint_bash_diamond(ToolStatus::Failed, false, 0),
-            rgb(FAILED)
+            Color::Rgb(0xDC, 0x5A, 0x64),
+            "expanded unselected failed diamond stays full Oscura rose"
+        );
+        assert_eq!(
+            paint_bash_diamond_at(ToolStatus::Failed, false, 0, false),
+            Color::Rgb(0x70, 0x2F, 0x34),
+            "collapsed unselected failed diamond is 50% blended toward #030304"
+        );
+        assert_ne!(
+            paint_bash_diamond_at(ToolStatus::Failed, false, 0, false),
+            rgb(DIM),
+            "dimmed failed diamond must still read as red, not DIM"
         );
         assert_eq!(
             paint_bash_diamond(ToolStatus::Running, false, 0),
@@ -6979,8 +7174,14 @@ mod tests {
 
     #[test]
     fn bash_diamond_keeps_status_color_when_selected() {
-        assert_eq!(paint_bash_diamond(ToolStatus::Ok, true, 0), rgb(OK));
-        assert_eq!(paint_bash_diamond(ToolStatus::Failed, true, 0), rgb(FAILED));
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Ok, true, 0),
+            Color::Rgb(0x50, 0xB4, 0x8C)
+        );
+        assert_eq!(
+            paint_bash_diamond(ToolStatus::Failed, true, 0),
+            Color::Rgb(0xDC, 0x5A, 0x64)
+        );
         assert_eq!(
             paint_bash_diamond(ToolStatus::Running, true, TOOL_ANIMATION_STEPS / 2),
             running_wave_color(TOOL_ANIMATION_STEPS / 2)
@@ -7034,27 +7235,44 @@ mod tests {
         let title_y = find_row(&v, "Run").expect("bash title");
         assert_eq!(
             fg_of_text(&v, title_y, "◆"),
-            rgb(OK),
-            "unselected bash diamond is OK green\n{}",
+            Color::Rgb(0x50, 0xB4, 0x8C),
+            "default-expanded unselected bash diamond is full Oscura success teal\n{}",
             v.test_backend()
         );
         assert_eq!(
             fg_of_text(&v, title_y, "Run"),
+            rgb(FG),
+            "expanded unselected Run verb stays primary, not DIM\n{}",
+            v.test_backend()
+        );
+
+        let id = v.transcript.interactive_ids()[0];
+        v.transcript.set_collapsed(id, true);
+        v.draw().expect("draw collapsed bash");
+        let collapsed_y = find_row(&v, "Run").expect("collapsed bash title");
+        assert_eq!(
+            fg_of_text(&v, collapsed_y, "◆"),
+            Color::Rgb(0x2A, 0x5C, 0x48),
+            "collapsed unselected bash diamond is dimmed Oscura success teal\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            fg_of_text(&v, collapsed_y, "Run"),
             rgb(DIM),
-            "unselected Run verb stays muted\n{}",
+            "collapsed unselected Run verb is muted\n{}",
             v.test_backend()
         );
     }
 
     #[test]
-    fn bash_body_plain_span_maps_to_primary_fg() {
+    fn bash_body_plain_span_maps_to_tool_output() {
         let body = compose_style(LineStyle::ToolOutput, &SpanStyle::default(), None, false);
         assert_eq!(
             body.fg,
-            Some(rgb(FG)),
-            "bash/generic body Plain spans use primary FG, not TOOL_OUTPUT gray"
+            Some(rgb(TOOL_OUTPUT)),
+            "bash/generic body Plain spans use secondary TOOL_OUTPUT, not primary FG"
         );
-        assert_ne!(body.fg, Some(rgb(TOOL_OUTPUT)));
+        assert_ne!(body.fg, Some(rgb(FG)));
 
         let prompt = compose_style(
             LineStyle::ToolOutput,
@@ -7439,31 +7657,31 @@ Untracked files:
             .expect("insert plus");
         assert_eq!(buf[(insert_x, insert_y)].bg, Color::Reset);
         assert_ne!(buf[(insert_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
-        assert_eq!(buf[(insert_x, insert_y)].fg, rgb(FG));
+        assert_eq!(buf[(insert_x, insert_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(insert_x, insert_y)].fg, rgb(DIFF_INSERT));
         let delete_x = (0..buf.area().width)
             .find(|&x| buf[(x, delete_y)].symbol() == "-")
             .expect("delete minus");
         assert_eq!(buf[(delete_x, delete_y)].bg, Color::Reset);
         assert_ne!(buf[(delete_x, delete_y)].bg, rgb(DIFF_DELETE_BG));
-        assert_eq!(buf[(delete_x, delete_y)].fg, rgb(FG));
+        assert_eq!(buf[(delete_x, delete_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(delete_x, delete_y)].fg, rgb(DIFF_DELETE));
         let meta_x = (0..buf.area().width)
             .find(|&x| buf[(x, meta_y)].symbol() == "d")
             .expect("diff meta");
         assert_eq!(buf[(meta_x, meta_y)].bg, Color::Reset);
-        assert_eq!(buf[(meta_x, meta_y)].fg, rgb(FG));
+        assert_eq!(buf[(meta_x, meta_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(meta_x, meta_y)].fg, rgb(DIFF_META));
         let hunk_x = (0..buf.area().width)
             .find(|&x| buf[(x, hunk_y)].symbol() == "@")
             .expect("hunk mark");
         assert_eq!(buf[(hunk_x, hunk_y)].bg, Color::Reset);
-        assert_eq!(buf[(hunk_x, hunk_y)].fg, rgb(FG));
+        assert_eq!(buf[(hunk_x, hunk_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_HUNK));
         let context_x = (0..buf.area().width)
             .find(|&x| buf[(x, context_y)].symbol() == "c")
             .expect("context text");
-        assert_eq!(buf[(context_x, context_y)].fg, rgb(FG));
+        assert_eq!(buf[(context_x, context_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(context_x, context_y)].bg, rgb(DIFF_INSERT_BG));
         assert_ne!(buf[(context_x, context_y)].bg, rgb(DIFF_DELETE_BG));
     }
@@ -8425,6 +8643,84 @@ Untracked files:
     }
 
     #[test]
+    fn resume_picker_selection_stops_at_ends() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/first.jsonl"),
+                title: "First conversation".into(),
+                detail: "first".into(),
+            },
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/second.jsonl"),
+                title: "Second conversation".into(),
+                detail: "second".into(),
+            },
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/third.jsonl"),
+                title: "Third conversation".into(),
+                detail: "third".into(),
+            },
+        ]));
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
+
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
+
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(2));
+
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(2));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/third.jsonl")
+        ));
+    }
+
+    #[test]
+    fn resume_picker_jk_moves_like_rewind_and_stops_at_ends() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/first.jsonl"),
+                title: "First conversation".into(),
+                detail: "first".into(),
+            },
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/second.jsonl"),
+                title: "Second conversation".into(),
+                detail: "second".into(),
+            },
+        ]));
+        assert!(v.handle_crossterm(key('k')).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(1));
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(1));
+        assert!(v.handle_crossterm(key('k')).is_none());
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
+    }
+
+    #[test]
+    fn resume_picker_ctrl_c_closes_without_resuming() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[SessionPickerEntry {
+            path: PathBuf::from("/tmp/first.jsonl"),
+            title: "First conversation".into(),
+            detail: "first".into(),
+        }]));
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC)
+        ));
+        assert!(v.session_picker.is_none());
+    }
+
+    #[test]
     fn resume_picker_escape_closes_without_submitting() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&[SessionPickerEntry {
@@ -8434,6 +8730,184 @@ Untracked files:
         }]));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(v.session_picker.is_none());
+    }
+
+    fn resume_entries() -> [SessionPickerEntry; 3] {
+        [
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/alpha.jsonl"),
+                title: "Alpha one".into(),
+                detail: "just now".into(),
+            },
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/beta.jsonl"),
+                title: "Beta two".into(),
+                detail: "1m ago".into(),
+            },
+            SessionPickerEntry {
+                path: PathBuf::from("/tmp/gamma.jsonl"),
+                title: "Gamma three".into(),
+                detail: "2h ago".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn resume_picker_type_filters_titles_and_backspace_restores() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        for ch in "thr".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Gamma three"));
+        assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Beta two"), "{}", v.test_backend());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/gamma.jsonl")
+        ));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        for ch in "zzz".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
+        for _ in 0..3 {
+            assert!(v.handle_crossterm(key_code(KeyCode::Backspace)).is_none());
+        }
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Alpha one"));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/beta.jsonl")
+        ));
+    }
+
+    #[test]
+    fn resume_picker_esc_clears_query_then_closes() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('z')).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.session_picker.is_some());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/beta.jsonl")
+        ));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn resume_picker_enter_on_empty_filter_does_not_resume() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('z')).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.session_picker.is_some());
+    }
+
+    #[test]
+    fn resume_picker_d_then_y_emits_delete_listed_session() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key('d')).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Delete this session?"));
+        assert!(v.session_picker.is_some());
+        assert!(matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::DeleteListedSession(path))
+                if path.as_path() == Path::new("/tmp/beta.jsonl")
+        ));
+        assert!(v.session_picker.is_some());
+    }
+
+    #[test]
+    fn resume_picker_d_then_n_cancels_delete_and_keeps_list() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('d')).is_none());
+        assert!(v.handle_crossterm(key('n')).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/alpha.jsonl")
+        ));
+    }
+
+    #[test]
+    fn resume_picker_j_moves_visible_rows_not_query() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('o')).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Alpha one"));
+        assert!(buffer_has(&v, "Beta two"));
+        assert!(!buffer_has(&v, "Gamma three"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/beta.jsonl")
+        ));
+    }
+
+    #[test]
+    fn resume_picker_query_clamps_selection_instead_of_resetting() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key('e')).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(path))
+                if path.as_path() == Path::new("/tmp/gamma.jsonl")
+        ));
+    }
+
+    #[test]
+    fn resume_picker_click_disarms_pending_delete() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('d')).is_none());
+        v.draw().expect("draw picker");
+        assert!(buffer_has(&v, "Delete this session?"));
+        let card = v.card_layout.as_ref().expect("picker card");
+        let row = card
+            .row_hits
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .expect("beta row")
+            .1
+            .y;
+        let col = card.body.x;
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Delete this session?"),
+            "{}",
+            v.test_backend()
+        );
+        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(1));
+        assert!(
+            v.handle_crossterm(key('y')).is_none(),
+            "click must disarm delete so y is not confirm"
+        );
+        assert!(v.session_picker.is_some());
     }
 
     #[test]

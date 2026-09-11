@@ -10,9 +10,9 @@ pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);
 /// Timestamp / Thought / System `#6A6A6A`.
 pub const DIM: (u8, u8, u8) = (0x6A, 0x6A, 0x6A);
 
-/// Secondary body text used for expanded tool output.
-#[allow(dead_code)]
-pub const TOOL_OUTPUT: (u8, u8, u8) = (0xB8, 0xB8, 0xB8);
+/// Secondary body text for expanded tool output. Darker than FG so stdout
+/// recedes like Codex `Modifier::DIM`, but brighter than DIM so rails stay distinct.
+pub const TOOL_OUTPUT: (u8, u8, u8) = (0x8A, 0x8A, 0x8A);
 
 /// Paths inside expanded tool commands and output.
 pub const TOOL_PATH: (u8, u8, u8) = (0xA7, 0xD7, 0xA0);
@@ -37,8 +37,17 @@ pub const TOOL_NUMBER: (u8, u8, u8) = (0x7D, 0xD3, 0xFC);
 /// Git branch `#C4B5FD`.
 pub const BRANCH: (u8, u8, u8) = (0xC4, 0xB5, 0xFD);
 
-/// Tool `ok` `#7EE787`.
+/// Tool `ok` `#7EE787`. Status line still uses this mint green.
 pub const OK: (u8, u8, u8) = (0x7E, 0xE7, 0x87);
+
+/// Grok Oscura Midnight success accent `#50B48C` (softened teal). Bash Ok diamond.
+pub const ACCENT_SUCCESS: (u8, u8, u8) = (0x50, 0xB4, 0x8C);
+
+/// Grok Oscura Midnight error accent `#DC5A64` (muted rose-red). Bash Failed diamond.
+pub const ACCENT_ERROR: (u8, u8, u8) = (0xDC, 0x5A, 0x64);
+
+/// Blend target for collapsed unselected bash diamonds. Oscura `bg_base` `#030304`.
+pub const ACCENT_BLEND_BG: (u8, u8, u8) = (0x03, 0x03, 0x04);
 
 /// Running tool wave accent `#79C0FF`.
 pub const RUNNING: (u8, u8, u8) = (0x79, 0xC0, 0xFF);

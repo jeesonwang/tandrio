@@ -277,6 +277,60 @@ fn dummy_handle() -> SessionHandle {
     )
 }
 
+fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
+    let cwd = session_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::Cancel { respond_to } => {
+                    let _ = respond_to.send(());
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Completed {
+                        final_text: "ok".into(),
+                    });
+                }
+                SessionCommand::Compact { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(RewindReport::default());
+                }
+                SessionCommand::Reconnect { respond_to, .. }
+                | SessionCommand::Reload { respond_to, .. }
+                | SessionCommand::SkillsReload { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::ExtensionCompleted { .. }
+                | SessionCommand::SkillsReloadCompleted { .. } => {}
+            }
+        }
+        drop(event_tx);
+    });
+    SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "idle".into(),
+        cwd,
+        session_path,
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+}
+
 fn spawn_latched_handle(open: oneshot::Receiver<()>) -> SessionHandle {
     spawn_latched_handle_at(open, PathBuf::from("/tmp/latched.jsonl"), false)
 }
@@ -1123,7 +1177,7 @@ async fn session_ui_new_session_receives_resume_path() {
 async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
-    let (previous_id, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
         .await
         .unwrap();
@@ -1136,12 +1190,200 @@ async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, previous);
     assert_eq!(entries[0].title, "investigate picker layout");
-    assert_eq!(entries[0].detail, previous_id);
+    assert_eq!(entries[0].detail, "just now");
 
     let mut view = RecordingView::new();
     open_session_picker(&mut view, &current);
     let opened = view.session_pickers.lock().expect("session_pickers");
     assert_eq!(opened.as_slice(), &[Some(entries)]);
+}
+
+#[tokio::test]
+async fn resume_picker_entries_hide_sessions_without_user_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, empty) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(empty.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("keep this".into()).await.unwrap();
+    drop(chat);
+
+    let entries = resume_picker_entries(&current).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, previous);
+    assert_eq!(entries[0].title, "keep this");
+    assert_eq!(entries[0].detail, "just now");
+
+    let mut view = RecordingView::new();
+    open_session_picker(&mut view, &empty);
+    let opened = view.session_pickers.lock().expect("session_pickers");
+    assert_eq!(opened.len(), 1);
+    let listed = opened[0].as_ref().expect("picker opened");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, previous);
+}
+
+#[tokio::test]
+async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(current.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (_, listed) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(listed.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("delete me".into()).await.unwrap();
+    drop(chat);
+    let (_, keep) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(keep.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("keep me".into()).await.unwrap();
+    drop(chat);
+
+    let handle = spawn_idle_handle_at(current.clone());
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let pickers = view.session_pickers.clone();
+    let toasts = view.toasts.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+    input_tx
+        .send(InputEvent::DeleteListedSession(listed.clone()))
+        .unwrap();
+    let last = timeout(Duration::from_secs(2), async {
+        loop {
+            let last = pickers
+                .lock()
+                .expect("session_pickers")
+                .last()
+                .and_then(|entries| entries.clone());
+            if !listed.exists()
+                && last
+                    .as_ref()
+                    .is_some_and(|entries| entries.len() == 1 && entries[0].path == keep)
+            {
+                return last.expect("picker refreshed");
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("listed session should be unlinked and picker refreshed");
+    assert!(keep.exists(), "unrelated session must stay");
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].path, keep);
+    assert!(toasts
+        .lock()
+        .expect("toasts")
+        .iter()
+        .any(|toast| toast == "session deleted"));
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn resume_picker_delete_last_listed_session_closes_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(current.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (_, listed) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(listed.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("only other".into()).await.unwrap();
+    drop(chat);
+
+    let handle = spawn_idle_handle_at(current.clone());
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let pickers = view.session_pickers.clone();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+    input_tx
+        .send(InputEvent::DeleteListedSession(listed.clone()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if pickers
+                .lock()
+                .expect("session_pickers")
+                .iter()
+                .any(|entry| entry.is_none())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("picker should close when no sessions remain");
+    assert!(!listed.exists());
+    assert!(systems
+        .lock()
+        .expect("systems")
+        .iter()
+        .any(|line| line == "no previous session to resume"));
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
 }
 
 #[tokio::test]
@@ -1195,6 +1437,173 @@ async fn resume_picker_selection_loads_selected_session() {
     assert!(jsonl_b.contains("from B"));
     assert!(!jsonl_b.lines().next().unwrap().contains("old-sys"));
     assert_ne!(id_a, id_b);
+}
+
+#[tokio::test]
+async fn resume_from_empty_current_deletes_abandoned_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(current.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (_, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("from previous".into())
+        .await
+        .unwrap();
+    drop(chat);
+
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let done = Arc::new(AtomicUsize::new(0));
+    let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        permission,
+        Some(current.clone()),
+        None,
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx
+        .send(InputEvent::ResumeSession(previous.clone()))
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while done.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        while current.exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("empty current session should be discarded after resume, before /exit");
+    assert!(
+        !current.exists(),
+        "empty current session should be discarded after resume, before /exit"
+    );
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish after /resume replacement")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    let jsonl = std::fs::read_to_string(&previous).unwrap();
+    assert!(jsonl.contains("from previous"));
+}
+
+#[tokio::test]
+async fn new_on_empty_session_does_not_create_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(current.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let done = Arc::new(AtomicUsize::new(0));
+    let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        permission,
+        Some(current.clone()),
+        None,
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(done.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        nanobuild_chat::list_session_paths(dir.path()).unwrap(),
+        vec![current.clone()]
+    );
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn exit_without_user_turn_deletes_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let done = Arc::new(AtomicUsize::new(0));
+    let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        permission,
+        Some(path.clone()),
+        None,
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(!path.exists(), "unused empty session should be deleted");
+}
+
+#[tokio::test]
+async fn exit_after_user_turn_keeps_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("keep this".into()).await.unwrap();
+    drop(chat);
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let done = Arc::new(AtomicUsize::new(0));
+    let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        permission,
+        Some(path.clone()),
+        None,
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("keep this"));
 }
 
 struct CompactLatch {

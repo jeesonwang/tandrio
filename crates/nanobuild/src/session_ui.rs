@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,6 +41,7 @@ impl TerminalEvents for TuiView {
 pub enum InputEvent {
     Line(String),
     ResumeSession(PathBuf),
+    DeleteListedSession(PathBuf),
     RewindConfirm { target: u64 },
     RewindCancel,
     DeleteConfirm,
@@ -180,6 +180,7 @@ pub(crate) enum UiOperation {
 struct SessionReplaceRequest {
     operation: UiOperation,
     resume_path: Option<PathBuf>,
+    abandon_path: Option<PathBuf>,
 }
 
 enum SessionReplacePhase {
@@ -1028,36 +1029,45 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             },
             prepared = async {
                 match replace_phase.as_mut() {
-                    Some(SessionReplacePhase::Creating { future, .. }) => {
-                        Some(future.as_mut().await)
+                    Some(SessionReplacePhase::Creating { future, request }) => {
+                        let abandon_path = request.abandon_path.clone();
+                        Some((future.as_mut().await, abandon_path))
                     }
                     _ => None,
                 }
             }, if matches!(replace_phase, Some(SessionReplacePhase::Creating { .. })) => {
-                let Some(result) = prepared else { continue };
+                let Some((result, abandon_path)) = prepared else { continue };
                 replace_phase = None;
                 match result {
-                    Ok(prepared) => install_prepared_session(
-                        &mut handle,
-                        &mut events,
-                        &mut asks_rx,
-                        &mut queue,
-                        &mut active_ask,
-                        &mut cancel_ack,
-                        &mut compact_rx,
-                        &mut rewind_rx,
-                        &mut mcp_rx,
-                        &mut mcp_cache,
-                        &mut skills_rx,
-                        &mut skills_cache,
-                        &mut delete_rx,
-                        &mut pending_line,
-                        &mut pending_rewind,
-                        &mut after_cancel,
-                        view,
-                        prepared,
-                        branch.as_deref(),
-                    ),
+                    Ok(prepared) => {
+                        if abandon_path
+                            .as_ref()
+                            .is_some_and(|path| path == &handle.session_path())
+                        {
+                            let _ = handle.delete().await;
+                        }
+                        install_prepared_session(
+                            &mut handle,
+                            &mut events,
+                            &mut asks_rx,
+                            &mut queue,
+                            &mut active_ask,
+                            &mut cancel_ack,
+                            &mut compact_rx,
+                            &mut rewind_rx,
+                            &mut mcp_rx,
+                            &mut mcp_cache,
+                            &mut skills_rx,
+                            &mut skills_cache,
+                            &mut delete_rx,
+                            &mut pending_line,
+                            &mut pending_rewind,
+                            &mut after_cancel,
+                            view,
+                            prepared,
+                            branch.as_deref(),
+                        );
+                    }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);
                         clear_replace_ui(view);
@@ -1190,7 +1200,18 @@ pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
     if turn_running {
         wait_cancel_ack(handle).await;
     }
+    if session_is_empty(handle).await {
+        let _ = handle.delete().await;
+    }
     handle.send(SessionCommand::Shutdown);
+}
+
+async fn session_is_empty(handle: &SessionHandle) -> bool {
+    handle
+        .items()
+        .await
+        .ok()
+        .is_some_and(|items| nanobuild_chat::conversation_is_unused(&items))
 }
 
 async fn wait_cancel_ack(handle: &SessionHandle) {
@@ -1244,76 +1265,25 @@ fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
     }
 }
 
-const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
-const SESSION_PREVIEW_MAX_LINES: usize = 64;
-const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
-
-fn session_id(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("unknown")
-        .to_string()
-}
-
-fn session_preview_title(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    for _ in 0..SESSION_PREVIEW_MAX_LINES {
-        let mut bytes = Vec::new();
-        let n = Read::by_ref(&mut reader)
-            .take((SESSION_PREVIEW_MAX_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut bytes)
-            .ok()?;
-        if n == 0 {
-            break;
-        }
-        if bytes.len() > SESSION_PREVIEW_MAX_LINE_BYTES {
-            break;
-        }
-        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-            bytes.pop();
-        }
-        let line = std::str::from_utf8(&bytes).ok()?.trim();
-        let Ok(item) = serde_json::from_str::<ConversationItem>(line) else {
-            continue;
-        };
-        let ConversationItem::User(user) = item else {
-            continue;
-        };
-        let normalized = user
-            .content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if normalized.is_empty() {
-            continue;
-        }
-        return Some(
-            normalized
-                .chars()
-                .take(SESSION_PREVIEW_TITLE_CHARS)
-                .collect(),
-        );
-    }
-    None
-}
-
 pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
     let paths = nanobuild_chat::list_session_paths(dir).map_err(|err| err.to_string())?;
+    let now = std::time::SystemTime::now();
     Ok(paths
         .into_iter()
         .filter(|path| path != current)
-        .map(|path| {
-            let detail = session_id(&path);
-            let title = session_preview_title(&path).unwrap_or_else(|| "Untitled session".into());
-            SessionPickerEntry {
+        .filter_map(|path| {
+            let title = nanobuild_chat::first_user_preview(&path)?;
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(now);
+            Some(SessionPickerEntry {
                 path,
                 title,
-                detail,
-            }
+                detail: nanobuild_chat::format_time_ago(modified, now),
+            })
         })
         .collect())
 }
@@ -1321,6 +1291,7 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
 pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
     match resume_picker_entries(current) {
         Ok(entries) if entries.is_empty() => {
+            view.set_session_picker(None);
             view.system("no previous session to resume", SystemKind::Info);
         }
         Ok(entries) => view.set_session_picker(Some(&entries)),
@@ -1557,6 +1528,24 @@ async fn dispatch_input(
             view.set_delete_overlay(None);
             None
         }
+        InputEvent::DeleteListedSession(path) => {
+            if replace_phase.is_some() || delete_pending(delete_rx, after_cancel) {
+                view.toast("session operation in progress", Duration::from_secs(2));
+                return None;
+            }
+            if path == handle.session_path() {
+                view.toast("already on this session", Duration::from_secs(2));
+                return None;
+            }
+            match nanobuild_chat::remove_session_artifacts(&path).await {
+                Ok(()) => {
+                    view.toast("session deleted", Duration::from_secs(2));
+                    open_session_picker(view, &handle.session_path());
+                }
+                Err(err) => view.system(&err.to_string(), SystemKind::Error),
+            }
+            None
+        }
         InputEvent::ResumeSession(path) => {
             view.set_session_picker(None);
             if replace_phase.is_some() || delete_pending(delete_rx, after_cancel) {
@@ -1567,10 +1556,14 @@ async fn dispatch_input(
                 view.toast("already on this session", Duration::from_secs(2));
                 return None;
             }
+            let abandon_path = session_is_empty(handle)
+                .await
+                .then(|| handle.session_path());
             request_session_replace(
                 SessionReplaceRequest {
                     operation: UiOperation::LoadingSession,
                     resume_path: Some(path),
+                    abandon_path,
                 },
                 handle,
                 queue,
@@ -1851,10 +1844,14 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
+            if session_is_empty(handle).await {
+                return None;
+            }
             request_session_replace(
                 SessionReplaceRequest {
                     operation: UiOperation::ClearingSession,
                     resume_path: None,
+                    abandon_path: None,
                 },
                 handle,
                 queue,
@@ -1995,6 +1992,7 @@ mod tests {
         SessionReplaceRequest {
             operation: UiOperation::ClearingSession,
             resume_path: None,
+            abandon_path: None,
         }
     }
 

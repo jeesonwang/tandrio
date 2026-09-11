@@ -442,8 +442,8 @@ fn lookup_resume_path_by_id_not_latest() {
     };
     assert_eq!(listed, vec![newer.clone(), older.clone()]);
 
-    let latest = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap();
-    assert_eq!(latest, Some(newer));
+    let latest = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap_err();
+    assert!(matches!(latest, ResumeError::NotFound));
 
     let by_id =
         lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some(older_id.into()))).unwrap();
@@ -452,6 +452,34 @@ fn lookup_resume_path_by_id_not_latest() {
     let err =
         lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some("zzz".into()))).unwrap_err();
     assert!(matches!(err, ResumeError::Lookup(msg) if msg.contains("no session to resume: zzz")));
+}
+
+#[test]
+fn lookup_resume_path_latest_skips_empty_newer_session() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = nanobuild_chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let older_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let newer_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let older = dir.join(format!("{older_id}.jsonl"));
+    let newer = dir.join(format!("{newer_id}.jsonl"));
+    std::fs::write(
+        &older,
+        "{\"schema_version\":2}\n{\"type\":\"user\",\"content\":\"keep me\"}\n",
+    )
+    .unwrap();
+    let listed = loop {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&newer, "{\"schema_version\":2}\n").unwrap();
+        let listed = nanobuild_chat::list_session_paths(&dir).unwrap();
+        if listed.first() == Some(&newer) {
+            break listed;
+        }
+    };
+    assert_eq!(listed, vec![newer, older.clone()]);
+    let latest = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap();
+    assert_eq!(latest, Some(older));
 }
 
 fn empty_cfg() -> nanobuild::AppConfig {

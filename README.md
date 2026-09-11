@@ -20,7 +20,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
 - `/compact [focus]`; full-replace compaction keeps the system prompt, the latest user message, and a continuation summary (tool output is dropped). Auto-compacts at 85% of the context window, plus one compact-and-resample recovery on prompt overflow
 - `/rewind` opens a turn picker (latest selected); `/rewind [N]` confirms that prompt index; workspace files stay unchanged
-- `--resume` resumes the latest JSONL session for the current working directory
+- `--resume` resumes the latest JSONL session for the current working directory that has a user turn
 - macOS / Linux (Windows is not a first-class target)
 
 ## Requirements
@@ -60,7 +60,7 @@ Flags:
 | `-p` / `--print` | Headless: run one prompt, print the final assistant text, exit |
 | `--accept-edits` | Auto-allow writes; bash still confirms |
 | `--bypass` / `--yolo` / `--always-approve` | Skip write / replace / bash confirmation |
-| `--resume [id]` | Resume the latest session for this cwd, or a specific id |
+| `--resume [id]` | Resume the latest session with a user turn for this cwd, or a specific id |
 | `--max-turns N` | Stop after the Nth model sample still returns tool calls; unlimited by default |
 | `--api` | `chat_completions` (default), `responses`, or `messages` |
 | `--base-url` | API base URL |
@@ -69,7 +69,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcp`, `/skills`, `/skill`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. The header shows used / window tokens once usage arrives.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcp`, `/skills`, `/skill`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `n` deny (no Enter). `/rewind` opens a turn picker (↑/↓, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by first user prompt and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). The header shows used / window tokens once usage arrives.
 
 ## Configuration
 
@@ -128,6 +128,12 @@ auto_compact_threshold_percent = 85
 # url = "https://mcp.example.com/mcp"
 # bearer_token_env_var = "DOCS_TOKEN"
 # headers = { "X-Tenant" = "example" }
+
+# [skills]
+# enabled = true
+# paths = ["~/team-skills"]
+# ignore = ["/absolute/path/team-skills/legacy"]
+# disabled = ["deploy"]
 ```
 
 | Env | Default |
@@ -138,6 +144,7 @@ auto_compact_threshold_percent = 85
 | `NANOBUILD_CONTEXT_WINDOW` | `256000` |
 | `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
 | `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
+| `NANOBUILD_HOME` | `~/.nanobuild` (user skills live in `$NANOBUILD_HOME/skills`) |
 
 Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `extra_headers = { "anthropic-version" = "2023-06-01" }`. Configured headers replace generated auth headers with the same case-insensitive name; `env_http_headers` also replaces a same-name `extra_headers` entry. Its value names an environment variable resolved at startup, and a missing variable is a config error. Configured query params override same-name keys already present in `base_url`.
 
@@ -149,7 +156,7 @@ Sessions are JSONL files:
 ~/.nanobuild/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
 ```
 
-`--resume` picks the newest file in that directory by mtime; `--resume <id>` selects by exact stem or unique prefix. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd; `/resume <id>` switches to one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
+`--resume` picks the newest file in that directory that has a user turn (mtime, then filename); `--resume <id>` selects by exact stem or unique prefix, including an empty file. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd that have a user turn (title from the first user prompt, detail is relative mtime); leftover empty "Untitled" files stay on disk but are hidden. Type in the overlay to filter titles; `d` then `y` deletes the selected listed session and its sidecars. A new session that never received a user turn is deleted when you `/resume` another session or exit. `/new`/`/clear` on that empty session reuse the current file instead of creating a second one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
 
 JSONL conversation files and the usage meta sidecar share `SCHEMA_VERSION = 2`. Legacy v1 (headerless) load/append does not rewrite the file; the first atomic repair / replace / compact / rewind upgrades it. A future schema version is refused and the file is left untouched.
 
@@ -161,30 +168,111 @@ Provider opaque state (Messages thinking signatures, Responses raw output items)
 
 ### MCP
 
-MCP servers are declared only in the personal `~/.nanobuild/config.toml`. nanobuild does not auto-load repo `.mcp.json` or project configs in this release. Qualified tool names are `<server>__<tool>` (ASCII `[A-Za-z0-9_-]+` segments, no `__`, at most 64 characters). Default permission is Ask; `--accept-edits` does not auto-allow MCP; explicit Deny still beats `--bypass`. Headless `-p` never waits on stdin: an Ask that is not already allowed fails the tool.
+MCP servers are declared only in personal `~/.nanobuild/config.toml`. This release does not read repo `.mcp.json` or a project config. To run a project-local server, set `cwd` on that server in the personal file.
 
-`/mcp` lists cached status, tool counts, and the last redacted error without starting a connection. `/mcp reconnect <server>` reconnects that server when the session is idle; a running turn or in-flight extension op returns `busy`. Connecting still accepts Ctrl-C. Status, errors, Debug, and JSONL persist files omit URL query, header values, env values, bearer tokens, and config fingerprints.
+Each table key is the **server id**. It must be ASCII `[A-Za-z0-9_-]+`, must not contain `__`, and together with each tool name must fit `<server>__<tool>` (two segments, at most 64 characters). The model sees that qualified name; the RPC still uses the server's original tool name.
 
-First-ship limits: no OAuth / browser login, no legacy SSE, no MCP resources or prompts, no native multimodal forwarding. HTTP is Streamable HTTP only (`http`/`https`; https except loopback; no URL userinfo; no redirects; sampler headers/cookies/API keys are not reused). Session startup waits at most 30s with up to 4 concurrent connects; shutdown grace is 2s. External MCP side effects cannot be undone by `/rewind`.
+A server must set **either** `command` (stdio) **or** `url` (Streamable HTTP), never both. Unknown fields, illegal names, empty command/url, and out-of-range timeouts skip that server with a diagnostic; other servers still start. A TOML syntax error still fails the whole config.
 
-Joint automated verification (2026-09-09): `cargo test -p nanobuild-shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `nanobuild_mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcp` reconnect, `/skill review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
+```toml
+# ~/.nanobuild/config.toml
+
+# stdio: spawn a local process. command is an executable, not a shell string.
+[mcp_servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/absolute/path/workspace"]
+cwd = "/absolute/path/workspace"   # relative cwd is resolved from the config file directory
+enabled = true                     # default true
+startup_timeout_sec = 10           # 1..=3600; default 10
+tool_timeout_sec = 60              # 1..=3600; default 60
+env = { MODE = "readonly" }        # explicit values; override inherited keys
+env_vars = ["FILES_TOKEN"]         # copy these names from the host environment; missing is this server's error
+
+# HTTP: Streamable HTTP only. Token comes from an env var, not from the toml.
+[mcp_servers.docs]
+url = "https://mcp.example.com/mcp"
+enabled = true
+bearer_token_env_var = "DOCS_TOKEN"
+headers = { "X-Tenant" = "example" }
+startup_timeout_sec = 10
+tool_timeout_sec = 60
+```
+
+| Field | Applies to | Meaning |
+| --- | --- | --- |
+| `enabled` | both | Default `true`. `false` lists the server as `disabled` and does not connect. |
+| `command` / `args` | stdio | Executable and argv. No shell interpolation. |
+| `cwd` | stdio | Child working directory. Default is the session cwd. A relative path is resolved from the directory that contains `config.toml`. |
+| `env` | stdio | Extra environment entries. These override inherited keys. |
+| `env_vars` | stdio | Names to copy from the host environment. A missing or empty value is a config error for that server. |
+| `url` | HTTP | `https://…` required except loopback, which may use `http://`. No userinfo in the URL. |
+| `bearer_token_env_var` | HTTP | Environment variable whose value is sent as `Authorization: Bearer …`. |
+| `headers` | HTTP | Extra request headers. Sampler API keys, cookies, and query params are **not** reused. |
+| `startup_timeout_sec` | both | Handshake / first `tools/list` budget for this server. |
+| `tool_timeout_sec` | both | Per `tools/call` budget. |
+
+stdio children inherit only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, and `LC_ALL` (on Windows also `SystemRoot`, `TEMP`, `PATHEXT`). Model API keys are never inherited. Use `env` or `env_vars` for everything else.
+
+HTTP constraints: no redirects, no OAuth / browser login, no legacy SSE transport. HTTP 401 is shown as `auth required`; 403 is a transport failure. Put tokens in environment variables, not in the toml.
+
+Default permission for every MCP tool is **Ask**. `--accept-edits` does not auto-allow MCP. An explicit Deny still beats `--bypass`. Headless `-p` never waits on stdin: an unsatisfied Ask fails that tool.
+
+```toml
+[[permission.rules]]
+tool = "mcp"
+pattern = "docs__search"   # full qualified name; `any` also matches MCP
+action = "allow"
+```
+
+Interactive grant is once, or “always this tool for this session”. Changing command/args/cwd/env values/URL/headers invalidates that grant. There is no “allow whole server” button; use a rule pattern if you want a wider allow.
+
+In a session:
+
+| Command | Effect |
+| --- | --- |
+| `/mcp` | List cached status, tool counts, and the last redacted error. Does not connect. |
+| `/mcp reconnect <server>` | Close and reconnect that server when idle. A running turn returns `busy`. |
+
+Status values: `disabled`, `connecting`, `ready`, `failed`, `auth required`, `stopped`. Connecting still accepts Ctrl-C. Session startup waits at most 30s with up to 4 concurrent connects; shutdown grace is 2s. `/rewind` cannot undo remote MCP side effects. Status, errors, Debug, and JSONL omit URL query, header values, env values, bearer tokens, and config fingerprints.
+
+Not in this release: MCP resources/prompts/sampling, MCP Apps, native image/audio forwarding, a shared connection pool, or writing MCP config back from slash commands.
 
 ### Skills
 
-Skills are directories with a `SKILL.md` file. nanobuild discovers them at session start and on `/skills reload`. Closer layers override farther ones; at the same layer `.nanobuild/skills` wins over `.agents/skills`. Scan order: cwd (and ancestors up to the git root), then `NANOBUILD_HOME/skills` (or `~/.nanobuild/skills`), `~/.agents/skills`, then `paths` from config. Explicit paths are relative to the personal config directory; `~/` expands to home.
+A skill is a directory that contains `SKILL.md`. nanobuild discovers them at session start and on `/skills reload`. It does **not** download skills; you place directories on disk.
+
+Discovery order (closer wins; at the same layer `.nanobuild/skills` wins over `.agents/skills`):
+
+1. From the session cwd up through each ancestor to the git root (cwd only if there is no git root): `.nanobuild/skills`, then `.agents/skills`
+2. `$NANOBUILD_HOME/skills` (or `~/.nanobuild/skills` when `NANOBUILD_HOME` is unset)
+3. `~/.agents/skills`
+4. `[skills].paths`, in the order written
+
+Explicit `paths` are relative to the directory that contains `config.toml`; `~/` expands to home. You can point at a skills root or at a single `SKILL.md`. Directory walks do not follow symlinks; an explicit root is canonicalized first.
 
 ```toml
 # ~/.nanobuild/config.toml
 [skills]
 enabled = true
-paths = ["~/team-skills"]
+paths = ["~/team-skills", "/absolute/path/special/SKILL.md"]
 ignore = ["/absolute/path/team-skills/legacy"]
 disabled = ["deploy"]
 ```
 
-`enabled = false` skips discovery: no catalog, no `load_skill` tool, and slash names stay unknown. `disabled` keeps the winner in the list but rejects both user and model invocation. `ignore` is a path-prefix filter before the name contest.
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` skips discovery: no catalog, no `load_skill`, slash names stay unknown. |
+| `paths` | empty | Extra roots after the automatic ones. |
+| `ignore` | empty | Canonical path-prefix filter **before** the name contest. An ignored winner can fall back to a farther skill of the same name. |
+| `disabled` | empty | Keep the winning name in the list, but reject both user slash and `load_skill`. No fallback. |
 
-Example `review/SKILL.md`:
+Create a skill:
+
+```text
+~/.nanobuild/skills/review/SKILL.md
+# or, in a repo:
+.nanobuild/skills/review/SKILL.md
+```
 
 ```markdown
 ---
@@ -197,13 +285,32 @@ Read the diff in $ARGUMENTS.
 Use ${SKILL_DIR}/references/checklist.md if it exists.
 ```
 
-Loading reads only that `SKILL.md` through the existing Read policy (explicit Deny still wins; Ask still prompts). It does not run scripts, switch models, or grant extra tools. `$ARGUMENTS` and `${SKILL_DIR}` are substituted once; command substitution stays literal.
+| Frontmatter | Default | Meaning |
+| --- | --- | --- |
+| `name` | parent directory | `1..=64` chars of `[a-z0-9-]`, not starting or ending with `-`. |
+| `description` | first non-heading paragraph | Required in practice; empty body/description is invalid. Truncated to 512 Unicode characters. |
+| `user-invocable` | `true` | Whether `/skill <name>` and `/<name>` work. |
+| `disable-model-invocation` | `false` | `true` hides it from the model catalog and from `load_skill`. |
+| `argument-hint` | unset | Display-only hint. |
 
-`/skills` lists name, description, source, enabled, and user/model eligibility plus diagnostics; it does not start a model turn. `/skills reload` rescans when idle and atomically adds or removes `load_skill` as model-invocable entries go 0↔N; a running turn returns `busy`. `/skill <name> [args]` is the explicit invoke path (use this for a skill named `help`). `/<name> [args]` works only after built-in commands miss, and only if that name is user-invocable. `/help` is always help.
+`allowed-tools`, `model`, `effort`, `context`, `agent`, `hooks`, and frontmatter `paths` are reported as unused and never grant tools, change models, or execute.
 
-User slash keeps the typed command as `original_input` and sends the expanded body to the model as one User item. Load failures do not sample the model or persist the unread body; a notice is tied to that prompt id. Failed load notices are not written to JSONL in this release. `/clear` rediscovers the catalog; `/resume` uses the current catalog for new loads and does not rewrite saved skill bodies.
+`$ARGUMENTS` is replaced once with the invoke args. `${SKILL_DIR}` is replaced with the canonical skill directory. There is no command substitution and no `$ARGUMENTS[n]` expansion. Loading reads only that `SKILL.md` through the existing Read policy (explicit Deny still wins; Ask still prompts). Scripts and reference files are not auto-run; later `read_file` / `bash` / MCP calls use the normal permission path.
 
-Unsupported first-ship fields (`allowed-tools`, `model`, `effort`, `context`, `agent`, `hooks`, `paths`) are reported as unused and never grant tools, change models, or execute. No skill marketplace, file watcher, or positional/vendor tokens.
+`load_skill` is registered only when the catalog has at least one model-invocable skill. The system prompt lists those names and descriptions (not bodies).
+
+In a session:
+
+| Command | Effect |
+| --- | --- |
+| `/skills` | List name, description, source, enabled, user/model eligibility, and diagnostics. No model turn. |
+| `/skills reload` | Rescan when idle. A running turn returns `busy`. |
+| `/skill <name> [args]` | Explicit invoke (use this when the name collides with a builtin such as `help`). |
+| `/<name> [args]` | Works only after builtin slash commands miss, and only if the skill is user-invocable. `/help` is always help. |
+
+`/clear` rediscovers the catalog. `/resume` uses the current catalog for new loads and does not rewrite skill bodies already in history. After `/compact` drops an old body, the model can `load_skill` again.
+
+Limits: max depth 8, 10 000 directory entries per root, 256 KiB per `SKILL.md`, 256 skills in the catalog, 64 KiB catalog listing (oversize disables the model catalog, not user slash). No marketplace, file watcher, or bundled/plugin skills.
 
 ## Repository layout
 
@@ -409,12 +516,18 @@ CLI  ─┬─ (no -p) → SessionUi
 ## Runtime files
 
 ```text
-~/.nanobuild/
-├── config.toml
+~/.nanobuild/                         # or $NANOBUILD_HOME
+├── config.toml                       # MCP servers and [skills] live here
+├── skills/                           # user-level skills (each dir has SKILL.md)
 └── sessions/
     └── <16-hex cwd hash>/
         └── <uuidv7>.jsonl
             (+ <uuidv7>.jsonl.rewind_points sidecar, not listed as a session)
+
+# also discovered, when present:
+<repo>/.nanobuild/skills/
+<repo>/.agents/skills/
+~/.agents/skills/
 ```
 
 `AGENTS.md` files from `~/.nanobuild/` (or `$NANOBUILD_HOME`) then git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). Only the filename `AGENTS.md` is recognized. When a tool first visits a directory outside that startup chain, nanobuild injects a path-only system reminder if a git root exists and the file is not gitignored; the model reads the file if it applies. `Claude.md` / extra rule dirs are not scanned.

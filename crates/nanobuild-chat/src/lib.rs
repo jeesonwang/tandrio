@@ -6,6 +6,7 @@ mod persist;
 pub mod rewind;
 mod rewind_txn;
 mod session_id;
+mod session_preview;
 pub mod usage;
 
 pub use compact::{
@@ -14,10 +15,15 @@ pub use compact::{
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use nanobuild_types::UsageCompleteness;
-pub use persist::{ensure_private_session_dir, validate_jsonl_items};
-pub use session_id::{
-    create_session_file, cwd_hash, latest_session_path, list_session_paths, sessions_dir,
+pub use persist::{
+    ensure_private_session_dir, remove_session_artifacts, session_artifact_paths,
+    validate_jsonl_items,
 };
+pub use session_id::{
+    create_session_file, cwd_hash, format_time_ago, latest_session_path, list_session_paths,
+    sessions_dir,
+};
+pub use session_preview::{conversation_has_user_turn, conversation_is_unused, first_user_preview};
 pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
 
 #[derive(Debug, thiserror::Error)]

@@ -20,7 +20,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
 - `/compact [焦点]`：整段替换压缩，留下系统提示、最后一条用户消息和续做摘要（丢掉工具原文）；用量到窗口 85% 自动压，prompt 超限再压一次并重采样
 - `/rewind` 打开 turn picker（默认最近一轮），`/rewind [N]` 直接确认该 prompt index；工作区文件保持不变
-- `--resume` 按当前工作目录续上最近一份 JSONL 会话
+- `--resume` 按当前工作目录续上最近一份有 User 回合的 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
 
 ## 环境
@@ -60,7 +60,7 @@ nanobuild --resume <id>
 | `-p` / `--print` | 无头：跑一轮 prompt，打印最终助手文本后退出 |
 | `--accept-edits` | 写/改自动过，bash 仍确认 |
 | `--bypass` / `--yolo` / `--always-approve` | 跳过写文件 / 替换 / bash 的确认 |
-| `--resume [id]` | 续上该 cwd 最新一份会话，或指定 id |
+| `--resume [id]` | 续上该 cwd 最新一份有 User 回合的会话，或指定 id |
 | `--max-turns N` | 第 N 次模型采样仍返回工具调用时结束；默认不限次数 |
 | `--api` | `chat_completions`（默认）、`responses` 或 `messages` |
 | `--base-url` | API 根地址 |
@@ -69,7 +69,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcp`、`/skills`、`/skill`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。顶栏在收到用量后显示 used / window token。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcp`、`/skills`、`/skill`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `n` 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按首条用户句和相对 mtime 列出其它会话；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。顶栏在收到用量后显示 used / window token。
 
 ## 配置
 
@@ -128,6 +128,12 @@ auto_compact_threshold_percent = 85
 # url = "https://mcp.example.com/mcp"
 # bearer_token_env_var = "DOCS_TOKEN"
 # headers = { "X-Tenant" = "example" }
+
+# [skills]
+# enabled = true
+# paths = ["~/team-skills"]
+# ignore = ["/absolute/path/team-skills/legacy"]
+# disabled = ["deploy"]
 ```
 
 | 环境变量 | 默认 |
@@ -138,6 +144,7 @@ auto_compact_threshold_percent = 85
 | `NANOBUILD_CONTEXT_WINDOW` | `256000` |
 | `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
 | `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
+| `NANOBUILD_HOME` | `~/.nanobuild`（用户级 Skill 在 `$NANOBUILD_HOME/skills`） |
 
 鉴权默认值：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。`auth_scheme` 可覆盖默认值，因此要求 Bearer 的 Messages 中转站、或非 Anthropic 的 `x-api-key` provider 都能正确接入。provider 专属请求头均需显式配置：直连 Anthropic Messages 时需设置 `extra_headers = { "anthropic-version" = "2023-06-01" }`。配置请求头会按大小写不敏感的名称覆盖自动生成的鉴权头；`env_http_headers` 也会覆盖 `extra_headers` 中同名项。它的值是启动时解析的环境变量名，变量缺失会报配置错误。配置的 query 参数会覆盖 `base_url` 中同名 key。
 
@@ -149,7 +156,7 @@ auto_compact_threshold_percent = 85
 ~/.nanobuild/sessions/<cwd-sha256 前 16 位十六进制>/<uuidv7>.jsonl
 ```
 
-`--resume` 按 mtime 取该目录最新文件；`--resume <id>` 按完整 stem 或唯一前缀选会话。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 列出该 cwd 已保存的会话；`/resume <id>` 切换到指定会话。rewind sidecar（`*.jsonl.rewind_points`）不是会话。
+`--resume` 按 mtime（同毫秒再按文件名）取该目录最新一份**有 User 回合**的文件；`--resume <id>` 按完整 stem 或唯一前缀选会话，空文件也可以。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 只列出该 cwd 里有 User 回合的会话（标题来自首条用户句，副标题是相对 mtime）；已经堆着的 Untitled 空文件仍留在磁盘上，但不进列表。叠层里打字按标题过滤；`d` 再 `y` 删除选中的列出会话及其 sidecar。启动后若从未发送 User 就 `/resume` 切走或退出，这份空 JSONL 会被删除；在空会话上 `/new`/`/clear` 会复用当前文件，不会再建一份。rewind sidecar（`*.jsonl.rewind_points`）不是会话。
 
 JSONL 会话与 usage meta sidecar 共用 `SCHEMA_VERSION = 2`。legacy v1（无 header）的 load/append 不改写文件；第一次原子 repair / replace / compact / rewind 才升级。未来 schema 版本会拒绝读取且不改写该文件。
 
@@ -161,30 +168,111 @@ Provider opaque state（Messages thinking signature、Responses 原始 output it
 
 ### MCP
 
-MCP 服务器只在个人 `~/.nanobuild/config.toml` 声明。本版本不会自动读取仓库 `.mcp.json` 或项目配置。限定名是 `<server>__<tool>`（两段只允许 ASCII `[A-Za-z0-9_-]+`、不得含 `__`，总长最多 64）。默认权限为 Ask；`--accept-edits` 不会自动放行 MCP；显式 Deny 仍高于 `--bypass`。无头 `-p` 不等待 stdin：未满足 allow/bypass 的 Ask 会让该工具失败。
+MCP 服务器只写在个人 `~/.nanobuild/config.toml`。本版本不读仓库 `.mcp.json` 或项目配置。若要跑项目本地的服务器，在个人配置里给该条设置 `cwd`。
 
-`/mcp` 列出缓存中的状态、工具数量和最近一次脱敏错误，不会触发连接。`/mcp reconnect <server>` 仅在空闲时重连该服务器；正在运行的 turn 或已有扩展操作会返回 `busy`。Connecting 时 Ctrl-C 仍可取消。状态、错误、Debug 和 JSONL 持久化文件都不包含 URL query、头值、环境变量值、bearer token 和配置指纹。
+每个表名是 **server id**：ASCII `[A-Za-z0-9_-]+`，不得含 `__`，与工具名拼成 `<server>__<tool>`（两段、合计最多 64 字符）。模型看到的是这个限定名；发给服务器的仍是原始 tool name。
 
-首期限制：无 OAuth / 浏览器登录、无 legacy SSE、无 MCP resources/prompts、无多媒体原生转发。HTTP 只支持 Streamable HTTP（`http`/`https`；除 loopback 外必须 https；禁止 URL userinfo；不跟随重定向；不复用 sampler 的 headers/cookies/API key）。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。远端 MCP 副作用不能由 `/rewind` 撤销。
+每个服务器必须且只能设置 **`command`（stdio）或 `url`（Streamable HTTP）**。未知字段、非法名、空 command/url、超时越界会跳过该条并留下诊断，其他服务器继续启动。TOML 语法错误仍会让整份配置失败。
 
-联合自动化验证（2026-09-09）：`cargo test -p nanobuild-shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `nanobuild_mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcp` reconnect、`/skill review`、Ctrl-C、clear/resume 和窄终端布局。
+```toml
+# ~/.nanobuild/config.toml
+
+# stdio：拉起本地进程。command 是可执行文件，不是一段 shell。
+[mcp_servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/absolute/path/workspace"]
+cwd = "/absolute/path/workspace"   # 相对 cwd 相对于配置文件所在目录解析
+enabled = true                     # 默认 true
+startup_timeout_sec = 10           # 1..=3600；默认 10
+tool_timeout_sec = 60              # 1..=3600；默认 60
+env = { MODE = "readonly" }        # 显式值；覆盖同名继承项
+env_vars = ["FILES_TOKEN"]         # 从宿主环境拷贝这些名字；缺失是该服务的配置错误
+
+# HTTP：只支持 Streamable HTTP。token 来自环境变量，不要写进 toml。
+[mcp_servers.docs]
+url = "https://mcp.example.com/mcp"
+enabled = true
+bearer_token_env_var = "DOCS_TOKEN"
+headers = { "X-Tenant" = "example" }
+startup_timeout_sec = 10
+tool_timeout_sec = 60
+```
+
+| 字段 | 适用 | 含义 |
+| --- | --- | --- |
+| `enabled` | 两者 | 默认 `true`。`false` 列为 `disabled`，不连接。 |
+| `command` / `args` | stdio | 可执行文件与 argv，不做 shell 展开。 |
+| `cwd` | stdio | 子进程工作目录。默认是会话 cwd。相对路径相对 `config.toml` 所在目录。 |
+| `env` | stdio | 额外环境变量，覆盖同名继承项。 |
+| `env_vars` | stdio | 要从宿主拷贝的变量名。缺失或空值是该服务的配置错误。 |
+| `url` | HTTP | 除 loopback 可用 `http://` 外必须 `https://`。禁止 URL userinfo。 |
+| `bearer_token_env_var` | HTTP | 其值作为 `Authorization: Bearer …` 发送。 |
+| `headers` | HTTP | 额外请求头。不会复用 sampler 的 API key、cookie 或 query。 |
+| `startup_timeout_sec` | 两者 | 该服务握手 / 首次 `tools/list` 预算。 |
+| `tool_timeout_sec` | 两者 | 每次 `tools/call` 预算。 |
+
+stdio 子进程默认只继承 `PATH`、`HOME`、`USER`、`TMPDIR`、`LANG`、`LC_ALL`（Windows 另加 `SystemRoot`、`TEMP`、`PATHEXT`）。模型 API key 绝不继承。其余一律用 `env` 或 `env_vars`。
+
+HTTP 限制：不跟随重定向，无 OAuth / 浏览器登录，无旧版 SSE。HTTP 401 显示为 `auth required`；403 是传输失败。token 放环境变量，不要写进 toml。
+
+每个 MCP 工具默认权限是 **Ask**。`--accept-edits` 不会自动放行 MCP。显式 Deny 仍高于 `--bypass`。无头 `-p` 不等待 stdin：未满足的 Ask 会让该次工具失败。
+
+```toml
+[[permission.rules]]
+tool = "mcp"
+pattern = "docs__search"   # 完整限定名；`any` 也会匹配 MCP
+action = "allow"
+```
+
+交互授权是一次，或「本会话始终允许这一工具」。改 command/args/cwd/env 的值/URL/headers 会使该 grant 失效。没有「整台服务器永久允许」按钮；更大范围请写规则 pattern。
+
+会话里：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/mcp` | 列出缓存中的状态、工具数量和最近一次脱敏错误。不触发连接。 |
+| `/mcp reconnect <server>` | 空闲时关闭并重连该服务器。turn 进行中返回 `busy`。 |
+
+状态：`disabled`、`connecting`、`ready`、`failed`、`auth required`、`stopped`。Connecting 时 Ctrl-C 仍可取消。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。`/rewind` 不能撤销远端 MCP 副作用。状态、错误、Debug 和 JSONL 都不包含 URL query、头值、环境变量值、bearer token 和配置指纹。
+
+本版本没有：MCP resources/prompts/sampling、MCP Apps、图像/音频原生转发、跨会话连接池，也不能用斜杠命令回写 MCP 配置。
 
 ### Skill
 
-Skill 是含 `SKILL.md` 的目录。会话启动和 `/skills reload` 时发现。较近层覆盖较远层；同层 `.nanobuild/skills` 优先于 `.agents/skills`。扫描顺序：cwd（沿祖先到 git root）、`NANOBUILD_HOME/skills`（未设则为 `~/.nanobuild/skills`）、`~/.agents/skills`，然后是配置里的 `paths`。显式路径相对个人配置目录，`~/` 展开为用户 home。
+Skill 是含 `SKILL.md` 的目录。会话启动和 `/skills reload` 时发现。nanobuild **不会**下载 Skill，需要你自己把目录放到磁盘上。
+
+扫描顺序（较近层覆盖较远层；同层 `.nanobuild/skills` 优先于 `.agents/skills`）：
+
+1. 从会话 cwd 沿祖先到 git root（没有 git root 时只扫 cwd）：每层先 `.nanobuild/skills`，再 `.agents/skills`
+2. `$NANOBUILD_HOME/skills`（未设 `NANOBUILD_HOME` 时为 `~/.nanobuild/skills`）
+3. `~/.agents/skills`
+4. `[skills].paths`，按配置顺序
+
+显式 `paths` 相对 `config.toml` 所在目录，`~/` 展开为用户 home。可以指向技能根目录，也可以指向单个 `SKILL.md`。目录遍历不跟随符号链接；显式根会先 canonicalize。
 
 ```toml
 # ~/.nanobuild/config.toml
 [skills]
 enabled = true
-paths = ["~/team-skills"]
+paths = ["~/team-skills", "/absolute/path/special/SKILL.md"]
 ignore = ["/absolute/path/team-skills/legacy"]
 disabled = ["deploy"]
 ```
 
-`enabled = false` 时不发现：没有目录、不注册 `load_skill`、斜杠短命令仍为未知。`disabled` 保留列表中的胜者，但用户和模型调用都会被拒绝。`ignore` 是合并前的路径前缀过滤。
+| 字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | `false` 时不发现：没有目录、不注册 `load_skill`、斜杠短命令仍为未知。 |
+| `paths` | 空 | 自动来源之后的额外根。 |
+| `ignore` | 空 | 名称竞争**之前**的规范路径前缀过滤。被 ignore 的胜者可回退到更远的同名 Skill。 |
+| `disabled` | 空 | 列表里仍显示胜者，但用户 slash 和 `load_skill` 都被拒绝。不回退。 |
 
-最小 `review/SKILL.md` 示例：
+新建一个 Skill：
+
+```text
+~/.nanobuild/skills/review/SKILL.md
+# 或在仓库里：
+.nanobuild/skills/review/SKILL.md
+```
 
 ```markdown
 ---
@@ -197,13 +285,32 @@ disable-model-invocation: false
 如有 ${SKILL_DIR}/references/checklist.md 可参考。
 ```
 
-加载只通过现有 Read 策略读取该 `SKILL.md`（显式 Deny 始终有效，Ask 仍会提问）。不执行脚本、不切换模型、不额外赋权。`$ARGUMENTS` 与 `${SKILL_DIR}` 只替换一次；命令替换保持原文。
+| Frontmatter | 默认 | 含义 |
+| --- | --- | --- |
+| `name` | 父目录名 | `1..=64` 个 `[a-z0-9-]`，首尾不能是 `-`。 |
+| `description` | 正文第一个非标题段落 | 实际必填；空正文/空描述无效。最多 512 个 Unicode 字符。 |
+| `user-invocable` | `true` | `/skill <name>` 和 `/<name>` 是否可用。 |
+| `disable-model-invocation` | `false` | `true` 时不进模型目录，也不走 `load_skill`。 |
+| `argument-hint` | 无 | 仅展示。 |
 
-`/skills` 列出名称、描述、来源、enabled、用户/模型资格和诊断，不开启模型 turn。`/skills reload` 仅在空闲时重扫，并按模型可调用条目 0↔N 原子增删 `load_skill`；运行中返回 `busy`。`/skill <name> [args]` 是显式入口（与 `/help` 同名的 Skill 只能这样调用）。`/<name> [args]` 仅在内置命令未命中且该名称用户可调用时生效。`/help` 始终是帮助。
+`allowed-tools`、`model`、`effort`、`context`、`agent`、`hooks` 以及 frontmatter 里的 `paths` 会记入「首期未应用」，绝不会赋权、换模型或执行。
 
-用户 slash 把键入的命令原样存为 `original_input`，把展开正文作为一条 User 消息发给模型。加载失败不消耗模型请求、不保存未加载正文；终态通知绑定该 prompt_id。本版本失败通知不写入 JSONL。`/clear` 会重建 catalog；`/resume` 使用当前目录做新加载，但不改写历史正文。
+`$ARGUMENTS` 只替换一次为调用参数。`${SKILL_DIR}` 替换为 Skill 的 canonical 目录。没有命令替换，也没有 `$ARGUMENTS[n]` 展开。加载只通过现有 Read 策略读取该 `SKILL.md`（显式 Deny 始终有效，Ask 仍会提问）。脚本和参考文件不会自动跑；之后的 `read_file` / `bash` / MCP 仍走原来的权限链。
 
-首期未应用的字段（`allowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`paths`）会记入诊断，绝不会赋权、换模型或执行。没有 Skill 市场、文件监听或位置/vendor 参数。
+仅当目录里至少有一条模型可调用 Skill 时才注册 `load_skill`。system prompt 只列出这些条目的 name 和 description，不含正文。
+
+会话里：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/skills` | 列出名称、描述、来源、enabled、用户/模型资格和诊断。不开启模型 turn。 |
+| `/skills reload` | 空闲时重扫。turn 进行中返回 `busy`。 |
+| `/skill <name> [args]` | 显式入口（与内置命令同名时必须用这条，例如 `help`）。 |
+| `/<name> [args]` | 仅在内置斜杠未命中、且该 Skill 用户可调用时生效。`/help` 始终是帮助。 |
+
+`/clear` 会重建 catalog。`/resume` 用当前目录做新加载，不改写历史里已保存的正文。`/compact` 丢掉旧正文后，模型可以再次 `load_skill`。
+
+限制：每个根最多深度 8、10 000 个目录项，单文件 256 KiB，最终最多 256 个 Skill；模型目录块上限 64 KiB（超限禁用模型目录，用户 slash 仍可用）。没有 Skill 市场、文件监听或预装/插件包。
 
 ## 仓库目录
 
@@ -409,12 +516,18 @@ CLI  ─┬─ 无 -p → SessionUi
 ## 运行时文件
 
 ```text
-~/.nanobuild/
-├── config.toml
+~/.nanobuild/                         # 或 $NANOBUILD_HOME
+├── config.toml                       # MCP 服务器和 [skills] 写在这里
+├── skills/                           # 用户级 Skill（每个目录一份 SKILL.md）
 └── sessions/
     └── <cwd 哈希 16 位十六进制>/
         └── <uuidv7>.jsonl
             （另有 <uuidv7>.jsonl.rewind_points sidecar，不列入会话列表）
+
+# 若存在也会被发现：
+<仓库>/.nanobuild/skills/
+<仓库>/.agents/skills/
+~/.agents/skills/
 ```
 
 `~/.nanobuild/`（或 `$NANOBUILD_HOME`）以及 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。只认文件名 `AGENTS.md`。工具首次访问启动链之外的目录时，若有 git 根且文件未被 gitignore，会注入只含路径的 system reminder，由模型自行决定是否读取。不扫描 `Claude.md` 或其他规则目录。
