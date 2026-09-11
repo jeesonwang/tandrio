@@ -1,5 +1,3 @@
-#![allow(dead_code)] // wired from input overlay on Task 3
-
 use std::fs;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};

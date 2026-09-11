@@ -39,6 +39,7 @@ use super::card::{
     PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
+use super::file_mentions::{filter_mention_files, list_mention_files};
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
@@ -46,8 +47,8 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    fmt_tokens, help_overlay_rows, render_footer, render_header, shorten_cwd, slash_ghost,
-    slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
+    fmt_tokens, help_overlay_rows, mention_chip_ranges, render_footer, render_header, shorten_cwd,
+    slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
     HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
     SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg,
     ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR,
@@ -279,6 +280,10 @@ pub struct TuiView {
     model_overlay: Option<ModelOverlay>,
     rename: Option<RenameOverlay>,
     skill_slash: Vec<SkillSlashEntry>,
+    mention_list: Option<Vec<String>>,
+    mention_truncation_toasted: bool,
+    #[cfg(test)]
+    mention_list_stub: Option<(Vec<String>, bool)>,
     follow: bool,
     scroll: usize,
     focus: Focus,
@@ -391,6 +396,10 @@ impl TuiView {
             model_overlay: None,
             rename: None,
             skill_slash: Vec::new(),
+            mention_list: None,
+            mention_truncation_toasted: false,
+            #[cfg(test)]
+            mention_list_stub: None,
             follow: true,
             scroll: 0,
             focus: Focus::Input,
@@ -543,10 +552,15 @@ impl TuiView {
                 self.cancel_esc_arm();
                 self.focus = Focus::Input;
                 self.input.insert_str(&text);
+                self.sync_mention_list();
                 None
             }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
-            Event::Key(key) => self.dispatch_key(key),
+            Event::Key(key) => {
+                let out = self.dispatch_key(key);
+                self.sync_mention_list();
+                out
+            }
             _ => None,
         }
     }
@@ -564,6 +578,77 @@ impl TuiView {
             && self.model_overlay.is_none()
             && self.rename.is_none()
             && self.input.overlay_open()
+    }
+
+    fn mention_card_open(&self) -> bool {
+        !self.modal_overlay_open() && !self.slash_card_open() && self.input.mention_open()
+    }
+
+    fn list_files_for_mention(&self) -> (Vec<String>, bool) {
+        #[cfg(test)]
+        if let Some(stub) = &self.mention_list_stub {
+            return stub.clone();
+        }
+        if self.cwd.as_os_str().is_empty() {
+            return (Vec::new(), false);
+        }
+        list_mention_files(&self.cwd)
+    }
+
+    fn sync_mention_list(&mut self) {
+        if !self.mention_card_open() {
+            self.mention_list = None;
+            self.mention_truncation_toasted = false;
+            return;
+        }
+        if self.mention_list.is_some() {
+            return;
+        }
+        self.input.reset_mention_index();
+        let (files, truncated) = self.list_files_for_mention();
+        if truncated && !self.mention_truncation_toasted {
+            self.toast("file list truncated", Duration::from_secs(2));
+            self.mention_truncation_toasted = true;
+        }
+        self.mention_list = Some(files);
+    }
+
+    fn filtered_mentions(&self) -> Vec<&str> {
+        let files = self.mention_list.as_deref().unwrap_or(&[]);
+        let needle = self
+            .input
+            .mention_token()
+            .map(|(start, end)| &self.input.buffer()[start..end])
+            .unwrap_or("");
+        filter_mention_files(files, needle)
+    }
+
+    fn complete_selected_mention(&mut self) {
+        self.sync_mention_list();
+        let hits: Vec<String> = self
+            .filtered_mentions()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        let idx = self.input.mention_index(hits.len());
+        if let Some(path) = hits.get(idx) {
+            self.input.complete_mention(path);
+        }
+        self.sync_mention_list();
+    }
+
+    fn move_mention_selection(&mut self, delta: i32) {
+        self.sync_mention_list();
+        let n = self.filtered_mentions().len();
+        self.input.move_mention(delta, n);
+    }
+
+    #[cfg(test)]
+    fn stub_mention_listing(&mut self, files: Vec<String>, truncated: bool) {
+        self.mention_list_stub = Some((files, truncated));
     }
 
     fn modal_overlay_open(&self) -> bool {
@@ -615,7 +700,7 @@ impl TuiView {
             Some("↑/↓ · Enter · Esc")
         } else if self.rename.is_some() {
             Some("Enter · Esc")
-        } else if slash_open {
+        } else if slash_open || self.mention_card_open() {
             Some("↑/↓ · Tab · Enter · Esc")
         } else {
             None
@@ -729,12 +814,20 @@ impl TuiView {
             self.input.dismiss_slash();
             return None;
         }
+        if self.mention_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            self.input.dismiss_mention();
+            self.sync_mention_list();
+            return None;
+        }
         match self.try_handle_esc_policy(&key) {
             EscPolicy::Handled(outcome) => return outcome,
             EscPolicy::NotEsc => {}
         }
         if self.slash_card_open() {
             return self.handle_slash_key(key);
+        }
+        if self.mention_card_open() {
+            return self.handle_mention_key(key);
         }
         self.handle_key(key)
     }
@@ -987,6 +1080,58 @@ impl TuiView {
                 None
             }
             KeyCode::Enter => self.input.submit().map(InputEvent::Line),
+            _ => self.handle_key(key),
+        }
+    }
+
+    fn handle_mention_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        self.sync_mention_list();
+        let n = self.filtered_mentions().len();
+        match key.code {
+            KeyCode::PageUp => {
+                self.input.move_mention(-self.overlay_page_step(), n);
+                None
+            }
+            KeyCode::PageDown => {
+                self.input.move_mention(self.overlay_page_step(), n);
+                None
+            }
+            KeyCode::Up => {
+                self.input.move_mention(-1, n);
+                None
+            }
+            KeyCode::Down => {
+                self.input.move_mention(1, n);
+                None
+            }
+            KeyCode::Tab => {
+                self.complete_selected_mention();
+                None
+            }
+            KeyCode::Esc => {
+                self.input.dismiss_mention();
+                self.sync_mention_list();
+                None
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n');
+                None
+            }
+            KeyCode::Enter if self.replace_pending => {
+                self.toast("session operation in progress", Duration::from_secs(2));
+                None
+            }
+            KeyCode::Enter => {
+                if n == 0 {
+                    return None;
+                }
+                self.complete_selected_mention();
+                None
+            }
             _ => self.handle_key(key),
         }
     }
@@ -1556,6 +1701,7 @@ impl TuiView {
             || self.model_overlay.is_some()
             || self.rename.is_some()
             || self.slash_card_open()
+            || self.mention_card_open()
         {
             return;
         }
@@ -1816,6 +1962,10 @@ impl TuiView {
             self.input.move_slash(dir);
             return;
         }
+        if self.mention_card_open() {
+            self.move_mention_selection(dir);
+            return;
+        }
         if let Some(state) = self.session_picker.as_mut() {
             state.move_selection(dir);
             return;
@@ -2008,11 +2158,26 @@ impl TuiView {
             }
         }
         let inner_w = self.width.saturating_sub(2) as usize;
+        self.sync_mention_list();
         let slash_open = self.slash_card_open();
+        let mention_open = self.mention_card_open();
         let slash_entries = if slash_open {
             slash_matches_with(self.input.buffer(), &self.skill_slash)
         } else {
             Vec::new()
+        };
+        let mention_hits: Vec<String> = if mention_open {
+            self.filtered_mentions()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mention_rows = if mention_open {
+            mention_hits.len().max(1)
+        } else {
+            0
         };
         let picker_rows = self
             .session_picker
@@ -2098,7 +2263,8 @@ impl TuiView {
                 .max(copy_rows)
                 .max(status_rows)
                 .max(model_rows)
-                .max(rename_rows),
+                .max(rename_rows)
+                .max(mention_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -2154,7 +2320,8 @@ impl TuiView {
             && self.status.is_none()
             && self.model_overlay.is_none()
             && self.rename.is_none()
-            && !slash_open;
+            && !slash_open
+            && !mention_open;
         let cue_line = cue_visible.then(|| {
             centered_label_line(
                 follow_cue_label(self.new_output),
@@ -2535,6 +2702,39 @@ impl TuiView {
                 scroll,
             ));
             card_selected = Some(selected);
+        } else if mention_open && screen.card.height > 0 {
+            let n = mention_hits.len();
+            let selected = self.input.mention_index(n);
+            let content_w = overlay_inner_width(inner_w, n);
+            card_title = "Files".to_string();
+            card_body_lines = if mention_hits.is_empty() {
+                vec![Line::from(Span::styled(
+                    "no files",
+                    Style::default().fg(rgb(DIM)),
+                ))]
+            } else {
+                mention_hits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, path)| slash_row(path, "", i == selected, content_w, false))
+                    .collect()
+            };
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && n > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = (!mention_hits.is_empty()).then_some(selected);
         }
 
         let overlay: Vec<Line<'static>> = Vec::new();
@@ -2962,11 +3162,27 @@ impl TuiView {
                         self.input.select_slash(idx);
                         self.dirty = true;
                     }
+                } else if self.mention_card_open() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        let n = {
+                            let files = self.mention_list.as_deref().unwrap_or(&[]);
+                            let needle = self
+                                .input
+                                .mention_token()
+                                .map(|(start, end)| self.input.buffer()[start..end].to_string())
+                                .unwrap_or_default();
+                            filter_mention_files(files, &needle).len()
+                        };
+                        self.input.select_mention(idx, n);
+                        self.dirty = true;
+                    }
                 }
                 return None;
             }
         }
-        if self.modal_overlay_open() || self.slash_card_open() {
+        if self.modal_overlay_open() || self.slash_card_open() || self.mention_card_open() {
             return None;
         }
         if self.confirmation_area.contains(pos) {
@@ -2999,6 +3215,7 @@ impl TuiView {
         let pos = Position::new(col, row);
         if self.modal_overlay_open()
             || self.slash_card_open()
+            || self.mention_card_open()
             || self.confirmation_area.contains(pos)
             || (self.cue_area.height > 0 && self.cue_area.contains(pos))
             || self.input_area.contains(pos)
@@ -3162,8 +3379,10 @@ impl TuiView {
     }
 
     fn input_move_vertical(&mut self, delta: i32) {
-        if self.input.overlay_open() {
+        if self.slash_card_open() {
             self.input.move_slash(delta);
+        } else if self.mention_card_open() {
+            self.move_mention_selection(delta);
         } else if self.input.is_multiline() {
             self.input.move_vertical(delta);
         } else {
@@ -3783,6 +4002,7 @@ impl SessionView for TuiView {
     fn clear_input(&mut self) {
         self.cancel_esc_arm();
         self.input.clear();
+        self.sync_mention_list();
         self.dirty = true;
     }
 
@@ -3790,6 +4010,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         self.input.set_text(text);
         self.focus = Focus::Input;
+        self.sync_mention_list();
         self.dirty = true;
     }
 
@@ -4050,8 +4271,15 @@ fn layout_input(
     let prefix_width = UnicodeWidthStr::width(prefix);
     let content_width = inner_width.saturating_sub(prefix_width).max(1);
     let cursor = cursor.min(buffer.len());
+    let chips = mention_chip_ranges(buffer);
+    let in_chip = |index: usize| {
+        chips
+            .iter()
+            .any(|&(start, end)| index >= start && index < end)
+    };
 
-    let mut rows = vec![prefix.to_string()];
+    let mut rows: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+    push_input_span(&mut rows[0], prefix, false);
     let mut row = 0usize;
     let mut col = 0usize;
     let mut cursor_pos = None;
@@ -4063,22 +4291,24 @@ fn layout_input(
             UnicodeWidthChar::width(ch).unwrap_or(0)
         };
         if ch != '\n' && char_width > 0 && col + char_width > content_width {
-            rows.push(continuation.to_string());
+            rows.push(Vec::new());
             row += 1;
             col = 0;
+            push_input_span(&mut rows[row], continuation, false);
         }
         if index == cursor {
             cursor_pos = Some((row, prefix_width + col));
         }
         if ch == '\n' {
-            rows.push(continuation.to_string());
+            rows.push(Vec::new());
             row += 1;
             col = 0;
+            push_input_span(&mut rows[row], continuation, false);
         } else if ch == '\t' {
-            rows[row].push_str(&" ".repeat(char_width));
+            push_input_span(&mut rows[row], " ".repeat(char_width), in_chip(index));
             col += char_width;
         } else {
-            rows[row].push(ch);
+            push_input_span(&mut rows[row], ch.to_string(), in_chip(index));
             col += char_width;
         }
     }
@@ -4090,21 +4320,39 @@ fn layout_input(
     let lines = rows[start..end]
         .iter()
         .enumerate()
-        .map(|(index, text)| {
+        .map(|(index, spans)| {
             let abs_row = start + index;
+            let mut line_spans: Vec<Span> = spans
+                .iter()
+                .filter(|(text, _)| !text.is_empty())
+                .map(|(text, chip)| {
+                    if *chip {
+                        Span::styled(
+                            text.clone(),
+                            Style::default().fg(rgb(FG)).bg(rgb(INPUT_FOCUS)),
+                        )
+                    } else {
+                        Span::raw(text.clone())
+                    }
+                })
+                .collect();
             if show_ghost && abs_row == last_row {
-                let used = UnicodeWidthStr::width(text.as_str());
+                let used = spans
+                    .iter()
+                    .map(|(text, _)| UnicodeWidthStr::width(text.as_str()))
+                    .sum::<usize>();
                 let budget = inner_width.saturating_sub(used);
-                if budget == 0 {
-                    Line::from(text.clone())
-                } else {
-                    Line::from(vec![
-                        Span::raw(text.clone()),
-                        Span::styled(truncate_cols(ghost, budget), Style::default().fg(rgb(DIM))),
-                    ])
+                if budget > 0 {
+                    line_spans.push(Span::styled(
+                        truncate_cols(ghost, budget),
+                        Style::default().fg(rgb(DIM)),
+                    ));
                 }
+            }
+            if line_spans.is_empty() {
+                Line::default()
             } else {
-                Line::from(text.clone())
+                Line::from(line_spans)
             }
         })
         .collect();
@@ -4114,6 +4362,20 @@ fn layout_input(
         cursor_row: cursor_row.saturating_sub(start) as u16,
         cursor_col: cursor_col.min(inner_width.saturating_sub(1)) as u16,
     }
+}
+
+fn push_input_span(spans: &mut Vec<(String, bool)>, text: impl Into<String>, chip: bool) {
+    let text = text.into();
+    if text.is_empty() {
+        return;
+    }
+    if let Some((existing, existing_chip)) = spans.last_mut() {
+        if *existing_chip == chip {
+            existing.push_str(&text);
+            return;
+        }
+    }
+    spans.push((text, chip));
 }
 
 fn is_copy_chord(key: &KeyEvent) -> bool {
@@ -7464,6 +7726,230 @@ mod tests {
             .handle_crossterm(key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL))
             .is_none());
         assert!(v.rewind.is_some());
+    }
+
+    fn mention_temp_view(files: &[(&str, &str)]) -> (tempfile::TempDir, TuiView) {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, contents) in files {
+            let path = dir.path().join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, contents).unwrap();
+        }
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(None, dir.path());
+        (dir, v)
+    }
+
+    fn type_chars(v: &mut TuiView, text: &str) {
+        for ch in text.chars() {
+            v.handle_crossterm(key(ch));
+        }
+    }
+
+    #[test]
+    fn at_src_opens_mention_file_list() {
+        let (_dir, mut v) =
+            mention_temp_view(&[("src/main.rs", "fn main() {}\n"), ("README.md", "hi\n")]);
+        type_chars(&mut v, "@src");
+        let _ = v.draw();
+        assert!(v.input.mention_open());
+        assert!(!v.input.overlay_open());
+        assert!(!v.slash_card_open());
+        assert!(
+            buffer_has(&v, "src/main.rs"),
+            "typing @src must open the file list\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "README.md"),
+            "filter must hide files that do not match src\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn mention_tab_inserts_at_rel_path() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@src");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), "@src/main.rs");
+        assert!(!v.input.mention_open());
+    }
+
+    #[test]
+    fn mention_backspace_deletes_whole_chip() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@src");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), "@src/main.rs");
+        v.handle_crossterm(key_code(KeyCode::Backspace));
+        assert_eq!(v.input.buffer(), "");
+    }
+
+    #[test]
+    fn mention_esc_leaves_typed_text() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@src");
+        let _ = v.draw();
+        assert!(buffer_has(&v, "src/main.rs"));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.input.buffer(), "@src");
+        assert!(!v.input.mention_open());
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "src/main.rs"),
+            "Esc must close the mention list and leave typed text\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn empty_input_up_stays_input_history() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.input.remember("previous prompt".into());
+        assert!(v.input.is_empty());
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), "previous prompt");
+        assert!(!v.input.mention_open());
+    }
+
+    #[test]
+    fn mention_no_files_shows_dim_row() {
+        let (_dir, mut v) = mention_temp_view(&[]);
+        type_chars(&mut v, "@");
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "no files"),
+            "empty workspace must show a no files row\n{}",
+            v.test_backend()
+        );
+        let y = find_row(&v, "no files").expect("no files row");
+        let buf = v.test_backend().buffer();
+        let mut saw_dim = false;
+        for x in 0..buf.area().width {
+            let cell = &buf[(x, y)];
+            if cell.symbol() != " " && cell.fg == rgb(DIM) {
+                saw_dim = true;
+                break;
+            }
+        }
+        assert!(saw_dim, "no files row must be DIM\n{}", v.test_backend());
+    }
+
+    #[test]
+    fn mention_scrollbar_when_more_than_eight_files() {
+        let files: Vec<(String, String)> =
+            (0..9).map(|i| (format!("f{i}.rs"), "x\n".into())).collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.as_str()))
+            .collect();
+        let (_dir, mut v) = mention_temp_view(&files);
+        type_chars(&mut v, "@");
+        let _ = v.draw();
+        let gutter = card_body_gutter_cells(&v);
+        assert_eq!(gutter.len(), MAX_BODY_ROWS);
+        assert!(
+            gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
+            "mention card must paint a scrollbar when n > 8\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            gutter[0].1,
+            rgb(FG),
+            "thumb starts at the top when selected=0\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn mention_list_rebuilds_on_open_not_keystroke() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(None, dir.path());
+        type_chars(&mut v, "@src");
+        let _ = v.draw();
+        assert!(buffer_has(&v, "src/main.rs"));
+        std::fs::write(dir.path().join("src/other.rs"), "other\n").unwrap();
+        type_chars(&mut v, "/m");
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "src/other.rs"),
+            "filtering must not rescan the workspace\n{}",
+            v.test_backend()
+        );
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.clear_input();
+        type_chars(&mut v, "@src");
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "src/other.rs"),
+            "reopening the overlay must rescan\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn mention_card_is_not_modal_overlay() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@src");
+        let _ = v.draw();
+        assert!(v.input.mention_open());
+        assert!(!v.modal_overlay_open());
+        assert!(!v.slash_card_open());
+    }
+
+    #[test]
+    fn input_layout_paints_mention_tokens() {
+        let layout = layout_input("@src/main.rs", "@src/main.rs".len(), 40, 1, "");
+        let chip = layout.lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("@src/main.rs"))
+            .expect("mention token span");
+        assert_eq!(chip.style.bg, Some(rgb(INPUT_FOCUS)));
+        assert_eq!(chip.style.fg, Some(rgb(FG)));
+    }
+
+    #[test]
+    fn mention_enter_inserts_at_rel_path() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@src");
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert_eq!(v.input.buffer(), "@src/main.rs");
+    }
+
+    #[test]
+    fn mention_truncation_toasts_once_per_open() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.stub_mention_listing(vec!["src/main.rs".into()], true);
+        type_chars(&mut v, "@");
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "file list truncated"),
+            "truncated listing must toast once per open\n{}",
+            v.test_backend()
+        );
+        type_chars(&mut v, "src");
+        let _ = v.draw();
+        let toast_rows = (0..v.test_backend().buffer().area().height)
+            .filter(|&y| buffer_row(&v, y).contains("file list truncated"))
+            .count();
+        assert_eq!(toast_rows, 1, "must not re-toast on each keystroke");
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.clear_input();
+        v.toast = None;
+        type_chars(&mut v, "@");
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "file list truncated"),
+            "reopening must toast truncation again\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]

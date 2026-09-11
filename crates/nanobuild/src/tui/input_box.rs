@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use unicode_width::UnicodeWidthChar;
 
-use super::{slash_matches_with, SkillSlashEntry, SlashEntryView};
+use super::{is_slash_prefix, slash_matches_with, SkillSlashEntry, SlashEntryView};
 use crate::input::split_continuation;
 
 const HISTORY_CAP: usize = 256;
@@ -72,6 +72,8 @@ pub struct InputBox {
     slash_idx: usize,
     pending_cont: Option<String>,
     slash_dismissed: bool,
+    mention_idx: usize,
+    mention_dismissed: bool,
     hist_draft: Option<String>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
@@ -122,6 +124,13 @@ impl InputBox {
             self.edit_live();
             return;
         }
+        if let Some((start, end)) = self.mention_chip_range_for_delete(false) {
+            self.pre_mutate(MutationKind::Delete);
+            self.buffer.replace_range(start..end, "");
+            self.cursor = start;
+            self.post_mutate();
+            return;
+        }
         self.pre_mutate(MutationKind::Delete);
         let prev = self.buffer[..self.cursor]
             .chars()
@@ -137,6 +146,13 @@ impl InputBox {
     pub fn delete(&mut self) {
         if self.cursor >= self.buffer.len() {
             self.edit_live();
+            return;
+        }
+        if let Some((start, end)) = self.mention_chip_range_for_delete(true) {
+            self.pre_mutate(MutationKind::Delete);
+            self.buffer.replace_range(start..end, "");
+            self.cursor = start;
+            self.post_mutate();
             return;
         }
         self.pre_mutate(MutationKind::Delete);
@@ -364,7 +380,7 @@ impl InputBox {
     }
 
     pub fn history(&mut self, delta: i32) {
-        if self.overlay_open() || self.history.is_empty() || delta == 0 {
+        if self.overlay_open() || self.mention_open() || self.history.is_empty() || delta == 0 {
             return;
         }
         let len = self.history.len();
@@ -423,6 +439,8 @@ impl InputBox {
         };
         self.slash_idx = 0;
         self.slash_dismissed = false;
+        self.mention_idx = 0;
+        self.mention_dismissed = false;
 
         if let Some(part) = split_continuation(&line) {
             self.pending_cont = Some(match self.pending_cont.take() {
@@ -446,6 +464,57 @@ impl InputBox {
         self.slash_dismissed = true;
     }
 
+    pub fn dismiss_mention(&mut self) {
+        self.mention_dismissed = true;
+    }
+
+    pub fn mention_token(&self) -> Option<(usize, usize)> {
+        mention_token_at(&self.buffer, self.cursor)
+    }
+
+    pub fn mention_open(&self) -> bool {
+        !self.mention_dismissed && self.mention_token().is_some() && !is_slash_prefix(&self.buffer)
+    }
+
+    pub fn complete_mention(&mut self, path: &str) {
+        let Some((start, end)) = self.mention_token() else {
+            return;
+        };
+        let replacement = format!("@{path}");
+        self.pre_mutate(MutationKind::Replace);
+        self.buffer.replace_range(start..end, &replacement);
+        self.cursor = start + replacement.len();
+        self.mention_idx = 0;
+        self.mention_dismissed = true;
+        self.undo.last_cursor = self.cursor;
+    }
+
+    pub fn move_mention(&mut self, delta: i32, n: usize) {
+        if !self.mention_open() || n == 0 {
+            return;
+        }
+        self.mention_idx = (self.mention_idx as i32 + delta).clamp(0, n as i32 - 1) as usize;
+    }
+
+    pub fn mention_index(&self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            self.mention_idx.min(n - 1)
+        }
+    }
+
+    pub fn select_mention(&mut self, index: usize, n: usize) {
+        if !self.mention_open() || n == 0 {
+            return;
+        }
+        self.mention_idx = index.min(n - 1);
+    }
+
+    pub fn reset_mention_index(&mut self) {
+        self.mention_idx = 0;
+    }
+
     pub fn set_text(&mut self, text: &str) {
         self.pre_mutate(MutationKind::Replace);
         self.buffer = text
@@ -455,6 +524,8 @@ impl InputBox {
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = true;
+        self.mention_idx = 0;
+        self.mention_dismissed = true;
         self.pending_cont = None;
         self.undo.last_cursor = self.cursor;
     }
@@ -465,6 +536,8 @@ impl InputBox {
             self.hist_draft = None;
             self.slash_idx = 0;
             self.slash_dismissed = false;
+            self.mention_idx = 0;
+            self.mention_dismissed = false;
             return;
         }
         self.pre_mutate(MutationKind::Replace);
@@ -474,6 +547,8 @@ impl InputBox {
         self.hist_draft = None;
         self.slash_idx = 0;
         self.slash_dismissed = false;
+        self.mention_idx = 0;
+        self.mention_dismissed = false;
         self.pending_cont = None;
         self.post_mutate();
     }
@@ -653,8 +728,70 @@ impl InputBox {
             self.edit_refreshes = self.edit_refreshes.saturating_add(1);
         }
         self.slash_dismissed = false;
+        self.mention_dismissed = false;
         self.clamp_slash_idx();
     }
+
+    fn mention_chip_range_for_delete(&self, forward: bool) -> Option<(usize, usize)> {
+        if self.mention_open() {
+            return None;
+        }
+        let (start, end) = self.mention_token()?;
+        if forward {
+            (self.cursor >= start && self.cursor < end).then_some((start, end))
+        } else {
+            (self.cursor > start && self.cursor <= end).then_some((start, end))
+        }
+    }
+}
+
+fn mention_token_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
+    let cursor = cursor.min(buffer.len());
+    if !buffer.is_char_boundary(cursor) {
+        return None;
+    }
+    let on_token =
+        cursor < buffer.len() && next_char(buffer, cursor).is_some_and(|ch| !ch.is_whitespace());
+    let after_token = cursor > 0 && prev_char(buffer, cursor).is_some_and(|ch| !ch.is_whitespace());
+    if !on_token && !after_token {
+        return None;
+    }
+    let start = match buffer[..cursor].rfind(char::is_whitespace) {
+        Some(ws) => {
+            let ch = buffer[ws..].chars().next()?;
+            ws + ch.len_utf8()
+        }
+        None => 0,
+    };
+    let end = buffer[cursor..]
+        .find(char::is_whitespace)
+        .map_or(buffer.len(), |rel| cursor + rel);
+    buffer
+        .get(start..end)
+        .filter(|token| token.starts_with('@'))
+        .map(|_| (start, end))
+}
+
+pub(crate) fn mention_chip_ranges(buffer: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (idx, ch) in buffer.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                if buffer[s..idx].starts_with('@') {
+                    ranges.push((s, idx));
+                }
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        if buffer[s..].starts_with('@') {
+            ranges.push((s, buffer.len()));
+        }
+    }
+    ranges
 }
 
 fn display_width(text: &str) -> usize {
@@ -1162,5 +1299,90 @@ mod tests {
         assert_eq!(box_.buffer(), "ab");
         assert!(box_.undo());
         assert_eq!(box_.buffer(), "");
+    }
+
+    #[test]
+    fn mention_token_opens_mention_not_slash_overlay() {
+        let mut box_ = InputBox::default();
+        for c in "@src".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.mention_open());
+        assert!(!box_.overlay_open());
+        assert_eq!(box_.mention_token(), Some((0, 4)));
+    }
+
+    #[test]
+    fn slash_prefix_suppresses_mention_open() {
+        let mut box_ = InputBox::default();
+        for c in "/@src".chars() {
+            box_.insert(c);
+        }
+        assert!(!box_.mention_open());
+    }
+
+    #[test]
+    fn mention_token_requires_cursor_inside_at_run() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("hello @src world");
+        assert!(!box_.mention_open());
+        box_.move_home();
+        assert!(!box_.mention_open());
+        for _ in 0.."hello ".len() {
+            box_.move_right();
+        }
+        assert!(box_.mention_open());
+        assert_eq!(
+            box_.mention_token(),
+            Some(("hello ".len(), "hello @src".len()))
+        );
+        box_.clear();
+        box_.insert_str("user@example.com");
+        assert!(!box_.mention_open());
+    }
+
+    #[test]
+    fn complete_mention_then_backspace_deletes_chip() {
+        let mut box_ = InputBox::default();
+        for c in "@src".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.mention_open());
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@sr");
+        box_.insert('c');
+        box_.complete_mention("src/main.rs");
+        assert_eq!(box_.buffer(), "@src/main.rs");
+        assert!(!box_.mention_open());
+        assert!(!box_.overlay_open());
+        box_.backspace();
+        assert_eq!(box_.buffer(), "");
+        assert_eq!(box_.cursor(), 0);
+    }
+
+    #[test]
+    fn delete_on_dismissed_chip_removes_whole_token() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("see @src");
+        box_.complete_mention("src/main.rs");
+        assert_eq!(box_.buffer(), "see @src/main.rs");
+        box_.move_home();
+        for _ in 0.."see ".len() {
+            box_.move_right();
+        }
+        box_.delete();
+        assert_eq!(box_.buffer(), "see ");
+    }
+
+    #[test]
+    fn dismiss_mention_leaves_typed_at_token() {
+        let mut box_ = InputBox::default();
+        for c in "@src".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.mention_open());
+        box_.dismiss_mention();
+        assert!(!box_.mention_open());
+        assert_eq!(box_.buffer(), "@src");
     }
 }

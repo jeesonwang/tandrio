@@ -175,7 +175,7 @@ pub fn slash_commands() -> &'static [SlashEntry] {
 }
 
 /// True iff `buffer` matches `^/[^\s]*$`.
-fn is_slash_prefix(buffer: &str) -> bool {
+pub(crate) fn is_slash_prefix(buffer: &str) -> bool {
     let Some(rest) = buffer.strip_prefix('/') else {
         return false;
     };
