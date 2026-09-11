@@ -73,6 +73,11 @@ pub enum SessionCommand {
         operation_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SetSkillEnabled {
+        name: String,
+        enabled: bool,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     SkillsReloadCompleted {
         operation_id: String,
         epoch: u64,

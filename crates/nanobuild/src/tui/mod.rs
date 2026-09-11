@@ -37,7 +37,8 @@ use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
-    DeleteOverlay, HelpOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+    DeleteOverlay, HelpOverlay, McpsOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry,
+    SkillsOverlay, UiOperation,
 };
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
@@ -86,6 +87,26 @@ pub trait SessionView: Send {
         false
     }
     fn toast(&mut self, text: &str, duration: Duration);
+    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn mcps_overlay_is_open(&self) -> bool {
+        false
+    }
+    fn skills_overlay_is_open(&self) -> bool {
+        false
+    }
+    fn hosts_extension_overlays(&self) -> bool {
+        false
+    }
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        let _ = entries;
+    }
 }
 
 #[derive(Default)]
@@ -166,6 +187,20 @@ impl SessionView for NullView {
     fn set_session_picker(&mut self, _entries: Option<&[SessionPickerEntry]>) {}
 
     fn toast(&mut self, _text: &str, _duration: Duration) {}
+
+    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        let _ = entries;
+    }
 }
 
 #[cfg(test)]

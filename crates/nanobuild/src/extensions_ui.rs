@@ -1,9 +1,20 @@
-use nanobuild_mcp::{McpServerInfo, McpServerStatus};
-use nanobuild_skills::{SkillDiagnostic, SkillInfo};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use nanobuild_mcp::{McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
+use nanobuild_skills::{SkillDiagnostic, SkillDiagnosticKind, SkillInfo};
+use nanobuild_tools::ToolOrigin;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const FALLBACK_DETAIL_COLS: usize = 60;
 
 pub fn format_mcp_status(servers: &[McpServerInfo]) -> Vec<String> {
     if servers.is_empty() {
-        return vec!["no MCP servers configured".into()];
+        return vec![
+            "No MCP servers configured".into(),
+            "Add [mcp_servers.<name>] in ~/.nanobuild/config.toml".into(),
+        ];
     }
     servers
         .iter()
@@ -15,48 +26,154 @@ pub fn format_mcp_status(servers: &[McpServerInfo]) -> Vec<String> {
                 server.tool_count
             );
             if let Some(error) = &server.last_error {
-                line.push_str("  ");
-                line.push_str(error);
+                let error = truncate_ellipsis(error, FALLBACK_DETAIL_COLS);
+                if !error.is_empty() {
+                    line.push_str("  ");
+                    line.push_str(&error);
+                }
             }
             line
         })
         .collect()
 }
 
-pub fn format_skills_status(skills: &[SkillInfo], diagnostics: &[SkillDiagnostic]) -> Vec<String> {
+pub fn format_skills_status(
+    skills: &[SkillInfo],
+    diagnostics: &[SkillDiagnostic],
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     if skills.is_empty() {
-        lines.push("no skills found".into());
+        lines.push("No skills found".into());
+        lines.push(
+            "Place SKILL.md under .nanobuild/skills, .agents/skills, or ~/.nanobuild/skills".into(),
+        );
     } else {
         for skill in skills {
-            let mut eligibility = Vec::new();
-            if skill.enabled && skill.user_invocable {
-                eligibility.push("user");
-            }
-            if skill.enabled && !skill.disable_model_invocation {
-                eligibility.push("model");
-            }
-            let eligibility = if eligibility.is_empty() {
-                "none".to_string()
-            } else {
-                eligibility.join("/")
-            };
-            let enabled = if skill.enabled { "enabled" } else { "disabled" };
             lines.push(format!(
-                "{}  {}  {}  {enabled}  {eligibility}",
-                skill.name, skill.description, skill.source
+                "{}  {}  {}  {}",
+                skill.name,
+                skill_badge(skill),
+                compact_source(Path::new(&skill.source), cwd, home),
+                truncate_ellipsis(&skill.description, FALLBACK_DETAIL_COLS),
             ));
         }
     }
-    for diagnostic in diagnostics {
-        lines.push(format!(
-            "{}  {:?}  {}",
-            diagnostic.path.display(),
-            diagnostic.kind,
-            diagnostic.message
-        ));
+    if !diagnostics.is_empty() {
+        lines.push("Diagnostics".into());
+        for diagnostic in diagnostics {
+            lines.push(format_diagnostic_line(diagnostic, cwd, home));
+        }
     }
     lines
+}
+
+pub fn skill_badge(skill: &SkillInfo) -> &'static str {
+    if !skill.enabled {
+        return "disabled";
+    }
+    match (skill.user_invocable, !skill.disable_model_invocation) {
+        (true, true) => "user/model",
+        (true, false) => "user",
+        (false, true) => "model",
+        (false, false) => "none",
+    }
+}
+
+pub fn diagnostic_kind_label(kind: SkillDiagnosticKind) -> &'static str {
+    match kind {
+        SkillDiagnosticKind::InvalidMetadata => "invalid metadata",
+        SkillDiagnosticKind::InvalidName => "invalid name",
+        SkillDiagnosticKind::Overridden => "overridden",
+        SkillDiagnosticKind::Conflict => "conflict",
+        SkillDiagnosticKind::Ignored => "ignored",
+        SkillDiagnosticKind::UnknownField => "unknown field",
+        SkillDiagnosticKind::UnsupportedExecution => "unsupported field",
+        SkillDiagnosticKind::OutsideRoot => "outside root",
+        SkillDiagnosticKind::Io => "io error",
+        SkillDiagnosticKind::Limit => "limit",
+        SkillDiagnosticKind::NotUtf8 => "not utf-8",
+    }
+}
+
+pub fn compact_source(path: &Path, cwd: &Path, home: Option<&Path>) -> String {
+    if let Ok(rest) = path.strip_prefix(cwd) {
+        if rest.as_os_str().is_empty() {
+            return ".".to_string();
+        }
+        return rest.display().to_string();
+    }
+    if let Some(home) = home {
+        if let Ok(rest) = path.strip_prefix(home) {
+            if rest.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
+pub fn truncate_ellipsis(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let mut cols = 0usize;
+    for grapheme in text.graphemes(true) {
+        cols = cols.saturating_add(UnicodeWidthStr::width(grapheme));
+        if cols > max {
+            let budget = max.saturating_sub(1);
+            let mut out = String::new();
+            let mut kept = 0usize;
+            for grapheme in text.graphemes(true) {
+                let width = UnicodeWidthStr::width(grapheme);
+                if kept.saturating_add(width) > budget {
+                    break;
+                }
+                out.push_str(grapheme);
+                kept = kept.saturating_add(width);
+            }
+            out.push('\u{2026}');
+            return out;
+        }
+    }
+    text.to_string()
+}
+
+pub fn mcp_tools_by_server(snapshot: &McpRuntimeSnapshot) -> BTreeMap<String, Vec<String>> {
+    let mut tools: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for registered in &snapshot.registrations {
+        if let ToolOrigin::Mcp { server, tool, .. } = &registered.origin {
+            tools.entry(server.clone()).or_default().push(tool.clone());
+        }
+    }
+    for names in tools.values_mut() {
+        names.sort();
+    }
+    tools
+}
+
+fn format_diagnostic_line(diagnostic: &SkillDiagnostic, cwd: &Path, home: Option<&Path>) -> String {
+    let kind = diagnostic_kind_label(diagnostic.kind);
+    let mut parts = Vec::new();
+    if let Some(parent) = diagnostic
+        .path
+        .parent()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+    {
+        if !parent.is_empty() {
+            parts.push(parent);
+        }
+    }
+    parts.push(kind.to_string());
+    let message = diagnostic.message.trim();
+    if !message.is_empty() && !message.eq_ignore_ascii_case(kind) {
+        parts.push(truncate_ellipsis(message, FALLBACK_DETAIL_COLS));
+    }
+    parts.push(compact_source(&diagnostic.path, cwd, home));
+    parts.join("  ")
 }
 
 fn status_label(status: McpServerStatus) -> &'static str {
@@ -78,7 +195,10 @@ mod tests {
     fn empty_status_explains_no_servers() {
         assert_eq!(
             format_mcp_status(&[]),
-            vec!["no MCP servers configured".to_string()]
+            vec![
+                "No MCP servers configured".to_string(),
+                "Add [mcp_servers.<name>] in ~/.nanobuild/config.toml".to_string(),
+            ]
         );
     }
 
@@ -120,9 +240,81 @@ mod tests {
 
     #[test]
     fn empty_skills_explains_none_found() {
+        use std::path::Path;
         assert_eq!(
-            format_skills_status(&[], &[]),
-            vec!["no skills found".to_string()]
+            format_skills_status(&[], &[], Path::new("/"), None),
+            vec![
+                "No skills found".to_string(),
+                "Place SKILL.md under .nanobuild/skills, .agents/skills, or ~/.nanobuild/skills"
+                    .to_string(),
+            ]
         );
+    }
+
+    #[test]
+    fn skills_fallback_truncates_description_and_labels_diagnostics() {
+        use nanobuild_skills::{SkillDiagnostic, SkillDiagnosticKind};
+        use std::path::PathBuf;
+        let skill = SkillInfo {
+            name: "codebase-memory".into(),
+            description: format!("{}Triggers on: explore the codebase", "x".repeat(80)),
+            path: PathBuf::from("/Users/me/.agents/skills/codebase-memory/SKILL.md"),
+            base_directory: PathBuf::from("/Users/me/.agents/skills/codebase-memory"),
+            source: "/Users/me/.agents/skills".into(),
+            hash: "h".into(),
+            enabled: true,
+            user_invocable: true,
+            disable_model_invocation: false,
+            argument_hint: None,
+        };
+        let diag = SkillDiagnostic {
+            path: PathBuf::from("/Users/me/.agents/skills/presentations/SKILL.md"),
+            kind: SkillDiagnosticKind::InvalidName,
+            message: "invalid skill name 'Presentations'".into(),
+        };
+        let cwd = PathBuf::from("/repo");
+        let home = PathBuf::from("/Users/me");
+        let lines = format_skills_status(&[skill], &[diag], &cwd, Some(&home));
+        let joined = lines.join("\n");
+        assert!(!joined.contains("InvalidName"), "{joined}");
+        assert!(joined.contains("invalid name"), "{joined}");
+        assert!(joined.contains("~/"), "{joined}");
+        assert!(!joined.contains("Triggers on:"), "{joined}");
+        assert!(joined.contains("user/model"), "{joined}");
+    }
+
+    #[test]
+    fn compact_source_prefers_cwd_then_home() {
+        use std::path::Path;
+        let cwd = Path::new("/repo");
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            compact_source(Path::new("/repo/.nanobuild/skills"), cwd, Some(home)),
+            ".nanobuild/skills"
+        );
+        assert_eq!(
+            compact_source(Path::new("/Users/me/.agents/skills"), cwd, Some(home)),
+            "~/.agents/skills"
+        );
+        assert_eq!(compact_source(cwd, cwd, Some(home)), ".");
+        assert_eq!(compact_source(home, cwd, Some(home)), "~");
+    }
+
+    #[test]
+    fn truncate_ellipsis_uses_width_budget() {
+        assert_eq!(truncate_ellipsis("abc", 0), "");
+        assert_eq!(truncate_ellipsis("abc", 3), "abc");
+        assert_eq!(truncate_ellipsis("abcd", 3), "ab\u{2026}");
+    }
+
+    #[test]
+    fn mcp_tools_by_server_empty_snapshot() {
+        let snapshot = McpRuntimeSnapshot {
+            generation: 0,
+            statuses: BTreeMap::new(),
+            registrations: Vec::new(),
+            last_errors: BTreeMap::new(),
+        };
+        assert!(mcp_tools_by_server(&snapshot).is_empty());
     }
 }

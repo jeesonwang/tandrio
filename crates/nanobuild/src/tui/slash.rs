@@ -1,8 +1,80 @@
+use nanobuild_skills::SkillInfo;
+
+use crate::extensions_ui::truncate_ellipsis;
+use crate::input::BUILTIN_SLASH_NAMES;
+
 pub struct SlashEntry {
     pub command: &'static str,
     pub help: &'static str,
     pub tab: &'static str,
     pub ghost: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillSlashEntry {
+    pub command: String,
+    pub help: String,
+    pub tab: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashEntryView {
+    pub command: String,
+    pub help: String,
+    pub tab: String,
+    pub ghost: String,
+}
+
+impl SlashEntryView {
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn help(&self) -> &str {
+        &self.help
+    }
+
+    pub fn ghost(&self) -> &str {
+        &self.ghost
+    }
+
+    fn from_static(entry: &SlashEntry) -> Self {
+        Self {
+            command: entry.command.to_string(),
+            help: entry.help.to_string(),
+            tab: entry.tab.to_string(),
+            ghost: entry.ghost.to_string(),
+        }
+    }
+
+    fn from_skill(entry: &SkillSlashEntry) -> Self {
+        Self {
+            command: entry.command.clone(),
+            help: entry.help.clone(),
+            tab: entry.tab.clone(),
+            ghost: String::new(),
+        }
+    }
+}
+
+pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
+    let mut rows: Vec<_> = skills
+        .iter()
+        .filter(|s| {
+            s.enabled && s.user_invocable && !BUILTIN_SLASH_NAMES.contains(&s.name.as_str())
+        })
+        .map(|s| SkillSlashEntry {
+            command: format!("/{}", s.name),
+            help: truncate_ellipsis(&s.description, 60),
+            tab: if s.argument_hint.is_some() {
+                format!("/{} ", s.name)
+            } else {
+                format!("/{}", s.name)
+            },
+        })
+        .collect();
+    rows.sort_by(|a, b| a.command.cmp(&b.command));
+    rows
 }
 
 const COMMANDS: &[SlashEntry] = &[
@@ -55,22 +127,16 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [N]",
     },
     SlashEntry {
-        command: "/mcp",
+        command: "/mcps",
         help: "List MCP servers or reconnect one",
-        tab: "/mcp",
+        tab: "/mcps",
         ghost: " [reconnect <server>]",
     },
     SlashEntry {
         command: "/skills",
-        help: "List skills or reload the catalog",
+        help: "List skills, reload, or invoke one",
         tab: "/skills",
-        ghost: "",
-    },
-    SlashEntry {
-        command: "/skill",
-        help: "Invoke a skill by name",
-        tab: "/skill ",
-        ghost: " <name>",
+        ghost: " [reload | <name>]",
     },
     SlashEntry {
         command: "/exit",
@@ -97,24 +163,25 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
     needle.chars().all(|want| chars.any(|got| got == want))
 }
 
-fn slash_match_rank(buffer: &str, entry: &SlashEntry) -> Option<u8> {
+fn slash_match_rank(buffer: &str, command: &str, help: &str) -> Option<u8> {
     if buffer == "/" {
         return Some(0);
     }
-    if entry.command.starts_with(buffer) {
+    if command.starts_with(buffer) {
         return Some(1);
     }
     let needle = buffer.to_ascii_lowercase();
-    if is_subsequence(&entry.command.to_ascii_lowercase(), &needle) {
+    if is_subsequence(&command.to_ascii_lowercase(), &needle) {
         return Some(2);
     }
     let help_needle = needle.trim_start_matches('/');
-    if help_needle.len() >= 3 && entry.help.to_ascii_lowercase().contains(help_needle) {
+    if help_needle.len() >= 3 && help.to_ascii_lowercase().contains(help_needle) {
         return Some(3);
     }
     None
 }
 
+#[cfg(test)]
 pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
     if !is_slash_prefix(buffer) {
         return Vec::new();
@@ -123,24 +190,45 @@ pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            slash_match_rank(buffer, entry).map(|rank| (rank, index, entry))
+            slash_match_rank(buffer, entry.command, entry.help).map(|rank| (rank, index, entry))
         })
         .collect();
     ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
     ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
+pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<SlashEntryView> {
+    if !is_slash_prefix(buffer) {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, u8, usize, SlashEntryView)> = slash_commands()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            slash_match_rank(buffer, entry.command, entry.help)
+                .map(|rank| (0, rank, index, SlashEntryView::from_static(entry)))
+        })
+        .collect();
+    ranked.extend(skills.iter().enumerate().filter_map(|(index, entry)| {
+        slash_match_rank(buffer, &entry.command, &entry.help)
+            .map(|rank| (1, rank, index, SlashEntryView::from_skill(entry)))
+    }));
+    ranked.sort_by_key(|(group, rank, index, _)| (*group, *rank, *index));
+    ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
+}
+
+#[cfg(test)]
 pub fn slash_visible(buffer: &str) -> bool {
     !slash_matches(buffer).is_empty()
 }
 
-pub fn slash_ghost(buffer: &str, entry: &SlashEntry) -> String {
-    if !entry.command.starts_with(buffer) {
+pub fn slash_ghost(buffer: &str, command: &str, ghost: &str) -> String {
+    if !command.starts_with(buffer) {
         return String::new();
     }
-    let mut ghost = entry.command[buffer.len()..].to_string();
-    ghost.push_str(entry.ghost);
-    ghost
+    let mut out = command[buffer.len()..].to_string();
+    out.push_str(ghost);
+    out
 }
 
 pub struct HelpRow {
@@ -209,7 +297,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 12);
+        assert_eq!(slash_matches("/").len(), 11);
     }
 
     #[test]
@@ -232,14 +320,20 @@ mod tests {
             .iter()
             .find(|entry| entry.command == "/compact")
             .unwrap();
-        assert_eq!(slash_ghost("/comp", compact), "act [focus]");
-        assert_eq!(slash_ghost("/compact", compact), " [focus]");
+        assert_eq!(
+            slash_ghost("/comp", compact.command, compact.ghost),
+            "act [focus]"
+        );
+        assert_eq!(
+            slash_ghost("/compact", compact.command, compact.ghost),
+            " [focus]"
+        );
         let resume = slash_commands()
             .iter()
             .find(|entry| entry.command == "/resume")
             .unwrap();
-        assert_eq!(slash_ghost("/re", resume), "sume");
-        assert_eq!(slash_ghost("/ae", compact), "");
+        assert_eq!(slash_ghost("/re", resume.command, resume.ghost), "sume");
+        assert_eq!(slash_ghost("/ae", compact.command, compact.ghost), "");
     }
 
     #[test]
@@ -280,18 +374,17 @@ mod tests {
                 ),
                 ("/rewind", "Rewind to a previous turn", "/rewind ", " [N]"),
                 (
-                    "/mcp",
+                    "/mcps",
                     "List MCP servers or reconnect one",
-                    "/mcp",
+                    "/mcps",
                     " [reconnect <server>]"
                 ),
                 (
                     "/skills",
-                    "List skills or reload the catalog",
+                    "List skills, reload, or invoke one",
                     "/skills",
-                    ""
+                    " [reload | <name>]"
                 ),
-                ("/skill", "Invoke a skill by name", "/skill ", " <name>"),
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
@@ -311,6 +404,77 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.label == "/help" && row.detail.contains("keyboard shortcuts")));
+        assert!(rows.iter().any(|row| row.label == "/mcps"));
+        assert!(!rows.iter().any(|row| row.label == "/mcp"));
+        assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
+    }
+
+    fn sample_skill(
+        name: &str,
+        enabled: bool,
+        user_invocable: bool,
+        hint: Option<&str>,
+        description: &str,
+    ) -> SkillInfo {
+        SkillInfo {
+            name: name.into(),
+            description: description.into(),
+            path: std::path::PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+            base_directory: std::path::PathBuf::from(format!("/tmp/{name}")),
+            source: "/tmp".into(),
+            hash: "h".into(),
+            enabled,
+            user_invocable,
+            disable_model_invocation: false,
+            argument_hint: hint.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn slash_matches_includes_skill_rows_after_builtins() {
+        let skills = vec![SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review ".into(),
+        }];
+        let names: Vec<_> = slash_matches_with("/re", &skills)
+            .into_iter()
+            .map(|e| e.command().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "/resume".to_string(),
+                "/rewind".to_string(),
+                "/always-approve".to_string(),
+                "/review".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn slash_static_table_excludes_mcp_and_skill() {
+        assert!(!slash_commands()
+            .iter()
+            .any(|e| e.command == "/mcp" || e.command == "/skill"));
+        assert!(slash_commands().iter().any(|e| e.command == "/mcps"));
+    }
+
+    #[test]
+    fn skill_slash_entries_filters_sorts_and_sets_tab() {
+        let skills = vec![
+            sample_skill("zeta", true, true, None, "Z last"),
+            sample_skill("review", true, true, Some("path"), "Review the diff."),
+            sample_skill("help", true, true, None, "must not collide"),
+            sample_skill("off", false, true, None, "disabled"),
+            sample_skill("silent", true, false, None, "model only"),
+        ];
+        let rows = skill_slash_entries(&skills);
+        let commands: Vec<_> = rows.iter().map(|row| row.command.as_str()).collect();
+        assert_eq!(commands, vec!["/review", "/zeta"]);
+        assert_eq!(rows[0].tab, "/review ");
+        assert_eq!(rows[0].help, "Review the diff.");
+        assert_eq!(rows[1].tab, "/zeta");
     }
 }

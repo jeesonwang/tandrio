@@ -189,6 +189,58 @@ pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::i
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SkillsDisabledError {
+    #[error("{0}")]
+    Io(String),
+    #[error("config is not valid TOML")]
+    InvalidToml,
+    #[error("skills.disabled is not an array")]
+    DisabledNotArray,
+}
+
+pub fn write_skills_disabled(
+    path: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), SkillsDisabledError> {
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(SkillsDisabledError::Io(err.to_string())),
+    };
+    let mut doc = match original.as_deref() {
+        None => toml_edit::DocumentMut::new(),
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| SkillsDisabledError::InvalidToml)?,
+    };
+    let skills = doc
+        .entry("skills")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let table = skills
+        .as_table_mut()
+        .ok_or(SkillsDisabledError::InvalidToml)?;
+    if table.contains_key("disabled") && !table["disabled"].is_array() {
+        return Err(SkillsDisabledError::DisabledNotArray);
+    }
+    let disabled = table
+        .entry("disabled")
+        .or_insert(toml_edit::value(toml_edit::Array::new()));
+    let arr = disabled
+        .as_array_mut()
+        .ok_or(SkillsDisabledError::DisabledNotArray)?;
+    if enabled {
+        arr.retain(|v| v.as_str() != Some(name));
+    } else if !arr.iter().any(|v| v.as_str() == Some(name)) {
+        arr.push(name);
+    }
+    let has_key =
+        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    write_config_atomic(path, &doc.to_string(), has_key)
+        .map_err(|err| SkillsDisabledError::Io(err.to_string()))
+}
+
 /// Priority: CLI flags > `NANOBUILD_*` env > toml > built-in defaults.
 pub fn load_config(
     cli: &Cli,

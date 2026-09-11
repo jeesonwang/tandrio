@@ -4,8 +4,8 @@ use std::sync::Arc;
 use clap::Parser;
 use nanobuild::{
     handle_clear, launch_plan, load_config, lookup_resume_path, resolve_resume_path, run,
-    session_policy_from_app_config, write_config_atomic, ApiBackend, AuthScheme, Cli, ConfigError,
-    EnvSnapshot, ResumeError,
+    session_policy_from_app_config, write_config_atomic, write_skills_disabled, ApiBackend,
+    AuthScheme, Cli, ConfigError, EnvSnapshot, ResumeError, SkillsDisabledError,
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
@@ -198,6 +198,57 @@ fn write_config_with_key_is_0600() {
             0o600
         );
     }
+}
+
+#[test]
+fn write_skills_disabled_preserves_comments_and_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# keep me\napi_key = \"x\"\n\n[skills]\n# paths stay\npaths = [\"~/extra\"]\n",
+    )
+    .unwrap();
+    write_skills_disabled(&path, "review", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# keep me"), "{text}");
+    assert!(text.contains("paths = [\"~/extra\"]"), "{text}");
+    assert!(text.contains("review"), "{text}");
+    write_skills_disabled(&path, "review", true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("disabled"), "{text}");
+    assert!(!text.contains("\"review\""), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn write_skills_disabled_rejects_non_array_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[skills]\ndisabled = \"review\"\n").unwrap();
+    let err = write_skills_disabled(&path, "other", false).unwrap_err();
+    assert!(matches!(err, SkillsDisabledError::DisabledNotArray));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[skills]\ndisabled = \"review\"\n"
+    );
+}
+
+#[test]
+fn write_skills_disabled_creates_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".nanobuild").join("config.toml");
+    write_skills_disabled(&path, "review", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[skills]"), "{text}");
+    assert!(text.contains("review"), "{text}");
 }
 
 #[test]

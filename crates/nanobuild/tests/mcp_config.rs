@@ -400,6 +400,7 @@ async fn interactive_new_wires_mcp_and_spawns_fixture() {
             first_prompt: None,
             max_turns: None,
             wiring,
+            config_path: None,
         },
         Some(input_rx),
     ));
@@ -432,6 +433,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             first_prompt: None,
             max_turns: None,
             wiring,
+            config_path: None,
         },
         Some(input_rx),
     ));

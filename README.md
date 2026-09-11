@@ -11,8 +11,8 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - Session UI (fullscreen TUI: slash overlay, Tab complete, single-key permission, token header; requires a TTY) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
 - Eight built-in tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow). `load_skill` is added only when the catalog has at least one model-invocable skill
-- MCP stdio and Streamable HTTP servers from personal `~/.nanobuild/config.toml` (default Ask; `/mcp` lists status, `/mcp reconnect <server>` reconnects when idle)
-- Local skills from `.nanobuild/skills`, `.agents/skills`, `~/.nanobuild/skills`, and `~/.agents/skills` (`/skills` lists, `/skills reload` rescans when idle, `/skill <name> [args]` or `/<name>` invokes)
+- MCP stdio and Streamable HTTP servers from personal `~/.nanobuild/config.toml` (default Ask; `/mcps` lists status, `/mcps reconnect <server>` reconnects when idle; `/mcp` is a hidden alias)
+- Local skills from `.nanobuild/skills`, `.agents/skills`, `~/.nanobuild/skills`, and `~/.agents/skills` (`/skills` lists, `/skills reload` rescans when idle, `/skills <name> [args]` or `/<name>` invokes; Space writes `[skills].disabled`)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
@@ -69,7 +69,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcp`, `/skills`, `/skill`, `/exit`). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a shortcuts overlay instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by first user prompt and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). The header shows used / window tokens once usage arrives. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcps`, `/skills`, `/exit`; `/mcp` is a hidden alias). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a shortcuts overlay instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by first user prompt and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). The header shows used / window tokens once usage arrives. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
 
 ## Configuration
 
@@ -172,6 +172,8 @@ MCP servers are declared only in personal `~/.nanobuild/config.toml`. This relea
 
 Each table key is the **server id**. It must be ASCII `[A-Za-z0-9_-]+`, must not contain `__`, and together with each tool name must fit `<server>__<tool>` (two segments, at most 64 characters). The model sees that qualified name; the RPC still uses the server's original tool name.
 
+`/mcps` lists cached status, tool counts, and the last redacted error without starting a connection. `/mcps reconnect <server>` reconnects that server when the session is idle; a running turn or in-flight extension op returns `busy`. `/mcp` is a hidden alias. Connecting still accepts Ctrl-C. Status, errors, Debug, and JSONL persist files omit URL query, header values, env values, bearer tokens, and config fingerprints.
+
 A server must set **either** `command` (stdio) **or** `url` (Streamable HTTP), never both. Unknown fields, illegal names, empty command/url, and out-of-range timeouts skip that server with a diagnostic; other servers still start. A TOML syntax error still fails the whole config.
 
 ```toml
@@ -230,12 +232,14 @@ In a session:
 
 | Command | Effect |
 | --- | --- |
-| `/mcp` | List cached status, tool counts, and the last redacted error. Does not connect. |
-| `/mcp reconnect <server>` | Close and reconnect that server when idle. A running turn returns `busy`. |
+| `/mcps` | List cached status, tool counts, and the last redacted error. Does not connect. |
+| `/mcps reconnect <server>` | Close and reconnect that server when idle. A running turn returns `busy`. |
 
 Status values: `disabled`, `connecting`, `ready`, `failed`, `auth required`, `stopped`. Connecting still accepts Ctrl-C. Session startup waits at most 30s with up to 4 concurrent connects; shutdown grace is 2s. `/rewind` cannot undo remote MCP side effects. Status, errors, Debug, and JSONL omit URL query, header values, env values, bearer tokens, and config fingerprints.
 
 Not in this release: MCP resources/prompts/sampling, MCP Apps, native image/audio forwarding, a shared connection pool, or writing MCP config back from slash commands.
+
+Joint automated verification (2026-09-09): `cargo test -p nanobuild-shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `nanobuild_mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcps` reconnect, `/skills review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
 
 ### Skills
 
@@ -289,11 +293,13 @@ Use ${SKILL_DIR}/references/checklist.md if it exists.
 | --- | --- | --- |
 | `name` | parent directory | `1..=64` chars of `[a-z0-9-]`, not starting or ending with `-`. |
 | `description` | first non-heading paragraph | Required in practice; empty body/description is invalid. Truncated to 512 Unicode characters. |
-| `user-invocable` | `true` | Whether `/skill <name>` and `/<name>` work. |
+| `user-invocable` | `true` | Whether `/skills <name>` and `/<name>` work. |
 | `disable-model-invocation` | `false` | `true` hides it from the model catalog and from `load_skill`. |
 | `argument-hint` | unset | Display-only hint. |
 
 `allowed-tools`, `model`, `effort`, `context`, `agent`, `hooks`, and frontmatter `paths` are reported as unused and never grant tools, change models, or execute.
+
+`/skills` lists name, description, source, enabled, and user/model eligibility plus diagnostics; it does not start a model turn. `/skills reload` rescans when idle and atomically adds or removes `load_skill` as model-invocable entries go 0↔N; a running turn returns `busy`. `/skills <name> [args]` is the explicit invoke path (use this for a skill named `help`). `/<name> [args]` works only after built-in commands miss, and only if that name is user-invocable. `/help` is always help. Space in the skills overlay writes `[skills].disabled`.
 
 `$ARGUMENTS` is replaced once with the invoke args. `${SKILL_DIR}` is replaced with the canonical skill directory. There is no command substitution and no `$ARGUMENTS[n]` expansion. Loading reads only that `SKILL.md` through the existing Read policy (explicit Deny still wins; Ask still prompts). Scripts and reference files are not auto-run; later `read_file` / `bash` / MCP calls use the normal permission path.
 
@@ -305,7 +311,7 @@ In a session:
 | --- | --- |
 | `/skills` | List name, description, source, enabled, user/model eligibility, and diagnostics. No model turn. |
 | `/skills reload` | Rescan when idle. A running turn returns `busy`. |
-| `/skill <name> [args]` | Explicit invoke (use this when the name collides with a builtin such as `help`). |
+| `/skills <name> [args]` | Explicit invoke (use this when the name collides with a builtin such as `help`). |
 | `/<name> [args]` | Works only after builtin slash commands miss, and only if the skill is user-invocable. `/help` is always help. |
 
 `/clear` rediscovers the catalog. `/resume` uses the current catalog for new loads and does not rewrite skill bodies already in history. After `/compact` drops an old body, the model can `load_skill` again.

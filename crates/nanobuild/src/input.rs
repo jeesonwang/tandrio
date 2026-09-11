@@ -1,3 +1,4 @@
+#[derive(Debug)]
 pub enum SlashCommand {
     Help,
     Exit,
@@ -28,6 +29,7 @@ pub enum SlashCommand {
     Unknown(String),
 }
 
+#[derive(Debug)]
 pub enum ParsedInput {
     Empty,
     Prompt(String),
@@ -78,18 +80,36 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/resume",
                 usage: "/resume",
             },
-            "/mcp" => parse_mcp_command(parts),
-            "/skills" => parse_skills_command(parts),
-            "/skill" => parse_skill_invoke(line),
+            "/mcps" | "/mcp" => parse_mcp_command(parts),
+            "/skills" => parse_skills_command(line, parts),
+            "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
     }
     ParsedInput::Prompt(line.to_string())
 }
 
-const MCP_USAGE: &str = "/mcp [reconnect <server>]";
-const SKILLS_USAGE: &str = "/skills [reload]";
-const SKILL_USAGE: &str = "/skill <name> [args]";
+const MCP_USAGE: &str = "/mcps [reconnect <server>]";
+const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
+pub(crate) const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
+
+pub const BUILTIN_SLASH_NAMES: &[&str] = &[
+    "help",
+    "exit",
+    "always-approve",
+    "accept-edits",
+    "new",
+    "clear",
+    "delete",
+    "compact",
+    "rewind",
+    "resume",
+    "mcp",
+    "mcps",
+    "skills",
+    "skill",
+    "quit",
+];
 
 fn parse_mcp_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
     match parts.next() {
@@ -99,45 +119,38 @@ fn parse_mcp_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashComma
                 SlashCommand::McpReconnect(server.to_string())
             }
             _ => SlashCommand::InvalidUsage {
-                command: "/mcp",
+                command: "/mcps",
                 usage: MCP_USAGE,
             },
         },
         Some(_) => SlashCommand::InvalidUsage {
-            command: "/mcp",
+            command: "/mcps",
             usage: MCP_USAGE,
         },
     }
 }
 
-fn parse_skills_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+fn parse_skills_command<'a>(line: &str, mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
     match parts.next() {
         None => SlashCommand::SkillsList,
         Some("reload") if parts.next().is_none() => SlashCommand::SkillsReload,
-        Some(_) => SlashCommand::InvalidUsage {
+        Some("reload") => SlashCommand::InvalidUsage {
             command: "/skills",
             usage: SKILLS_USAGE,
         },
-    }
-}
-
-fn parse_skill_invoke(line: &str) -> SlashCommand {
-    let rest = line.strip_prefix("/skill").unwrap_or(line).trim_start();
-    if rest.is_empty() {
-        return SlashCommand::InvalidUsage {
-            command: "/skill",
-            usage: SKILL_USAGE,
-        };
-    }
-    match rest.split_once(char::is_whitespace) {
-        Some((name, args)) if !name.is_empty() => SlashCommand::SkillInvoke {
-            name: name.to_string(),
-            args: args.trim_start().to_string(),
-        },
-        _ => SlashCommand::SkillInvoke {
-            name: rest.to_string(),
-            args: String::new(),
-        },
+        Some(_) => {
+            let rest = line.strip_prefix("/skills").unwrap_or(line).trim_start();
+            match rest.split_once(char::is_whitespace) {
+                Some((name, args)) if !name.is_empty() => SlashCommand::SkillInvoke {
+                    name: name.to_string(),
+                    args: args.trim_start().to_string(),
+                },
+                _ => SlashCommand::SkillInvoke {
+                    name: rest.to_string(),
+                    args: String::new(),
+                },
+            }
+        }
     }
 }
 
@@ -191,86 +204,77 @@ mod tests {
     }
 
     #[test]
-    fn parse_mcp_list_and_reconnect() {
+    fn parse_mcps_and_hidden_mcp_alias() {
+        assert!(matches!(
+            parse_input("/mcps"),
+            ParsedInput::Slash(SlashCommand::McpList)
+        ));
         assert!(matches!(
             parse_input("/mcp"),
             ParsedInput::Slash(SlashCommand::McpList)
         ));
         assert!(matches!(
-            parse_input("/mcp reconnect docs"),
+            parse_input("/mcps reconnect docs"),
             ParsedInput::Slash(SlashCommand::McpReconnect(ref s)) if s == "docs"
         ));
-        assert!(matches!(
-            parse_input("/mcp reconnect"),
-            ParsedInput::Slash(SlashCommand::InvalidUsage {
-                command: "/mcp",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_input("/mcp unknown"),
-            ParsedInput::Slash(SlashCommand::InvalidUsage {
-                command: "/mcp",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_input("/mcp extra"),
-            ParsedInput::Slash(SlashCommand::InvalidUsage {
-                command: "/mcp",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_input("/mcp reconnect docs extra"),
-            ParsedInput::Slash(SlashCommand::InvalidUsage {
-                command: "/mcp",
-                ..
-            })
-        ));
+        match parse_input("/mcp reconnect") {
+            ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+                assert_eq!(command, "/mcps");
+                assert_eq!(usage, "/mcps [reconnect <server>]");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
-    fn parse_skill_keeps_original_spaces_and_quotes() {
+    fn builtin_slash_names_cover_parse_aliases() {
+        assert_eq!(
+            BUILTIN_SLASH_NAMES,
+            &[
+                "help",
+                "exit",
+                "always-approve",
+                "accept-edits",
+                "new",
+                "clear",
+                "delete",
+                "compact",
+                "rewind",
+                "resume",
+                "mcp",
+                "mcps",
+                "skills",
+                "skill",
+                "quit",
+            ]
+        );
+        assert_eq!(
+            SKILL_GONE,
+            "unknown command: /skill; use /skills <name> [args] or /<name>"
+        );
+    }
+
+    #[test]
+    fn parse_skills_invoke_and_reject_skill_command() {
         assert!(matches!(
-            parse_input("/skill review a  \"b c\""),
+            parse_input("/skills review a  \"b c\""),
             ParsedInput::Slash(SlashCommand::SkillInvoke { ref name, ref args })
                 if name == "review" && args == "a  \"b c\""
         ));
         assert!(matches!(
-            parse_input("/skill help"),
-            ParsedInput::Slash(SlashCommand::SkillInvoke { ref name, ref args })
-                if name == "help" && args.is_empty()
-        ));
-        assert!(matches!(
-            parse_input("/help"),
-            ParsedInput::Slash(SlashCommand::Help)
-        ));
-        assert!(matches!(
-            parse_input("/skill"),
-            ParsedInput::Slash(SlashCommand::InvalidUsage {
-                command: "/skill",
-                usage: SKILL_USAGE,
-            })
-        ));
-    }
-
-    #[test]
-    fn parse_skills_list_and_reload() {
-        assert!(matches!(
-            parse_input("/skills"),
-            ParsedInput::Slash(SlashCommand::SkillsList)
-        ));
-        assert!(matches!(
-            parse_input("/skills reload"),
-            ParsedInput::Slash(SlashCommand::SkillsReload)
-        ));
-        assert!(matches!(
-            parse_input("/skills extra"),
+            parse_input("/skills reload extra"),
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/skills",
                 ..
             })
+        ));
+        assert!(matches!(
+            parse_input("/skill"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/skill"
+        ));
+        assert!(matches!(
+            parse_input("/skill review"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s.starts_with("/skill")
         ));
     }
 

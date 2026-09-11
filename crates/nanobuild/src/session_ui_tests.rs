@@ -9,19 +9,20 @@ use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
     run_session_loop_with_factory, run_session_ui_with_input, DeleteOverlay, InputEvent,
-    PreparedSession, PromptQueueView, RewindOverlay, SessionFactory, SessionPickerEntry,
-    TerminalEvents, UiOperation,
+    McpsOverlay, PreparedSession, PromptQueueView, RewindOverlay, SessionFactory,
+    SessionPickerEntry, SkillsOverlay, TerminalEvents, UiOperation,
 };
-use crate::tui::{NullView, SessionView, SystemKind};
+use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
 use nanobuild_mcp::{McpServerInfo, McpServerStatus};
 use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    session_event_channel, AgentHost, HostError, RewindReport, SamplerConfig, SessionCommand,
-    SessionEvent, SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
+    session_event_channel, AgentHost, ExtensionOps, HostError, RewindReport, SamplerConfig,
+    SessionCommand, SessionEvent, SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
 };
+use nanobuild_skills::{discover, DiscoveryRoots, SkillsConfig};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
@@ -216,6 +217,15 @@ impl SessionView for RecordingView {
         self.toasts.lock().expect("toasts").push(text.to_string());
         self.inner.toast(text, _duration);
     }
+    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
+        self.inner.set_mcps_overlay(overlay)
+    }
+    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        self.inner.set_skills_overlay(overlay)
+    }
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        self.inner.set_skill_slash_entries(entries);
+    }
 }
 
 impl TerminalEvents for RecordingView {
@@ -312,7 +322,8 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -391,7 +402,8 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -545,9 +557,13 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::SkillsReload)
     ));
     assert!(matches!(
-        parse_input("/skill review a  \"b c\""),
+        parse_input("/skills review a  \"b c\""),
         ParsedInput::Slash(SlashCommand::SkillInvoke { ref name, ref args })
             if name == "review" && args == "a  \"b c\""
+    ));
+    assert!(matches!(
+        parse_input("/skill"),
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/skill"
     ));
     assert!(matches!(
         parse_input("/help"),
@@ -1718,7 +1734,8 @@ fn spawn_latched_compact_handle(
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -1965,7 +1982,8 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -2633,7 +2651,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -2701,7 +2720,8 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -2766,7 +2786,8 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -2819,7 +2840,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -2876,7 +2898,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -3235,7 +3258,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -3387,6 +3411,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     reconnect_count.fetch_add(1, Ordering::SeqCst);
                     held = Some(respond_to);
                 }
+                SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -3504,6 +3531,92 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
 }
 
 #[tokio::test]
+async fn hanging_mcp_reconnect_second_submit_is_busy() {
+    let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/mcp reconnect docs".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while reconnects.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first reconnect must be submitted");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("reconnecting docs"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reconnect start must be visible");
+
+    input_tx
+        .send(InputEvent::McpsReconnect {
+            server: "docs".into(),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("busy"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("in-flight mcp_rx must report busy");
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        1,
+        "second reconnect must not overwrite the in-flight oneshot"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging reconnect")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
 async fn stale_epoch_mcp_status_after_clear_does_not_update_new_session() {
     let (handle, inject, _, _) = spawn_hanging_reconnect_handle();
     let cleared = Arc::new(AtomicUsize::new(0));
@@ -3591,6 +3704,24 @@ async fn stale_epoch_mcp_status_after_clear_does_not_update_new_session() {
 }
 
 fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(".nanobuild").join("skills").join("review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review the diff.\n---\nbody\n",
+    )
+    .unwrap();
+    let catalog = discover(
+        &DiscoveryRoots {
+            cwd: dir.path().to_path_buf(),
+            ..Default::default()
+        },
+        &SkillsConfig::default(),
+    )
+    .expect("discover review skill");
+    let extensions = ExtensionOps::disabled();
+    extensions.replace_skills(Arc::new(catalog));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = session_event_channel();
     let skills = Arc::new(AtomicUsize::new(0));
@@ -3630,7 +3761,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
-                | SessionCommand::SkillsReload { respond_to, .. } => {
+                | SessionCommand::SkillsReload { respond_to, .. }
+                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::ExtensionCompleted { .. }
@@ -3648,7 +3780,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
             PathBuf::from("/tmp"),
             PathBuf::from("/tmp/hang-skill.jsonl"),
             Arc::new(AtomicPermission::deny_by_default()),
-        ),
+        )
+        .with_extensions(extensions),
         skills,
         prompts,
     )
@@ -3744,6 +3877,86 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
 }
 
 #[tokio::test]
+async fn hanging_skills_reload_second_submit_is_busy() {
+    let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx.send(InputEvent::SkillsReload).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while reconnects.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first reload must be submitted");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("reloading skills"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reload start must be visible");
+
+    input_tx.send(InputEvent::SkillsReload).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("busy"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("in-flight skills_rx must report busy");
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        1,
+        "second reload must not overwrite the in-flight oneshot"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging reload")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
 async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     let (handle, skills, prompts) = spawn_hanging_skill_handle();
     let events = handle.subscribe().unwrap();
@@ -3772,7 +3985,7 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     });
 
     input_tx
-        .send(InputEvent::Line("/skill review src".into()))
+        .send(InputEvent::Line("/skills review src".into()))
         .unwrap();
     timeout(Duration::from_secs(2), async {
         while skills.load(Ordering::SeqCst) < 1 {
@@ -3815,6 +4028,173 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     let code = timeout(Duration::from_secs(2), ui)
         .await
         .expect("quit must not wait for hanging skill load")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn mcps_lists_without_single_line_dump() {
+    let (handle, _inject, _, _) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx.send(InputEvent::Line("/mcps".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let lines = systems.lock().expect("systems").join("\n");
+            if lines.contains("No MCP servers configured") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mcps fallback table");
+    let lines = systems.lock().expect("systems").join("\n");
+    assert!(lines.contains("No MCP servers configured"), "{lines}");
+    assert!(lines.contains("[mcp_servers.<name>]"), "{lines}");
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn skills_unknown_does_not_echo_user() {
+    let (handle, _inject, _, _) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let turn_ended = view.turn_ended.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/skills nosuch".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("unknown skill: nosuch"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("unknown skill must be reported without submitting a turn");
+    assert_eq!(turn_ended.load(Ordering::SeqCst), 0);
+    let lines = systems.lock().expect("systems").join("\n");
+    assert!(lines.contains("unknown skill: nosuch"), "{lines}");
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn skill_command_prints_migration_hint() {
+    let (handle, _inject, _, _) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let turn_ended = view.turn_ended.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/skill review".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("use /skills <name> [args] or /<name>"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("deleted /skill must print the migration hint");
+    let lines = systems.lock().expect("systems").join("\n");
+    assert!(
+        lines.contains("use /skills <name> [args] or /<name>"),
+        "{lines}"
+    );
+    assert_eq!(turn_ended.load(Ordering::SeqCst), 0);
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
         .expect("ui task");
     assert_eq!(code, 0);
 }

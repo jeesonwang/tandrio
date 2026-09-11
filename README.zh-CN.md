@@ -11,8 +11,8 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
 - 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）。仅当目录里至少有一条模型可调用 Skill 时才加入 `load_skill`
-- 从个人 `~/.nanobuild/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcp` 列出状态，`/mcp reconnect <server>` 在空闲时重连）
-- 本地 Skill：`.nanobuild/skills`、`.agents/skills`、`~/.nanobuild/skills`、`~/.agents/skills`（`/skills` 列表，`/skills reload` 空闲时重扫，`/skill <name> [args]` 或 `/<name>` 调用）
+- 从个人 `~/.nanobuild/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcps` 列出状态，`/mcps reconnect <server>` 在空闲时重连；`/mcp` 是隐藏别名）
+- 本地 Skill：`.nanobuild/skills`、`.agents/skills`、`~/.nanobuild/skills`、`~/.agents/skills`（`/skills` 列表，`/skills reload` 空闲时重扫，`/skills <name> [args]` 或 `/<name>` 调用；Space 写入 `[skills].disabled`）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
@@ -69,7 +69,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcp`、`/skills`、`/skill`、`/exit`）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开快捷键叠层，不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按首条用户句和相对 mtime 列出其它会话；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。顶栏在收到用量后显示 used / window token。footer 会随叠层补上操作 hint。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开快捷键叠层，不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按首条用户句和相对 mtime 列出其它会话；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。顶栏在收到用量后显示 used / window token。footer 会随叠层补上操作 hint。
 
 ## 配置
 
@@ -172,6 +172,8 @@ MCP 服务器只写在个人 `~/.nanobuild/config.toml`。本版本不读仓库 
 
 每个表名是 **server id**：ASCII `[A-Za-z0-9_-]+`，不得含 `__`，与工具名拼成 `<server>__<tool>`（两段、合计最多 64 字符）。模型看到的是这个限定名；发给服务器的仍是原始 tool name。
 
+`/mcps` 列出缓存中的状态、工具数量和最近一次脱敏错误，不会触发连接。`/mcps reconnect <server>` 仅在空闲时重连该服务器；正在运行的 turn 或已有扩展操作会返回 `busy`。`/mcp` 是隐藏别名。Connecting 时 Ctrl-C 仍可取消。状态、错误、Debug 和 JSONL 持久化文件都不包含 URL query、头值、环境变量值、bearer token 和配置指纹。
+
 每个服务器必须且只能设置 **`command`（stdio）或 `url`（Streamable HTTP）**。未知字段、非法名、空 command/url、超时越界会跳过该条并留下诊断，其他服务器继续启动。TOML 语法错误仍会让整份配置失败。
 
 ```toml
@@ -230,12 +232,14 @@ action = "allow"
 
 | 命令 | 作用 |
 | --- | --- |
-| `/mcp` | 列出缓存中的状态、工具数量和最近一次脱敏错误。不触发连接。 |
-| `/mcp reconnect <server>` | 空闲时关闭并重连该服务器。turn 进行中返回 `busy`。 |
+| `/mcps` | 列出缓存中的状态、工具数量和最近一次脱敏错误。不触发连接。 |
+| `/mcps reconnect <server>` | 空闲时关闭并重连该服务器。turn 进行中返回 `busy`。 |
 
 状态：`disabled`、`connecting`、`ready`、`failed`、`auth required`、`stopped`。Connecting 时 Ctrl-C 仍可取消。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。`/rewind` 不能撤销远端 MCP 副作用。状态、错误、Debug 和 JSONL 都不包含 URL query、头值、环境变量值、bearer token 和配置指纹。
 
 本版本没有：MCP resources/prompts/sampling、MCP Apps、图像/音频原生转发、跨会话连接池，也不能用斜杠命令回写 MCP 配置。
+
+联合自动化验证（2026-09-09）：`cargo test -p nanobuild-shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `nanobuild_mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcps` reconnect、`/skills review`、Ctrl-C、clear/resume 和窄终端布局。
 
 ### Skill
 
@@ -289,11 +293,13 @@ disable-model-invocation: false
 | --- | --- | --- |
 | `name` | 父目录名 | `1..=64` 个 `[a-z0-9-]`，首尾不能是 `-`。 |
 | `description` | 正文第一个非标题段落 | 实际必填；空正文/空描述无效。最多 512 个 Unicode 字符。 |
-| `user-invocable` | `true` | `/skill <name>` 和 `/<name>` 是否可用。 |
+| `user-invocable` | `true` | `/skills <name>` 和 `/<name>` 是否可用。 |
 | `disable-model-invocation` | `false` | `true` 时不进模型目录，也不走 `load_skill`。 |
 | `argument-hint` | 无 | 仅展示。 |
 
 `allowed-tools`、`model`、`effort`、`context`、`agent`、`hooks` 以及 frontmatter 里的 `paths` 会记入「首期未应用」，绝不会赋权、换模型或执行。
+
+`/skills` 列出名称、描述、来源、enabled、用户/模型资格和诊断，不开启模型 turn。`/skills reload` 仅在空闲时重扫，并按模型可调用条目 0↔N 原子增删 `load_skill`；运行中返回 `busy`。`/skills <name> [args]` 是显式入口（与 `/help` 同名的 Skill 只能这样调用）。`/<name> [args]` 仅在内置命令未命中且该名称用户可调用时生效。`/help` 始终是帮助。Skills 叠层上的 Space 会写入 `[skills].disabled`。
 
 `$ARGUMENTS` 只替换一次为调用参数。`${SKILL_DIR}` 替换为 Skill 的 canonical 目录。没有命令替换，也没有 `$ARGUMENTS[n]` 展开。加载只通过现有 Read 策略读取该 `SKILL.md`（显式 Deny 始终有效，Ask 仍会提问）。脚本和参考文件不会自动跑；之后的 `read_file` / `bash` / MCP 仍走原来的权限链。
 
@@ -305,7 +311,7 @@ disable-model-invocation: false
 | --- | --- |
 | `/skills` | 列出名称、描述、来源、enabled、用户/模型资格和诊断。不开启模型 turn。 |
 | `/skills reload` | 空闲时重扫。turn 进行中返回 `busy`。 |
-| `/skill <name> [args]` | 显式入口（与内置命令同名时必须用这条，例如 `help`）。 |
+| `/skills <name> [args]` | 显式入口（与内置命令同名时必须用这条，例如 `help`）。 |
 | `/<name> [args]` | 仅在内置斜杠未命中、且该 Skill 用户可调用时生效。`/help` 始终是帮助。 |
 
 `/clear` 会重建 catalog。`/resume` 用当前目录做新加载，不改写历史里已保存的正文。`/compact` 丢掉旧正文后，模型可以再次 `load_skill`。

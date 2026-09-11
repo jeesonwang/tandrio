@@ -449,6 +449,18 @@ impl ExtensionOps {
         self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn set_skill_enabled(&self, name: &str, enabled: bool) {
+        {
+            let mut config = self.inner.skills_config.lock().expect("skills_config");
+            if enabled {
+                config.disabled.retain(|n| n != name);
+            } else if !config.disabled.iter().any(|n| n == name) {
+                config.disabled.push(name.to_string());
+            }
+        }
+        self.replace_skills(Arc::new(self.skills().with_skill_enabled(name, enabled)));
+    }
+
     pub fn configure_skills(
         &self,
         config: SkillsConfig,
