@@ -18,7 +18,9 @@ use nanobuild_tools::PermissionDecision;
 use nanobuild_types::ConversationItem;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::config::write_skills_disabled;
+use crate::config::{
+    load_model_catalog, write_skills_disabled, ModelCatalogEntry, ModelCatalogLoad,
+};
 use crate::extensions_ui::{format_mcp_status, format_skills_status, mcp_tools_by_server};
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
@@ -141,6 +143,26 @@ pub struct CopyOverlay {
 pub struct StatusOverlay {
     pub selected: usize,
     pub lines: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOverlay {
+    pub selected: usize,
+    pub current: String,
+    pub entries: Vec<ModelCatalogEntry>,
+}
+
+pub(crate) fn model_overlay_from(catalog: &ModelCatalogLoad, current: &str) -> ModelOverlay {
+    let selected = catalog
+        .entries
+        .iter()
+        .position(|entry| entry.id == current)
+        .unwrap_or(0);
+    ModelOverlay {
+        selected,
+        current: current.to_string(),
+        entries: catalog.entries.clone(),
+    }
 }
 
 struct StatusSnapshot {
@@ -1032,6 +1054,11 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
         auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
         base_url: sampler.base_url.clone(),
     };
+    let mut model_catalog = match config_path.as_deref() {
+        Some(path) => load_model_catalog(path, &sampler.model)
+            .unwrap_or_else(|_| current_only_catalog(&sampler.model)),
+        None => current_only_catalog(&sampler.model),
+    };
     view.set_queue(&queue);
     view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));
 
@@ -1381,7 +1408,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut pending_line,
                         &mut replace_phase,
                         &factory,
-                        &status_snapshot,
+                        &mut status_snapshot,
+                        &mut model_catalog,
                         view,
                     )
                     .await
@@ -1430,7 +1458,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut pending_line,
                             &mut replace_phase,
                             &factory,
-                            &status_snapshot,
+                            &mut status_snapshot,
+                            &mut model_catalog,
                             view,
                         )
                         .await
@@ -1547,6 +1576,142 @@ fn handle_status_command(
         for (label, value) in &overlay.lines {
             view.system(&format!("{label}  {value}"), SystemKind::Info);
         }
+    }
+}
+
+fn current_only_catalog(current_model: &str) -> ModelCatalogLoad {
+    ModelCatalogLoad {
+        entries: vec![ModelCatalogEntry {
+            id: current_model.to_string(),
+            name: current_model.to_string(),
+            context_window: None,
+            max_completion_tokens: None,
+        }],
+        warnings: Vec::new(),
+    }
+}
+
+fn model_notice(view: &mut dyn SessionView, text: &str) {
+    if view.hosts_extension_overlays() {
+        view.toast(text, Duration::from_secs(2));
+    } else {
+        view.system(text, SystemKind::Error);
+    }
+}
+
+fn reload_model_catalog(
+    path: Option<&Path>,
+    current_model: &str,
+    catalog: &mut ModelCatalogLoad,
+    view: &mut dyn SessionView,
+) {
+    let loaded = match path {
+        None => Ok(current_only_catalog(current_model)),
+        Some(path) => load_model_catalog(path, current_model),
+    };
+    match loaded {
+        Ok(loaded) => {
+            for warning in &loaded.warnings {
+                model_notice(view, warning);
+            }
+            *catalog = loaded;
+        }
+        Err(err) => {
+            model_notice(view, &format!("config.toml: {err}"));
+            if catalog.entries.is_empty() {
+                *catalog = current_only_catalog(current_model);
+            }
+        }
+    }
+}
+
+fn dump_model_catalog(view: &mut dyn SessionView, overlay: &ModelOverlay) {
+    for entry in &overlay.entries {
+        let line = if entry.id == overlay.current {
+            format!("› {}", entry.id)
+        } else {
+            entry.id.clone()
+        };
+        view.system(&line, SystemKind::Info);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_model_command(
+    handle: &SessionHandle,
+    id: Option<String>,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    config_path: Option<&Path>,
+    catalog: &mut ModelCatalogLoad,
+    status: &mut StatusSnapshot,
+    view: &mut dyn SessionView,
+) {
+    match id {
+        None => {
+            reload_model_catalog(config_path, &status.model, catalog, view);
+            let overlay = model_overlay_from(catalog, &status.model);
+            if !view.set_model_overlay(Some(overlay.clone())) {
+                dump_model_catalog(view, &overlay);
+            }
+        }
+        Some(id) => {
+            apply_model_id(
+                handle, &id, queue, compact_rx, rewind_rx, skills_rx, catalog, status, view,
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_model_id(
+    handle: &SessionHandle,
+    id: &str,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    catalog: &ModelCatalogLoad,
+    status: &mut StatusSnapshot,
+    view: &mut dyn SessionView,
+) {
+    if id == status.model {
+        let _ = view.set_model_overlay(None);
+        return;
+    }
+    let Some(entry) = catalog.entries.iter().find(|entry| entry.id == id).cloned() else {
+        model_notice(view, "unknown model");
+        return;
+    };
+    if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() {
+        model_notice(view, "busy");
+        return;
+    }
+    match handle
+        .set_model(
+            entry.id.clone(),
+            entry.context_window,
+            entry.max_completion_tokens,
+        )
+        .await
+    {
+        Ok(()) => {
+            status.model = entry.id.clone();
+            view.set_model(&entry.id);
+            if let Some(window) = entry.context_window {
+                status.context_window = window;
+                view.set_context_window(window);
+            }
+            let _ = view.set_model_overlay(None);
+            if !view.hosts_extension_overlays() {
+                view.system(&format!("model {}", entry.id), SystemKind::Info);
+            }
+        }
+        Err(err) if err == "busy" => model_notice(view, "busy"),
+        Err(err) => model_notice(view, &err),
     }
 }
 
@@ -1686,6 +1851,9 @@ fn apply_replaced_session_to_view(
     view.set_delete_overlay(None);
     let _ = view.set_mcps_overlay(None);
     let _ = view.set_skills_overlay(None);
+    let _ = view.set_copy_overlay(None);
+    let _ = view.set_status_overlay(None);
+    let _ = view.set_model_overlay(None);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);
@@ -2164,7 +2332,8 @@ async fn dispatch_input(
     pending_line: &mut Option<String>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
-    status: &StatusSnapshot,
+    status: &mut StatusSnapshot,
+    catalog: &mut ModelCatalogLoad,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     match input {
@@ -2187,6 +2356,7 @@ async fn dispatch_input(
                 skills_rx,
                 skills_cache,
                 overlays,
+                config_path,
                 delete_overlay_open,
                 pending_rewind,
                 after_cancel,
@@ -2194,6 +2364,7 @@ async fn dispatch_input(
                 replace_phase,
                 factory,
                 status,
+                catalog,
                 view,
             )
             .await
@@ -2433,13 +2604,15 @@ async fn handle_line(
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &[SkillInfo],
     overlays: &mut McpsSkillsUi,
+    config_path: Option<&Path>,
     delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
     pending_line: &mut Option<String>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
-    status: &StatusSnapshot,
+    status: &mut StatusSnapshot,
+    catalog: &mut ModelCatalogLoad,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     if let Some(PendingRewind { target }) = *pending_rewind {
@@ -2689,7 +2862,21 @@ async fn handle_line(
         ParsedInput::Slash(SlashCommand::Status) => {
             handle_status_command(handle, permission, status, view);
         }
-        ParsedInput::Slash(SlashCommand::Model { .. }) => {}
+        ParsedInput::Slash(SlashCommand::Model { id }) => {
+            handle_model_command(
+                handle,
+                id,
+                queue,
+                compact_rx,
+                rewind_rx,
+                skills_rx,
+                config_path,
+                catalog,
+                status,
+                view,
+            )
+            .await;
+        }
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
                 &format!("invalid usage for {command}; usage: {usage}"),
@@ -3272,6 +3459,426 @@ mod tests {
             skills[0].enabled,
             "busy toggle must not change the live catalog"
         );
+    }
+
+    struct ModelProbe {
+        inner: NullView,
+        toasts: Vec<String>,
+        systems: Vec<String>,
+        overlay: Option<ModelOverlay>,
+        model: Option<String>,
+        context_window: Option<u64>,
+        hosted: bool,
+    }
+
+    impl ModelProbe {
+        fn hosted() -> Self {
+            Self {
+                inner: NullView::default(),
+                toasts: Vec::new(),
+                systems: Vec::new(),
+                overlay: None,
+                model: None,
+                context_window: None,
+                hosted: true,
+            }
+        }
+
+        fn null() -> Self {
+            Self {
+                hosted: false,
+                ..Self::hosted()
+            }
+        }
+    }
+
+    impl SessionView for ModelProbe {
+        fn echo_user(&mut self, text: &str) {
+            self.inner.echo_user(text);
+        }
+        fn begin_turn(&mut self) {
+            self.inner.begin_turn();
+        }
+        fn apply_event(&mut self, event: &SessionEvent) {
+            self.inner.apply_event(event);
+        }
+        fn system(&mut self, text: &str, kind: SystemKind) {
+            self.systems.push(text.to_string());
+            self.inner.system(text, kind);
+        }
+        fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+            self.inner.set_permission_ask(ask);
+        }
+        fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
+            self.inner.set_rewind_overlay(overlay);
+        }
+        fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
+            self.inner.set_delete_overlay(overlay);
+        }
+        fn permission_resolved(&mut self, allowed: bool) {
+            self.inner.permission_resolved(allowed);
+        }
+        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+            self.inner.set_permission_mode(bypass, accept_edits);
+        }
+        fn set_cancelling(&mut self) {
+            self.inner.set_cancelling();
+        }
+        fn set_queue(&mut self, queue: &PromptQueueView) {
+            self.inner.set_queue(queue);
+        }
+        fn set_model(&mut self, model: &str) {
+            self.model = Some(model.to_string());
+            self.inner.set_model(model);
+        }
+        fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
+            self.inner.set_header(branch, cwd);
+        }
+        fn set_context_window(&mut self, window: u64) {
+            self.context_window = Some(window);
+            self.inner.set_context_window(window);
+        }
+        fn replace_items(&mut self, items: &[ConversationItem]) {
+            self.inner.replace_items(items);
+        }
+        fn reset_usage(&mut self) {
+            self.inner.reset_usage();
+        }
+        fn tick(&mut self, now: Instant) {
+            self.inner.tick(now);
+        }
+        fn input_is_empty(&self) -> bool {
+            self.inner.input_is_empty()
+        }
+        fn clear_input(&mut self) {
+            self.inner.clear_input();
+        }
+        fn set_input(&mut self, text: &str) {
+            self.inner.set_input(text);
+        }
+        fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+            self.inner.set_ui_operation(operation);
+        }
+        fn set_session_replace_pending(&mut self, pending: bool) {
+            self.inner.set_session_replace_pending(pending);
+        }
+        fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
+            self.inner.set_session_picker(entries);
+        }
+        fn toast(&mut self, text: &str, duration: Duration) {
+            self.toasts.push(text.to_string());
+            self.inner.toast(text, duration);
+        }
+        fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+            self.overlay = overlay;
+            self.hosted
+        }
+        fn hosts_extension_overlays(&self) -> bool {
+            self.hosted
+        }
+    }
+
+    fn fallback_catalog(current: &str) -> ModelCatalogLoad {
+        ModelCatalogLoad {
+            entries: vec![ModelCatalogEntry {
+                id: current.to_string(),
+                name: current.to_string(),
+                context_window: None,
+                max_completion_tokens: None,
+            }],
+            warnings: Vec::new(),
+        }
+    }
+
+    fn write_home_config(home: &Path, contents: &str) -> PathBuf {
+        let path = crate::config::config_path(home);
+        std::fs::create_dir_all(path.parent().expect("config dir")).expect("mkdir");
+        std::fs::write(&path, contents).expect("write config");
+        path
+    }
+
+    fn sample_status(model: &str) -> StatusSnapshot {
+        StatusSnapshot {
+            model: model.to_string(),
+            used_tokens: None,
+            context_window: 256_000,
+            auto_compact_threshold_percent: 85,
+            base_url: "https://api.example.com/v1".into(),
+        }
+    }
+
+    #[test]
+    fn model_catalog_reload_sees_new_toml_without_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+model = "grok-4"
+"#,
+        );
+        let mut catalog = load_model_catalog(&path, "grok-4").unwrap();
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].id, "grok-4");
+
+        std::fs::write(
+            &path,
+            r#"
+[[models]]
+id = "grok-4"
+name = "Grok 4"
+
+[[models]]
+id = "grok-3"
+name = "Grok 3"
+"#,
+        )
+        .unwrap();
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(
+            catalog
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["grok-4", "grok-3"]
+        );
+        assert!(
+            view.toasts.is_empty(),
+            "successful reload without duplicates must not toast: {:?}",
+            view.toasts
+        );
+    }
+
+    #[tokio::test]
+    async fn model_unknown_id_toasts_unknown_model() {
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut catalog = fallback_catalog("grok-4");
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("nope".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(view.toasts, vec!["unknown model".to_string()]);
+        assert_eq!(status.model, "grok-4");
+        assert!(view.model.is_none());
+    }
+
+    #[tokio::test]
+    async fn model_busy_toasts_busy() {
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut catalog = ModelCatalogLoad {
+            entries: vec![
+                ModelCatalogEntry {
+                    id: "grok-4".into(),
+                    name: "grok-4".into(),
+                    context_window: None,
+                    max_completion_tokens: None,
+                },
+                ModelCatalogEntry {
+                    id: "grok-3".into(),
+                    name: "grok-3".into(),
+                    context_window: None,
+                    max_completion_tokens: None,
+                },
+            ],
+            warnings: Vec::new(),
+        };
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        let queue = PromptQueueView {
+            running_prompt_id: Some("turn-1".into()),
+            queued_count: 0,
+        };
+        handle_model_command(
+            &handle,
+            Some("grok-3".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(view.toasts, vec!["busy".to_string()]);
+        assert_eq!(status.model, "grok-4");
+        assert!(view.model.is_none());
+    }
+
+    #[test]
+    fn model_missing_catalog_is_current_only_no_toast() {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::config::config_path(home.path());
+        let mut catalog = fallback_catalog("grok-4");
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].id, "grok-4");
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[test]
+    fn model_bad_toml_keeps_last_catalog_and_toasts() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-3"
+"#,
+        );
+        let mut catalog = load_model_catalog(&path, "grok-4").unwrap();
+        assert_eq!(catalog.entries.len(), 2);
+        std::fs::write(&path, "[[[ not toml").unwrap();
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(
+            catalog.entries.len(),
+            2,
+            "bad toml must keep last good catalog"
+        );
+        assert_eq!(view.toasts, vec!["config.toml: invalid TOML".to_string()]);
+    }
+
+    #[test]
+    fn model_duplicate_warning_toasts_once() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-4"
+name = "Grok 4 last"
+"#,
+        );
+        let mut catalog = fallback_catalog("grok-4");
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].name, "Grok 4 last");
+        assert_eq!(view.toasts, vec!["duplicate model id: grok-4".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn model_switch_updates_status_snapshot_and_footer() {
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SetModel {
+                    model,
+                    context_window,
+                    max_completion_tokens,
+                    respond_to,
+                } = cmd
+                {
+                    assert_eq!(model, "grok-3");
+                    assert_eq!(context_window, Some(128_000));
+                    assert_eq!(max_completion_tokens, Some(4096));
+                    let _ = respond_to.send(Ok(()));
+                }
+            }
+        });
+        let mut catalog = ModelCatalogLoad {
+            entries: vec![
+                ModelCatalogEntry {
+                    id: "grok-4".into(),
+                    name: "Grok 4".into(),
+                    context_window: Some(256_000),
+                    max_completion_tokens: Some(8192),
+                },
+                ModelCatalogEntry {
+                    id: "grok-3".into(),
+                    name: "Grok 3".into(),
+                    context_window: Some(128_000),
+                    max_completion_tokens: Some(4096),
+                },
+            ],
+            warnings: Vec::new(),
+        };
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        view.overlay = Some(model_overlay_from(&catalog, "grok-4"));
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("grok-3".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(status.model, "grok-3");
+        assert_eq!(status.context_window, 128_000);
+        assert_eq!(view.model.as_deref(), Some("grok-3"));
+        assert_eq!(view.context_window, Some(128_000));
+        assert!(view.overlay.is_none(), "successful switch closes the card");
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[tokio::test]
+    async fn null_view_model_lists_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-3"
+"#,
+        );
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut catalog = fallback_catalog("grok-4");
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::null();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            Some(path.as_path()),
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert!(
+            view.systems.iter().any(|line| line.contains("› grok-4")),
+            "{:?}",
+            view.systems
+        );
+        assert!(
+            view.systems.iter().any(|line| line.contains("grok-3")),
+            "{:?}",
+            view.systems
+        );
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
     }
 
     #[test]

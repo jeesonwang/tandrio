@@ -37,8 +37,8 @@ use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, PromptQueueView, RewindOverlay,
-    SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
+    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView,
+    RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
 };
 
 pub(crate) fn copy_text_best_effort(text: String) {
@@ -107,6 +107,10 @@ pub trait SessionView: Send {
         false
     }
     fn set_status_overlay(&mut self, overlay: Option<StatusOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
         let _ = overlay;
         false
     }
@@ -223,6 +227,11 @@ impl SessionView for NullView {
         false
     }
 
+    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }
@@ -238,6 +247,21 @@ mod tests {
         assert!(!v.set_status_overlay(Some(StatusOverlay {
             selected: 0,
             lines: vec![("model".into(), "grok-4".into())],
+        })));
+    }
+
+    #[test]
+    fn null_view_model_overlay_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_model_overlay(Some(ModelOverlay {
+            selected: 0,
+            current: "grok-4".into(),
+            entries: vec![crate::config::ModelCatalogEntry {
+                id: "grok-4".into(),
+                name: "grok-4".into(),
+                context_window: None,
+                max_completion_tokens: None,
+            }],
         })));
     }
 

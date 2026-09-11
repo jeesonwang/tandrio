@@ -59,7 +59,7 @@ use super::{
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
 use crate::session_ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow,
+    CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
     PromptQueueView, RewindOverlay, SessionPickerEntry, SkillsOverlay, SkillsOverlayItem,
     StatusOverlay, UiOperation,
 };
@@ -276,6 +276,7 @@ pub struct TuiView {
     skills: Option<SkillsOverlay>,
     copy: Option<CopyOverlay>,
     status: Option<StatusOverlay>,
+    model_overlay: Option<ModelOverlay>,
     skill_slash: Vec<SkillSlashEntry>,
     follow: bool,
     scroll: usize,
@@ -386,6 +387,7 @@ impl TuiView {
             skills: None,
             copy: None,
             status: None,
+            model_overlay: None,
             skill_slash: Vec::new(),
             follow: true,
             scroll: 0,
@@ -466,6 +468,7 @@ impl TuiView {
                 self.help = None;
                 self.copy = None;
                 self.status = None;
+                self.model_overlay = None;
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
@@ -521,7 +524,8 @@ impl TuiView {
                     || self.mcps.is_some()
                     || self.skills.is_some()
                     || self.copy.is_some()
-                    || self.status.is_some() =>
+                    || self.status.is_some()
+                    || self.model_overlay.is_some() =>
             {
                 None
             }
@@ -547,6 +551,7 @@ impl TuiView {
             && self.skills.is_none()
             && self.copy.is_none()
             && self.status.is_none()
+            && self.model_overlay.is_none()
             && self.input.overlay_open()
     }
 
@@ -560,6 +565,7 @@ impl TuiView {
             || self.skills.is_some()
             || self.copy.is_some()
             || self.status.is_some()
+            || self.model_overlay.is_some()
     }
 
     fn overlay_page_step(&self) -> i32 {
@@ -593,6 +599,8 @@ impl TuiView {
             Some("↑/↓ · Enter · Esc")
         } else if self.status.is_some() {
             Some("↑/↓ · Esc")
+        } else if self.model_overlay.is_some() {
+            Some("↑/↓ · Enter · Esc")
         } else if slash_open {
             Some("↑/↓ · Tab · Enter · Esc")
         } else {
@@ -694,6 +702,10 @@ impl TuiView {
         if self.status.is_some() {
             self.cancel_esc_arm();
             return self.handle_status_overlay_key(key);
+        }
+        if self.model_overlay.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_model_overlay_key(key);
         }
         if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_slash();
@@ -1241,6 +1253,36 @@ impl TuiView {
         }
     }
 
+    fn handle_model_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                self.move_model_selection(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                self.move_model_selection(1);
+                None
+            }
+            KeyCode::PageUp => {
+                self.move_model_selection(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.move_model_selection(self.overlay_page_step());
+                None
+            }
+            KeyCode::Esc => {
+                self.model_overlay = None;
+                None
+            }
+            KeyCode::Enter => self.submit_model_selection(),
+            _ => None,
+        }
+    }
+
     fn move_copy_selection(&mut self, delta: i32) {
         let Some(overlay) = self.copy.as_mut() else {
             return;
@@ -1259,6 +1301,27 @@ impl TuiView {
         overlay.selected = (overlay.selected as i32)
             .saturating_add(delta)
             .clamp(0, last) as usize;
+    }
+
+    fn move_model_selection(&mut self, delta: i32) {
+        let Some(overlay) = self.model_overlay.as_mut() else {
+            return;
+        };
+        let last = overlay.entries.len().saturating_sub(1) as i32;
+        overlay.selected = (overlay.selected as i32)
+            .saturating_add(delta)
+            .clamp(0, last) as usize;
+    }
+
+    fn submit_model_selection(&mut self) -> Option<InputEvent> {
+        let overlay = self.model_overlay.as_ref()?;
+        let id = overlay.entries.get(overlay.selected)?.id.clone();
+        if id == overlay.current {
+            self.model_overlay = None;
+            None
+        } else {
+            Some(InputEvent::Line(format!("/model {id}")))
+        }
     }
 
     fn copy_selected(&mut self) -> Option<InputEvent> {
@@ -1405,6 +1468,7 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.copy.is_some()
             || self.status.is_some()
+            || self.model_overlay.is_some()
             || self.slash_card_open()
         {
             return;
@@ -1690,6 +1754,10 @@ impl TuiView {
             self.move_status_selection(dir);
             return;
         }
+        if self.model_overlay.is_some() {
+            self.move_model_selection(dir);
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 
@@ -1883,6 +1951,11 @@ impl TuiView {
             .as_ref()
             .map(|overlay| overlay.lines.len())
             .unwrap_or(0);
+        let model_rows = self
+            .model_overlay
+            .as_ref()
+            .map(|overlay| overlay.entries.len())
+            .unwrap_or(0);
         let rewind_rows = match &self.rewind {
             Some(RewindOverlay::Picker { points, .. }) => points.len(),
             Some(RewindOverlay::Confirm { .. }) => 2,
@@ -1933,7 +2006,8 @@ impl TuiView {
                 .max(mcps_rows)
                 .max(skills_rows)
                 .max(copy_rows)
-                .max(status_rows),
+                .max(status_rows)
+                .max(model_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -1987,6 +2061,7 @@ impl TuiView {
             && self.skills.is_none()
             && self.copy.is_none()
             && self.status.is_none()
+            && self.model_overlay.is_none()
             && !slash_open;
         let cue_line = cue_visible.then(|| {
             centered_label_line(
@@ -2285,6 +2360,50 @@ impl TuiView {
                 scroll,
             ));
             card_selected = (!overlay.lines.is_empty()).then_some(selected);
+        } else if let Some(overlay) = self
+            .model_overlay
+            .as_ref()
+            .filter(|_| screen.card.height > 0)
+        {
+            let selected = overlay.selected;
+            let n = overlay.entries.len();
+            let content_w = overlay_inner_width(inner_w, n);
+            card_title = "Model".to_string();
+            card_body_lines = overlay
+                .entries
+                .iter()
+                .map(|entry| {
+                    let prefix = if entry.id == overlay.current {
+                        "› "
+                    } else {
+                        "  "
+                    };
+                    let label = format!("{prefix}{}", entry.id);
+                    let show_name = entry.name != entry.id;
+                    plain_selection_row_with_detail(
+                        &label,
+                        if show_name { entry.name.as_str() } else { "" },
+                        content_w,
+                        show_name,
+                    )
+                })
+                .collect();
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = (!overlay.entries.is_empty()).then_some(selected);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -2329,7 +2448,8 @@ impl TuiView {
             && self.mcps.is_none()
             && self.skills.is_none()
             && self.copy.is_none()
-            && self.status.is_none();
+            && self.status.is_none()
+            && self.model_overlay.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -2709,6 +2829,15 @@ impl TuiView {
                             self.dirty = true;
                         }
                     }
+                } else if let Some(overlay) = self.model_overlay.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if !overlay.entries.is_empty() && idx < overlay.entries.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
                 } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
@@ -2776,6 +2905,7 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.copy.is_some()
             || self.status.is_some()
+            || self.model_overlay.is_some()
         {
             return false;
         }
@@ -3347,6 +3477,7 @@ impl SessionView for TuiView {
             self.help = None;
             self.copy = None;
             self.status = None;
+            self.model_overlay = None;
         }
         self.clear_permission_state();
         match ask {
@@ -3371,6 +3502,7 @@ impl SessionView for TuiView {
         self.help = None;
         self.copy = None;
         self.status = None;
+        self.model_overlay = None;
         self.clear_permission_state();
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
@@ -3405,6 +3537,7 @@ impl SessionView for TuiView {
             self.help = None;
             self.copy = None;
             self.status = None;
+            self.model_overlay = None;
         }
         self.rewind = overlay;
         self.dirty = true;
@@ -3416,6 +3549,7 @@ impl SessionView for TuiView {
             self.help = None;
             self.copy = None;
             self.status = None;
+            self.model_overlay = None;
         }
         self.delete = overlay;
         self.dirty = true;
@@ -3556,6 +3690,7 @@ impl SessionView for TuiView {
             self.help = None;
             self.copy = None;
             self.status = None;
+            self.model_overlay = None;
         }
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
@@ -3571,6 +3706,7 @@ impl SessionView for TuiView {
             self.skills = None;
             self.copy = None;
             self.status = None;
+            self.model_overlay = None;
         }
         self.help = overlay;
         self.focus = Focus::Input;
@@ -3617,6 +3753,7 @@ impl SessionView for TuiView {
                 self.help = None;
                 self.copy = None;
                 self.status = None;
+                self.model_overlay = None;
                 Some(overlay)
             }
         };
@@ -3646,6 +3783,7 @@ impl SessionView for TuiView {
                 self.help = None;
                 self.copy = None;
                 self.status = None;
+                self.model_overlay = None;
                 Some(overlay)
             }
         };
@@ -3668,6 +3806,7 @@ impl SessionView for TuiView {
                 self.mcps = None;
                 self.skills = None;
                 self.status = None;
+                self.model_overlay = None;
                 Some(overlay)
             }
         };
@@ -3687,6 +3826,29 @@ impl SessionView for TuiView {
                 self.mcps = None;
                 self.skills = None;
                 self.copy = None;
+                self.model_overlay = None;
+                Some(overlay)
+            }
+        };
+        self.focus = Focus::Input;
+        self.dirty = true;
+        true
+    }
+
+    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+        self.cancel_esc_arm();
+        self.model_overlay = match overlay {
+            None => None,
+            Some(mut overlay) => {
+                overlay.selected = overlay
+                    .selected
+                    .min(overlay.entries.len().saturating_sub(1));
+                self.session_picker = None;
+                self.help = None;
+                self.mcps = None;
+                self.skills = None;
+                self.copy = None;
+                self.status = None;
                 Some(overlay)
             }
         };
@@ -4977,9 +5139,11 @@ fn install_panic_hook() {
 mod tests {
     use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
     use super::*;
+    use crate::config::ModelCatalogEntry;
     use crate::input::{parse_input, ParsedInput, SlashCommand};
     use crate::session_ui::{
-        copy_overlay_from_items, status_overlay_from, CopyOverlay, RewindPick, StatusOverlay,
+        copy_overlay_from_items, model_overlay_from, status_overlay_from, CopyOverlay,
+        ModelOverlay, RewindPick, StatusOverlay,
     };
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
@@ -7685,6 +7849,211 @@ mod tests {
         assert!(
             v.status.is_none(),
             "permission ask must close the status overlay"
+        );
+    }
+
+    fn sample_model_overlay() -> ModelOverlay {
+        model_overlay_from(
+            &crate::config::ModelCatalogLoad {
+                entries: vec![
+                    ModelCatalogEntry {
+                        id: "grok-4".into(),
+                        name: "Grok 4".into(),
+                        context_window: Some(256_000),
+                        max_completion_tokens: Some(8192),
+                    },
+                    ModelCatalogEntry {
+                        id: "grok-3".into(),
+                        name: "grok-3".into(),
+                        context_window: None,
+                        max_completion_tokens: None,
+                    },
+                ],
+                warnings: Vec::new(),
+            },
+            "grok-4",
+        )
+    }
+
+    #[test]
+    fn model_overlay_current_row_prefix() {
+        let overlay = sample_model_overlay();
+        assert_eq!(overlay.selected, 0);
+        assert_eq!(overlay.current, "grok-4");
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_model_overlay(Some(overlay)));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Model"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "› grok-4"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Grok 4"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "grok-3"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "› grok-3"),
+            "only the current model gets the › prefix\n{}",
+            v.test_backend()
+        );
+        assert!(!v.slash_card_open());
+    }
+
+    #[test]
+    fn model_overlay_enter_on_current_closes() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(
+            v.model_overlay.is_none(),
+            "Enter on the current model must close the card without SetModel"
+        );
+    }
+
+    #[test]
+    fn model_overlay_enter_on_other_emits_model_id() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(
+            v.model_overlay.as_ref().map(|overlay| overlay.selected),
+            Some(1)
+        );
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(ref line)) if line == "/model grok-3"
+        ));
+        assert!(
+            v.model_overlay.is_some(),
+            "Enter on another id leaves the card open until SetModel succeeds"
+        );
+    }
+
+    #[test]
+    fn model_overlay_is_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut v);
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(
+            v.model_overlay.is_some(),
+            "Ctrl+D must not EOF while model is open"
+        );
+
+        let _ = v.draw();
+        let (col, row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        let card = v.card_layout.as_ref().expect("model card").outer;
+        assert!(
+            row < card.y,
+            "click target must be above the model card ({row} < {})",
+            card.y
+        );
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "click outside model must not enter scrollback"
+        );
+        assert!(v.selection.is_none());
+        assert!(v.model_overlay.is_some());
+        assert!(!v.slash_card_open());
+    }
+
+    #[test]
+    fn set_model_overlay_closes_copy_and_status() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.model_overlay.is_some());
+        assert!(v.copy.is_none(), "opening model must close copy");
+        assert!(v.status.is_none(), "opening model must close status");
+        assert!(v.set_status_overlay(Some(sample_status_overlay())));
+        assert!(v.model_overlay.is_none(), "opening status must close model");
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.copy.is_some());
+        assert!(v.model_overlay.is_none(), "opening copy must close model");
+    }
+
+    #[test]
+    fn set_permission_preview_closes_model_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.model_overlay.is_some());
+        v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+        assert!(
+            v.model_overlay.is_none(),
+            "edit-permission preview must close the model overlay"
+        );
+    }
+
+    #[test]
+    fn set_permission_ask_closes_model_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.model_overlay.is_some());
+        v.set_permission_ask(Some(("bash", "echo hi")));
+        assert!(
+            v.model_overlay.is_none(),
+            "permission ask must close the model overlay"
+        );
+    }
+
+    #[test]
+    fn ctrl_m_is_enter_not_model_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key('i'));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('m'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(
+            v.model_overlay.is_none(),
+            "ctrl_char(..., 'm') must not bind /model (TTY maps Ctrl+M to Enter)"
+        );
+        assert_eq!(v.input.buffer(), "hi");
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(ref line)) if line == "hi"
+        ));
+        assert!(v.model_overlay.is_none());
+    }
+
+    #[test]
+    fn model_overlay_scrollbar_when_more_than_eight() {
+        let entries: Vec<ModelCatalogEntry> = (0..9)
+            .map(|i| ModelCatalogEntry {
+                id: format!("m{i}"),
+                name: format!("m{i}"),
+                context_window: None,
+                max_completion_tokens: None,
+            })
+            .collect();
+        let overlay = model_overlay_from(
+            &crate::config::ModelCatalogLoad {
+                entries,
+                warnings: Vec::new(),
+            },
+            "m0",
+        );
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_model_overlay(Some(overlay)));
+        let _ = v.draw();
+        let gutter = card_body_gutter_cells(&v);
+        assert_eq!(gutter.len(), MAX_BODY_ROWS);
+        assert!(
+            gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
+            "model card with n > 8 must paint a scrollbar gutter\n{}",
+            v.test_backend()
         );
     }
 
