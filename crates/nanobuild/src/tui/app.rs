@@ -3778,6 +3778,10 @@ impl SessionView for TuiView {
     }
 
     fn apply_event(&mut self, event: &SessionEvent) {
+        if let SessionEvent::Notice { text } = event {
+            self.toast(text, Duration::from_secs(2));
+            return;
+        }
         let now = Instant::now();
         if matches!(
             event,
@@ -11217,6 +11221,53 @@ Untracked files:
         assert!(
             !tiny.spans.is_empty() && !tiny.spans[0].content.is_empty(),
             "left spinner must remain at width 1"
+        );
+    }
+
+    #[test]
+    fn notice_event_toasts_instead_of_transcript() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        v.apply_event(&SessionEvent::Notice {
+            text: "skipped binary: bin.dat".into(),
+        });
+        v.tick(Instant::now());
+        assert!(
+            buffer_has(&v, "skipped binary: bin.dat"),
+            "Notice must toast for 2s\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !v.transcript.entries().iter().any(|entry| {
+                matches!(
+                    entry,
+                    TranscriptEntry::System { text, .. } if text.contains("skipped binary")
+                )
+            }),
+            "Notice must not enter the transcript"
+        );
+
+        let mut err = TuiView::headless_for_test(80, 12);
+        err.apply_event(&SessionEvent::Error {
+            message: "boom".into(),
+        });
+        err.tick(Instant::now());
+        assert!(
+            err.transcript.entries().iter().any(|entry| {
+                matches!(
+                    entry,
+                    TranscriptEntry::System {
+                        text,
+                        kind: SystemKind::Error,
+                        ..
+                    } if text == "boom"
+                )
+            }),
+            "Error still goes to transcript"
+        );
+        assert!(
+            err.toast.is_none(),
+            "Error must not toast: {:?}",
+            err.toast.as_ref().map(|toast| toast.text.as_str())
         );
     }
 

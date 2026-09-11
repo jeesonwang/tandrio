@@ -367,7 +367,8 @@ impl TranscriptModel {
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
-            | SessionEvent::OperationFinished { .. } => {}
+            | SessionEvent::OperationFinished { .. }
+            | SessionEvent::Notice { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,

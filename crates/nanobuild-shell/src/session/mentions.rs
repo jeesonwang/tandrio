@@ -1,5 +1,3 @@
-#![allow(dead_code)] // wired from turn.rs on submit
-
 use std::path::{Component, Path};
 
 use nanobuild_tools::{

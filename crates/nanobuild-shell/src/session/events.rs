@@ -77,6 +77,9 @@ pub enum SessionEvent {
     Error {
         message: String,
     },
+    Notice {
+        text: String,
+    },
     PromptQueued {
         prompt_id: String,
         preview: String,
