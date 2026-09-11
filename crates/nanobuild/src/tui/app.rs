@@ -3268,6 +3268,7 @@ impl SessionView for TuiView {
     fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
         self.cancel_esc_arm();
         self.help = None;
+        self.copy = None;
         self.clear_permission_state();
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
@@ -7349,6 +7350,21 @@ mod tests {
         assert!(v.selection.is_none());
         assert!(v.copy.is_some());
         assert!(!v.slash_card_open());
+    }
+
+    #[test]
+    fn set_permission_preview_closes_copy_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.copy.is_some());
+        v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+        assert!(
+            v.copy.is_none(),
+            "edit-permission preview must close the copy overlay"
+        );
     }
 
     #[test]
