@@ -43,12 +43,13 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    render_footer, render_header, shorten_cwd, slash_matches, tool_label, AnchorPoint, EntryId,
-    Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
-    SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus,
-    TranscriptEntry, TranscriptModel, WordStyle, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG, WRITING,
+    render_footer, render_header, shorten_cwd, slash_matches_with, tool_label, AnchorPoint,
+    EntryId, Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor,
+    SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame,
+    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, BG_RESET, BRANCH,
+    DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED,
+    FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_PATH, USER_BG,
+    WRITING,
 };
 #[cfg(test)]
 use super::{
@@ -200,6 +201,7 @@ pub struct TuiView {
     delete: Option<DeleteOverlay>,
     mcps: Option<McpsOverlay>,
     skills: Option<SkillsOverlay>,
+    skill_slash: Vec<SkillSlashEntry>,
     follow: bool,
     scroll: usize,
     focus: Focus,
@@ -305,6 +307,7 @@ impl TuiView {
             delete: None,
             mcps: None,
             skills: None,
+            skill_slash: Vec::new(),
             follow: true,
             scroll: 0,
             focus: Focus::Input,
@@ -1420,7 +1423,7 @@ impl TuiView {
         let inner_w = self.width.saturating_sub(2) as usize;
         let slash_open = self.slash_card_open();
         let slash_entries = if slash_open {
-            slash_matches(self.input.buffer())
+            slash_matches_with(self.input.buffer(), &self.skill_slash)
         } else {
             Vec::new()
         };
@@ -1700,7 +1703,13 @@ impl TuiView {
                 .iter()
                 .enumerate()
                 .map(|(i, entry)| {
-                    slash_row(entry.command, entry.help, i == selected, inner_w, show_help)
+                    slash_row(
+                        entry.command(),
+                        entry.help(),
+                        i == selected,
+                        inner_w,
+                        show_help,
+                    )
                 })
                 .collect();
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
@@ -2981,6 +2990,12 @@ impl SessionView for TuiView {
         };
         self.dirty = true;
         true
+    }
+
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        self.skill_slash = entries.to_vec();
+        self.input.set_skill_slash_entries(entries);
+        self.dirty = true;
     }
 }
 
@@ -8926,10 +8941,16 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('/'));
         let _ = v.draw();
-        assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/help"));
+        assert_eq!(
+            v.input.selected_slash().as_ref().map(|e| e.command()),
+            Some("/help")
+        );
         let delete_y = find_row(&v, "/delete").expect("slash row");
         assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
-        assert_eq!(v.input.selected_slash().map(|e| e.command), Some("/delete"));
+        assert_eq!(
+            v.input.selected_slash().as_ref().map(|e| e.command()),
+            Some("/delete")
+        );
         assert_eq!(v.input.buffer(), "/");
         let _ = v.draw();
         assert!(buffer_has(&v, "Commands"));
@@ -8957,6 +8978,32 @@ Untracked files:
         assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
         assert_eq!(buffer[(command_x, row)].bg, rgb(super::super::SLASH_SEL));
         assert_eq!(buffer[(help_x, row)].bg, rgb(super::super::SLASH_SEL));
+    }
+
+    #[test]
+    fn slash_card_includes_skill_rows_after_builtins() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_skill_slash_entries(&[SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review ".into(),
+        }]);
+        for c in "/re".chars() {
+            assert!(v.handle_crossterm(key(c)).is_none());
+        }
+        assert!(v.input.overlay_open());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "/resume"), "{}", buffer_text(&v));
+        assert!(buffer_has(&v, "/rewind"), "{}", buffer_text(&v));
+        assert!(buffer_has(&v, "/review"), "{}", buffer_text(&v));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(
+            v.input.selected_slash().as_ref().map(|e| e.command()),
+            Some("/review")
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+        assert_eq!(v.input.buffer(), "/review ");
     }
 
     #[test]

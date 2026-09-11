@@ -16,6 +16,39 @@ pub struct SkillSlashEntry {
     pub tab: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashEntryView {
+    pub command: String,
+    pub help: String,
+    pub tab: String,
+}
+
+impl SlashEntryView {
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn help(&self) -> &str {
+        &self.help
+    }
+
+    fn from_static(entry: &SlashEntry) -> Self {
+        Self {
+            command: entry.command.to_string(),
+            help: entry.help.to_string(),
+            tab: entry.tab.to_string(),
+        }
+    }
+
+    fn from_skill(entry: &SkillSlashEntry) -> Self {
+        Self {
+            command: entry.command.clone(),
+            help: entry.help.clone(),
+            tab: entry.tab.clone(),
+        }
+    }
+}
+
 pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
     let mut rows: Vec<_> = skills
         .iter()
@@ -106,6 +139,7 @@ fn is_slash_prefix(buffer: &str) -> bool {
     rest.chars().all(|c| !c.is_whitespace())
 }
 
+#[cfg(test)]
 pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
     if !is_slash_prefix(buffer) {
         return Vec::new();
@@ -116,6 +150,25 @@ pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
         .collect()
 }
 
+pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<SlashEntryView> {
+    if !is_slash_prefix(buffer) {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = slash_commands()
+        .iter()
+        .filter(|entry| entry.command.starts_with(buffer))
+        .map(SlashEntryView::from_static)
+        .collect();
+    rows.extend(
+        skills
+            .iter()
+            .filter(|entry| entry.command.starts_with(buffer))
+            .map(SlashEntryView::from_skill),
+    );
+    rows
+}
+
+#[cfg(test)]
 pub fn slash_visible(buffer: &str) -> bool {
     !slash_matches(buffer).is_empty()
 }
@@ -185,6 +238,36 @@ mod tests {
             disable_model_invocation: false,
             argument_hint: hint.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn slash_matches_includes_skill_rows_after_builtins() {
+        let skills = vec![SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review ".into(),
+        }];
+        // `/rewind`.starts_with("/rev") is false; `/re` is the shared prefix.
+        let names: Vec<_> = slash_matches_with("/re", &skills)
+            .into_iter()
+            .map(|e| e.command().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "/resume".to_string(),
+                "/rewind".to_string(),
+                "/review".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn slash_static_table_excludes_mcp_and_skill() {
+        assert!(!slash_commands()
+            .iter()
+            .any(|e| e.command == "/mcp" || e.command == "/skill"));
+        assert!(slash_commands().iter().any(|e| e.command == "/mcps"));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use unicode_width::UnicodeWidthChar;
 
-use super::{slash_matches, slash_visible, SlashEntry};
+use super::{slash_matches_with, SkillSlashEntry, SlashEntryView};
 use crate::input::split_continuation;
 
 const HISTORY_CAP: usize = 256;
@@ -74,6 +74,7 @@ pub struct InputBox {
     slash_dismissed: bool,
     hist_draft: Option<String>,
     undo: UndoState,
+    skill_slash: Vec<SkillSlashEntry>,
     #[cfg(test)]
     edit_refreshes: usize,
 }
@@ -333,7 +334,7 @@ impl InputBox {
             return;
         };
         self.pre_mutate(MutationKind::Replace);
-        self.buffer = entry.tab.to_string();
+        self.buffer = entry.tab;
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = false;
@@ -344,7 +345,7 @@ impl InputBox {
         if !self.overlay_open() {
             return;
         }
-        let n = slash_matches(&self.buffer).len() as i32;
+        let n = self.slash_hits().len() as i32;
         if n == 0 {
             return;
         }
@@ -355,7 +356,7 @@ impl InputBox {
         if !self.overlay_open() {
             return;
         }
-        let n = slash_matches(&self.buffer).len();
+        let n = self.slash_hits().len();
         if n == 0 {
             return;
         }
@@ -412,9 +413,9 @@ impl InputBox {
         self.hist_draft = None;
         self.undo = UndoState::default();
 
-        let line = if !self.slash_dismissed && slash_visible(&raw) {
+        let line = if !self.slash_dismissed && !self.slash_hits_for(&raw).is_empty() {
             match self.entry_for(&raw) {
-                Some(entry) => entry.command.to_string(),
+                Some(entry) => entry.command,
                 None => raw,
             }
         } else {
@@ -529,7 +530,7 @@ impl InputBox {
     }
 
     pub fn slash_index(&self) -> usize {
-        let n = slash_matches(&self.buffer).len();
+        let n = self.slash_hits().len();
         if n == 0 {
             0
         } else {
@@ -538,14 +539,19 @@ impl InputBox {
     }
 
     pub fn overlay_open(&self) -> bool {
-        !self.slash_dismissed && slash_visible(&self.buffer)
+        !self.slash_dismissed && !self.slash_hits().is_empty()
     }
 
-    pub fn selected_slash(&self) -> Option<&'static SlashEntry> {
+    pub fn selected_slash(&self) -> Option<SlashEntryView> {
         if self.slash_dismissed {
             return None;
         }
         self.entry_for(&self.buffer)
+    }
+
+    pub fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        self.skill_slash = entries.to_vec();
+        self.clamp_slash_idx();
     }
 
     pub fn remember(&mut self, prompt: String) {
@@ -558,12 +564,30 @@ impl InputBox {
         }
     }
 
-    fn entry_for(&self, buffer: &str) -> Option<&'static SlashEntry> {
-        let matches = slash_matches(buffer);
+    fn entry_for(&self, buffer: &str) -> Option<SlashEntryView> {
+        let matches = self.slash_hits_for(buffer);
         if matches.is_empty() {
             return None;
         }
-        matches.get(self.slash_idx.min(matches.len() - 1)).copied()
+        let idx = self.slash_idx.min(matches.len() - 1);
+        matches.into_iter().nth(idx)
+    }
+
+    fn slash_hits(&self) -> Vec<SlashEntryView> {
+        self.slash_hits_for(&self.buffer)
+    }
+
+    fn slash_hits_for(&self, buffer: &str) -> Vec<SlashEntryView> {
+        slash_matches_with(buffer, &self.skill_slash)
+    }
+
+    fn clamp_slash_idx(&mut self) {
+        let n = self.slash_hits().len();
+        if n == 0 {
+            self.slash_idx = 0;
+        } else if self.slash_idx >= n {
+            self.slash_idx = n - 1;
+        }
     }
 
     fn snapshot(&self) -> UndoEntry {
@@ -629,12 +653,7 @@ impl InputBox {
             self.edit_refreshes = self.edit_refreshes.saturating_add(1);
         }
         self.slash_dismissed = false;
-        let n = slash_matches(&self.buffer).len();
-        if n == 0 {
-            self.slash_idx = 0;
-        } else if self.slash_idx >= n {
-            self.slash_idx = n - 1;
-        }
+        self.clamp_slash_idx();
     }
 }
 
@@ -760,16 +779,58 @@ mod tests {
     fn slash_select_changes_index_without_submitting() {
         let mut box_ = InputBox::default();
         box_.insert('/');
-        assert_eq!(box_.selected_slash().map(|e| e.command), Some("/help"));
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/help")
+        );
         box_.select_slash(11);
-        assert_eq!(box_.selected_slash().map(|e| e.command), Some("/exit"));
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/exit")
+        );
         assert_eq!(box_.buffer(), "/");
         box_.select_slash(2);
         assert_eq!(
-            box_.selected_slash().map(|e| e.command),
+            box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/accept-edits")
         );
         assert_eq!(box_.buffer(), "/");
+    }
+
+    #[test]
+    fn slash_overlay_includes_skill_rows() {
+        let mut box_ = InputBox::default();
+        box_.set_skill_slash_entries(&[SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review ".into(),
+        }]);
+        for c in "/re".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.overlay_open());
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/resume")
+        );
+        box_.move_slash(1);
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/rewind")
+        );
+        box_.move_slash(1);
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/review")
+        );
+        box_.tab_complete();
+        assert_eq!(box_.buffer(), "/review ");
+        box_.set_skill_slash_entries(&[]);
+        box_.clear();
+        for c in "/review".chars() {
+            box_.insert(c);
+        }
+        assert!(!box_.overlay_open());
     }
 
     #[test]
