@@ -529,7 +529,7 @@ async fn model_load_skill_then_mcp_deny_matches_replay() {
 async fn user_slash_skill_matches_replay() {
     let ui = spawn_live_ui(vec![completed_text("slash-answer")], false, true).await;
     ui.input_tx
-        .send(InputEvent::Line("/skill review src".into()))
+        .send(InputEvent::Line("/skills review src".into()))
         .unwrap();
     wait_turns(&ui.turn_ended, 1).await;
 
@@ -538,11 +538,11 @@ async fn user_slash_skill_matches_replay() {
         let ids = identities(&guard);
         assert!(
             ids.iter()
-                .any(|line| line.starts_with("user:/skill review src:review")),
+                .any(|line| line.starts_with("user:/skills review src:review")),
             "{ids:?}"
         );
         let text = rendered(&guard, 80);
-        assert!(text.contains("/skill review src"), "{text}");
+        assert!(text.contains("/skills review src"), "{text}");
         assert!(
             !text.contains("JOINT_SKILL_BODY_UNIQUE"),
             "default user skill view must not dump the body: {text}"
@@ -569,13 +569,13 @@ async fn user_slash_skill_matches_replay() {
     assert!(user.content.contains("JOINT_SKILL_BODY_UNIQUE"));
     assert_eq!(
         user.skill_invocation.as_ref().unwrap().original_input,
-        "/skill review src"
+        "/skills review src"
     );
     let mut replay = TranscriptModel::default();
     replay.replace_items(&items);
     assert_eq!(live, identities(&replay));
     let replay_text = rendered(&replay, 80);
-    assert!(replay_text.contains("/skill review src"), "{replay_text}");
+    assert!(replay_text.contains("/skills review src"), "{replay_text}");
     assert!(
         !replay_text.contains("JOINT_SKILL_BODY_UNIQUE"),
         "replay default view must keep the body folded: {replay_text}"

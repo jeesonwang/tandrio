@@ -46,19 +46,14 @@ const COMMANDS: &[SlashEntry] = &[
         tab: "/rewind ",
     },
     SlashEntry {
-        command: "/mcp",
+        command: "/mcps",
         help: "List MCP servers or reconnect one",
-        tab: "/mcp",
+        tab: "/mcps",
     },
     SlashEntry {
         command: "/skills",
-        help: "List skills or reload the catalog",
+        help: "List skills, reload, or invoke one",
         tab: "/skills",
-    },
-    SlashEntry {
-        command: "/skill",
-        help: "Invoke a skill by name",
-        tab: "/skill ",
     },
     SlashEntry {
         command: "/exit",
@@ -104,7 +99,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 12);
+        assert_eq!(slash_matches("/").len(), 11);
     }
 
     #[test]
@@ -132,9 +127,8 @@ mod tests {
                 ("/delete", "Delete this session", "/delete"),
                 ("/compact", "Compact conversation [focus]", "/compact"),
                 ("/rewind", "Rewind to a previous turn", "/rewind "),
-                ("/mcp", "List MCP servers or reconnect one", "/mcp"),
-                ("/skills", "List skills or reload the catalog", "/skills"),
-                ("/skill", "Invoke a skill by name", "/skill "),
+                ("/mcps", "List MCP servers or reconnect one", "/mcps"),
+                ("/skills", "List skills, reload, or invoke one", "/skills"),
                 ("/exit", "Quit the application", "/exit"),
             ]
         );

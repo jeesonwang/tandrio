@@ -487,9 +487,13 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::SkillsReload)
     ));
     assert!(matches!(
-        parse_input("/skill review a  \"b c\""),
+        parse_input("/skills review a  \"b c\""),
         ParsedInput::Slash(SlashCommand::SkillInvoke { ref name, ref args })
             if name == "review" && args == "a  \"b c\""
+    ));
+    assert!(matches!(
+        parse_input("/skill"),
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/skill"
     ));
     assert!(matches!(
         parse_input("/help"),
@@ -3314,7 +3318,7 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     });
 
     input_tx
-        .send(InputEvent::Line("/skill review src".into()))
+        .send(InputEvent::Line("/skills review src".into()))
         .unwrap();
     timeout(Duration::from_secs(2), async {
         while skills.load(Ordering::SeqCst) < 1 {
