@@ -12452,6 +12452,7 @@ Untracked files:
                 body_preview: "preview".into(),
                 body_truncated: false,
             }),
+            created_at: None,
         })]);
         assert!(v.selection.is_none(), "rewind/replace must clear focus");
         assert!(v.anchor.is_none());

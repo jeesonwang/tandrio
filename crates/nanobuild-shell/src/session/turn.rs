@@ -424,6 +424,7 @@ pub(crate) async fn process_conversation_turn(
             images: Vec::new(),
             prompt_index: Some(prompt_index),
             skill_invocation: input.skill_invocation,
+            created_at: None,
         }))
         .await
     {
@@ -894,6 +895,7 @@ mod tests {
             chat.push_assistant(AssistantItem {
                 content: assistant_content.to_string(),
                 tool_calls: vec![],
+                created_at: None,
             })
             .await
             .unwrap();

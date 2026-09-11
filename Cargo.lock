@@ -1350,6 +1350,7 @@ dependencies = [
 name = "nanobuild-chat"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "nanobuild-tools",
  "nanobuild-types",
  "serde",

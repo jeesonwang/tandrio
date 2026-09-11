@@ -759,6 +759,7 @@ mod tests {
             chat.push_assistant(AssistantItem {
                 content: assistant_content.to_string(),
                 tool_calls: vec![],
+                created_at: None,
             })
             .await
             .unwrap();
@@ -784,6 +785,7 @@ mod tests {
         chat.push_assistant(AssistantItem {
             content: "a1".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();
@@ -837,6 +839,7 @@ mod tests {
         chat.push_assistant(AssistantItem {
             content: "a1".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();

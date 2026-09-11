@@ -499,6 +499,7 @@ pub(crate) mod fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handle::ChatStateHandle;
 
     const SENTINEL: &str = "SECRET_PAYLOAD_SHOULD_NOT_APPEAR";
 
@@ -602,6 +603,7 @@ mod tests {
         chat.push_assistant(nanobuild_types::AssistantItem {
             content: "ok".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();
@@ -742,11 +744,14 @@ mod tests {
         let loaded = crate::handle::ChatStateHandle::load(path, "sys".into())
             .await
             .unwrap();
-        assert!(loaded
-            .items()
-            .await
-            .unwrap()
-            .contains(&ConversationItem::user("still-usable")));
+        let items = loaded.items().await.unwrap();
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                ConversationItem::User(user) if user.content == "still-usable"
+            )),
+            "{items:?}"
+        );
     }
 
     #[tokio::test]
@@ -850,5 +855,29 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0], ConversationItem::system("sys"));
         assert_eq!(items[1], ConversationItem::user("hi"));
+    }
+
+    #[tokio::test]
+    async fn push_user_message_writes_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("hi".into()).await.unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""created_at":"#), "{raw}");
+        assert!(raw.contains('Z'), "{raw}");
+    }
+
+    #[test]
+    fn old_user_json_without_created_at_still_loads() {
+        let json = r#"{"type":"user","content":"hi"}"#;
+        let item: ConversationItem = serde_json::from_str(json).unwrap();
+        let ConversationItem::User(user) = item else {
+            panic!()
+        };
+        assert_eq!(user.content, "hi");
+        assert_eq!(user.created_at, None);
     }
 }

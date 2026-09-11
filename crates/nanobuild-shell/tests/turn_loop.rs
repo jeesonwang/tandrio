@@ -740,6 +740,7 @@ async fn seed_user_turns(chat: &ChatStateHandle, n: usize) {
         chat.push_assistant(AssistantItem {
             content: format!("a{i}"),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();
@@ -1075,6 +1076,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
     chat.push_assistant(AssistantItem {
         content: String::new(),
         tool_calls: vec![tool_call("c1", "bash", "{}")],
+        created_at: None,
     })
     .await
     .unwrap();

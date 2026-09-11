@@ -112,6 +112,7 @@ mod tests {
             images: vec!["img".into()],
             prompt_index: None,
             skill_invocation: None,
+            created_at: None,
         })
     }
 

@@ -283,18 +283,28 @@ fn rewind_blocked(pause: &Option<RewindPause>) -> ChatResult<()> {
     }
 }
 
+fn stamp_created_at(item: &mut ConversationItem) {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    match item {
+        ConversationItem::User(u) if u.created_at.is_none() => u.created_at = Some(now),
+        ConversationItem::Assistant(a) if a.created_at.is_none() => a.created_at = Some(now),
+        _ => {}
+    }
+}
+
 async fn push(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
-    item: ConversationItem,
+    mut item: ConversationItem,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
+    stamp_created_at(&mut item);
     match persistence.append(&item).await {
         Ok(()) => {
             if !is_provider_output_item(&item) {

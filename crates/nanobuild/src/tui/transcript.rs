@@ -4508,6 +4508,7 @@ mod tests {
             images: Vec::new(),
             prompt_index: Some(1),
             skill_invocation: Some(invocation),
+            created_at: None,
         })
     }
 

@@ -332,6 +332,7 @@ async fn compact_dropping_old_body_can_load_again() {
             name: "load_skill".into(),
             arguments: r#"{"name":"review"}"#.into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -342,6 +343,7 @@ async fn compact_dropping_old_body_can_load_again() {
     chat.push_assistant(AssistantItem {
         content: "a2".into(),
         tool_calls: vec![],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -351,6 +353,7 @@ async fn compact_dropping_old_body_can_load_again() {
     chat.push_assistant(AssistantItem {
         content: "a3".into(),
         tool_calls: vec![],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -414,6 +417,7 @@ async fn rewind_does_not_load_skill_files() {
             name: "load_skill".into(),
             arguments: r#"{"name":"review"}"#.into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -480,6 +484,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         images: Vec::new(),
         prompt_index: Some(1),
         skill_invocation: Some(sample_invocation()),
+        created_at: None,
     });
     chat.push_item(user.clone()).await.unwrap();
     chat.push_assistant(AssistantItem {
@@ -489,6 +494,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
             name: "load_skill".into(),
             arguments: r#"{"name":"review","args":"src"}"#.into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -578,6 +584,7 @@ async fn user_slash_keeps_full_content_and_uses_saved_snapshot() {
         images: Vec::new(),
         prompt_index: Some(1),
         skill_invocation: Some(sample_invocation()),
+        created_at: None,
     }))
     .await
     .unwrap();

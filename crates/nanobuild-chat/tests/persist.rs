@@ -44,6 +44,7 @@ async fn appends_one_json_object_per_item_and_flushes() {
     chat.push_assistant(AssistantItem {
         content: "ok".into(),
         tool_calls: vec![],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -58,8 +59,33 @@ async fn appends_one_json_object_per_item_and_flushes() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(items[0], ConversationItem::system("sys"));
-    assert_eq!(items[1], ConversationItem::user("hi"));
-    assert_eq!(items[2], ConversationItem::assistant("ok", Vec::new()));
+    match &items[1] {
+        ConversationItem::User(user) => {
+            assert_eq!(user.content, "hi");
+            assert!(
+                user.created_at
+                    .as_deref()
+                    .is_some_and(|ts| ts.ends_with('Z')),
+                "{:?}",
+                user.created_at
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match &items[2] {
+        ConversationItem::Assistant(assistant) => {
+            assert_eq!(assistant.content, "ok");
+            assert!(
+                assistant
+                    .created_at
+                    .as_deref()
+                    .is_some_and(|ts| ts.ends_with('Z')),
+                "{:?}",
+                assistant.created_at
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -172,6 +198,7 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
             name: "read_file".into(),
             arguments: "{}".into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -192,7 +219,10 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(req.items.get(4), Some(&ConversationItem::user("later")));
+    match req.items.get(4) {
+        Some(ConversationItem::User(user)) => assert_eq!(user.content, "later"),
+        other => panic!("{other:?}"),
+    }
 
     let on_disk = conversation_items_on_disk(&path);
     assert_eq!(on_disk, req.items, "disk order must match request order");
@@ -221,6 +251,7 @@ async fn build_request_order_is_system_then_history() {
             name: "read_file".into(),
             arguments: "{}".into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -249,22 +280,27 @@ async fn build_request_order_is_system_then_history() {
         .request;
     assert_eq!(req.model, "grok");
     assert_eq!(req.tools, tools);
-    assert_eq!(
-        req.items,
-        vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user("hi"),
-            ConversationItem::assistant(
-                "ok",
+    assert_eq!(req.items.len(), 4);
+    assert_eq!(req.items[0], ConversationItem::system("sys"));
+    match &req.items[1] {
+        ConversationItem::User(user) => assert_eq!(user.content, "hi"),
+        other => panic!("{other:?}"),
+    }
+    match &req.items[2] {
+        ConversationItem::Assistant(assistant) => {
+            assert_eq!(assistant.content, "ok");
+            assert_eq!(
+                assistant.tool_calls,
                 vec![ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: "{}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("c1", "data"),
-        ]
-    );
+                }]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(req.items[3], ConversationItem::tool_result("c1", "data"));
 }
 
 #[tokio::test]

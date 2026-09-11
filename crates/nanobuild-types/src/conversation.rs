@@ -71,6 +71,8 @@ pub struct UserItem {
     pub prompt_index: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_invocation: Option<SkillInvocationDisplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,6 +80,8 @@ pub struct AssistantItem {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -493,6 +497,7 @@ impl ConversationItem {
             images: Vec::new(),
             prompt_index: None,
             skill_invocation: None,
+            created_at: None,
         })
     }
     pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
@@ -501,12 +506,14 @@ impl ConversationItem {
             images: Vec::new(),
             prompt_index: Some(prompt_index),
             skill_invocation: None,
+            created_at: None,
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self::Assistant(AssistantItem {
             content: content.into(),
             tool_calls,
+            created_at: None,
         })
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -556,6 +563,7 @@ mod tests {
                     name: "read_file".into(),
                     arguments: r#"{"target_file":"a.rs"}"#.into(),
                 }],
+                created_at: None,
             }),
             ConversationItem::ToolResult(ToolResultItem {
                 ok: None,

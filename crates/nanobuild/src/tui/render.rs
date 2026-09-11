@@ -4760,6 +4760,7 @@ diff --git a/script.sql b/script.sql
                 body_preview: "preview-only".into(),
                 body_truncated: false,
             }),
+            created_at: None,
         })]);
         let painted = render_entry_painted(&t.entries()[0], 80);
         let text = painted
