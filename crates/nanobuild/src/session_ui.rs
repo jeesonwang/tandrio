@@ -23,7 +23,8 @@ use crate::extensions_ui::{format_mcp_status, format_skills_status, mcp_tools_by
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{
-    git_branch, skill_slash_entries, slash_commands, NullView, SessionView, SystemKind, TuiView,
+    fmt_tokens, git_branch, permission_label, shorten_cwd, skill_slash_entries, slash_commands,
+    NullView, SessionView, SystemKind, TuiView,
 };
 
 pub(crate) trait TerminalEvents {
@@ -134,6 +135,87 @@ pub struct SkillsOverlay {
 pub struct CopyOverlay {
     pub selected: usize,
     pub items: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusOverlay {
+    pub selected: usize,
+    pub lines: Vec<(String, String)>,
+}
+
+struct StatusSnapshot {
+    model: String,
+    used_tokens: Option<u64>,
+    context_window: u64,
+    auto_compact_threshold_percent: u8,
+    base_url: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn status_overlay_from(
+    model: &str,
+    bypass: bool,
+    accept_edits: bool,
+    used_tokens: Option<u64>,
+    context_window: u64,
+    auto_compact_threshold_percent: u8,
+    session_id: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    base_url: &str,
+) -> StatusOverlay {
+    let used = used_tokens
+        .map(fmt_tokens)
+        .unwrap_or_else(|| "—".to_string());
+    StatusOverlay {
+        selected: 0,
+        lines: vec![
+            ("model".into(), model.to_string()),
+            (
+                "permission".into(),
+                permission_label(bypass, accept_edits).to_string(),
+            ),
+            (
+                "tokens".into(),
+                format!(
+                    "{used} / {} (compact {auto_compact_threshold_percent}%)",
+                    fmt_tokens(context_window)
+                ),
+            ),
+            ("session".into(), session_id.to_string()),
+            ("cwd".into(), shorten_cwd(cwd, home)),
+            ("endpoint".into(), status_endpoint(base_url)),
+        ],
+    }
+}
+
+fn status_endpoint(base_url: &str) -> String {
+    match url::Url::parse(base_url) {
+        Ok(parsed) => parsed
+            .host_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| strip_url_userinfo(base_url)),
+        Err(_) => strip_url_userinfo(base_url),
+    }
+}
+
+fn strip_url_userinfo(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_string();
+    };
+    let rest_start = scheme_end + 3;
+    let rest = &raw[rest_start..];
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}{}{}",
+            &raw[..rest_start],
+            &authority[at + 1..],
+            &rest[host_end..]
+        ),
+        None => raw.to_string(),
+    }
 }
 
 pub(crate) fn copy_overlay_from_items(items: &[ConversationItem]) -> Option<CopyOverlay> {
@@ -943,6 +1025,13 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     view.set_context_window(sampler.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
     view.set_permission_mode(permission.bypass(), permission.accept_edits());
+    let mut status_snapshot = StatusSnapshot {
+        model: sampler.model.clone(),
+        used_tokens: None,
+        context_window: sampler.context_window,
+        auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
+        base_url: sampler.base_url.clone(),
+    };
     view.set_queue(&queue);
     view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));
 
@@ -972,6 +1061,9 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             event = events.recv(), if delete_rx.is_none() => match event {
                 Some(event) => {
                     view.apply_event(&event);
+                    if let SessionEvent::Usage { used_tokens } = &event {
+                        status_snapshot.used_tokens = Some(*used_tokens);
+                    }
                     if let SessionEvent::McpServersUpdated {
                         epoch,
                         servers,
@@ -1251,6 +1343,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             prepared,
                             branch.as_deref(),
                         );
+                        status_snapshot.used_tokens = None;
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);
@@ -1288,6 +1381,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut pending_line,
                         &mut replace_phase,
                         &factory,
+                        &status_snapshot,
                         view,
                     )
                     .await
@@ -1336,6 +1430,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut pending_line,
                             &mut replace_phase,
                             &factory,
+                            &status_snapshot,
                             view,
                         )
                         .await
@@ -1426,6 +1521,31 @@ async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn SessionView)
             if !view.set_copy_overlay(Some(overlay)) {
                 crate::tui::copy_text_best_effort(newest);
             }
+        }
+    }
+}
+
+fn handle_status_command(
+    handle: &SessionHandle,
+    permission: &InteractivePermission,
+    snapshot: &StatusSnapshot,
+    view: &mut dyn SessionView,
+) {
+    let overlay = status_overlay_from(
+        &snapshot.model,
+        permission.bypass(),
+        permission.accept_edits(),
+        snapshot.used_tokens,
+        snapshot.context_window,
+        snapshot.auto_compact_threshold_percent,
+        &handle.session_id(),
+        &handle.cwd(),
+        dirs::home_dir().as_deref(),
+        &snapshot.base_url,
+    );
+    if !view.set_status_overlay(Some(overlay.clone())) {
+        for (label, value) in &overlay.lines {
+            view.system(&format!("{label}  {value}"), SystemKind::Info);
         }
     }
 }
@@ -2044,6 +2164,7 @@ async fn dispatch_input(
     pending_line: &mut Option<String>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
+    status: &StatusSnapshot,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     match input {
@@ -2072,6 +2193,7 @@ async fn dispatch_input(
                 pending_line,
                 replace_phase,
                 factory,
+                status,
                 view,
             )
             .await
@@ -2317,6 +2439,7 @@ async fn handle_line(
     pending_line: &mut Option<String>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
+    status: &StatusSnapshot,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     if let Some(PendingRewind { target }) = *pending_rewind {
@@ -2563,7 +2686,10 @@ async fn handle_line(
         ParsedInput::Slash(SlashCommand::Copy) => {
             handle_copy_command(handle, view).await;
         }
-        ParsedInput::Slash(SlashCommand::Status | SlashCommand::Model { .. }) => {}
+        ParsedInput::Slash(SlashCommand::Status) => {
+            handle_status_command(handle, permission, status, view);
+        }
+        ParsedInput::Slash(SlashCommand::Model { .. }) => {}
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
                 &format!("invalid usage for {command}; usage: {usage}"),
@@ -3146,6 +3272,31 @@ mod tests {
             skills[0].enabled,
             "busy toggle must not change the live catalog"
         );
+    }
+
+    #[test]
+    fn status_overlay_formats_used_tokens_and_always_approve() {
+        let overlay = status_overlay_from(
+            "grok-4",
+            true,
+            false,
+            Some(12_000),
+            256_000,
+            85,
+            "sess-uuid",
+            Path::new("/tmp/work"),
+            None,
+            "not a url https://user:secret@api.example.com/v1",
+        );
+        assert_eq!(overlay.lines[1].1, "always-approve");
+        assert_eq!(overlay.lines[2].1, "12K / 256K (compact 85%)");
+        assert_eq!(overlay.lines[5].1, "not a url https://api.example.com/v1");
+        let blob = overlay
+            .lines
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect::<String>();
+        assert!(!blob.contains("secret"), "{blob}");
     }
 
     #[test]
