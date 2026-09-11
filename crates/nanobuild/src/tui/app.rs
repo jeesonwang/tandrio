@@ -44,13 +44,14 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    help_overlay_rows, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches_with,
-    tool_label, AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine,
-    ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor,
-    ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle,
-    ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    fmt_tokens, help_overlay_rows, render_footer, render_header, shorten_cwd, slash_ghost,
+    slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
+    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
+    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg,
+    ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR,
+    ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
+    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG,
+    TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -255,6 +256,7 @@ pub struct TuiView {
     input: InputBox,
     used_tokens: Option<u64>,
     context_window: u64,
+    auto_compact_threshold_percent: u8,
     model: String,
     branch: Option<String>,
     cwd: PathBuf,
@@ -362,6 +364,7 @@ impl TuiView {
             input: InputBox::default(),
             used_tokens: None,
             context_window: 0,
+            auto_compact_threshold_percent: 85,
             model: String::new(),
             branch: None,
             cwd: PathBuf::new(),
@@ -1822,7 +1825,13 @@ impl TuiView {
         } else if self.focus == Focus::Scrollback {
             footer = format!("↑/↓ select · ←/→ fold · Tab/Esc input · {footer}");
         }
-        let header_line = paint_header(&header, self.branch.as_deref());
+        let header_line = paint_header(
+            &header,
+            self.branch.as_deref(),
+            self.used_tokens,
+            self.context_window,
+            self.auto_compact_threshold_percent,
+        );
         let toast_line = self.toast.as_ref().map(|toast| {
             Line::from(Span::styled(
                 truncate_cols(&toast.text, width),
@@ -3897,20 +3906,55 @@ fn reset_bg() -> Color {
     }
 }
 
-fn paint_header(header: &str, branch: Option<&str>) -> Line<'static> {
+fn paint_header(
+    header: &str,
+    branch: Option<&str>,
+    used: Option<u64>,
+    window: u64,
+    threshold: u8,
+) -> Line<'static> {
+    let token_color = used.and_then(|used| token_usage_style(used, window, threshold));
+    let token_text = used.map(|n| format!("{} / {}", fmt_tokens(n), fmt_tokens(window)));
+
+    let mut spans = Vec::new();
+    let mut rest = header;
     if let Some(name) = branch {
         let prefix = format!("[{name}]  ");
-        if let Some(rest) = header.strip_prefix(&prefix) {
-            return Line::from(vec![
-                Span::styled(prefix, Style::default().fg(rgb(BRANCH))),
-                Span::styled(rest.to_string(), Style::default().fg(rgb(FG))),
-            ]);
+        if let Some(after) = rest.strip_prefix(&prefix) {
+            spans.push(Span::styled(prefix, Style::default().fg(rgb(BRANCH))));
+            rest = after;
         }
     }
-    Line::from(Span::styled(
-        header.to_string(),
-        Style::default().fg(rgb(FG)),
-    ))
+
+    if let Some(tok) = token_text.as_deref() {
+        if let Some(idx) = rest.rfind(tok) {
+            let before = &rest[..idx];
+            let token = &rest[idx..idx + tok.len()];
+            let after = &rest[idx + tok.len()..];
+            if !before.is_empty() {
+                spans.push(Span::styled(
+                    before.to_string(),
+                    Style::default().fg(rgb(FG)),
+                ));
+            }
+            spans.push(Span::styled(
+                token.to_string(),
+                Style::default().fg(rgb(token_color.unwrap_or(FG))),
+            ));
+            if !after.is_empty() {
+                spans.push(Span::styled(
+                    after.to_string(),
+                    Style::default().fg(rgb(FG)),
+                ));
+            }
+            return Line::from(spans);
+        }
+    }
+
+    if !rest.is_empty() || spans.is_empty() {
+        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
+    }
+    Line::from(spans)
 }
 
 fn permission_body_rows(state: &PermissionCardState, width: usize) -> Vec<Line<'static>> {
@@ -7065,6 +7109,58 @@ mod tests {
         assert!(
             !header.contains("0 /"),
             "reset_usage should hide token pair: {header:?}"
+        );
+    }
+
+    #[test]
+    fn token_usage_style_warns_at_threshold() {
+        assert_eq!(token_usage_style(85, 100, 85), Some(WRITING));
+        assert_eq!(token_usage_style(84, 100, 85), None);
+    }
+
+    #[test]
+    fn token_usage_style_errors_at_95_percent() {
+        assert_eq!(token_usage_style(95, 100, 85), Some(ACCENT_ERROR));
+    }
+
+    #[test]
+    fn token_usage_style_errors_when_reserve_exhausted_on_large_window() {
+        let window = 256_000;
+        let used = window - nanobuild_shell::SUMMARY_BUDGET_RESERVE_TOKENS + 1;
+        assert_eq!(token_usage_style(used, window, 85), Some(ACCENT_ERROR));
+    }
+
+    #[test]
+    fn token_usage_style_small_window_does_not_use_reserve() {
+        assert_eq!(token_usage_style(1, 32_768, 85), None);
+    }
+
+    #[test]
+    fn header_token_span_warns_at_threshold_not_cwd() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(None, Path::new("/tmp/token-color-cwd"));
+        v.set_context_window(256_000);
+        v.apply_event(&SessionEvent::Usage {
+            used_tokens: 217_600,
+        });
+        v.tick(Instant::now());
+        let header = buffer_row(&v, 0);
+        let token = format!("{} / {}", fmt_tokens(217_600), fmt_tokens(256_000));
+        assert!(
+            header.contains(&token),
+            "header missing token span {token:?}: {header:?}"
+        );
+        assert_eq!(
+            fg_of_text(&v, 0, &token),
+            rgb(WRITING),
+            "used / window span should use WRITING\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            fg_of_text(&v, 0, "token-color-cwd"),
+            rgb(FG),
+            "cwd span should stay FG\n{}",
+            v.test_backend()
         );
     }
 

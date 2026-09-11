@@ -32,7 +32,7 @@ impl Drop for SessionOperationGuard {
 
 pub(crate) const MIN_SUMMARY_SEED_CHARS: usize = 500;
 pub(crate) const TOOL_OUTPUT_STUB: &str = "Output truncated for compaction";
-const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
+pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
 

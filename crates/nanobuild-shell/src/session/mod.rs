@@ -13,6 +13,7 @@ pub mod turn;
 pub use commands::{
     ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
 };
+pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use events::{
     session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender,
     SessionOperation, SubscribeError,
