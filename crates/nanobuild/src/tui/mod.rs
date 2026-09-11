@@ -37,9 +37,13 @@ use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
-    DeleteOverlay, HelpOverlay, McpsOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry,
-    SkillsOverlay, UiOperation,
+    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, PromptQueueView, RewindOverlay,
+    SessionPickerEntry, SkillsOverlay, UiOperation,
 };
+
+pub(crate) fn copy_text_best_effort(text: String) {
+    clipboard::spawn_best_effort_copy(text);
+}
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -95,6 +99,10 @@ pub trait SessionView: Send {
         false
     }
     fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
         let _ = overlay;
         false
     }
@@ -197,6 +205,11 @@ impl SessionView for NullView {
     }
 
     fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
         let _ = overlay;
         false
     }

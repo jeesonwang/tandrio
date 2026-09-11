@@ -38,7 +38,7 @@ use super::card::{
     LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
     PERMISSION_DOUBLE_CLICK_MS,
 };
-use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
+use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
@@ -59,8 +59,9 @@ use super::{
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
 use crate::session_ui::{
-    DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, PromptQueueView,
-    RewindOverlay, SessionPickerEntry, SkillsOverlay, SkillsOverlayItem, UiOperation,
+    CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow,
+    PromptQueueView, RewindOverlay, SessionPickerEntry, SkillsOverlay, SkillsOverlayItem,
+    UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -273,6 +274,7 @@ pub struct TuiView {
     delete: Option<DeleteOverlay>,
     mcps: Option<McpsOverlay>,
     skills: Option<SkillsOverlay>,
+    copy: Option<CopyOverlay>,
     skill_slash: Vec<SkillSlashEntry>,
     follow: bool,
     scroll: usize,
@@ -381,6 +383,7 @@ impl TuiView {
             delete: None,
             mcps: None,
             skills: None,
+            copy: None,
             skill_slash: Vec::new(),
             follow: true,
             scroll: 0,
@@ -459,6 +462,7 @@ impl TuiView {
                 self.cancel_esc_arm();
                 self.session_picker = None;
                 self.help = None;
+                self.copy = None;
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
@@ -512,7 +516,8 @@ impl TuiView {
                     || self.help.is_some()
                     || self.session_picker.is_some()
                     || self.mcps.is_some()
-                    || self.skills.is_some() =>
+                    || self.skills.is_some()
+                    || self.copy.is_some() =>
             {
                 None
             }
@@ -536,6 +541,7 @@ impl TuiView {
             && self.help.is_none()
             && self.mcps.is_none()
             && self.skills.is_none()
+            && self.copy.is_none()
             && self.input.overlay_open()
     }
 
@@ -547,6 +553,7 @@ impl TuiView {
             || self.help.is_some()
             || self.mcps.is_some()
             || self.skills.is_some()
+            || self.copy.is_some()
     }
 
     fn overlay_page_step(&self) -> i32 {
@@ -576,6 +583,8 @@ impl TuiView {
             Some("↑/↓ · Enter tools · r reconnect · Esc")
         } else if self.skills.is_some() {
             Some("↑/↓ · Enter run · Space toggle · r reload · Esc")
+        } else if self.copy.is_some() {
+            Some("↑/↓ · Enter · Esc")
         } else if slash_open {
             Some("↑/↓ · Tab · Enter · Esc")
         } else {
@@ -669,6 +678,10 @@ impl TuiView {
         if self.skills.is_some() {
             self.cancel_esc_arm();
             return self.handle_skills_overlay_key(key);
+        }
+        if self.copy.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_copy_overlay_key(key);
         }
         if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_slash();
@@ -1157,6 +1170,56 @@ impl TuiView {
         }
     }
 
+    fn handle_copy_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                self.move_copy_selection(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                self.move_copy_selection(1);
+                None
+            }
+            KeyCode::PageUp => {
+                self.move_copy_selection(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.move_copy_selection(self.overlay_page_step());
+                None
+            }
+            KeyCode::Esc => {
+                self.copy = None;
+                None
+            }
+            KeyCode::Enter => self.copy_selected(),
+            _ => None,
+        }
+    }
+
+    fn move_copy_selection(&mut self, delta: i32) {
+        let Some(overlay) = self.copy.as_mut() else {
+            return;
+        };
+        let last = overlay.items.len().saturating_sub(1) as i32;
+        overlay.selected = (overlay.selected as i32)
+            .saturating_add(delta)
+            .clamp(0, last) as usize;
+    }
+
+    fn copy_selected(&mut self) -> Option<InputEvent> {
+        let Some(overlay) = self.copy.take() else {
+            return None;
+        };
+        if let Some(text) = overlay.items.get(overlay.selected).cloned() {
+            self.spawn_copy(CopyKind::AssistantReply, text);
+        }
+        None
+    }
+
     fn move_mcps_selection(&mut self, delta: i32) {
         if let Some(overlay) = self.mcps.as_mut() {
             move_list_selection(&mut overlay.selected, overlay.servers.len(), delta);
@@ -1289,6 +1352,7 @@ impl TuiView {
             || self.session_picker.is_some()
             || self.help.is_some()
             || self.mcps_or_skills_open()
+            || self.copy.is_some()
             || self.slash_card_open()
         {
             return;
@@ -1566,6 +1630,10 @@ impl TuiView {
             self.move_skills_selection(dir);
             return;
         }
+        if self.copy.is_some() {
+            self.move_copy_selection(dir);
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 
@@ -1749,6 +1817,11 @@ impl TuiView {
             .as_ref()
             .map(skills_overlay_row_count)
             .unwrap_or(0);
+        let copy_rows = self
+            .copy
+            .as_ref()
+            .map(|overlay| overlay.items.len())
+            .unwrap_or(0);
         let rewind_rows = match &self.rewind {
             Some(RewindOverlay::Picker { points, .. }) => points.len(),
             Some(RewindOverlay::Confirm { .. }) => 2,
@@ -1797,7 +1870,8 @@ impl TuiView {
                 .max(delete_rows)
                 .max(help_rows)
                 .max(mcps_rows)
-                .max(skills_rows),
+                .max(skills_rows)
+                .max(copy_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -1849,6 +1923,7 @@ impl TuiView {
             && self.help.is_none()
             && self.mcps.is_none()
             && self.skills.is_none()
+            && self.copy.is_none()
             && !slash_open;
         let cue_line = cue_visible.then(|| {
             centered_label_line(
@@ -2095,6 +2170,32 @@ impl TuiView {
                 scroll,
             ));
             card_selected = selected_line;
+        } else if let Some(overlay) = self.copy.as_ref().filter(|_| screen.card.height > 0) {
+            let selected = overlay.selected;
+            let n = overlay.items.len();
+            let content_w = overlay_inner_width(inner_w, n);
+            card_title = "Copy".to_string();
+            card_body_lines = overlay
+                .items
+                .iter()
+                .map(|item| plain_selection_row(&copy_overlay_preview(item), content_w))
+                .collect();
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = (!overlay.items.is_empty()).then_some(selected);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -2137,7 +2238,8 @@ impl TuiView {
             && self.session_picker.is_none()
             && self.help.is_none()
             && self.mcps.is_none()
-            && self.skills.is_none();
+            && self.skills.is_none()
+            && self.copy.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -2499,6 +2601,15 @@ impl TuiView {
                             self.dirty = true;
                         }
                     }
+                } else if let Some(overlay) = self.copy.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if !overlay.items.is_empty() && idx < overlay.items.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
                 } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
@@ -2564,6 +2675,7 @@ impl TuiView {
             || self.rewind.is_some()
             || self.session_picker.is_some()
             || self.mcps_or_skills_open()
+            || self.copy.is_some()
         {
             return false;
         }
@@ -2889,11 +3001,15 @@ impl TuiView {
                 Ok(()) => {
                     let text = match result.kind {
                         CopyKind::Selection => "Copied selection",
+                        CopyKind::AssistantReply => "Copied assistant reply",
                     };
                     self.toast(text, Duration::from_millis(1500));
                 }
-                Err(_) => {
+                Err(ClipboardError::Unavailable) => {
                     self.toast("Clipboard unavailable", Duration::from_secs(2));
+                }
+                Err(ClipboardError::Timeout) => {
+                    self.toast("Clipboard timeout", Duration::from_secs(2));
                 }
             }
         }
@@ -3129,6 +3245,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         if ask.is_some() {
             self.help = None;
+            self.copy = None;
         }
         self.clear_permission_state();
         match ask {
@@ -3183,6 +3300,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         if overlay.is_some() {
             self.help = None;
+            self.copy = None;
         }
         self.rewind = overlay;
         self.dirty = true;
@@ -3192,6 +3310,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         if overlay.is_some() {
             self.help = None;
+            self.copy = None;
         }
         self.delete = overlay;
         self.dirty = true;
@@ -3330,6 +3449,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         if entries.is_some() {
             self.help = None;
+            self.copy = None;
         }
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
@@ -3343,6 +3463,7 @@ impl SessionView for TuiView {
             self.session_picker = None;
             self.mcps = None;
             self.skills = None;
+            self.copy = None;
         }
         self.help = overlay;
         self.focus = Focus::Input;
@@ -3387,6 +3508,7 @@ impl SessionView for TuiView {
                     .collect();
                 self.skills = None;
                 self.help = None;
+                self.copy = None;
                 Some(overlay)
             }
         };
@@ -3414,9 +3536,32 @@ impl SessionView for TuiView {
                 );
                 self.mcps = None;
                 self.help = None;
+                self.copy = None;
                 Some(overlay)
             }
         };
+        self.dirty = true;
+        true
+    }
+
+    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
+        self.cancel_esc_arm();
+        self.copy = match overlay {
+            None => None,
+            Some(overlay) if overlay.items.is_empty() => {
+                self.toast("no assistant reply to copy", Duration::from_secs(2));
+                None
+            }
+            Some(mut overlay) => {
+                overlay.selected = overlay.selected.min(overlay.items.len().saturating_sub(1));
+                self.session_picker = None;
+                self.help = None;
+                self.mcps = None;
+                self.skills = None;
+                Some(overlay)
+            }
+        };
+        self.focus = Focus::Input;
         self.dirty = true;
         true
     }
@@ -3617,6 +3762,16 @@ fn move_list_selection(selected: &mut usize, len: usize, delta: i32) {
     } else if delta > 0 {
         *selected = (*selected + 1) % len;
     }
+}
+
+fn copy_overlay_preview(content: &str) -> String {
+    content
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 fn skills_overlay_item_key(item: &SkillsOverlayItem) -> String {
@@ -4673,7 +4828,7 @@ fn install_panic_hook() {
 mod tests {
     use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
     use super::*;
-    use crate::session_ui::RewindPick;
+    use crate::session_ui::{copy_overlay_from_items, CopyOverlay, RewindPick};
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -7089,6 +7244,111 @@ mod tests {
         );
         assert!(v.selection.is_none());
         assert!(v.help.is_some());
+    }
+
+    #[test]
+    fn copy_overlay_no_assistant_toasts() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(copy_overlay_from_items(&[]).is_none());
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec![],
+        })));
+        assert!(v.copy.is_none());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "no assistant reply to copy"),
+            "empty copy overlay must toast\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn copy_overlay_two_assistants_selects_newest() {
+        let overlay = copy_overlay_from_items(&[
+            ConversationItem::user("prompt"),
+            ConversationItem::assistant("older reply", vec![]),
+            ConversationItem::assistant("", vec![]),
+            ConversationItem::assistant("newest reply", vec![]),
+        ])
+        .expect("two copyable assistants");
+        assert_eq!(overlay.selected, 0);
+        assert_eq!(
+            overlay.items,
+            vec!["newest reply".to_string(), "older reply".to_string()]
+        );
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_copy_overlay(Some(overlay)));
+        assert_eq!(v.copy.as_ref().map(|overlay| overlay.selected), Some(0));
+        assert_eq!(
+            v.copy.as_ref().map(|overlay| overlay.items[0].as_str()),
+            Some("newest reply")
+        );
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Copy"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "newest reply"), "{}", v.test_backend());
+    }
+
+    #[tokio::test]
+    async fn copy_overlay_enter_copies_newest_full_content() {
+        let clipboard = MemoryClipboard::new();
+        let mut v = TuiView::headless_for_test(40, 24);
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        let newest =
+            "newest assistant reply that overflows the copy card preview width\nand a second line";
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec![newest.into(), "older reply".into()],
+        })));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "newest assistant"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "second line"),
+            "preview must not show later lines\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.copy.is_none(), "Enter closes the copy overlay");
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), vec![newest.to_string()]);
+        tick_until_toast(&mut v, "Copied assistant reply").await;
+    }
+
+    #[test]
+    fn copy_overlay_is_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut v);
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(v.copy.is_some(), "Ctrl+D must not EOF while copy is open");
+
+        let _ = v.draw();
+        let (col, row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        let card = v.card_layout.as_ref().expect("copy card").outer;
+        assert!(
+            row < card.y,
+            "click target must be above the copy card ({row} < {})",
+            card.y
+        );
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "click outside copy must not enter scrollback"
+        );
+        assert!(v.selection.is_none());
+        assert!(v.copy.is_some());
+        assert!(!v.slash_card_open());
     }
 
     #[test]

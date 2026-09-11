@@ -130,6 +130,30 @@ pub struct SkillsOverlay {
     pub selected: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyOverlay {
+    pub selected: usize,
+    pub items: Vec<String>,
+}
+
+pub(crate) fn copy_overlay_from_items(items: &[ConversationItem]) -> Option<CopyOverlay> {
+    let items: Vec<String> = items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            ConversationItem::Assistant(assistant) if !assistant.content.trim().is_empty() => {
+                Some(assistant.content.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(CopyOverlay { selected: 0, items })
+    }
+}
+
 #[derive(Default)]
 struct McpsSkillsUi {
     mcps: Option<McpsOverlay>,
@@ -1386,6 +1410,26 @@ async fn wait_cancel_ack(handle: &SessionHandle) {
     let _ = rx.await;
 }
 
+async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn SessionView) {
+    let items = handle.items().await.unwrap_or_default();
+    match copy_overlay_from_items(&items) {
+        None => {
+            if !view.set_copy_overlay(Some(CopyOverlay {
+                selected: 0,
+                items: Vec::new(),
+            })) {
+                view.system("no assistant reply to copy", SystemKind::Info);
+            }
+        }
+        Some(overlay) => {
+            let newest = overlay.items[0].clone();
+            if !view.set_copy_overlay(Some(overlay)) {
+                crate::tui::copy_text_best_effort(newest);
+            }
+        }
+    }
+}
+
 fn show_help(view: &mut dyn SessionView, session_id: &str) {
     if view.set_help_overlay(Some(HelpOverlay {
         session_id: session_id.to_string(),
@@ -2516,9 +2560,10 @@ async fn handle_line(
                 text,
             );
         }
-        ParsedInput::Slash(
-            SlashCommand::Copy | SlashCommand::Status | SlashCommand::Model { .. },
-        ) => {}
+        ParsedInput::Slash(SlashCommand::Copy) => {
+            handle_copy_command(handle, view).await;
+        }
+        ParsedInput::Slash(SlashCommand::Status | SlashCommand::Model { .. }) => {}
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
                 &format!("invalid usage for {command}; usage: {usage}"),

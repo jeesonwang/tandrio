@@ -24,6 +24,14 @@ pub(crate) trait Clipboard: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyKind {
     Selection,
+    AssistantReply,
+}
+
+pub(crate) fn spawn_best_effort_copy(text: String) {
+    tokio::spawn(async move {
+        let clipboard = SystemClipboard::new();
+        let _ = tokio::time::timeout(COPY_TIMEOUT, clipboard.set_text(text)).await;
+    });
 }
 
 #[derive(Debug)]
