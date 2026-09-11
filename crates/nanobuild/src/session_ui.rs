@@ -2516,6 +2516,9 @@ async fn handle_line(
                 text,
             );
         }
+        ParsedInput::Slash(
+            SlashCommand::Copy | SlashCommand::Status | SlashCommand::Model { .. },
+        ) => {}
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
                 &format!("invalid usage for {command}; usage: {usage}"),

@@ -22,6 +22,11 @@ pub enum SlashCommand {
         name: String,
         args: String,
     },
+    Copy,
+    Status,
+    Model {
+        id: Option<String>,
+    },
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -82,6 +87,29 @@ pub fn parse_input(line: &str) -> ParsedInput {
             },
             "/mcps" | "/mcp" => parse_mcp_command(parts),
             "/skills" => parse_skills_command(line, parts),
+            "/copy" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Copy,
+                (Some("last"), None) => SlashCommand::Copy,
+                _ => SlashCommand::InvalidUsage {
+                    command: "/copy",
+                    usage: "/copy [last]",
+                },
+            },
+            "/status" if parts.next().is_none() => SlashCommand::Status,
+            "/status" => SlashCommand::InvalidUsage {
+                command: "/status",
+                usage: "/status",
+            },
+            "/model" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Model { id: None },
+                (Some(id), None) => SlashCommand::Model {
+                    id: Some(id.to_string()),
+                },
+                _ => SlashCommand::InvalidUsage {
+                    command: "/model",
+                    usage: "/model [id]",
+                },
+            },
             "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
@@ -108,6 +136,9 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "mcps",
     "skills",
     "skill",
+    "copy",
+    "status",
+    "model",
     "quit",
 ];
 
@@ -245,6 +276,9 @@ mod tests {
                 "mcps",
                 "skills",
                 "skill",
+                "copy",
+                "status",
+                "model",
                 "quit",
             ]
         );
@@ -329,6 +363,58 @@ mod tests {
         assert!(matches!(
             parse_input("/exit"),
             ParsedInput::Slash(SlashCommand::Exit)
+        ));
+    }
+
+    #[test]
+    fn parse_copy_status_model_slash_commands() {
+        assert!(matches!(
+            parse_input("/copy"),
+            ParsedInput::Slash(SlashCommand::Copy)
+        ));
+        assert!(matches!(
+            parse_input("/copy last"),
+            ParsedInput::Slash(SlashCommand::Copy)
+        ));
+        assert!(matches!(
+            parse_input("/copy foo"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/copy",
+                usage: "/copy [last]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/copy last extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/copy",
+                usage: "/copy [last]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/status"),
+            ParsedInput::Slash(SlashCommand::Status)
+        ));
+        assert!(matches!(
+            parse_input("/status extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/status",
+                usage: "/status"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/model"),
+            ParsedInput::Slash(SlashCommand::Model { id: None })
+        ));
+        assert!(matches!(
+            parse_input("/model grok-3"),
+            ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+        ));
+        assert!(matches!(
+            parse_input("/model grok-3 extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/model",
+                usage: "/model [id]"
+            })
         ));
     }
 

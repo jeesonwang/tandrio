@@ -139,6 +139,24 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [reload | <name>]",
     },
     SlashEntry {
+        command: "/copy",
+        help: "Copy an assistant reply",
+        tab: "/copy",
+        ghost: " [last]",
+    },
+    SlashEntry {
+        command: "/status",
+        help: "Show session status",
+        tab: "/status",
+        ghost: "",
+    },
+    SlashEntry {
+        command: "/model",
+        help: "Switch model for this session",
+        tab: "/model ",
+        ghost: " [id]",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit",
@@ -297,7 +315,22 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 11);
+        assert_eq!(slash_matches("/").len(), 14);
+    }
+
+    #[test]
+    fn slash_matches_root_lists_copy_status_model_before_exit() {
+        let names: Vec<_> = slash_matches("/").iter().map(|e| e.command).collect();
+        let skills = names.iter().position(|c| *c == "/skills").expect("/skills");
+        let copy = names.iter().position(|c| *c == "/copy").expect("/copy");
+        let status = names.iter().position(|c| *c == "/status").expect("/status");
+        let model = names.iter().position(|c| *c == "/model").expect("/model");
+        let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
+        assert!(
+            skills < copy && copy < status && status < model && model < exit,
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 14);
     }
 
     #[test]
@@ -385,6 +418,14 @@ mod tests {
                     "/skills",
                     " [reload | <name>]"
                 ),
+                ("/copy", "Copy an assistant reply", "/copy", " [last]"),
+                ("/status", "Show session status", "/status", ""),
+                (
+                    "/model",
+                    "Switch model for this session",
+                    "/model ",
+                    " [id]"
+                ),
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
@@ -405,6 +446,15 @@ mod tests {
             .iter()
             .any(|row| row.label == "/help" && row.detail.contains("keyboard shortcuts")));
         assert!(rows.iter().any(|row| row.label == "/mcps"));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/copy" && row.detail.contains("assistant reply")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/status" && row.detail.contains("session status")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/model" && row.detail.contains("Switch model")));
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
@@ -467,6 +517,9 @@ mod tests {
             sample_skill("zeta", true, true, None, "Z last"),
             sample_skill("review", true, true, Some("path"), "Review the diff."),
             sample_skill("help", true, true, None, "must not collide"),
+            sample_skill("copy", true, true, None, "must not collide"),
+            sample_skill("status", true, true, None, "must not collide"),
+            sample_skill("model", true, true, None, "must not collide"),
             sample_skill("off", false, true, None, "disabled"),
             sample_skill("silent", true, false, None, "model only"),
         ];

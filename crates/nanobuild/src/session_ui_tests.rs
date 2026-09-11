@@ -562,6 +562,47 @@ fn parse_slash_commands() {
             if name == "review" && args == "a  \"b c\""
     ));
     assert!(matches!(
+        parse_input("/copy"),
+        ParsedInput::Slash(SlashCommand::Copy)
+    ));
+    assert!(matches!(
+        parse_input("/copy last"),
+        ParsedInput::Slash(SlashCommand::Copy)
+    ));
+    assert!(matches!(
+        parse_input("/copy foo"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/copy",
+            usage: "/copy [last]"
+        })
+    ));
+    assert!(matches!(
+        parse_input("/status"),
+        ParsedInput::Slash(SlashCommand::Status)
+    ));
+    assert!(matches!(
+        parse_input("/status extra"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/status",
+            usage: "/status"
+        })
+    ));
+    assert!(matches!(
+        parse_input("/model"),
+        ParsedInput::Slash(SlashCommand::Model { id: None })
+    ));
+    assert!(matches!(
+        parse_input("/model grok-3"),
+        ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+    ));
+    assert!(matches!(
+        parse_input("/model grok-3 extra"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/model",
+            usage: "/model [id]"
+        })
+    ));
+    assert!(matches!(
         parse_input("/skill"),
         ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/skill"
     ));
