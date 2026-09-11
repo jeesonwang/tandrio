@@ -3,6 +3,7 @@ mod commands;
 mod compact;
 mod events;
 mod handle;
+mod mentions;
 mod rewind_cmd;
 pub mod rewind_state;
 mod spawn;
