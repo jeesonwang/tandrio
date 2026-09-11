@@ -2992,6 +2992,14 @@ impl SessionView for TuiView {
         true
     }
 
+    fn mcps_overlay_is_open(&self) -> bool {
+        self.mcps.is_some()
+    }
+
+    fn skills_overlay_is_open(&self) -> bool {
+        self.skills.is_some()
+    }
+
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         self.skill_slash = entries.to_vec();
         self.input.set_skill_slash_entries(entries);
@@ -9091,6 +9099,20 @@ Untracked files:
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         let _ = v.draw();
         assert!(!buffer_has(&v, "MCP servers"));
+        assert!(!v.mcps_overlay_is_open());
+    }
+
+    #[test]
+    fn mcps_overlay_esc_reports_closed() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        assert!(v.mcps_overlay_is_open());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(!v.mcps_overlay_is_open());
     }
 
     #[test]
@@ -9120,6 +9142,18 @@ Untracked files:
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(ref s)) if s == "/skills review"
         ));
+    }
+
+    #[test]
+    fn skills_overlay_esc_reports_closed() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![],
+            selected: 0,
+        })));
+        assert!(v.skills_overlay_is_open());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(!v.skills_overlay_is_open());
     }
 
     #[test]

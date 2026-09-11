@@ -91,6 +91,12 @@ pub trait SessionView: Send {
         let _ = overlay;
         false
     }
+    fn mcps_overlay_is_open(&self) -> bool {
+        false
+    }
+    fn skills_overlay_is_open(&self) -> bool {
+        false
+    }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }

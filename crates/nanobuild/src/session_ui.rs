@@ -141,6 +141,18 @@ impl McpsSkillsUi {
         let _ = view.set_mcps_overlay(None);
         let _ = view.set_skills_overlay(None);
     }
+
+    fn sync_from_view(&mut self, view: &dyn SessionView) {
+        // Esc closes the overlay in the view with no InputEvent.
+        self.mcps_open = view.mcps_overlay_is_open();
+        self.skills_open = view.skills_overlay_is_open();
+        if !self.mcps_open {
+            self.mcps = None;
+        }
+        if !self.skills_open {
+            self.skills = None;
+        }
+    }
 }
 
 impl RewindOverlay {
@@ -1754,6 +1766,7 @@ fn refresh_mcps_overlay(
     tools_by_server: &BTreeMap<String, Vec<String>>,
     overlays: &mut McpsSkillsUi,
 ) {
+    overlays.sync_from_view(view);
     if !overlays.mcps_open {
         return;
     }
@@ -1807,6 +1820,7 @@ fn refresh_skills_overlay(
     diagnostics: &[SkillDiagnostic],
     overlays: &mut McpsSkillsUi,
 ) {
+    overlays.sync_from_view(view);
     if !overlays.skills_open {
         return;
     }
@@ -2672,6 +2686,85 @@ mod tests {
             "y after session replace must type into the box, not act as Allow"
         );
         assert!(!v.input_is_empty());
+    }
+
+    fn overlay_esc() -> crossterm::event::Event {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+    }
+
+    fn sample_mcp_server(status: McpServerStatus, tool_count: usize) -> McpServerInfo {
+        McpServerInfo {
+            name: "docs".into(),
+            status,
+            tool_count,
+            last_error: None,
+        }
+    }
+
+    fn sample_skill() -> SkillInfo {
+        SkillInfo {
+            name: "review".into(),
+            description: "Review the diff.".into(),
+            path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
+            base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
+            source: "/repo/.nanobuild/skills".into(),
+            hash: "h".into(),
+            enabled: true,
+            user_invocable: true,
+            disable_model_invocation: false,
+            argument_hint: None,
+        }
+    }
+
+    #[test]
+    fn refresh_mcps_overlay_after_esc_does_not_reopen() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let servers = vec![sample_mcp_server(McpServerStatus::Connecting, 0)];
+        let tools = BTreeMap::new();
+        let mut overlays = McpsSkillsUi::default();
+        open_mcps_overlay(&mut view, &servers, &tools, &mut overlays);
+        assert!(overlays.mcps_open);
+        assert!(view.mcps_overlay_is_open());
+
+        let updated = vec![sample_mcp_server(McpServerStatus::Ready, 2)];
+        refresh_mcps_overlay(&mut view, &updated, &tools, &mut overlays);
+        assert!(view.mcps_overlay_is_open());
+        assert_eq!(
+            overlays.mcps.as_ref().unwrap().servers[0].status,
+            McpServerStatus::Ready
+        );
+
+        assert!(view.handle_crossterm(overlay_esc()).is_none());
+        assert!(!view.mcps_overlay_is_open());
+        refresh_mcps_overlay(&mut view, &updated, &tools, &mut overlays);
+        assert!(!view.mcps_overlay_is_open());
+        assert!(!overlays.mcps_open);
+        assert!(overlays.mcps.is_none());
+    }
+
+    #[test]
+    fn refresh_skills_overlay_after_esc_does_not_reopen() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let mut overlays = McpsSkillsUi::default();
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        assert!(overlays.skills_open);
+        assert!(view.skills_overlay_is_open());
+
+        assert!(view.handle_crossterm(overlay_esc()).is_none());
+        assert!(!view.skills_overlay_is_open());
+        refresh_skills_overlay(&mut view, &skills, &[], &mut overlays);
+        assert!(!view.skills_overlay_is_open());
+        assert!(!overlays.skills_open);
+        assert!(overlays.skills.is_none());
     }
 
     #[test]
