@@ -140,7 +140,7 @@ async fn scripted_actor(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::DiscoveryFinished { .. } => {}
+            SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::UpdateModel { .. } => {}
         }
     }
 }

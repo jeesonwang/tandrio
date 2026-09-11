@@ -1572,3 +1572,72 @@ async fn structured_display_on_background_bash_tool_finished() {
     )));
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn set_model_updates_next_prompt_model_id() {
+    let (h, probe, _) = spawn_session(vec![completed_text("ok")]).await;
+    h.set_model("grok-3".into(), None, None)
+        .await
+        .expect("idle set_model");
+    let outcome = prompt_and_wait(&h, "p-model", "hi").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "ok".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "grok-3");
+    assert_eq!(requests[0].provider_scope.model, "grok-3");
+    assert_eq!(requests[0].provider_scope.provider_id, "test");
+    assert_eq!(
+        requests[0].provider_scope.backend,
+        ApiBackend::ChatCompletions
+    );
+}
+
+#[tokio::test]
+async fn set_model_returns_busy_while_turn_is_running() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("ok")],
+        },
+        completed_text("after"),
+    ])
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p-busy".into(),
+        text: "hi".into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    assert_eq!(
+        h.set_model("grok-3".into(), None, None).await,
+        Err("busy".into())
+    );
+    release.notify_one();
+    timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap();
+    let outcome = prompt_and_wait(&h, "p-after", "again").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.model == "grok-4" && request.provider_scope.model == "grok-4"));
+}

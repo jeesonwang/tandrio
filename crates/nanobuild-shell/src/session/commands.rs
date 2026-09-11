@@ -78,6 +78,12 @@ pub enum SessionCommand {
         enabled: bool,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SetModel {
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     SkillsReloadCompleted {
         operation_id: String,
         epoch: u64,

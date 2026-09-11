@@ -420,6 +420,24 @@ impl SessionActor {
         self.publish_mcp_status(&operation_id, next_generation);
     }
 
+    fn apply_set_model(
+        &mut self,
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        self.turn_ctx.provider_scope.model = model.clone();
+        self.turn_ctx
+            .sampler
+            .update_model(model, context_window, max_completion_tokens);
+        let _ = respond_to.send(Ok(()));
+    }
+
     fn submit_idle_extension_op(
         &mut self,
         kind: ExtensionOperationKind,
@@ -625,7 +643,8 @@ impl SessionActor {
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
                     | Some(SessionCommand::SkillsReload { respond_to, .. })
-                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. }) => {
+                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
+                    | Some(SessionCommand::SetModel { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
@@ -823,6 +842,19 @@ impl SessionActor {
                             .extensions
                             .publish_skills(&self.turn_ctx.bridge);
                         let _ = respond_to.send(Ok(()));
+                    }
+                    Some(SessionCommand::SetModel {
+                        model,
+                        context_window,
+                        max_completion_tokens,
+                        respond_to,
+                    }) => {
+                        self.apply_set_model(
+                            model,
+                            context_window,
+                            max_completion_tokens,
+                            respond_to,
+                        );
                     }
                     Some(SessionCommand::SkillsReloadCompleted {
                         operation_id,

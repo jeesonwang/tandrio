@@ -122,6 +122,22 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
+    pub async fn set_model(
+        &self,
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SetModel {
+            model,
+            context_window,
+            max_completion_tokens,
+            respond_to: tx,
+        });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
     pub fn extension_snapshot(&self) -> ExtensionSnapshot {
         self.extensions.snapshot()
     }

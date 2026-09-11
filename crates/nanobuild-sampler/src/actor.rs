@@ -16,7 +16,7 @@ use crate::budget::{effective_max_completion_tokens, RequestTokenEstimate};
 use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::SamplerConfig;
 use crate::events::{SamplingError, SamplingEvent};
-use crate::handle::{lock_runtime, SamplerCommand, SamplerRuntimeConfig};
+use crate::handle::{lock_runtime, spawn_model_discovery, SamplerCommand, SamplerRuntimeConfig};
 use crate::provider_error::normalize_provider_error;
 use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
@@ -33,6 +33,8 @@ pub async fn run(
 ) {
     let mut config = None;
     let mut pending_requests = VecDeque::new();
+    // Queued until DiscoveryFinished so startup discovery cannot revert a user switch.
+    let mut pending_model_update = None;
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
@@ -78,12 +80,38 @@ pub async fn run(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::DiscoveryFinished { config: discovered } => {
-                {
-                    let mut runtime = lock_runtime(&runtime);
-                    runtime.context_window = discovered.context_window;
-                    runtime.max_completion_tokens = discovered.max_completion_tokens;
+            SamplerCommand::UpdateModel {
+                model,
+                context_window,
+                max_completion_tokens,
+            } => {
+                let update = ModelUpdate {
+                    model,
+                    context_window,
+                    max_completion_tokens,
+                };
+                match config.as_mut() {
+                    Some(current) => {
+                        apply_model_update(current, &update);
+                        sync_runtime(&runtime, current);
+                        maybe_spawn_rediscovery(current, &update, &client, &cmd_tx);
+                    }
+                    None => pending_model_update = Some(update),
                 }
+            }
+            SamplerCommand::DiscoveryFinished { config: discovered } => {
+                if let Some(current) = config.as_mut() {
+                    if merge_discovered_windows(current, &discovered) {
+                        sync_runtime(&runtime, current);
+                    }
+                    continue;
+                }
+                let mut discovered = discovered;
+                let pending = pending_model_update.take();
+                if let Some(update) = pending.as_ref() {
+                    apply_model_update(&mut discovered, update);
+                }
+                sync_runtime(&runtime, &discovered);
                 while let Some((request_id, request, token_estimate)) = pending_requests.pop_front()
                 {
                     spawn_request(
@@ -99,9 +127,68 @@ pub async fn run(
                     );
                 }
                 config = Some(discovered);
+                if let (Some(update), Some(current)) = (pending.as_ref(), config.as_ref()) {
+                    maybe_spawn_rediscovery(current, update, &client, &cmd_tx);
+                }
             }
         }
     }
+}
+
+struct ModelUpdate {
+    model: String,
+    context_window: Option<u64>,
+    max_completion_tokens: Option<u32>,
+}
+
+fn apply_model_update(config: &mut SamplerConfig, update: &ModelUpdate) {
+    config.model = update.model.clone();
+    config.provider_scope.model = update.model.clone();
+    if let Some(context_window) = update.context_window {
+        config.context_window = context_window;
+        config.context_window_overridden = true;
+    }
+    if let Some(max_completion_tokens) = update.max_completion_tokens {
+        config.max_completion_tokens = max_completion_tokens;
+        config.max_completion_tokens_overridden = true;
+    }
+}
+
+fn sync_runtime(runtime: &Mutex<SamplerRuntimeConfig>, config: &SamplerConfig) {
+    let mut runtime = lock_runtime(runtime);
+    runtime.context_window = config.context_window;
+    runtime.max_completion_tokens = config.max_completion_tokens;
+}
+
+fn merge_discovered_windows(current: &mut SamplerConfig, discovered: &SamplerConfig) -> bool {
+    if current.model != discovered.model {
+        return false;
+    }
+    if !current.context_window_overridden {
+        current.context_window = discovered.context_window;
+    }
+    if !current.max_completion_tokens_overridden {
+        current.max_completion_tokens = discovered.max_completion_tokens;
+    }
+    true
+}
+
+fn maybe_spawn_rediscovery(
+    config: &SamplerConfig,
+    update: &ModelUpdate,
+    client: &reqwest::Client,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+) {
+    if update.context_window.is_some() || update.max_completion_tokens.is_some() {
+        return;
+    }
+    if !config.model_discovery {
+        return;
+    }
+    if config.context_window_overridden && config.max_completion_tokens_overridden {
+        return;
+    }
+    spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone());
 }
 
 fn emit_cancelled(event_tx: &broadcast::Sender<SamplingEvent>, request_id: String) {
