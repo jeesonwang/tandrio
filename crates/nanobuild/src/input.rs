@@ -31,6 +31,7 @@ pub enum SlashCommand {
         title: Option<String>,
         reset: bool,
     },
+    Queue,
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -115,6 +116,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 },
             },
             "/rename" => parse_rename_command(line),
+            "/queue" if parts.next().is_none() => SlashCommand::Queue,
+            "/queue" => SlashCommand::InvalidUsage {
+                command: "/queue",
+                usage: "/queue",
+            },
             "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
@@ -146,6 +152,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "status",
     "model",
     "rename",
+    "queue",
     "quit",
 ];
 
@@ -314,6 +321,7 @@ mod tests {
                 "status",
                 "model",
                 "rename",
+                "queue",
                 "quit",
             ]
         );
@@ -510,5 +518,24 @@ mod tests {
             ParsedInput::Slash(SlashCommand::Unknown(cmd)) => assert_eq!(cmd, "/renamed"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_queue_slash_command() {
+        assert!(matches!(
+            parse_input("/queue"),
+            ParsedInput::Slash(SlashCommand::Queue)
+        ));
+        assert!(matches!(
+            parse_input("/queue extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/queue",
+                usage: "/queue"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/queued"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/queued"
+        ));
     }
 }

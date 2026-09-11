@@ -61,8 +61,8 @@ use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, R
 use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
-    PromptQueueView, QueuedPromptView, RenameOverlay, RewindOverlay, SessionPickerEntry,
-    SkillsOverlay, SkillsOverlayItem, StatusOverlay, UiOperation,
+    PromptQueueView, QueuePane, QueuedKind, QueuedPromptView, RenameOverlay, RewindOverlay,
+    SessionPickerEntry, SkillsOverlay, SkillsOverlayItem, StatusOverlay, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -279,6 +279,7 @@ pub struct TuiView {
     status: Option<StatusOverlay>,
     model_overlay: Option<ModelOverlay>,
     rename: Option<RenameOverlay>,
+    queue_pane: Option<QueuePane>,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
     mention_truncation_toasted: bool,
@@ -395,6 +396,7 @@ impl TuiView {
             status: None,
             model_overlay: None,
             rename: None,
+            queue_pane: None,
             skill_slash: Vec::new(),
             mention_list: None,
             mention_truncation_toasted: false,
@@ -481,6 +483,7 @@ impl TuiView {
                 self.status = None;
                 self.model_overlay = None;
                 self.rename = None;
+                self.queue_pane = None;
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
@@ -544,7 +547,8 @@ impl TuiView {
                     || self.skills.is_some()
                     || self.copy.is_some()
                     || self.status.is_some()
-                    || self.model_overlay.is_some() =>
+                    || self.model_overlay.is_some()
+                    || self.queue_pane.is_some() =>
             {
                 None
             }
@@ -577,6 +581,7 @@ impl TuiView {
             && self.status.is_none()
             && self.model_overlay.is_none()
             && self.rename.is_none()
+            && self.queue_pane.is_none()
             && self.input.overlay_open()
     }
 
@@ -663,6 +668,7 @@ impl TuiView {
             || self.status.is_some()
             || self.model_overlay.is_some()
             || self.rename.is_some()
+            || self.queue_pane.is_some()
     }
 
     fn overlay_page_step(&self) -> i32 {
@@ -700,6 +706,8 @@ impl TuiView {
             Some("↑/↓ · Enter · Esc")
         } else if self.rename.is_some() {
             Some("Enter · Esc")
+        } else if self.queue_pane.is_some() {
+            Some("↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc")
         } else if slash_open || self.mention_card_open() {
             Some("↑/↓ · Tab · Enter · Esc")
         } else {
@@ -809,6 +817,10 @@ impl TuiView {
         if self.rename.is_some() {
             self.cancel_esc_arm();
             return self.handle_rename_overlay_key(key);
+        }
+        if self.queue_pane.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_queue_overlay_key(key);
         }
         if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_slash();
@@ -1500,6 +1512,81 @@ impl TuiView {
         }
     }
 
+    fn handle_queue_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up => {
+                self.move_queue_selection(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.move_queue_selection(1);
+                None
+            }
+            KeyCode::PageUp => {
+                self.move_queue_selection(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.move_queue_selection(self.overlay_page_step());
+                None
+            }
+            KeyCode::Char('j' | 'J') => self.queue_reorder_selected(1),
+            KeyCode::Char('k' | 'K') => self.queue_reorder_selected(-1),
+            KeyCode::Char('d' | 'D') => self.queue_remove_selected(),
+            KeyCode::Char('e' | 'E') => self.queue_take_selected(),
+            KeyCode::Enter => self.queue_send_now_selected(),
+            KeyCode::Esc => {
+                self.queue_pane = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn selected_queued_id(&self) -> Option<String> {
+        let selected = self.queue_pane.as_ref()?.selected;
+        self.queued.get(selected).map(|item| item.prompt_id.clone())
+    }
+
+    fn move_queue_selection(&mut self, delta: i32) {
+        let Some(pane) = self.queue_pane.as_mut() else {
+            return;
+        };
+        let last = self.queued.len().saturating_sub(1) as i32;
+        pane.selected = (pane.selected as i32).saturating_add(delta).clamp(0, last) as usize;
+    }
+
+    fn queue_reorder_selected(&mut self, delta: i32) -> Option<InputEvent> {
+        let selected = self.queue_pane.as_ref()?.selected;
+        let last = self.queued.len().saturating_sub(1) as i32;
+        let target = selected as i32 + delta;
+        if self.queued.is_empty() || target < 0 || target > last {
+            return None;
+        }
+        let prompt_id = self.queued.get(selected)?.prompt_id.clone();
+        if let Some(pane) = self.queue_pane.as_mut() {
+            pane.selected = target as usize;
+        }
+        Some(InputEvent::QueueReorder { prompt_id, delta })
+    }
+
+    fn queue_remove_selected(&mut self) -> Option<InputEvent> {
+        Some(InputEvent::QueueRemove(self.selected_queued_id()?))
+    }
+
+    fn queue_take_selected(&mut self) -> Option<InputEvent> {
+        Some(InputEvent::QueueTake(self.selected_queued_id()?))
+    }
+
+    fn queue_send_now_selected(&mut self) -> Option<InputEvent> {
+        let prompt_id = self.selected_queued_id()?;
+        self.queue_pane = None;
+        Some(InputEvent::QueueSendNow(prompt_id))
+    }
+
     fn submit_rename_overlay(&mut self) -> Option<InputEvent> {
         let overlay = self.rename.take()?;
         let title = overlay.buffer.trim();
@@ -1697,6 +1784,7 @@ impl TuiView {
             || self.status.is_some()
             || self.model_overlay.is_some()
             || self.rename.is_some()
+            || self.queue_pane.is_some()
             || self.slash_card_open()
         {
             return;
@@ -1993,6 +2081,10 @@ impl TuiView {
         if self.rename.is_some() {
             return;
         }
+        if self.queue_pane.is_some() {
+            self.move_queue_selection(dir);
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 
@@ -2207,6 +2299,11 @@ impl TuiView {
             .map(|overlay| overlay.entries.len())
             .unwrap_or(0);
         let rename_rows = self.rename.as_ref().map(|_| 1).unwrap_or(0);
+        let queue_rows = self
+            .queue_pane
+            .as_ref()
+            .map(|_| self.queued.len().max(1))
+            .unwrap_or(0);
         let rewind_rows = match &self.rewind {
             Some(RewindOverlay::Picker { points, .. }) => points.len(),
             Some(RewindOverlay::Confirm { .. }) => 2,
@@ -2260,6 +2357,7 @@ impl TuiView {
                 .max(status_rows)
                 .max(model_rows)
                 .max(rename_rows)
+                .max(queue_rows)
                 .max(mention_rows),
             confirmation: false,
             cue: cue_active,
@@ -2321,6 +2419,7 @@ impl TuiView {
             && self.status.is_none()
             && self.model_overlay.is_none()
             && self.rename.is_none()
+            && self.queue_pane.is_none()
             && !slash_open
             && !mention_open;
         let cue_line = cue_visible.then(|| {
@@ -2671,6 +2770,44 @@ impl TuiView {
             card_body_lines = vec![plain_selection_row(&overlay.buffer, content_w)];
             card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
             card_selected = Some(0);
+        } else if let Some(overlay) = self.queue_pane.as_ref().filter(|_| screen.card.height > 0) {
+            let n = self.queued.len();
+            let selected = if n == 0 {
+                0
+            } else {
+                overlay.selected.min(n - 1)
+            };
+            let content_w = overlay_inner_width(inner_w, n);
+            card_title = "Queue".to_string();
+            card_body_lines = self
+                .queued
+                .iter()
+                .map(|item| {
+                    let skill = item.kind == QueuedKind::Skill;
+                    plain_selection_row_with_detail(
+                        &item.preview,
+                        if skill { "skill" } else { "" },
+                        content_w,
+                        skill,
+                    )
+                })
+                .collect();
+            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && n > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = (n > 0).then_some(selected);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -2750,7 +2887,8 @@ impl TuiView {
             && self.copy.is_none()
             && self.status.is_none()
             && self.model_overlay.is_none()
-            && self.rename.is_none();
+            && self.rename.is_none()
+            && self.queue_pane.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -3156,6 +3294,15 @@ impl TuiView {
                             self.dirty = true;
                         }
                     }
+                } else if let Some(overlay) = self.queue_pane.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if !self.queued.is_empty() && idx < self.queued.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
                 } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
@@ -3241,6 +3388,7 @@ impl TuiView {
             || self.status.is_some()
             || self.model_overlay.is_some()
             || self.rename.is_some()
+            || self.queue_pane.is_some()
         {
             return false;
         }
@@ -3301,6 +3449,10 @@ impl TuiView {
                 None
             }
             KeyCode::Up => {
+                if self.input.is_empty() && !self.queued.is_empty() {
+                    let _ = self.set_queue_pane(Some(QueuePane { selected: 0 }));
+                    return None;
+                }
                 self.input_move_vertical(-1);
                 None
             }
@@ -3820,6 +3972,7 @@ impl SessionView for TuiView {
             self.status = None;
             self.model_overlay = None;
             self.rename = None;
+            self.queue_pane = None;
         }
         self.clear_permission_state();
         match ask {
@@ -3846,6 +3999,7 @@ impl SessionView for TuiView {
         self.status = None;
         self.model_overlay = None;
         self.rename = None;
+        self.queue_pane = None;
         self.clear_permission_state();
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
@@ -3882,6 +4036,7 @@ impl SessionView for TuiView {
             self.status = None;
             self.model_overlay = None;
             self.rename = None;
+            self.queue_pane = None;
         }
         self.rewind = overlay;
         self.dirty = true;
@@ -3895,6 +4050,7 @@ impl SessionView for TuiView {
             self.status = None;
             self.model_overlay = None;
             self.rename = None;
+            self.queue_pane = None;
         }
         self.delete = overlay;
         self.dirty = true;
@@ -3922,6 +4078,11 @@ impl SessionView for TuiView {
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
         self.queued = queue.queued.clone();
+        if self.queued.is_empty() {
+            self.queue_pane = None;
+        } else if let Some(pane) = self.queue_pane.as_mut() {
+            pane.selected = pane.selected.min(self.queued.len() - 1);
+        }
         self.transcript
             .set_running_prompt_id(queue.running_prompt_id.clone());
         self.dirty = true;
@@ -4039,6 +4200,7 @@ impl SessionView for TuiView {
             self.status = None;
             self.model_overlay = None;
             self.rename = None;
+            self.queue_pane = None;
         }
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
@@ -4056,6 +4218,7 @@ impl SessionView for TuiView {
             self.status = None;
             self.model_overlay = None;
             self.rename = None;
+            self.queue_pane = None;
         }
         self.help = overlay;
         self.focus = Focus::Input;
@@ -4104,6 +4267,7 @@ impl SessionView for TuiView {
                 self.status = None;
                 self.model_overlay = None;
                 self.rename = None;
+                self.queue_pane = None;
                 Some(overlay)
             }
         };
@@ -4135,6 +4299,7 @@ impl SessionView for TuiView {
                 self.status = None;
                 self.model_overlay = None;
                 self.rename = None;
+                self.queue_pane = None;
                 Some(overlay)
             }
         };
@@ -4159,6 +4324,7 @@ impl SessionView for TuiView {
                 self.status = None;
                 self.model_overlay = None;
                 self.rename = None;
+                self.queue_pane = None;
                 Some(overlay)
             }
         };
@@ -4180,6 +4346,7 @@ impl SessionView for TuiView {
                 self.copy = None;
                 self.model_overlay = None;
                 self.rename = None;
+                self.queue_pane = None;
                 Some(overlay)
             }
         };
@@ -4203,6 +4370,7 @@ impl SessionView for TuiView {
                 self.copy = None;
                 self.status = None;
                 self.rename = None;
+                self.queue_pane = None;
                 Some(overlay)
             }
         };
@@ -4224,7 +4392,31 @@ impl SessionView for TuiView {
                 self.copy = None;
                 self.status = None;
                 self.model_overlay = None;
+                self.queue_pane = None;
                 Some(overlay)
+            }
+        };
+        self.focus = Focus::Input;
+        self.dirty = true;
+        true
+    }
+
+    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
+        self.cancel_esc_arm();
+        self.queue_pane = match overlay {
+            None => None,
+            Some(_) if self.queued.is_empty() => None,
+            Some(mut pane) => {
+                pane.selected = pane.selected.min(self.queued.len() - 1);
+                self.session_picker = None;
+                self.help = None;
+                self.mcps = None;
+                self.skills = None;
+                self.copy = None;
+                self.status = None;
+                self.model_overlay = None;
+                self.rename = None;
+                Some(pane)
             }
         };
         self.focus = Focus::Input;
@@ -5559,7 +5751,7 @@ mod tests {
     use crate::input::{parse_input, ParsedInput, SlashCommand};
     use crate::session_ui::{
         copy_overlay_from_items, model_overlay_from, status_overlay_from, CopyOverlay,
-        ModelOverlay, QueuedKind, RenameOverlay, RewindPick, StatusOverlay,
+        ModelOverlay, QueuePane, QueuedKind, RenameOverlay, RewindPick, StatusOverlay,
     };
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
@@ -9029,6 +9221,241 @@ mod tests {
             queued: vec![item.clone()],
         });
         assert_eq!(v.queued, vec![item]);
+    }
+
+    fn queued_view(id: &str, text: &str) -> QueuedPromptView {
+        QueuedPromptView {
+            prompt_id: id.into(),
+            preview: text.into(),
+            text: text.into(),
+            kind: QueuedKind::Prompt,
+        }
+    }
+
+    fn seed_two_queued(v: &mut TuiView) {
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
+        });
+    }
+
+    #[test]
+    fn empty_input_up_opens_queue_pane_when_queued() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.input.remember("previous prompt".into());
+        seed_two_queued(&mut v);
+        assert!(v.input.is_empty());
+        assert_eq!(v.focus, Focus::Input);
+        assert!(!v.modal_overlay_open());
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert!(
+            v.queue_pane.is_some(),
+            "empty ↑ with queued prompts must open the queue pane"
+        );
+        assert_eq!(v.queue_pane.as_ref().map(|pane| pane.selected), Some(0));
+        assert!(
+            v.input.is_empty(),
+            "opening the queue pane must not load input history"
+        );
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Queue"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "alpha"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "j/k reorder"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn empty_input_up_stays_history_when_queue_empty() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.input.remember("previous prompt".into());
+        assert!(v.queued.is_empty());
+        assert!(v.input.is_empty());
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), "previous prompt");
+        assert!(v.queue_pane.is_none());
+    }
+
+    #[test]
+    fn nonempty_input_up_does_not_open_queue_pane() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.handle_crossterm(key('x'));
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert!(
+            v.queue_pane.is_none(),
+            "↑ with a nonempty draft must keep input history / cursor behavior"
+        );
+    }
+
+    #[test]
+    fn queue_pane_j_k_emit_reorder_and_move_selection() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(matches!(
+            v.handle_crossterm(key('j')),
+            Some(InputEvent::QueueReorder { ref prompt_id, delta })
+                if prompt_id == "a" && delta == 1
+        ));
+        assert_eq!(
+            v.queue_pane.as_ref().map(|pane| pane.selected),
+            Some(1),
+            "j must move selection with the swapped row"
+        );
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("b", "beta"), queued_view("a", "alpha")],
+        });
+        assert!(matches!(
+            v.handle_crossterm(key('k')),
+            Some(InputEvent::QueueReorder { ref prompt_id, delta })
+                if prompt_id == "a" && delta == -1
+        ));
+        assert_eq!(v.queue_pane.as_ref().map(|pane| pane.selected), Some(0));
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
+        });
+        v.queue_pane.as_mut().expect("pane").selected = 1;
+        assert!(
+            v.handle_crossterm(key('j')).is_none(),
+            "j at the last row is a no-op"
+        );
+        assert_eq!(v.queue_pane.as_ref().map(|pane| pane.selected), Some(1));
+    }
+
+    #[test]
+    fn queue_pane_d_emits_remove() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(matches!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove(ref id)) if id == "a"
+        ));
+        assert!(v.queue_pane.is_some());
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("b", "beta")],
+        });
+        assert_eq!(v.queue_pane.as_ref().map(|pane| pane.selected), Some(0));
+        assert!(matches!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove(ref id)) if id == "b"
+        ));
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![],
+        });
+        assert!(
+            v.queue_pane.is_none(),
+            "removing the last queued item must close the pane"
+        );
+    }
+
+    #[test]
+    fn queue_pane_e_emits_take() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 1 })));
+        v.set_input("old draft");
+        assert!(matches!(
+            v.handle_crossterm(key('e')),
+            Some(InputEvent::QueueTake(ref id)) if id == "b"
+        ));
+        assert_eq!(
+            v.input.buffer(),
+            "old draft",
+            "TUI emits take; session_ui replaces the draft after the actor replies"
+        );
+    }
+
+    #[test]
+    fn queue_pane_enter_emits_send_now() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 1 })));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueSendNow(ref id)) if id == "b"
+        ));
+        assert!(v.queue_pane.is_none(), "Enter send-now closes the pane");
+    }
+
+    #[test]
+    fn queue_pane_is_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut v);
+        seed_two_queued(&mut v);
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(
+            v.queue_pane.is_some(),
+            "Ctrl+D must not EOF while the queue pane is open"
+        );
+        assert!(v.handle_crossterm(Event::Paste("stolen".into())).is_none());
+        assert!(
+            v.input_is_empty(),
+            "queue pane must swallow paste; edit goes through e"
+        );
+
+        let _ = v.draw();
+        let (col, row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        let card = v.card_layout.as_ref().expect("queue card").outer;
+        assert!(
+            row < card.y,
+            "click target must be above the queue card ({row} < {})",
+            card.y
+        );
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "click outside queue must not enter scrollback"
+        );
+        assert!(v.selection.is_none());
+        assert!(v.queue_pane.is_some());
+        assert!(!v.slash_card_open());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.queue_pane.is_none());
+    }
+
+    #[test]
+    fn set_queue_pane_closes_copy_status_model_rename() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(v.queue_pane.is_some());
+        assert!(v.copy.is_none(), "opening queue must close copy");
+        assert!(v.status.is_none(), "opening queue must close status");
+        assert!(v.model_overlay.is_none(), "opening queue must close model");
+        assert!(v.rename.is_none(), "opening queue must close rename");
+
+        assert!(v.set_status_overlay(Some(sample_status_overlay())));
+        assert!(v.queue_pane.is_none(), "opening status must close queue");
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.queue_pane.is_none(), "opening model must close queue");
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.queue_pane.is_none(), "opening rename must close queue");
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.copy.is_some());
+        assert!(v.queue_pane.is_none(), "opening copy must close queue");
     }
 
     #[test]

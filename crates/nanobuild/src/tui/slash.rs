@@ -163,6 +163,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [title | --reset]",
     },
     SlashEntry {
+        command: "/queue",
+        help: "Review queued prompts",
+        tab: "/queue",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit",
@@ -321,7 +327,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 15);
+        assert_eq!(slash_matches("/").len(), 16);
     }
 
     #[test]
@@ -332,12 +338,30 @@ mod tests {
         let status = names.iter().position(|c| *c == "/status").expect("/status");
         let model = names.iter().position(|c| *c == "/model").expect("/model");
         let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
+        let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
-            skills < copy && copy < status && status < model && model < rename && rename < exit,
+            skills < copy
+                && copy < status
+                && status < model
+                && model < rename
+                && rename < queue
+                && queue < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
+    }
+
+    #[test]
+    fn slash_matches_root_lists_queue_after_rename() {
+        let names: Vec<_> = slash_matches("/").iter().map(|e| e.command).collect();
+        let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
+        let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
+        let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
+        assert!(rename < queue && queue < exit, "{names:?}");
+        assert!(slash_commands()
+            .iter()
+            .any(|entry| entry.command == "/queue" && entry.help == "Review queued prompts"));
     }
 
     #[test]
@@ -439,6 +463,7 @@ mod tests {
                     "/rename ",
                     " [title | --reset]"
                 ),
+                ("/queue", "Review queued prompts", "/queue", ""),
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
@@ -471,6 +496,9 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.label == "/rename" && row.detail.contains("Rename this session")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/queue" && row.detail.contains("queued prompts")));
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
@@ -538,6 +566,7 @@ mod tests {
             sample_skill("status", true, true, None, "must not collide"),
             sample_skill("model", true, true, None, "must not collide"),
             sample_skill("rename", true, true, None, "must not collide"),
+            sample_skill("queue", true, true, None, "must not collide"),
             sample_skill("off", false, true, None, "disabled"),
             sample_skill("silent", true, false, None, "model only"),
         ];

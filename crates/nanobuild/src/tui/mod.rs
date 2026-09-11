@@ -38,7 +38,7 @@ use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView,
+    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,
     RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
 };
 
@@ -116,6 +116,10 @@ pub trait SessionView: Send {
         false
     }
     fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
         let _ = overlay;
         false
     }
@@ -242,6 +246,11 @@ impl SessionView for NullView {
         false
     }
 
+    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
+        let _ = overlay;
+        false
+    }
+
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }
@@ -282,6 +291,12 @@ mod tests {
             buffer: "hello".into(),
             cursor: 5,
         })));
+    }
+
+    #[test]
+    fn null_view_queue_pane_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_queue_pane(Some(crate::session_ui::QueuePane { selected: 0 })));
     }
 
     #[test]

@@ -102,6 +102,7 @@ struct RecordingView {
     systems: Arc<Mutex<Vec<String>>>,
     delete_overlay: Arc<Mutex<Option<DeleteOverlay>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
+    queue: Arc<Mutex<PromptQueueView>>,
 }
 
 impl RecordingView {
@@ -118,6 +119,7 @@ impl RecordingView {
             systems: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
+            queue: Arc::new(Mutex::new(PromptQueueView::default())),
         }
     }
 }
@@ -164,6 +166,7 @@ impl SessionView for RecordingView {
         self.inner.set_cancelling();
     }
     fn set_queue(&mut self, queue: &PromptQueueView) {
+        *self.queue.lock().expect("queue") = queue.clone();
         self.inner.set_queue(queue);
     }
     fn set_model(&mut self, model: &str) {
@@ -192,7 +195,11 @@ impl SessionView for RecordingView {
         self.inner.tick(now);
     }
     fn input_is_empty(&self) -> bool {
-        self.inner.input_is_empty()
+        self.input_text
+            .lock()
+            .expect("input_text")
+            .as_ref()
+            .map_or(true, |text| text.is_empty())
     }
     fn clear_input(&mut self) {
         self.inner.clear_input();
@@ -903,6 +910,219 @@ async fn rename_truncates_title_to_preview_chars() {
         .expect("ui should finish")
         .expect("ui task");
     assert_eq!(code, 0);
+}
+
+async fn spawn_recording_ui_tracked(
+    handle: SessionHandle,
+    factory: SessionFactory,
+    first_prompt: Option<String>,
+    draft: Option<String>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<PromptQueueView>>,
+    Arc<Mutex<Option<String>>>,
+) {
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    if let Some(draft) = draft {
+        *view.input_text.lock().expect("input_text") = Some(draft);
+    }
+    let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
+    let queue = view.queue.clone();
+    let input_text = view.input_text.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            first_prompt,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    (ui, input_tx, systems, toasts, queue, input_text)
+}
+
+async fn wait_for_queued_count(queue: &Arc<Mutex<PromptQueueView>>, n: usize) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if queue.lock().expect("queue").queued.len() >= n {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {n} queued prompts"));
+}
+
+#[tokio::test]
+async fn queue_empty_prints_queue_empty() {
+    let (handle, _) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _, _) =
+        spawn_recording_ui_tracked(handle, factory, None, None).await;
+
+    input_tx.send(InputEvent::Line("/queue".into())).unwrap();
+    wait_for_recorded(&systems, "queue empty").await;
+    assert!(
+        !toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "queue empty"),
+        "NullView dumps queue empty as a system line"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn queue_null_view_prints_preview_fifo() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, _) = spawn_scripted(
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            },
+            completed_text("two"),
+            completed_text("three"),
+        ],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, _, queue, _) =
+        spawn_recording_ui_tracked(handle, factory, Some("running".into()), None).await;
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    input_tx
+        .send(InputEvent::Line("first-queued".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("second-queued".into()))
+        .unwrap();
+    wait_for_queued_count(&queue, 2).await;
+
+    input_tx.send(InputEvent::Line("/queue".into())).unwrap();
+    wait_for_recorded(&systems, "1. first-queued").await;
+    wait_for_recorded(&systems, "2. second-queued").await;
+
+    release.notify_one();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn queue_take_replaces_draft_and_toasts() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, _) = spawn_scripted(
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            },
+            completed_text("two"),
+            completed_text("three"),
+        ],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _, toasts, queue, input_text) = spawn_recording_ui_tracked(
+        handle,
+        factory,
+        Some("running".into()),
+        Some("old draft".into()),
+    )
+    .await;
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    input_tx
+        .send(InputEvent::Line("first-queued".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("second-queued".into()))
+        .unwrap();
+    wait_for_queued_count(&queue, 2).await;
+    let prompt_id = queue.lock().expect("queue").queued[0].prompt_id.clone();
+
+    input_tx.send(InputEvent::QueueTake(prompt_id)).unwrap();
+    wait_for_recorded(&toasts, "replaced draft").await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if input_text.lock().expect("input_text").as_deref() == Some("first-queued") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("take must replace the draft with queued text");
+    wait_for_queued_count_eq(&queue, 1).await;
+    assert_eq!(queue.lock().expect("queue").queued[0].text, "second-queued");
+
+    release.notify_one();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+async fn wait_for_queued_count_eq(queue: &Arc<Mutex<PromptQueueView>>, n: usize) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if queue.lock().expect("queue").queued.len() == n {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected queued count {n}"));
 }
 
 #[test]

@@ -932,7 +932,7 @@ mod tests {
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/help")
         );
-        box_.select_slash(14);
+        box_.select_slash(15);
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/exit")
@@ -986,7 +986,7 @@ mod tests {
         assert_eq!(box_.buffer(), "/review ");
         box_.set_skill_slash_entries(&[]);
         box_.clear();
-        for c in "/review".chars() {
+        for c in "/xyzzy".chars() {
             box_.insert(c);
         }
         assert!(!box_.overlay_open());

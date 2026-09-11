@@ -59,6 +59,10 @@ pub enum InputEvent {
     McpsReconnect { server: String },
     SkillsReload,
     SkillsToggle { name: String },
+    QueueRemove(String),
+    QueueReorder { prompt_id: String, delta: i32 },
+    QueueTake(String),
+    QueueSendNow(String),
     CtrlC,
     Eof,
     Error(String),
@@ -158,6 +162,11 @@ pub struct ModelOverlay {
 pub struct RenameOverlay {
     pub buffer: String,
     pub cursor: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuePane {
+    pub selected: usize,
 }
 
 impl RenameOverlay {
@@ -1912,6 +1921,25 @@ async fn handle_rename_command(
     let _ = view.set_rename_overlay(None);
 }
 
+fn handle_queue_command(queue: &PromptQueueView, view: &mut dyn SessionView) {
+    if queue.queued.is_empty() {
+        if view.hosts_extension_overlays() {
+            view.toast("queue empty", Duration::from_secs(2));
+        } else {
+            view.system("queue empty", SystemKind::Info);
+        }
+        return;
+    }
+    if !view.set_queue_pane(Some(QueuePane { selected: 0 })) {
+        for (index, item) in queue.queued.iter().enumerate() {
+            view.system(
+                &format!("{}. {}", index + 1, item.preview),
+                SystemKind::Info,
+            );
+        }
+    }
+}
+
 async fn persist_session_meta(
     handle: &SessionHandle,
     meta: SessionMetaItem,
@@ -2067,6 +2095,7 @@ fn apply_replaced_session_to_view(
     let _ = view.set_status_overlay(None);
     let _ = view.set_model_overlay(None);
     let _ = view.set_rename_overlay(None);
+    let _ = view.set_queue_pane(None);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);
@@ -2705,6 +2734,30 @@ async fn dispatch_input(
             );
             None
         }
+        InputEvent::QueueRemove(prompt_id) => {
+            handle.queue_remove(prompt_id);
+            None
+        }
+        InputEvent::QueueReorder { prompt_id, delta } => {
+            handle.queue_reorder(prompt_id, delta);
+            None
+        }
+        InputEvent::QueueTake(prompt_id) => {
+            let had_draft = !view.input_is_empty();
+            if let Ok(Some(text)) = handle.queue_take(prompt_id).await {
+                view.set_input(&text);
+                if had_draft {
+                    view.toast("replaced draft", Duration::from_secs(2));
+                }
+                let _ = view.set_queue_pane(None);
+            }
+            None
+        }
+        InputEvent::QueueSendNow(prompt_id) => {
+            handle.queue_send_now(prompt_id);
+            let _ = view.set_queue_pane(None);
+            None
+        }
         InputEvent::CtrlC => {
             if pending_rewind.take().is_some() {
                 view.set_rewind_overlay(None);
@@ -3095,6 +3148,9 @@ async fn handle_line(
         }
         ParsedInput::Slash(SlashCommand::Rename { title, reset }) => {
             handle_rename_command(handle, title, reset, view).await;
+        }
+        ParsedInput::Slash(SlashCommand::Queue) => {
+            handle_queue_command(queue, view);
         }
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
