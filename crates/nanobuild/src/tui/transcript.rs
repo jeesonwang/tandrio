@@ -560,7 +560,8 @@ impl TranscriptModel {
                 ConversationItem::System(_)
                 | ConversationItem::SystemReminder(_)
                 | ConversationItem::BackendToolCall(_)
-                | ConversationItem::ToolResult(_) => {}
+                | ConversationItem::ToolResult(_)
+                | ConversationItem::SessionMeta(_) => {}
                 ConversationItem::User(user) => {
                     entries.push(user_entry_from_item(self.alloc_id(), user, now_local));
                 }
@@ -3621,6 +3622,28 @@ mod tests {
         }
         let lines = render_entry(&t.entries()[0], 80);
         assert!(lines.iter().any(|line| line.contains("plan")));
+    }
+
+    #[test]
+    fn replace_items_ignores_session_meta() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            }),
+            ConversationItem::assistant("ok", vec![]),
+        ]);
+        assert_eq!(t.entries().len(), 2);
+        assert!(matches!(&t.entries()[0], TranscriptEntry::User { text, .. } if text == "hi"));
+        assert!(matches!(
+            &t.entries()[1],
+            TranscriptEntry::Assistant { text, .. } if text == "ok"
+        ));
+        let dumped = format!("{:?}", t.entries());
+        assert!(!dumped.contains("Fix picker wrap"));
     }
 
     #[test]

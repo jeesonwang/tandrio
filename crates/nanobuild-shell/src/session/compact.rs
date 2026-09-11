@@ -275,16 +275,19 @@ fn compact_retry_delay() -> std::time::Duration {
 
 fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
     let max_bytes = max_tokens.saturating_mul(4).min(usize::MAX as u64) as usize;
-    if max_bytes == 0 || prefix.is_empty() {
+    let pairs: Vec<(&ConversationItem, String)> = prefix
+        .iter()
+        .filter_map(|item| format_item(item).map(|text| (item, text)))
+        .collect();
+    if max_bytes == 0 || pairs.is_empty() {
         return String::new();
     }
 
-    let pieces = prefix.iter().map(format_item).collect::<Vec<_>>();
     let mut remaining = max_bytes;
-    let mut start = pieces.len();
-    for index in (0..pieces.len()).rev() {
-        let separator = usize::from(start < pieces.len());
-        let cost = pieces[index].len().saturating_add(separator);
+    let mut start = pairs.len();
+    for index in (0..pairs.len()).rev() {
+        let separator = usize::from(start < pairs.len());
+        let cost = pairs[index].1.len().saturating_add(separator);
         if cost > remaining {
             break;
         }
@@ -293,26 +296,40 @@ fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
     }
 
     // Do not start the summary on an orphaned tool result.
-    while start < prefix.len() && matches!(prefix[start], ConversationItem::ToolResult(_)) {
+    while start < pairs.len() && matches!(pairs[start].0, ConversationItem::ToolResult(_)) {
         start += 1;
     }
-    if start < pieces.len() {
-        return pieces[start..].join("\n");
+    if start < pairs.len() {
+        return pairs[start..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
 
     // If nothing fits, keep a byte-capped tail with its assistant owner.
-    let mut fallback_start = pieces.len() - 1;
-    if matches!(prefix.last(), Some(ConversationItem::ToolResult(_))) {
+    let mut fallback_start = pairs.len() - 1;
+    if matches!(
+        pairs.last().map(|(item, _)| *item),
+        Some(ConversationItem::ToolResult(_))
+    ) {
         while fallback_start > 0
-            && matches!(prefix[fallback_start], ConversationItem::ToolResult(_))
+            && matches!(pairs[fallback_start].0, ConversationItem::ToolResult(_))
         {
             fallback_start -= 1;
         }
-        if !matches!(prefix[fallback_start], ConversationItem::Assistant(_)) {
-            fallback_start = pieces.len() - 1;
+        if !matches!(pairs[fallback_start].0, ConversationItem::Assistant(_)) {
+            fallback_start = pairs.len() - 1;
         }
     }
-    truncate_utf8_bytes(&pieces[fallback_start..].join("\n"), max_bytes)
+    truncate_utf8_bytes(
+        &pairs[fallback_start..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        max_bytes,
+    )
 }
 
 fn compact_input_budget(context_window: u64) -> u64 {
@@ -342,10 +359,10 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-fn format_item(item: &ConversationItem) -> String {
+fn format_item(item: &ConversationItem) -> Option<String> {
     match item {
-        ConversationItem::System(s) => format!("System: {}", s.content),
-        ConversationItem::User(u) => format!("User: {}", u.content),
+        ConversationItem::System(s) => Some(format!("System: {}", s.content)),
+        ConversationItem::User(u) => Some(format!("User: {}", u.content)),
         ConversationItem::Assistant(a) => {
             let mut text = format!("Assistant: {}", a.content);
             for call in &a.tool_calls {
@@ -354,22 +371,26 @@ fn format_item(item: &ConversationItem) -> String {
                     call.id, call.name, call.arguments
                 ));
             }
-            text
+            Some(text)
         }
         ConversationItem::ToolResult(t) => {
-            format!("Tool result {}: {}", t.tool_call_id, t.content)
+            Some(format!("Tool result {}: {}", t.tool_call_id, t.content))
         }
-        ConversationItem::SystemReminder(r) => format!("Reminder: {}", r.content),
-        ConversationItem::Reasoning(r) => match r.text.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => format!("[reasoning] {text}"),
-            None => "[reasoning]".to_string(),
-        },
-        ConversationItem::BackendToolCall(b) => b
-            .summary
-            .as_deref()
-            .filter(|summary| !summary.is_empty())
-            .unwrap_or(b.name.as_str())
-            .to_string(),
+        ConversationItem::SystemReminder(r) => Some(format!("Reminder: {}", r.content)),
+        ConversationItem::Reasoning(r) => {
+            Some(match r.text.as_deref().filter(|text| !text.is_empty()) {
+                Some(text) => format!("[reasoning] {text}"),
+                None => "[reasoning]".to_string(),
+            })
+        }
+        ConversationItem::BackendToolCall(b) => Some(
+            b.summary
+                .as_deref()
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or(b.name.as_str())
+                .to_string(),
+        ),
+        ConversationItem::SessionMeta(_) => None,
     }
 }
 
@@ -433,7 +454,11 @@ pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
 }
 
 fn flattened_text(items: &[ConversationItem]) -> String {
-    items.iter().map(format_item).collect::<Vec<_>>().join("\n")
+    items
+        .iter()
+        .filter_map(format_item)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn stub_oldest_tool_results(items: &mut [ConversationItem], max_bytes: usize) {
@@ -573,6 +598,29 @@ mod tests {
     }
 
     #[test]
+    fn format_omits_session_meta_title() {
+        let title = "Fix picker wrap";
+        let meta = ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+            title: Some(title.into()),
+            manual: true,
+        });
+        assert!(format_item(&meta).is_none());
+
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            meta,
+            ConversationItem::assistant("ok", vec![]),
+        ];
+        let text = flattened_text(&items);
+        assert!(!text.contains(title));
+        assert_eq!(text, "System: sys\nUser: hi\nAssistant: ok");
+        let formatted = format_prefix(&items, 10_000);
+        assert!(!formatted.contains(title));
+        assert_eq!(formatted, "System: sys\nUser: hi\nAssistant: ok");
+    }
+
+    #[test]
     fn format_reasoning_uses_marker_and_omits_encrypted() {
         let item = ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
             scope: nanobuild_types::ProviderScope::new(
@@ -585,7 +633,7 @@ mod tests {
             id: None,
             raw: None,
         });
-        let formatted = format_item(&item);
+        let formatted = format_item(&item).expect("reasoning is formatted");
         assert!(formatted.contains("[reasoning]"));
         assert!(formatted.contains("visible thought"));
         assert!(!formatted.contains("secret-enc"));
@@ -608,7 +656,7 @@ mod tests {
                 .unwrap(),
                 summary: Some("searched rust".into()),
             });
-        let formatted = format_item(&with_summary);
+        let formatted = format_item(&with_summary).expect("backend tool is formatted");
         assert_eq!(formatted, "searched rust");
         assert!(!formatted.contains("raw-sentinel"));
 
@@ -624,7 +672,7 @@ mod tests {
                 .unwrap(),
             summary: None,
         });
-        assert_eq!(format_item(&name_only), "web_search_call");
+        assert_eq!(format_item(&name_only).as_deref(), Some("web_search_call"));
     }
 
     #[test]

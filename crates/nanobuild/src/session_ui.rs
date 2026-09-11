@@ -337,6 +337,7 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
                 prompt_index: user.prompt_index?,
                 preview: rewind_preview(&user.content),
             }),
+            ConversationItem::SessionMeta(_) => None,
             _ => None,
         })
         .collect()
@@ -3940,6 +3941,32 @@ id = "grok-3"
 
         let (_tx, rx) = oneshot::channel();
         assert!(session_busy(&queue, &Some(rx), &idle_rewind));
+    }
+
+    #[test]
+    fn rewind_picks_skip_session_meta() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("first turn", 1),
+            ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            }),
+            ConversationItem::indexed_user("second turn", 2),
+        ];
+        assert_eq!(
+            rewind_picks_from_items(&items),
+            vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "second turn".into(),
+                },
+            ]
+        );
     }
 
     #[test]

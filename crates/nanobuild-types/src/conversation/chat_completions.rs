@@ -86,7 +86,9 @@ pub fn items_to_chat_messages(items: &[ConversationItem]) -> Vec<Value> {
                 "tool_call_id": t.tool_call_id,
                 "content": t.content,
             })),
-            ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_) => None,
+            ConversationItem::Reasoning(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::SessionMeta(_) => None,
         })
         .collect()
 }
