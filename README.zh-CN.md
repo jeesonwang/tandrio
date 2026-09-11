@@ -69,7 +69,7 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开快捷键叠层，不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按首条用户句和相对 mtime 列出其它会话；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。回放时 User/Assistant 在存在 `created_at` 时显示本地钟点（旧会话可能没有）。顶栏在收到用量后显示 used / window token；该数值在自动压缩阈值变为警告色，接近窗口耗尽变为错误色。footer 会随叠层补上操作 hint。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/copy`、`/status`、`/model`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开快捷键叠层，不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。turn 进行中可排队下一条；Ctrl-C 取消当前 turn 并丢队列。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按首条用户句和相对 mtime 列出其它会话；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。`/copy`（或 `/copy last`）打开助手回复卡片（新到旧），复制选中条的完整 content。`/status` 打开只读会话卡（model、permission、tokens、session id、cwd、endpoint host）。`/model` 列出 `config.toml` 的 `[[models]]`（打开时重读；名单来自该文件，不是 `{base_url}/models`），仅切换当前会话、不写回配置；`/model <id>` 在 id 在名单中或等于当前模型时不打开卡直接切换。回放时 User/Assistant 在存在 `created_at` 时显示本地钟点（旧会话可能没有）。顶栏在收到用量后显示 used / window token；该数值在自动压缩阈值变为警告色，接近窗口耗尽变为错误色。footer 会随叠层补上操作 hint。
 
 ## 配置
 
@@ -96,6 +96,16 @@ auto_compact_threshold_percent = 85
 # models_url = "https://catalog.example/v1/models"           # 独立的模型目录地址
 # models_inherit_request_config = false                       # 信任跨域目录并发送推理凭据
 # include_stream_options = true   # 拒绝 stream_options 的服务可设为 false
+
+# /model 会话模型名单（仅来自本文件，不是 {base_url}/models）。启动仍用顶层 `model`。
+# [[models]]
+# id = "grok-4"
+# name = "Grok 4"                   # 可选；缺省等于 id
+# # context_window = 256000         # 可选；切换时覆盖自动发现
+# # max_completion_tokens = 8192
+# [[models]]
+# id = "grok-3"
+# name = "Grok 3"
 
 # 默认：敏感 read/edit deny 开启、写边界开启、bash 不受限（无 OS sandbox）。
 # [[permission.rules]]
@@ -149,6 +159,8 @@ auto_compact_threshold_percent = 85
 鉴权默认值：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。`auth_scheme` 可覆盖默认值，因此要求 Bearer 的 Messages 中转站、或非 Anthropic 的 `x-api-key` provider 都能正确接入。provider 专属请求头均需显式配置：直连 Anthropic Messages 时需设置 `extra_headers = { "anthropic-version" = "2023-06-01" }`。配置请求头会按大小写不敏感的名称覆盖自动生成的鉴权头；`env_http_headers` 也会覆盖 `extra_headers` 中同名项。它的值是启动时解析的环境变量名，变量缺失会报配置错误。配置的 query 参数会覆盖 `base_url` 中同名 key。
 
 `context_window` 是客户端本地预算，应设置为服务端模型真实支持的输入与输出总长度。自动发现会按当前 `model` 匹配 OpenAI 兼容模型目录，并识别 grok-build 风格的 `contextWindow` / `context_window`、vLLM 的 `max_model_len`，以及相应的最大输出字段。设置 `model_discovery = false` 可完全跳过目录请求；设置 `models_url` 可让发现请求访问与推理 `base_url` 不同的目录地址。同源目录会继承推理鉴权、请求头和 query 参数；跨域目录默认不会收到这些信息，只有确认目录可信时才应设置 `models_inherit_request_config = true`。直接写在 `models_url` 中的 query 参数始终保留。会话创建不会等待自动发现；sampler 会在处理首个已排队请求前完成目录解析，同时仍会立即处理取消命令。模型目录不可用、没有匹配模型或没有能力字段时会静默回退；显式配置始终优先于自动发现。每次请求还会按估算的剩余上下文限制已配置或已发现的最大输出，并为 provider 的聊天模板保留安全余量。上下文超限错误会触发一次历史压缩，但不会从推理响应头或错误文本反向修改模型能力。输出侧 token 截断会单独报错，不会触发历史压缩。
+
+`[[models]]` 是 `/model` 的本地名单，从 `config.toml` 读取，不是 `{base_url}/models`。缺 `[[models]]` 时名单只有当前会话模型一行。`/model` 切换仅作用于当前会话，不写回 `config.toml`。条目上可选的 `context_window` / `max_completion_tokens` 在切换时作为用户覆盖生效；否则保留当前会话预算，`model_discovery` 仍可只为**已选中**模型补窗口。
 
 会话落盘：
 
@@ -523,7 +535,7 @@ CLI  ─┬─ 无 -p → SessionUi
 
 ```text
 ~/.nanobuild/                         # 或 $NANOBUILD_HOME
-├── config.toml                       # MCP 服务器和 [skills] 写在这里
+├── config.toml                       # MCP 服务器、[skills]、[[models]] 写在这里
 ├── skills/                           # 用户级 Skill（每个目录一份 SKILL.md）
 └── sessions/
     └── <cwd 哈希 16 位十六进制>/

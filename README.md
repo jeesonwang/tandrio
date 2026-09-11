@@ -69,7 +69,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcps`, `/skills`, `/exit`; `/mcp` is a hidden alias). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a shortcuts overlay instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by first user prompt and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). Replay User/Assistant headers show a local clock when `created_at` exists (older sessions may omit it). The header shows used / window tokens once usage arrives; that span turns warning color at the auto-compact threshold and error color near window exhaustion. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcps`, `/skills`, `/copy`, `/status`, `/model`, `/exit`; `/mcp` is a hidden alias). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a shortcuts overlay instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by first user prompt and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). `/copy` (or `/copy last`) opens a card of assistant replies (newest first) and copies the full selected content. `/status` shows a read-only session card (model, permission, tokens, session id, cwd, endpoint host). `/model` lists `[[models]]` from `config.toml` (re-read on open; catalog from that file, not `{base_url}/models`) and switches for this session only — it does not write the file; `/model <id>` switches without opening the card when the id is listed or is the current model. Replay User/Assistant headers show a local clock when `created_at` exists (older sessions may omit it). The header shows used / window tokens once usage arrives; that span turns warning color at the auto-compact threshold and error color near window exhaustion. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
 
 ## Configuration
 
@@ -96,6 +96,16 @@ auto_compact_threshold_percent = 85
 # models_url = "https://catalog.example/v1/models"           # separate catalog endpoint
 # models_inherit_request_config = false                       # trust cross-origin catalog with inference credentials
 # include_stream_options = true   # set false for servers rejecting stream_options
+
+# Session model picker for /model (file catalog only; not {base_url}/models). Startup still uses top-level `model`.
+# [[models]]
+# id = "grok-4"
+# name = "Grok 4"                   # optional; defaults to id
+# # context_window = 256000         # optional; overrides discovery when switching
+# # max_completion_tokens = 8192
+# [[models]]
+# id = "grok-3"
+# name = "Grok 3"
 
 # Default: sensitive read/edit deny ON, write boundary ON, bash unrestricted (no OS sandbox).
 # [[permission.rules]]
@@ -149,6 +159,8 @@ auto_compact_threshold_percent = 85
 Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `extra_headers = { "anthropic-version" = "2023-06-01" }`. Configured headers replace generated auth headers with the same case-insensitive name; `env_http_headers` also replaces a same-name `extra_headers` entry. Its value names an environment variable resolved at startup, and a missing variable is a config error. Configured query params override same-name keys already present in `base_url`.
 
 `context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
+
+`[[models]]` is the local picker list for `/model`. It is read from `config.toml`, not from `{base_url}/models`. Missing `[[models]]` leaves a one-row list of the current session model. `/model` switches are session-only and do not rewrite `config.toml`. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise the session keeps its current budget and `model_discovery` may still fill the **selected** model.
 
 Sessions are JSONL files:
 
@@ -523,7 +535,7 @@ CLI  ─┬─ (no -p) → SessionUi
 
 ```text
 ~/.nanobuild/                         # or $NANOBUILD_HOME
-├── config.toml                       # MCP servers and [skills] live here
+├── config.toml                       # MCP servers, [skills], and [[models]] live here
 ├── skills/                           # user-level skills (each dir has SKILL.md)
 └── sessions/
     └── <16-hex cwd hash>/
