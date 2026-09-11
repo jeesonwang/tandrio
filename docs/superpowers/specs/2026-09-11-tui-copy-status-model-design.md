@@ -31,7 +31,7 @@
 | 切换范围 | 仅当前会话；不写 `config.toml` | 对齐 Grok/Codex 会话内 `/model` |
 | 直接切换 | `/model <id>` 不打开卡；id 必须在名单或等于当前模型 | 避免把任意字符串打到下一轮请求 |
 | 忙时 | turn / 队列 / compact / rewind 进行中拒绝，toast `busy` | 与 `/mcps reconnect`、`/skills` toggle 同一 busy |
-| Ctrl+M | 发出 `Line("/model")`；权限/delete/rewind 开着时吞掉 | 与 Ctrl+R → `/resume` 同一类 |
+| 快捷键 | 只有 `/model`，**不做 Ctrl+M** | 多数 TTY 把 Ctrl+M 映射成 Enter，会和提交抢键 |
 
 ## 3. 共享叠层
 
@@ -45,7 +45,11 @@ Esc 关卡，不武装 rewind。Ctrl+C 关卡并仍发 `CtrlC`。
 
 ## 4. 斜杠表
 
-静态 `COMMANDS` 在 `/skills` 与 `/exit` 之间插入（表序即 `/` 菜单序）：
+静态 `COMMANDS` 在 `/skills` 与 `/exit` 之间插入。五份第二档 spec 落地后的**终态表序**（`/` 菜单序）：
+
+`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact`、`/rewind`、`/mcps`、`/skills`、**`/copy`、`/status`、`/model`、`/rename`、`/queue`**、`/exit`。
+
+本 spec 只加入 copy / status / model；rename / queue 由各自 spec 按此序插入。
 
 | command | help | tab | ghost |
 | --- | --- | --- | --- |
@@ -55,7 +59,7 @@ Esc 关卡，不武装 rewind。Ctrl+C 关卡并仍发 `CtrlC`。
 
 `BUILTIN_SLASH_NAMES` 增加 `copy`、`status`、`model`。Skill 光名不能骗过它们。
 
-`/help` 叠层 Commands 段列出这三条（不含 hidden 别名）。没有 `/session`、`/session-info` 别名。
+`/help` 叠层 Commands 段列出本 spec 三条（rename / queue 随其 spec 加入）。没有 `/session`、`/session-info` 别名。不做 Ctrl+M。
 
 ## 5. `/copy`
 
@@ -154,7 +158,7 @@ Enter：切换到选中项并关卡。已是当前模型则只关卡，不 toast
 
 ### 7.5 切换
 
-会话命令（名称实现自定，语义如下）：把 sampler 的 `model` 与 `provider_scope.model` 改成新 id，`provider_id` / `backend` / `base_url` / 鉴权不变。TUI `set_model`，footer 立刻改。
+`SessionCommand::SetModel { model, context_window, max_completion_tokens, respond_to }`：把 session 的 `provider_scope.model` 与 sampler `SamplerCommand::UpdateModel` 的 `config.model` / `provider_scope.model` 改成新 id，`provider_id` / `backend` / `base_url` / 鉴权不变。TUI `set_model`，footer 立刻改。`SessionView`：`set_copy_overlay` / `set_status_overlay` / `set_model_overlay`，返回 bool，与 `set_help_overlay` 相同。
 
 - 条目有 `context_window`：`set_context_window` 为该值，视为覆盖。
 - 条目有 `max_completion_tokens`：同样覆盖。
@@ -175,8 +179,8 @@ Enter：切换到选中项并关卡。已是当前模型则只关卡，不 toast
 - `/status` 六行含 host、不含 key；有参数 InvalidUsage。
 - `[[models]]` 缺省 / 重复 id / 坏 TOML toast；打开卡重读看到新条目（测临时 config 文件）。
 - `/model grok-3` 空闲切换 footer；busy 不改；未知 id toast。
-- Ctrl+M 在权限卡上被吞；空闲发出 `/model`。
+- 不绑定 Ctrl+M（回归：Ctrl+M 仍是 Enter / 提交，不打开模型卡）。
 
 ## 9. README
 
-配置示例补 `[[models]]`。命令表补 `/copy`、`/status`、`/model`、Ctrl+M。写明 `/model` 只改当前会话、名单来自配置文件而不是模型目录 URL。
+配置示例补 `[[models]]`。命令表补 `/copy`、`/status`、`/model`。写明 `/model` 只改当前会话、名单来自配置文件而不是模型目录 URL。

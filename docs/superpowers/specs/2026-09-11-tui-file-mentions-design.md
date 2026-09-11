@@ -44,7 +44,7 @@
 
 相对 **session cwd**。路径用 `/` 分隔的相对 posix 形式（Windows 也存 `/`）。
 
-**Git 仓库**（`git rev-parse --is-inside-work-tree` 成功）：`git ls-files -co --exclude-standard`，再丢掉目录项。失败则退回非 git 遍历。
+**Git 仓库**（在 **session cwd** 下 `git rev-parse --is-inside-work-tree` 成功）：`git -C <cwd> ls-files -co --exclude-standard -- .`，丢掉目录项，路径相对 cwd。仓库根在 cwd 之上时，只保留 cwd 子树内的文件。失败则退回非 git 遍历。
 
 **非 git**：从 cwd 向下走，不跟随符号链接。跳过目录名（任意深度）：`.git`、`node_modules`、`target`、`.venv`、`dist`、`build`、`__pycache__`。跳过点文件/点目录（除显式需要的 tracked git 文件——非 git 模式跳过点路径）。
 
@@ -64,12 +64,9 @@
 
 ## 4. 提交时附件
 
-在 User 入队 / 开 turn **之前**，从文本里抽出提及：
+芯片只是输入框视觉；buffer 与 JSONL 都是字面 `@path`。提交时**只从 User 文本**解析提及（TUI 与 headless 同一函数），不另存芯片标记。
 
-1. TUI 已标记的芯片 token；以及
-2. 未选下拉但能 **解析到工作区内真实文件** 的 `@token`（含行号）。
-
-解析规则：去掉前导 `@` 与可选 `:range`。路径禁止 `..` 段，禁止绝对路径逃出 cwd（canonicalize 后必须等于 cwd 或在其下）。不存在的路径：不是附件，无 toast（可能是 `@someone` 闲聊）。
+解析规则：按空白切 token；去掉前导 `@` 与可选 `:range`。路径禁止 `..` 段，禁止绝对路径逃出 cwd（canonicalize 后必须等于 cwd 或在其下）。不存在的路径：不是附件，无 toast（可能是 `@someone` 闲聊）。
 
 对每个有效文件：
 
@@ -82,7 +79,7 @@
 
 ### 4.1 送给模型
 
-附件**不**写入 JSONL（既不进 User.content，也不另写 SystemReminder / 其它 type）。采样前只在**内存中的本轮请求**里插入模型可见块（provider 允许的 user 多段或等价）。块格式固定：
+附件**不**写入 JSONL。采样前只改**本轮正在发送的那条 User** 的编码内容：在 `u.content` 后追加一个空行再追加附件块（三套 encoder 都走现有 User 臂，不新增 ConversationItem）。块格式固定：
 
 ```text
 <attached_file path="src/main.rs" lines="10-50">

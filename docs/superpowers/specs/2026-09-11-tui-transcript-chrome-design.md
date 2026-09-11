@@ -42,7 +42,7 @@
 pub created_at: Option<String>,
 ```
 
-写入时机：chat persist 追加 User / Assistant 时填 `Utc::now()` 的 RFC3339（`2026-09-11T08:15:00Z`）。不回填旧行。Resume 加载后新产生的行继续带时刻。
+写入时机：`push_user` / `push_assistant`（及 session 里同等追加）填 `Utc::now()` 的 RFC3339（`2026-09-11T08:15:00Z`）。`ConversationItem::user()` / `assistant()` 测试助手保持 `created_at: None`。不回填旧行。Resume 加载后新产生的行继续带时刻。
 
 未知字段：现有 serde 默认忽略多余键，旧二进制读新文件不挂。缺 `created_at` 的旧行反序列化为 `None`。
 

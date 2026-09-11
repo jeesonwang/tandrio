@@ -58,7 +58,7 @@ serde tag 仍是 `type` = `session_meta`。
 
 旧二进制：未知 `type` 已按坏行跳过（`{"type":"skip-me"}` 测试），整份会话不读挂。新二进制必须识别该变体。
 
-**采样 / 工具循环：跳过 `SessionMeta`，不送模型、不计入 User 轮次、不参与 compact 文本。** `conversation_has_user_turn` / `conversation_is_unused` 仍只看 User。
+**凡穷尽匹配 `ConversationItem` 的路径都要有 `SessionMeta` 臂，且默认跳过：** 三套 encoder（`chat_completions` / `messages` / `responses`）、`format_item` / compact 摘要、TUI transcript、rewind 候选、`validate_jsonl_items`。不送模型、不画行、不计入 User 轮次。`conversation_has_user_turn` / `conversation_is_unused` 仍只看 User。
 
 压缩若重写 JSONL：必须保留全部 `session_meta` 行（可紧挨 System 之后按原相对顺序写出）。丢掉它们等于改名丢失。Rewind 截断边界之后的 `session_meta` 随其它行一起丢掉（改名发生在被剪掉的未来里，标题回退到截断后仍存在的最后一条 meta，否则第一句 User）。
 
@@ -84,7 +84,7 @@ serde tag 仍是 `type` = `session_meta`。
 | `/rename` | 打开输入卡 |
 | `/rename --reset` | 追加 reset `session_meta`，关卡，toast `title reset` |
 | `/rename --reset` 另带 token | `InvalidUsage` |
-| `/rename <标题>` | 标题为 `--reset` 之后的原始子串（保留内部空格，trim 两端）；立刻追加 |
+| `/rename <标题>` | 标题为 `/rename` 之后的**整段原始子串**（与 `/compact` 一样用 `strip_prefix`，保留内部空格，trim 两端）；立刻追加。不得 `split_whitespace` 只取第一个词 |
 | 标题 trim 后为空（无参数除外） | `InvalidUsage`，usage：`/rename [title \| --reset]` |
 
 无 TTY：无参数不打开卡，system 打印 `title: {当前标题}` 与 usage。
@@ -93,7 +93,7 @@ serde tag 仍是 `type` = `session_meta`。
 
 标题 `Rename`。单行输入，预填**当前展示标题**（手改或第一句 User；空会话预填空）。Paste 写入该输入（这是本组 overlay 唯一接受 Paste 的卡）。Enter：trim 后为空则关卡不写盘；否则追加 `session_meta` 并 toast `renamed`。Esc 关卡不写盘。
 
-叠层优先级与 copy/status/model 同一组，见 copy-status-model spec §3。`modal_overlay_open` 为真。PageUp/Down 无列表可滚，吞掉。
+叠层优先级与 copy/status/model 同一组，见 copy-status-model spec §3。`SessionView::set_rename_overlay`，返回 bool。`modal_overlay_open` 为真。PageUp/Down 无列表可滚，吞掉。插入 `/` 菜单位置见 copy-status-model spec 终态表序（`/model` 之后、`/queue` 之前）。
 
 忙时（turn / 队列 / compact / rewind）：`/rename` 仍允许写 `session_meta`（只追加一行，不改采样中的 messages 发送集）。不 toast `busy`。
 

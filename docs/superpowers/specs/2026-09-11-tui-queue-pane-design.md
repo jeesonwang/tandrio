@@ -11,7 +11,7 @@
 ### 目标
 
 - `/queue` 与「空输入 ↑ 且队列非空」打开 8 行队列卡。
-- 卡内可看全文预览、`e` 改、`d` 删、`j`/`k` 重排、Enter Send now。
+- 卡内每行一条 preview；`e` 把全文取回输入框、`d` 删、`j`/`k` 重排、Enter Send now。
 - Send now 打断当前 turn，但**保留其余队列**。
 - Ctrl+C 语义不变：取消当前 turn **并清空整队**。
 
@@ -44,14 +44,14 @@ Turn 结束且 `queued_count == 0`：若队列卡开着则关闭。
 | --- | --- | --- | --- |
 | `/queue` | `Review queued prompts` | `/queue` | `` |
 
-`BUILTIN_SLASH_NAMES` 增加 `queue`。
+`BUILTIN_SLASH_NAMES` 增加 `queue`。`/` 菜单位置见 copy-status-model spec 终态表序（`/rename` 之后、`/exit` 之前）。`/help` Commands 段加入 `/queue`。
 
 | 输入 | 结果 |
 | --- | --- |
 | `/queue` | 队列非空则打开卡；空则 toast `queue empty` |
 | `/queue` 带参数 | `InvalidUsage`，usage：`/queue` |
 
-`NullView`：打印每条 preview（新到旧编号），无交互编辑。空队列 system `queue empty`。
+`NullView`：按**队头先发**顺序打印 `1. {preview}`，无交互编辑。空队列 system `queue empty`。
 
 ## 5. Actor API
 
@@ -122,7 +122,7 @@ footer hint：`↑/↓ · j/k reorder · e edit · d delete · Enter send now ·
 4. 若有 running：调用 `cancel_running` **不要** `fail_queue`。TurnEnded 之后现有 `start_next_queued` 会弹出新的队头。关卡。
 5. 被打断的 running turn：与今日取消相同（工具 interrupted、TurnEnded Cancelled）。只是其余排队项还在。
 
-实现上把 Cancel 拆成 `drop_queue: bool`，Ctrl+C 为 true，Send now 为 false。
+`SessionCommand::Cancel` 增加 `drop_queue: bool`（Ctrl+C 为 true，Send now 为 false）。TUI 叠层方法叫 `set_queue_pane`，与现有 `set_queue(&PromptQueueView)` 分开。
 
 Send now 不要求输入框为空。
 
