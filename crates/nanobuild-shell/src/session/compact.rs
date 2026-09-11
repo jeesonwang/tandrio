@@ -246,7 +246,7 @@ async fn compact_full_replace(
     };
 
     let new_items = match assemble_compacted_history(&items, &cleaned) {
-        Ok(new_items) => new_items,
+        Ok(new_items) => splice_session_meta(new_items, &items),
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
                 message: "compaction failed: no system message in conversation history".into(),
@@ -263,6 +263,27 @@ async fn compact_full_replace(
         before_tokens,
         after_tokens,
     })
+}
+
+fn splice_session_meta(
+    compacted: Vec<ConversationItem>,
+    original: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let metas: Vec<ConversationItem> = original
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+        .cloned()
+        .collect();
+    if metas.is_empty() {
+        return compacted;
+    }
+    let mut out = compacted;
+    let insert_at = match out.first() {
+        Some(ConversationItem::System(_)) => 1,
+        _ => 0,
+    };
+    out.splice(insert_at..insert_at, metas);
+    out
 }
 
 fn compact_retry_delay() -> std::time::Duration {
@@ -1012,5 +1033,101 @@ mod tests {
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
         assert_eq!(probe.submits.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_last_session_meta_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Old title".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+        chat.push_user_message("u2".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a2".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        assert!(matches!(&items[0], ConversationItem::System(_)));
+        let metas: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => Some(meta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            metas
+                .iter()
+                .map(|meta| meta.title.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("Old title"), Some("Fix picker wrap")]
+        );
+        assert!(matches!(&items[1], ConversationItem::SessionMeta(_)));
+        assert!(matches!(&items[2], ConversationItem::SessionMeta(_)));
+        assert_eq!(
+            metas.last().and_then(|meta| meta.title.as_deref()),
+            Some("Fix picker wrap")
+        );
+
+        let jsonl = std::fs::read_to_string(chat.path()).unwrap();
+        assert!(
+            jsonl.contains(r#""type":"session_meta""#),
+            "compacted JSONL must keep session_meta: {jsonl}"
+        );
+        assert!(
+            jsonl.contains("Fix picker wrap"),
+            "compacted JSONL must keep last meta title: {jsonl}"
+        );
+        assert_eq!(
+            nanobuild_chat::session_picker_title(&chat.path()).as_deref(),
+            Some("Fix picker wrap")
+        );
     }
 }
