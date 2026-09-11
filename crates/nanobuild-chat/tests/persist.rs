@@ -2,7 +2,7 @@ use nanobuild_chat::{create_session_file, cwd_hash, ChatStateHandle};
 use nanobuild_types::conversation::messages::encode_messages;
 use nanobuild_types::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
-    ToolCall, ToolResultItem, ToolSpec,
+    SessionMetaItem, ToolCall, ToolResultItem, ToolSpec,
 };
 use sha2::{Digest, Sha256};
 
@@ -332,6 +332,50 @@ async fn fill_missing_tool_results_skips_reasoning_between_assistant_and_result(
         format!("{system}\n{assistant}\n{reasoning}\n{result}\n"),
     )
     .unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let items = chat.items().await.unwrap();
+    let interrupted = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+            )
+        })
+        .count();
+    assert_eq!(interrupted, 0);
+    assert_eq!(items.len(), 4);
+    match items.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.tool_call_id, "c1");
+            assert_eq!(tr.content, "ok");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let assistant = serde_json::to_string(&ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .unwrap();
+    let meta = serde_json::to_string(&ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("Busy rename".into()),
+        manual: true,
+    }))
+    .unwrap();
+    let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
+    std::fs::write(&path, format!("{system}\n{assistant}\n{meta}\n{result}\n")).unwrap();
 
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let items = chat.items().await.unwrap();

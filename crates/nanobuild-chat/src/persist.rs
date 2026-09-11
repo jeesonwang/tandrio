@@ -337,7 +337,11 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
         let mut insert_at = index + 1;
         loop {
             match items.get(insert_at) {
-                Some(ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)) => {
+                Some(
+                    ConversationItem::Reasoning(_)
+                    | ConversationItem::BackendToolCall(_)
+                    | ConversationItem::SessionMeta(_),
+                ) => {
                     insert_at += 1;
                 }
                 Some(ConversationItem::ToolResult(result)) => {
@@ -585,6 +589,57 @@ mod tests {
         let chat = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
             .await
             .unwrap();
+        drop(chat);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let assistant = serde_json::to_string(&ConversationItem::assistant(
+            "",
+            vec![nanobuild_types::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .unwrap();
+        let meta = serde_json::to_string(&ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Busy rename".into()),
+                manual: true,
+            },
+        ))
+        .unwrap();
+        let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
+        let original = format!("{system}\n{assistant}\n{meta}\n{result}\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let interrupted = items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+                )
+            })
+            .count();
+        assert_eq!(interrupted, 0);
+        assert_eq!(items.len(), 4);
+        match items.get(3) {
+            Some(ConversationItem::ToolResult(tr)) => {
+                assert_eq!(tr.tool_call_id, "c1");
+                assert_eq!(tr.content, "ok");
+            }
+            other => panic!("{other:?}"),
+        }
         drop(chat);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
