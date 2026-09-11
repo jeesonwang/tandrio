@@ -917,6 +917,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     view.set_model(&sampler.model);
     view.set_header(branch.as_deref(), &handle.cwd());
     view.set_context_window(sampler.context_window);
+    view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
     view.set_permission_mode(permission.bypass(), permission.accept_edits());
     view.set_queue(&queue);
     view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));

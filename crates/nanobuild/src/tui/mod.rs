@@ -67,6 +67,9 @@ pub trait SessionView: Send {
     fn set_model(&mut self, model: &str);
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
     fn set_context_window(&mut self, window: u64);
+    fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
+        let _ = percent;
+    }
     fn replace_items(&mut self, items: &[ConversationItem]);
     fn reset_usage(&mut self);
     fn frame_interval(&self) -> Duration {

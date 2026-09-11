@@ -15,6 +15,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use nanobuild_mcp::McpServerStatus;
+use nanobuild_sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
 use nanobuild_shell::SessionEvent;
 use nanobuild_skills::{SkillDiagnostic, SkillInfo};
 use nanobuild_types::ConversationItem;
@@ -364,7 +365,7 @@ impl TuiView {
             input: InputBox::default(),
             used_tokens: None,
             context_window: 0,
-            auto_compact_threshold_percent: 85,
+            auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model: String::new(),
             branch: None,
             cwd: PathBuf::new(),
@@ -3214,6 +3215,11 @@ impl SessionView for TuiView {
 
     fn set_context_window(&mut self, window: u64) {
         self.context_window = window;
+        self.dirty = true;
+    }
+
+    fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
+        self.auto_compact_threshold_percent = percent;
         self.dirty = true;
     }
 
@@ -7136,6 +7142,12 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_style_uses_session_threshold() {
+        assert_eq!(token_usage_style(80, 100, 80), Some(WRITING));
+        assert_eq!(token_usage_style(80, 100, 85), None);
+    }
+
+    #[test]
     fn header_token_span_warns_at_threshold_not_cwd() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_header(None, Path::new("/tmp/token-color-cwd"));
@@ -7160,6 +7172,37 @@ mod tests {
             fg_of_text(&v, 0, "token-color-cwd"),
             rgb(FG),
             "cwd span should stay FG\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn header_token_span_uses_session_auto_compact_threshold() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(None, Path::new("/tmp/token-color-cwd"));
+        v.set_context_window(100);
+        v.set_auto_compact_threshold_percent(80);
+        v.apply_event(&SessionEvent::Usage { used_tokens: 80 });
+        v.tick(Instant::now());
+        let token = format!("{} / {}", fmt_tokens(80), fmt_tokens(100));
+        assert!(
+            buffer_row(&v, 0).contains(&token),
+            "header missing token span {token:?}: {:?}",
+            buffer_row(&v, 0)
+        );
+        assert_eq!(
+            fg_of_text(&v, 0, &token),
+            rgb(WRITING),
+            "threshold 80 should warn at 80/100\n{}",
+            v.test_backend()
+        );
+
+        v.set_auto_compact_threshold_percent(85);
+        v.tick(Instant::now());
+        assert_eq!(
+            fg_of_text(&v, 0, &token),
+            rgb(FG),
+            "threshold 85 should keep FG at 80/100\n{}",
             v.test_backend()
         );
     }
