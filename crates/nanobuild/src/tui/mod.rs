@@ -38,7 +38,7 @@ use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView,
-    RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
+    RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
 };
 
 pub(crate) fn copy_text_best_effort(text: String) {
@@ -111,6 +111,10 @@ pub trait SessionView: Send {
         false
     }
     fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
         let _ = overlay;
         false
     }
@@ -232,6 +236,11 @@ impl SessionView for NullView {
         false
     }
 
+    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }
@@ -262,6 +271,15 @@ mod tests {
                 context_window: None,
                 max_completion_tokens: None,
             }],
+        })));
+    }
+
+    #[test]
+    fn null_view_rename_overlay_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_rename_overlay(Some(RenameOverlay {
+            buffer: "hello".into(),
+            cursor: 5,
         })));
     }
 

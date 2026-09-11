@@ -60,8 +60,8 @@ use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, R
 use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
-    PromptQueueView, RewindOverlay, SessionPickerEntry, SkillsOverlay, SkillsOverlayItem,
-    StatusOverlay, UiOperation,
+    PromptQueueView, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay,
+    SkillsOverlayItem, StatusOverlay, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -277,6 +277,7 @@ pub struct TuiView {
     copy: Option<CopyOverlay>,
     status: Option<StatusOverlay>,
     model_overlay: Option<ModelOverlay>,
+    rename: Option<RenameOverlay>,
     skill_slash: Vec<SkillSlashEntry>,
     follow: bool,
     scroll: usize,
@@ -388,6 +389,7 @@ impl TuiView {
             copy: None,
             status: None,
             model_overlay: None,
+            rename: None,
             skill_slash: Vec::new(),
             follow: true,
             scroll: 0,
@@ -469,6 +471,7 @@ impl TuiView {
                 self.copy = None;
                 self.status = None;
                 self.model_overlay = None;
+                self.rename = None;
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
@@ -515,6 +518,13 @@ impl TuiView {
                 }
                 None
             }
+            Event::Paste(text) if self.rename.is_some() => {
+                self.cancel_esc_arm();
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.insert_str(&text);
+                }
+                None
+            }
             Event::Paste(_)
                 if self.permission.is_some()
                     || self.delete.is_some()
@@ -552,6 +562,7 @@ impl TuiView {
             && self.copy.is_none()
             && self.status.is_none()
             && self.model_overlay.is_none()
+            && self.rename.is_none()
             && self.input.overlay_open()
     }
 
@@ -566,6 +577,7 @@ impl TuiView {
             || self.copy.is_some()
             || self.status.is_some()
             || self.model_overlay.is_some()
+            || self.rename.is_some()
     }
 
     fn overlay_page_step(&self) -> i32 {
@@ -601,6 +613,8 @@ impl TuiView {
             Some("↑/↓ · Esc")
         } else if self.model_overlay.is_some() {
             Some("↑/↓ · Enter · Esc")
+        } else if self.rename.is_some() {
+            Some("Enter · Esc")
         } else if slash_open {
             Some("↑/↓ · Tab · Enter · Esc")
         } else {
@@ -706,6 +720,10 @@ impl TuiView {
         if self.model_overlay.is_some() {
             self.cancel_esc_arm();
             return self.handle_model_overlay_key(key);
+        }
+        if self.rename.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_rename_overlay_key(key);
         }
         if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_slash();
@@ -1283,6 +1301,73 @@ impl TuiView {
         }
     }
 
+    fn handle_rename_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.rename = None;
+                None
+            }
+            KeyCode::Enter => self.submit_rename_overlay(),
+            KeyCode::Backspace => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.backspace();
+                }
+                None
+            }
+            KeyCode::Delete => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.delete();
+                }
+                None
+            }
+            KeyCode::Left => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.move_left();
+                }
+                None
+            }
+            KeyCode::Right => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.move_right();
+                }
+                None
+            }
+            KeyCode::Home => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.move_home();
+                }
+                None
+            }
+            KeyCode::End => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.move_end();
+                }
+                None
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                if let Some(overlay) = self.rename.as_mut() {
+                    overlay.insert_char(c);
+                }
+                None
+            }
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down => None,
+            _ => None,
+        }
+    }
+
+    fn submit_rename_overlay(&mut self) -> Option<InputEvent> {
+        let overlay = self.rename.take()?;
+        let title = overlay.buffer.trim();
+        if title.is_empty() {
+            None
+        } else {
+            Some(InputEvent::Line(format!("/rename {title}")))
+        }
+    }
+
     fn move_copy_selection(&mut self, delta: i32) {
         let Some(overlay) = self.copy.as_mut() else {
             return;
@@ -1469,6 +1554,7 @@ impl TuiView {
             || self.copy.is_some()
             || self.status.is_some()
             || self.model_overlay.is_some()
+            || self.rename.is_some()
             || self.slash_card_open()
         {
             return;
@@ -1758,6 +1844,9 @@ impl TuiView {
             self.move_model_selection(dir);
             return;
         }
+        if self.rename.is_some() {
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 
@@ -1956,6 +2045,7 @@ impl TuiView {
             .as_ref()
             .map(|overlay| overlay.entries.len())
             .unwrap_or(0);
+        let rename_rows = self.rename.as_ref().map(|_| 1).unwrap_or(0);
         let rewind_rows = match &self.rewind {
             Some(RewindOverlay::Picker { points, .. }) => points.len(),
             Some(RewindOverlay::Confirm { .. }) => 2,
@@ -2007,7 +2097,8 @@ impl TuiView {
                 .max(skills_rows)
                 .max(copy_rows)
                 .max(status_rows)
-                .max(model_rows),
+                .max(model_rows)
+                .max(rename_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -2062,6 +2153,7 @@ impl TuiView {
             && self.copy.is_none()
             && self.status.is_none()
             && self.model_overlay.is_none()
+            && self.rename.is_none()
             && !slash_open;
         let cue_line = cue_visible.then(|| {
             centered_label_line(
@@ -2404,6 +2496,13 @@ impl TuiView {
                 scroll,
             ));
             card_selected = (!overlay.entries.is_empty()).then_some(selected);
+        } else if let Some(overlay) = self.rename.as_ref().filter(|_| screen.card.height > 0) {
+            let n = 1;
+            let content_w = overlay_inner_width(inner_w, n);
+            card_title = "Rename".to_string();
+            card_body_lines = vec![plain_selection_row(&overlay.buffer, content_w)];
+            card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
+            card_selected = Some(0);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -2449,12 +2548,20 @@ impl TuiView {
             && self.skills.is_none()
             && self.copy.is_none()
             && self.status.is_none()
-            && self.model_overlay.is_none();
+            && self.model_overlay.is_none()
+            && self.rename.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
         debug_assert!(screen.heights_sum() <= self.height);
         let draw_card = card_layout.clone();
+        let rename_cursor_col = self.rename.as_ref().map(|overlay| {
+            let mut cursor = overlay.cursor.min(overlay.buffer.len());
+            while cursor > 0 && !overlay.buffer.is_char_boundary(cursor) {
+                cursor -= 1;
+            }
+            UnicodeWidthStr::width(&overlay.buffer[..cursor]) as u16
+        });
         let draw_scrollbar = card_scrollbar;
         let draw_status = if screen.status.height > 0 {
             status_line
@@ -2569,6 +2676,16 @@ impl TuiView {
                     );
                     if let Some(thumb) = draw_scrollbar {
                         paint_overlay_scrollbar(f, layout.body, thumb);
+                    }
+                    if let Some(col) = rename_cursor_col {
+                        if layout.body.height > 0 && layout.body.width > 0 {
+                            let x = layout
+                                .body
+                                .x
+                                .saturating_add(col)
+                                .min(layout.body.right().saturating_sub(1));
+                            f.set_cursor_position(Position::new(x, layout.body.y));
+                        }
                     }
                 }
             }
@@ -2906,6 +3023,7 @@ impl TuiView {
             || self.copy.is_some()
             || self.status.is_some()
             || self.model_overlay.is_some()
+            || self.rename.is_some()
         {
             return false;
         }
@@ -3478,6 +3596,7 @@ impl SessionView for TuiView {
             self.copy = None;
             self.status = None;
             self.model_overlay = None;
+            self.rename = None;
         }
         self.clear_permission_state();
         match ask {
@@ -3503,6 +3622,7 @@ impl SessionView for TuiView {
         self.copy = None;
         self.status = None;
         self.model_overlay = None;
+        self.rename = None;
         self.clear_permission_state();
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
@@ -3538,6 +3658,7 @@ impl SessionView for TuiView {
             self.copy = None;
             self.status = None;
             self.model_overlay = None;
+            self.rename = None;
         }
         self.rewind = overlay;
         self.dirty = true;
@@ -3550,6 +3671,7 @@ impl SessionView for TuiView {
             self.copy = None;
             self.status = None;
             self.model_overlay = None;
+            self.rename = None;
         }
         self.delete = overlay;
         self.dirty = true;
@@ -3691,6 +3813,7 @@ impl SessionView for TuiView {
             self.copy = None;
             self.status = None;
             self.model_overlay = None;
+            self.rename = None;
         }
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
@@ -3707,6 +3830,7 @@ impl SessionView for TuiView {
             self.copy = None;
             self.status = None;
             self.model_overlay = None;
+            self.rename = None;
         }
         self.help = overlay;
         self.focus = Focus::Input;
@@ -3754,6 +3878,7 @@ impl SessionView for TuiView {
                 self.copy = None;
                 self.status = None;
                 self.model_overlay = None;
+                self.rename = None;
                 Some(overlay)
             }
         };
@@ -3784,6 +3909,7 @@ impl SessionView for TuiView {
                 self.copy = None;
                 self.status = None;
                 self.model_overlay = None;
+                self.rename = None;
                 Some(overlay)
             }
         };
@@ -3807,6 +3933,7 @@ impl SessionView for TuiView {
                 self.skills = None;
                 self.status = None;
                 self.model_overlay = None;
+                self.rename = None;
                 Some(overlay)
             }
         };
@@ -3827,6 +3954,7 @@ impl SessionView for TuiView {
                 self.skills = None;
                 self.copy = None;
                 self.model_overlay = None;
+                self.rename = None;
                 Some(overlay)
             }
         };
@@ -3849,6 +3977,28 @@ impl SessionView for TuiView {
                 self.skills = None;
                 self.copy = None;
                 self.status = None;
+                self.rename = None;
+                Some(overlay)
+            }
+        };
+        self.focus = Focus::Input;
+        self.dirty = true;
+        true
+    }
+
+    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
+        self.cancel_esc_arm();
+        self.rename = match overlay {
+            None => None,
+            Some(mut overlay) => {
+                overlay.clamp_cursor();
+                self.session_picker = None;
+                self.help = None;
+                self.mcps = None;
+                self.skills = None;
+                self.copy = None;
+                self.status = None;
+                self.model_overlay = None;
                 Some(overlay)
             }
         };
@@ -5143,7 +5293,7 @@ mod tests {
     use crate::input::{parse_input, ParsedInput, SlashCommand};
     use crate::session_ui::{
         copy_overlay_from_items, model_overlay_from, status_overlay_from, CopyOverlay,
-        ModelOverlay, RewindPick, StatusOverlay,
+        ModelOverlay, RenameOverlay, RewindPick, StatusOverlay,
     };
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
@@ -8026,6 +8176,171 @@ mod tests {
             Some(InputEvent::Line(ref line)) if line == "hi"
         ));
         assert!(v.model_overlay.is_none());
+    }
+
+    fn sample_rename_overlay(title: &str) -> RenameOverlay {
+        RenameOverlay {
+            buffer: title.to_string(),
+            cursor: title.len(),
+        }
+    }
+
+    #[test]
+    fn rename_overlay_empty_enter_does_not_append() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay(""))));
+        assert!(v.rename.is_some());
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "empty Enter must not emit /rename"
+        );
+        assert!(
+            v.rename.is_none(),
+            "empty Enter closes the rename overlay without writing"
+        );
+
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("   "))));
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "whitespace Enter must not emit /rename"
+        );
+        assert!(
+            v.rename.is_none(),
+            "whitespace Enter closes without appending"
+        );
+    }
+
+    #[test]
+    fn rename_overlay_paste_is_not_swallowed() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.handle_crossterm(Event::Paste(" world".into())).is_none());
+        assert_eq!(
+            v.rename.as_ref().map(|overlay| overlay.buffer.as_str()),
+            Some("hello world")
+        );
+        assert!(
+            v.input_is_empty(),
+            "paste must write the title buffer, not the prompt"
+        );
+
+        let mut copy = TuiView::headless_for_test(80, 24);
+        assert!(copy.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(copy
+            .handle_crossterm(Event::Paste("stolen".into()))
+            .is_none());
+        assert!(
+            copy.input_is_empty(),
+            "copy overlay must swallow paste unlike rename"
+        );
+        assert_eq!(
+            copy.copy.as_ref().map(|overlay| overlay.items[0].as_str()),
+            Some("hello from assistant")
+        );
+    }
+
+    #[test]
+    fn rename_overlay_enter_emits_rename_line() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("  Fix picker wrap  "))));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(ref line)) if line == "/rename Fix picker wrap"
+        ));
+        assert!(v.rename.is_none(), "nonempty Enter closes after submit");
+    }
+
+    #[test]
+    fn rename_overlay_is_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut v);
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(
+            v.rename.is_some(),
+            "Ctrl+D must not EOF while rename is open"
+        );
+
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Rename"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "hello"), "{}", v.test_backend());
+        let (col, row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        let card = v.card_layout.as_ref().expect("rename card").outer;
+        assert!(
+            row < card.y,
+            "click target must be above the rename card ({row} < {})",
+            card.y
+        );
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "click outside rename must not enter scrollback"
+        );
+        assert!(v.selection.is_none());
+        assert!(v.rename.is_some());
+        assert!(!v.slash_card_open());
+    }
+
+    #[test]
+    fn set_rename_overlay_closes_copy_status_model() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.rename.is_some());
+        assert!(v.copy.is_none(), "opening rename must close copy");
+        assert!(v.status.is_none(), "opening rename must close status");
+        assert!(v.model_overlay.is_none(), "opening rename must close model");
+
+        assert!(v.set_status_overlay(Some(sample_status_overlay())));
+        assert!(v.rename.is_none(), "opening status must close rename");
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.set_model_overlay(Some(sample_model_overlay())));
+        assert!(v.rename.is_none(), "opening model must close rename");
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.set_copy_overlay(Some(CopyOverlay {
+            selected: 0,
+            items: vec!["hello from assistant".into()],
+        })));
+        assert!(v.copy.is_some());
+        assert!(v.rename.is_none(), "opening copy must close rename");
+    }
+
+    #[test]
+    fn set_permission_preview_closes_rename_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.rename.is_some());
+        v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+        assert!(
+            v.rename.is_none(),
+            "edit-permission preview must close the rename overlay"
+        );
+    }
+
+    #[test]
+    fn set_permission_ask_closes_rename_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_rename_overlay(Some(sample_rename_overlay("hello"))));
+        assert!(v.rename.is_some());
+        v.set_permission_ask(Some(("bash", "echo hi")));
+        assert!(
+            v.rename.is_none(),
+            "permission ask must close the rename overlay"
+        );
     }
 
     #[test]

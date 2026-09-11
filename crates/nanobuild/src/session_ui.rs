@@ -152,6 +152,141 @@ pub struct ModelOverlay {
     pub entries: Vec<ModelCatalogEntry>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameOverlay {
+    pub buffer: String,
+    pub cursor: usize,
+}
+
+impl RenameOverlay {
+    pub(crate) fn clamp_cursor(&mut self) {
+        if self.cursor > self.buffer.len() {
+            self.cursor = self.buffer.len();
+        }
+        while self.cursor > 0 && !self.buffer.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+    }
+
+    pub(crate) fn insert_str(&mut self, s: &str) {
+        let filtered: String = s
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        self.clamp_cursor();
+        self.buffer.insert_str(self.cursor, &filtered);
+        self.cursor += filtered.len();
+    }
+
+    pub(crate) fn insert_char(&mut self, c: char) {
+        if c.is_control() && c != '\t' {
+            return;
+        }
+        self.clamp_cursor();
+        self.buffer.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.buffer[..self.cursor]
+            .chars()
+            .next_back()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        let start = self.cursor - prev;
+        self.buffer.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    pub(crate) fn delete(&mut self) {
+        self.clamp_cursor();
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let next = self.buffer[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.buffer
+            .replace_range(self.cursor..self.cursor + next, "");
+    }
+
+    pub(crate) fn move_left(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.buffer[..self.cursor]
+            .chars()
+            .next_back()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.cursor -= prev;
+    }
+
+    pub(crate) fn move_right(&mut self) {
+        self.clamp_cursor();
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let next = self.buffer[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        self.cursor += next;
+    }
+
+    pub(crate) fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub(crate) fn move_end(&mut self) {
+        self.cursor = self.buffer.len();
+    }
+}
+
+pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> RenameOverlay {
+    let buffer = nanobuild_chat::session_picker_title(path)
+        .or_else(|| first_user_title_from_items(items))
+        .unwrap_or_default();
+    let cursor = buffer.len();
+    RenameOverlay { buffer, cursor }
+}
+
+fn first_user_title_from_items(items: &[ConversationItem]) -> Option<String> {
+    items.iter().find_map(|item| {
+        let ConversationItem::User(user) = item else {
+            return None;
+        };
+        let normalized = user
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !normalized.is_empty() {
+            Some(
+                normalized
+                    .chars()
+                    .take(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS)
+                    .collect(),
+            )
+        } else if !user.images.is_empty() {
+            Some("Untitled session".into())
+        } else {
+            None
+        }
+    })
+}
+
 pub(crate) fn model_overlay_from(catalog: &ModelCatalogLoad, current: &str) -> ModelOverlay {
     let selected = catalog
         .entries
@@ -1733,9 +1868,19 @@ async fn handle_rename_command(
             view,
         )
         .await;
+        let _ = view.set_rename_overlay(None);
         return;
     }
     let Some(title) = title.filter(|title| !title.is_empty()) else {
+        let items = handle.items().await.unwrap_or_default();
+        let overlay = rename_overlay_from(&handle.session_path(), &items);
+        if !view.set_rename_overlay(Some(overlay.clone())) {
+            view.system(&format!("title: {}", overlay.buffer), SystemKind::Info);
+            view.system(
+                &format!("usage: {}", crate::input::RENAME_USAGE),
+                SystemKind::Info,
+            );
+        }
         return;
     };
     let title: String = title
@@ -1752,6 +1897,7 @@ async fn handle_rename_command(
         view,
     )
     .await;
+    let _ = view.set_rename_overlay(None);
 }
 
 async fn persist_session_meta(
@@ -1905,6 +2051,7 @@ fn apply_replaced_session_to_view(
     let _ = view.set_copy_overlay(None);
     let _ = view.set_status_overlay(None);
     let _ = view.set_model_overlay(None);
+    let _ = view.set_rename_overlay(None);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);
@@ -3933,6 +4080,35 @@ id = "grok-3"
             view.systems
         );
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[test]
+    fn rename_overlay_prefills_picker_title_or_first_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"schema_version":2}"#,
+                "\n",
+                r#"{"type":"system","content":"sys"}"#,
+                "\n",
+                r#"{"type":"user","content":"hello"}"#,
+                "\n",
+                r#"{"type":"session_meta","title":"Renamed","manual":true}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let overlay = rename_overlay_from(&path, &[]);
+        assert_eq!(overlay.buffer, "Renamed");
+        assert_eq!(overlay.cursor, "Renamed".len());
+
+        let missing = dir.path().join("missing.jsonl");
+        let overlay =
+            rename_overlay_from(&missing, &[ConversationItem::user("first user in memory")]);
+        assert_eq!(overlay.buffer, "first user in memory");
+        assert_eq!(overlay.cursor, "first user in memory".len());
     }
 
     #[test]

@@ -725,6 +725,46 @@ async fn rename_reset_appends_null_title() {
 }
 
 #[tokio::test]
+async fn rename_bare_prints_title_and_usage() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, r#"{{"type":"user","content":"hello from user"}}"#).unwrap();
+    }
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/rename".into())).unwrap();
+    wait_for_recorded(&systems, "title: hello from user").await;
+    wait_for_recorded(&systems, "usage: /rename [title | --reset]").await;
+    assert_eq!(last_session_meta(&path), None);
+    assert!(
+        !toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "renamed" || text == "title reset"),
+        "bare /rename on NullView must not persist"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
 async fn rename_bare_does_not_append() {
     let (handle, cwd) = spawn_scripted(
         vec![completed_text("ok")],
