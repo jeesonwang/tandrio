@@ -12,8 +12,8 @@ use super::compact::{compact_chat, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
-    ExtensionOperationKind, ExtensionServerStatus, RewindReport, RunningTurn, SessionCommand,
-    SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
+    ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
+    RunningTurn, SessionCommand, SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -96,7 +96,7 @@ impl SessionActor {
     fn publish_queue_state(&self) {
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
             running_prompt_id: self.running.as_ref().map(|run| run.prompt_id.clone()),
-            queued_count: self.queued.len(),
+            queued: self.queued.iter().map(queued_prompt_view).collect(),
         });
     }
 
@@ -918,10 +918,69 @@ impl SessionActor {
     }
 }
 
+fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
+    let (text, kind) = match &prompt.request {
+        TurnRequest::Prompt { text } => (text.clone(), QueuedKind::Prompt),
+        TurnRequest::Skill { original_input, .. } => (original_input.clone(), QueuedKind::Skill),
+    };
+    QueuedPromptView {
+        prompt_id: prompt.prompt_id.clone(),
+        preview: first_line_truncated(&text, 80),
+        text,
+        kind,
+    }
+}
+
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
     let line = text
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     line.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
+        let (b_tx, _) = oneshot::channel();
+        let (c_tx, _) = oneshot::channel();
+        let long = format!("{}\nignored", "x".repeat(90));
+        let queued = VecDeque::from([
+            QueuedPrompt {
+                prompt_id: "B".into(),
+                request: TurnRequest::Prompt { text: long.clone() },
+                respond_to: b_tx,
+            },
+            QueuedPrompt {
+                prompt_id: "C".into(),
+                request: TurnRequest::Skill {
+                    name: "review".into(),
+                    args: "src".into(),
+                    original_input: "/skill review src".into(),
+                },
+                respond_to: c_tx,
+            },
+        ]);
+        let views: Vec<_> = queued.iter().map(queued_prompt_view).collect();
+        assert_eq!(
+            views,
+            vec![
+                QueuedPromptView {
+                    prompt_id: "B".into(),
+                    preview: "x".repeat(80),
+                    text: long,
+                    kind: QueuedKind::Prompt,
+                },
+                QueuedPromptView {
+                    prompt_id: "C".into(),
+                    preview: "/skill review src".into(),
+                    text: "/skill review src".into(),
+                    kind: QueuedKind::Skill,
+                },
+            ]
+        );
+    }
 }

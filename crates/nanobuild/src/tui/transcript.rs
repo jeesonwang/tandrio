@@ -2956,7 +2956,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: None,
-                queued_count: 1,
+                queued: vec![],
             },
             now(),
             tick(),
@@ -4883,7 +4883,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
-                queued_count: 0,
+                queued: vec![],
             },
             now(),
             tick(),
@@ -4960,7 +4960,7 @@ mod tests {
         only.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
-                queued_count: 0,
+                queued: vec![],
             },
             now(),
             tick(),

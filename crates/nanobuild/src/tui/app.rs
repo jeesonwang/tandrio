@@ -61,8 +61,8 @@ use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, R
 use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
-    PromptQueueView, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay,
-    SkillsOverlayItem, StatusOverlay, UiOperation,
+    PromptQueueView, QueuedPromptView, RenameOverlay, RewindOverlay, SessionPickerEntry,
+    SkillsOverlay, SkillsOverlayItem, StatusOverlay, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -267,7 +267,7 @@ pub struct TuiView {
     cwd_disp: String,
     bypass: bool,
     accept_edits: bool,
-    queued: usize,
+    queued: Vec<QueuedPromptView>,
     permission: Option<PermissionCardState>,
     session_picker: Option<SessionPickerState>,
     help: Option<HelpOverlay>,
@@ -383,7 +383,7 @@ impl TuiView {
             cwd_disp: String::new(),
             bypass: false,
             accept_edits: false,
-            queued: 0,
+            queued: Vec::new(),
             permission: None,
             session_picker: None,
             help: None,
@@ -2284,7 +2284,12 @@ impl TuiView {
             self.context_window,
             width,
         );
-        let mut footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
+        let mut footer = render_footer(
+            &self.model,
+            self.bypass,
+            self.accept_edits,
+            self.queued.len(),
+        );
         if let Some(hint) = self.footer_context_hint(slash_open) {
             footer = format!("{hint} · {footer}");
         } else if self.focus == Focus::Scrollback {
@@ -3916,7 +3921,7 @@ impl SessionView for TuiView {
     }
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
-        self.queued = queue.queued_count;
+        self.queued = queue.queued.clone();
         self.transcript
             .set_running_prompt_id(queue.running_prompt_id.clone());
         self.dirty = true;
@@ -5554,7 +5559,7 @@ mod tests {
     use crate::input::{parse_input, ParsedInput, SlashCommand};
     use crate::session_ui::{
         copy_overlay_from_items, model_overlay_from, status_overlay_from, CopyOverlay,
-        ModelOverlay, RenameOverlay, RewindPick, StatusOverlay,
+        ModelOverlay, QueuedKind, RenameOverlay, RewindPick, StatusOverlay,
     };
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
@@ -9008,6 +9013,22 @@ mod tests {
             }),
             Some(0)
         );
+    }
+
+    #[test]
+    fn set_queue_keeps_queued_prompt_views() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let item = QueuedPromptView {
+            prompt_id: "q1".into(),
+            preview: "hello".into(),
+            text: "hello\nworld".into(),
+            kind: QueuedKind::Prompt,
+        };
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("r1".into()),
+            queued: vec![item.clone()],
+        });
+        assert_eq!(v.queued, vec![item]);
     }
 
     #[test]

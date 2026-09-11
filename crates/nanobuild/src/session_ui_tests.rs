@@ -19,8 +19,9 @@ use nanobuild_mcp::{McpServerInfo, McpServerStatus};
 use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    session_event_channel, AgentHost, ExtensionOps, HostError, RewindReport, SamplerConfig,
-    SessionCommand, SessionEvent, SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
+    session_event_channel, AgentHost, ExtensionOps, HostError, QueuedKind, QueuedPromptView,
+    RewindReport, SamplerConfig, SessionCommand, SessionEvent, SessionEventSender, SessionHandle,
+    SessionWiring, TurnOutcome,
 };
 use nanobuild_skills::{discover, DiscoveryRoots, SkillsConfig};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
@@ -388,7 +389,12 @@ fn spawn_latched_handle_at(
                     if emit_queued {
                         let _ = event_tx.send(SessionEvent::PromptQueueState {
                             running_prompt_id: Some(prompt_id),
-                            queued_count: 1,
+                            queued: vec![QueuedPromptView {
+                                prompt_id: "queued".into(),
+                                preview: "queued".into(),
+                                text: "queued".into(),
+                                kind: QueuedKind::Prompt,
+                            }],
                         });
                     }
                     let _ = respond_to.send(TurnOutcome::Completed {
@@ -901,7 +907,20 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
     let mut queue = PromptQueueView::default();
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: Some("A".into()),
-        queued_count: 2,
+        queued: vec![
+            QueuedPromptView {
+                prompt_id: "B".into(),
+                preview: "b".into(),
+                text: "b".into(),
+                kind: QueuedKind::Prompt,
+            },
+            QueuedPromptView {
+                prompt_id: "C".into(),
+                preview: "c".into(),
+                text: "c".into(),
+                kind: QueuedKind::Prompt,
+            },
+        ],
     });
     assert!(queue.busy());
     assert!(InputPolicy { turn_running: true }.can_submit());
@@ -914,18 +933,18 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         prompt_id: "B".into(),
         outcome: TurnOutcome::Cancelled,
     });
-    assert_eq!(queue.queued_count, 2);
+    assert_eq!(queue.queued_count(), 2);
     assert_eq!(queue.running_prompt_id.as_deref(), Some("A"));
 
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: Some("A".into()),
-        queued_count: 0,
+        queued: vec![],
     });
     assert!(queue.busy());
 
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: None,
-        queued_count: 0,
+        queued: vec![],
     });
     assert!(!queue.busy());
     assert!(InputPolicy {

@@ -29,6 +29,8 @@ use crate::tui::{
     NullView, SessionView, SystemKind, TuiView,
 };
 
+pub use nanobuild_shell::{QueuedKind, QueuedPromptView};
+
 pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
         let _ = event;
@@ -481,23 +483,27 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptQueueView {
     pub running_prompt_id: Option<String>,
-    pub queued_count: usize,
+    pub queued: Vec<QueuedPromptView>,
 }
 
 impl PromptQueueView {
     pub fn apply(&mut self, event: &SessionEvent) {
         if let SessionEvent::PromptQueueState {
             running_prompt_id,
-            queued_count,
+            queued,
         } = event
         {
             self.running_prompt_id = running_prompt_id.clone();
-            self.queued_count = *queued_count;
+            self.queued = queued.clone();
         }
     }
 
+    pub fn queued_count(&self) -> usize {
+        self.queued.len()
+    }
+
     pub fn busy(&self) -> bool {
-        self.running_prompt_id.is_some() || self.queued_count > 0
+        self.running_prompt_id.is_some() || self.queued_count() > 0
     }
 
     pub fn mark_submitted(&mut self, prompt_id: String) {
@@ -842,7 +848,7 @@ fn host_session_factory(
 
 /// `apply` ignores `TurnEnded`, so `running_prompt_id` is still the turn that just ended.
 fn should_begin_turn_after_ended(queue: &PromptQueueView) -> bool {
-    queue.queued_count > 0
+    queue.queued_count() > 0
 }
 
 fn session_busy(
@@ -3903,7 +3909,7 @@ name = "Grok 3"
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView {
             running_prompt_id: Some("turn-1".into()),
-            queued_count: 0,
+            queued: vec![],
         };
         handle_model_command(
             &handle,
@@ -4143,14 +4149,19 @@ id = "grok-3"
     fn begin_next_turn_clock_only_when_prompts_are_queued() {
         let stale = PromptQueueView {
             running_prompt_id: Some("ended".into()),
-            queued_count: 0,
+            queued: vec![],
         };
         assert!(!should_begin_turn_after_ended(&stale));
         assert!(stale.busy());
 
         let queued = PromptQueueView {
             running_prompt_id: Some("ended".into()),
-            queued_count: 1,
+            queued: vec![QueuedPromptView {
+                prompt_id: "next".into(),
+                preview: "next".into(),
+                text: "next".into(),
+                kind: QueuedKind::Prompt,
+            }],
         };
         assert!(should_begin_turn_after_ended(&queued));
     }

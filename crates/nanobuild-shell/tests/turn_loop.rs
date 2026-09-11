@@ -15,8 +15,8 @@ use nanobuild_sampler::{
     ScriptedResponse,
 };
 use nanobuild_shell::{
-    AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring,
-    TurnOutcome,
+    AgentHost, QueuedKind, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
+    SessionWiring, TurnOutcome,
 };
 use nanobuild_tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -1251,9 +1251,9 @@ async fn delete_during_compact_cancels_queued_prompt() {
         events.iter().any(|event| matches!(
             event,
             SessionEvent::PromptQueueState {
-                queued_count: 0,
+                queued,
                 ..
-            }
+            } if queued.is_empty()
         )),
         "delete during compact must publish an empty queue: {events:?}"
     );
@@ -1416,10 +1416,10 @@ async fn second_prompt_queues_and_runs_after_first() {
         }
         if let SessionEvent::PromptQueueState {
             running_prompt_id,
-            queued_count,
+            queued,
         } = &event
         {
-            queue_states.push((running_prompt_id.clone(), *queued_count));
+            queue_states.push((running_prompt_id.clone(), queued.len()));
         }
         let ended_b = matches!(
             &event,
@@ -1458,6 +1458,77 @@ async fn second_prompt_queues_and_runs_after_first() {
         !saw_idle_between,
         "must not publish idle between A and B: {queue_states:?}"
     );
+}
+
+#[tokio::test]
+async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("one", vec![]),
+            }],
+        },
+        completed_text("two"),
+        completed_text("three"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        respond_to: a_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample should start");
+
+    let (b_tx, b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second".into(),
+        respond_to: b_tx,
+    });
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "third".into(),
+        respond_to: c_tx,
+    });
+
+    let mut found = None;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(1), ev.recv()).await {
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued,
+        } = &event
+        {
+            if running_prompt_id.as_deref() == Some("A") && queued.len() == 2 {
+                found = Some(queued.clone());
+                break;
+            }
+        }
+    }
+    let queued = found.expect("expected FIFO queued views while A is running");
+    assert_eq!(queued[0].prompt_id, "B");
+    assert_eq!(queued[0].text, "second");
+    assert_eq!(queued[0].preview, "second");
+    assert_eq!(queued[0].kind, QueuedKind::Prompt);
+    assert_eq!(queued[1].prompt_id, "C");
+    assert_eq!(queued[1].text, "third");
+    assert_eq!(queued[1].preview, "third");
+    assert_eq!(queued[1].kind, QueuedKind::Prompt);
+
+    release.notify_one();
+    let _ = timeout(Duration::from_secs(5), a_rx).await;
+    let _ = timeout(Duration::from_secs(5), b_rx).await;
+    let _ = timeout(Duration::from_secs(5), c_rx).await;
 }
 
 #[tokio::test]

@@ -637,8 +637,8 @@ async fn cancel_drops_queued_prompt() {
         match event {
             SessionEvent::PromptQueueState {
                 running_prompt_id,
-                queued_count,
-            } => states.push((running_prompt_id, queued_count)),
+                queued,
+            } => states.push((running_prompt_id, queued.len())),
             SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "B" => {
                 saw_turn_ended_b = true;
             }
