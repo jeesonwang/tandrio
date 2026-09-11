@@ -71,6 +71,14 @@ impl SkillCatalog {
             .filter(|skill| skill.enabled && skill.user_invocable)
     }
 
+    pub fn with_skill_enabled(&self, name: &str, enabled: bool) -> Self {
+        let mut next = self.clone();
+        if let Some(skill) = next.skills.get_mut(name) {
+            skill.enabled = enabled;
+        }
+        next
+    }
+
     pub fn model_listing(&self) -> Result<String, SkillError> {
         let mut out = String::new();
         for skill in self.skills.values() {
@@ -173,5 +181,20 @@ mod tests {
                 .insert(name.clone(), info(&name, &description, true, false));
         }
         assert!(matches!(catalog.model_listing(), Err(SkillError::Limit(_))));
+    }
+
+    #[test]
+    fn with_skill_enabled_toggles_only_that_name() {
+        let mut cat = SkillCatalog::default();
+        // 用现有 info() helper 插入 on/off
+        cat.skills.insert("on".into(), info("on", "d", true, false));
+        cat.skills
+            .insert("off".into(), info("off", "d", false, false));
+        let next = cat.with_skill_enabled("on", false);
+        assert!(!next.get("on").unwrap().enabled);
+        assert!(!next.get("off").unwrap().enabled);
+        assert!(cat.get("on").unwrap().enabled); // 原 catalog 不变
+        assert!(next.user_invocable("on").is_none());
+        assert!(!next.has_model_invocable());
     }
 }

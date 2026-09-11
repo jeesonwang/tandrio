@@ -624,7 +624,8 @@ impl SessionActor {
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
-                    | Some(SessionCommand::SkillsReload { respond_to, .. }) => {
+                    | Some(SessionCommand::SkillsReload { respond_to, .. })
+                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
@@ -807,6 +808,21 @@ impl SessionActor {
                         ..
                     }) => {
                         self.run_skills_reload(respond_to);
+                    }
+                    Some(SessionCommand::SetSkillEnabled {
+                        name,
+                        enabled,
+                        respond_to,
+                    }) => {
+                        if self.running.is_some() || self.skills_reload.is_some() {
+                            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                            continue;
+                        }
+                        self.turn_ctx.extensions.set_skill_enabled(&name, enabled);
+                        self.turn_ctx
+                            .extensions
+                            .publish_skills(&self.turn_ctx.bridge);
+                        let _ = respond_to.send(Ok(()));
                     }
                     Some(SessionCommand::SkillsReloadCompleted {
                         operation_id,

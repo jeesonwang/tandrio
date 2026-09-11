@@ -210,6 +210,28 @@ impl SessionHandle {
         }
     }
 
+    pub fn submit_set_skill_enabled(&self, name: String, enabled: bool) -> SubmittedOperation {
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        let cmd = SessionCommand::SetSkillEnabled {
+            name,
+            enabled,
+            respond_to: tx,
+        };
+        if self.cmd_tx.send(cmd).is_err() {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let _ = failed_tx.send(Err("session actor closed".into()));
+            return SubmittedOperation {
+                operation_id,
+                completion: failed_rx,
+            };
+        }
+        SubmittedOperation {
+            operation_id,
+            completion: rx,
+        }
+    }
+
     pub fn submit_reconnect(&self) -> SubmittedOperation {
         self.submit_mcp_reconnect_inner(None)
     }

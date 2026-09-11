@@ -396,6 +396,93 @@ async fn reload_busy_while_turn_running() {
 }
 
 #[tokio::test]
+async fn set_skill_enabled_hides_user_and_model_entry() {
+    let cwd = leak_tempdir();
+    write_skill(
+        &cwd,
+        "review",
+        "name: review\ndescription: Review the diff.",
+        "BODY",
+    );
+    let handle = spawn_host(
+        cwd.clone(),
+        wiring_from_toml(None, &cwd),
+        vec![completed("ok")],
+    )
+    .await;
+    assert!(handle
+        .skills_status()
+        .iter()
+        .any(|s| s.name == "review" && s.enabled));
+    let submitted = handle.submit_set_skill_enabled("review".into(), false);
+    timeout(Duration::from_secs(5), submitted.completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let review = handle
+        .skills_status()
+        .into_iter()
+        .find(|s| s.name == "review")
+        .unwrap();
+    assert!(!review.enabled);
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn set_skill_enabled_busy_during_turn() {
+    let cwd = leak_tempdir();
+    write_skill(
+        &cwd,
+        "review",
+        "name: review\ndescription: Review the diff.",
+        "BODY",
+    );
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(HeadlessPermission::new(false)),
+        wiring_from_toml(None, &cwd),
+    );
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let mut events = handle.subscribe().unwrap();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "hang".into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Some(nanobuild_shell::SessionEvent::StreamStarted)
+                | Some(nanobuild_shell::SessionEvent::TurnPreparing { .. })
+                | Some(nanobuild_shell::SessionEvent::PromptQueueState {
+                    running_prompt_id: Some(_),
+                    ..
+                }) => break,
+                Some(_) => {}
+                None => panic!("session events closed"),
+            }
+        }
+    })
+    .await
+    .expect("turn should start");
+    let submitted = handle.submit_set_skill_enabled("review".into(), false);
+    let result = timeout(Duration::from_secs(5), submitted.completion)
+        .await
+        .expect("toggle receipt")
+        .expect("oneshot");
+    assert_eq!(result, Err("busy".into()));
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn reload_adds_and_removes_load_skill() {
     let cwd = leak_tempdir();
     let handle = spawn_host(
