@@ -29,8 +29,8 @@ pub use cli::{
 };
 pub use config::{
     config_path, load_config, load_config_with_dir, print_config_error,
-    session_policy_from_app_config, write_config_atomic, AppConfig, ConfigDiagnostic, ConfigError,
-    EnvSnapshot,
+    session_policy_from_app_config, write_config_atomic, write_skills_disabled, AppConfig,
+    ConfigDiagnostic, ConfigError, EnvSnapshot, SkillsDisabledError,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
