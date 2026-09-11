@@ -2,24 +2,9 @@
 
 日期：2026-09-11  
 状态：记录，未排期  
-来源：对照 Grok Build / Codex 后的 TUI 审核。Resume 列表打磨见 `2026-09-11-tui-resume-picker-polish-design.md`，不在本表。`/mcps` `/skills` 叠层在工作树上，规格见 `2026-09-11-tui-mcps-skills-overlay-design.md`，也不在本表。
+来源：对照 Grok Build / Codex 后的 TUI 审核。Resume 列表打磨见 `2026-09-11-tui-resume-picker-polish-design.md`。交互不一致见 `2026-09-11-tui-interaction-consistency-design.md`（已落地）。`/mcps` `/skills` 叠层在工作树上，规格见 `2026-09-11-tui-mcps-skills-overlay-design.md`。以上都不在本表。
 
 nanobuild 会话壳已经齐（顶栏、transcript 块、权限卡、rewind、resume 叠层、readline、Esc 双击）。下面只记**两边都有、这边还缺或行为不一致**的点。不抄 dashboard、欢迎屏、多 agent、worktree、command palette、vim、keymap remap、theme live preview、statusline 脚本、图片粘贴、fork、plan mode。
-
-## 交互不一致
-
-| 项 | 现状 | Grok / Codex |
-| --- | --- | --- |
-| `/help` | 自称 keyboard shortcuts，只往 transcript 打斜杠表 | Codex `?` 两列 overlay；Grok `Ctrl+.` |
-| 权限 Esc | 无绑定，只能 `n` | Grok 把焦点停到滚动区；Codex Esc 取消 |
-| `/always-approve` `/accept-edits` | 只能开不能关 | Grok 再跑一次切回 ask |
-| README 权限键 | 只写 `y/a/n` | 代码已有 `w` Always |
-| 斜杠匹配 | 前缀匹配，无参数幽灵字 | 模糊匹配 + 描述 |
-| `/quit` | 规格第一版故意没有 | 两边都是 `/exit` 别名 |
-| footer | 固定 `model · permission` | 随 overlay / 焦点换 hint |
-| Ctrl+R | 空着（不做 redo） | Grok 开 resume |
-| picker 里 Ctrl+D | 全局当成空输入 EOF | 应留给叠层或忽略 |
-| PageUp / PageDown | resume / rewind / slash 吞掉无分页 | 可后做「选中滚一页」 |
 
 ## 第二档能力
 

@@ -37,7 +37,7 @@ use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
-    DeleteOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+    DeleteOverlay, HelpOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
 };
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
@@ -81,6 +81,10 @@ pub trait SessionView: Send {
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
     fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>);
+    fn set_help_overlay(&mut self, overlay: Option<HelpOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
     fn toast(&mut self, text: &str, duration: Duration);
 }
 

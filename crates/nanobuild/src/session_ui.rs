@@ -82,6 +82,12 @@ pub enum DeleteOverlay {
     Confirm { selected: usize },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelpOverlay {
+    pub session_id: String,
+    pub selected: usize,
+}
+
 impl DeleteOverlay {
     pub fn confirm() -> Self {
         Self::Confirm { selected: 0 }
@@ -1221,6 +1227,12 @@ async fn wait_cancel_ack(handle: &SessionHandle) {
 }
 
 fn show_help(view: &mut dyn SessionView, session_id: &str) {
+    if view.set_help_overlay(Some(HelpOverlay {
+        session_id: session_id.to_string(),
+        selected: 0,
+    })) {
+        return;
+    }
     view.system(&format!("session {session_id}"), SystemKind::Info);
     for entry in slash_commands() {
         view.system(
@@ -1770,14 +1782,28 @@ async fn handle_line(
             show_help(view, &handle.session_id());
         }
         ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
-            permission.set_bypass(true);
+            permission.set_bypass(!permission.bypass());
             view.set_permission_mode(permission.bypass(), permission.accept_edits());
-            view.system("auto-approve enabled", SystemKind::Info);
+            view.system(
+                if permission.bypass() {
+                    "auto-approve enabled"
+                } else {
+                    "auto-approve disabled"
+                },
+                SystemKind::Info,
+            );
         }
         ParsedInput::Slash(SlashCommand::AcceptEdits) => {
-            permission.set_accept_edits(true);
+            permission.set_accept_edits(!permission.accept_edits());
             view.set_permission_mode(permission.bypass(), permission.accept_edits());
-            view.system("accept-edits enabled", SystemKind::Info);
+            view.system(
+                if permission.accept_edits() {
+                    "accept-edits enabled"
+                } else {
+                    "accept-edits disabled"
+                },
+                SystemKind::Info,
+            );
         }
         ParsedInput::Slash(SlashCommand::Resume) => {
             open_session_picker(view, &handle.session_path());

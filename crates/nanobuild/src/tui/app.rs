@@ -31,7 +31,8 @@ use super::card::{
     allocate_screen, layout_card, layout_permission_card, permission_digit_index,
     permission_option_line, permission_title, plain_selection_row, plain_selection_row_with_detail,
     render_card, render_permission_card, selection_row, slash_row, wrap_card_lines, CardLayout,
-    LayoutMode, LayoutRequest, PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
+    PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, CopyKind, CopyResult, SystemClipboard};
 use super::scrollback::ScrollbackCache;
@@ -41,18 +42,19 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    render_footer, render_header, shorten_cwd, slash_matches, tool_label, AnchorPoint, EntryId,
-    Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
-    SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus,
-    TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS,
-    BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG,
-    DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER,
-    TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    help_overlay_rows, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches,
+    tool_label, AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine,
+    ScrollAnchor, SessionView, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame,
+    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
+    ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
+    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK,
+    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::session_ui::{
-    DeleteOverlay, InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry, UiOperation,
+    DeleteOverlay, HelpOverlay, InputEvent, PromptQueueView, RewindOverlay, SessionPickerEntry,
+    UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -259,6 +261,7 @@ pub struct TuiView {
     queued: usize,
     permission: Option<PermissionCardState>,
     session_picker: Option<SessionPickerState>,
+    help: Option<HelpOverlay>,
     rewind: Option<RewindOverlay>,
     delete: Option<DeleteOverlay>,
     follow: bool,
@@ -362,6 +365,7 @@ impl TuiView {
             queued: 0,
             permission: None,
             session_picker: None,
+            help: None,
             rewind: None,
             delete: None,
             follow: true,
@@ -440,11 +444,38 @@ impl TuiView {
             Event::Key(key) if ctrl_char(&key, 'c') => {
                 self.cancel_esc_arm();
                 self.session_picker = None;
+                self.help = None;
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
+                if self.modal_overlay_open() {
+                    return None;
+                }
                 self.cancel_esc_arm();
                 Some(InputEvent::Eof)
+            }
+            Event::Key(key) if ctrl_char(&key, 'r') => {
+                if self.permission.is_some() || self.delete.is_some() || self.rewind.is_some() {
+                    return None;
+                }
+                self.cancel_esc_arm();
+                Some(InputEvent::Line("/resume".into()))
+            }
+            Event::Key(key) if ctrl_char(&key, '.') => {
+                if self.permission.is_some() || self.delete.is_some() || self.rewind.is_some() {
+                    return None;
+                }
+                self.cancel_esc_arm();
+                Some(InputEvent::Line("/help".into()))
+            }
+            Event::Key(key)
+                if matches!(key.code, KeyCode::Char('?'))
+                    && key.modifiers.is_empty()
+                    && self.input.is_empty()
+                    && !self.modal_overlay_open() =>
+            {
+                self.cancel_esc_arm();
+                Some(InputEvent::Line("/help".into()))
             }
             Event::Resize(w, h) => {
                 self.width = w;
@@ -461,7 +492,10 @@ impl TuiView {
                 None
             }
             Event::Paste(_)
-                if self.permission.is_some() || self.delete.is_some() || self.rewind.is_some() =>
+                if self.permission.is_some()
+                    || self.delete.is_some()
+                    || self.rewind.is_some()
+                    || self.help.is_some() =>
             {
                 None
             }
@@ -482,7 +516,46 @@ impl TuiView {
             && self.delete.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
+            && self.help.is_none()
             && self.input.overlay_open()
+    }
+
+    fn modal_overlay_open(&self) -> bool {
+        self.permission.is_some()
+            || self.delete.is_some()
+            || self.rewind.is_some()
+            || self.session_picker.is_some()
+            || self.help.is_some()
+    }
+
+    fn overlay_page_step(&self) -> i32 {
+        MAX_BODY_ROWS.max(1) as i32
+    }
+
+    fn footer_context_hint(&self, slash_open: bool) -> Option<&'static str> {
+        if self.permission.is_some() {
+            Some("y once · a session · w always · n/Esc deny")
+        } else if self.delete.is_some() {
+            Some("y delete · n/Esc cancel")
+        } else if matches!(self.rewind, Some(RewindOverlay::Picker { .. })) {
+            Some("↑/↓ · Enter · Esc")
+        } else if matches!(self.rewind, Some(RewindOverlay::Confirm { .. })) {
+            Some("y rewind · n/Esc cancel")
+        } else if self
+            .session_picker
+            .as_ref()
+            .is_some_and(|state| state.pending_delete)
+        {
+            Some("y delete · n cancel")
+        } else if self.session_picker.is_some() {
+            Some("type to filter · d delete · Enter · Esc")
+        } else if self.help.is_some() {
+            Some("↑/↓ · Esc close")
+        } else if slash_open {
+            Some("↑/↓ · Tab · Enter · Esc")
+        } else {
+            None
+        }
     }
 
     fn cancel_esc_arm(&mut self) {
@@ -556,6 +629,10 @@ impl TuiView {
             self.cancel_esc_arm();
             return self.handle_session_picker_key(key);
         }
+        if self.help.is_some() {
+            self.cancel_esc_arm();
+            return self.handle_help_key(key);
+        }
         if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_slash();
             return None;
@@ -613,6 +690,7 @@ impl TuiView {
                 None
             }
             KeyCode::Enter => self.submit_permission_selection(),
+            KeyCode::Esc => Some(InputEvent::Line("n".into())),
             KeyCode::Char(ch) => {
                 if let Some(idx) = permission_digit_index(ch) {
                     return self.submit_permission_index(idx);
@@ -690,7 +768,14 @@ impl TuiView {
             return None;
         }
         match key.code {
-            KeyCode::PageUp | KeyCode::PageDown => None,
+            KeyCode::PageUp => {
+                self.move_rewind_selection(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.move_rewind_selection(self.overlay_page_step());
+                None
+            }
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 self.move_rewind_selection(-1);
                 None
@@ -773,7 +858,14 @@ impl TuiView {
 
     fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
-            KeyCode::PageUp | KeyCode::PageDown => None,
+            KeyCode::PageUp => {
+                self.input.move_slash(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.input.move_slash(self.overlay_page_step());
+                None
+            }
             KeyCode::Up => {
                 self.input.move_slash(-1);
                 None
@@ -907,9 +999,59 @@ impl TuiView {
                 }
                 None
             }
-            KeyCode::PageUp | KeyCode::PageDown => None,
+            KeyCode::PageUp => {
+                let step = self.overlay_page_step();
+                if let Some(state) = self.session_picker.as_mut() {
+                    state.move_selection(-step);
+                }
+                None
+            }
+            KeyCode::PageDown => {
+                let step = self.overlay_page_step();
+                if let Some(state) = self.session_picker.as_mut() {
+                    state.move_selection(step);
+                }
+                None
+            }
             _ => None,
         }
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if overlay_blocks_modified_char(&key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                self.move_help_selection(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                self.move_help_selection(1);
+                None
+            }
+            KeyCode::PageUp => {
+                self.move_help_selection(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.move_help_selection(self.overlay_page_step());
+                None
+            }
+            KeyCode::Esc => {
+                self.help = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn move_help_selection(&mut self, delta: i32) {
+        let Some(state) = self.help.as_mut() else {
+            return;
+        };
+        let last = help_overlay_rows(&state.session_id).len().saturating_sub(1) as i32;
+        state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
@@ -986,6 +1128,7 @@ impl TuiView {
         if self.delete.is_some()
             || self.rewind.is_some()
             || self.session_picker.is_some()
+            || self.help.is_some()
             || self.slash_card_open()
         {
             return;
@@ -1251,6 +1394,10 @@ impl TuiView {
             state.move_selection(dir);
             return;
         }
+        if self.help.is_some() {
+            self.move_help_selection(dir);
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 
@@ -1423,6 +1570,11 @@ impl TuiView {
             .as_ref()
             .map(|state| state.entries.len())
             .unwrap_or(0);
+        let help_rows = self
+            .help
+            .as_ref()
+            .map(|state| help_overlay_rows(&state.session_id).len())
+            .unwrap_or(0);
         let rewind_rows = match &self.rewind {
             Some(RewindOverlay::Picker { points, .. }) => points.len(),
             Some(RewindOverlay::Confirm { .. }) => 2,
@@ -1441,7 +1593,21 @@ impl TuiView {
             .unwrap_or(0);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
-        let estimated = layout_input(&buffer, cursor, self.width.saturating_sub(2) as usize, 6);
+        let ghost = if slash_open {
+            self.input
+                .selected_slash()
+                .map(|entry| slash_ghost(&buffer, entry))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let estimated = layout_input(
+            &buffer,
+            cursor,
+            self.width.saturating_sub(2) as usize,
+            6,
+            &ghost,
+        );
         let status_line = self.turn_status.line(now, width, self.used_tokens);
         let cue_active = !self.follow
             && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0 || self.new_output);
@@ -1454,7 +1620,8 @@ impl TuiView {
             slash_rows: picker_rows
                 .max(slash_entries.len())
                 .max(rewind_rows)
-                .max(delete_rows),
+                .max(delete_rows)
+                .max(help_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
@@ -1479,7 +1646,9 @@ impl TuiView {
             width,
         );
         let mut footer = render_footer(&self.model, self.bypass, self.accept_edits, self.queued);
-        if self.focus == Focus::Scrollback {
+        if let Some(hint) = self.footer_context_hint(slash_open) {
+            footer = format!("{hint} · {footer}");
+        } else if self.focus == Focus::Scrollback {
             footer = format!("↑/↓ select · ←/→ fold · Tab/Esc input · {footer}");
         }
         let header_line = paint_header(&header, self.branch.as_deref());
@@ -1495,6 +1664,7 @@ impl TuiView {
             && self.delete.is_none()
             && self.session_picker.is_none()
             && self.rewind.is_none()
+            && self.help.is_none()
             && !slash_open;
         let cue_line = cue_visible.then(|| {
             centered_label_line(
@@ -1509,7 +1679,7 @@ impl TuiView {
         } else {
             self.width.max(1) as usize
         };
-        let input_layout = layout_input(&buffer, cursor, input_inner, max_input_rows);
+        let input_layout = layout_input(&buffer, cursor, input_inner, max_input_rows, &ghost);
         let follow = self.follow;
         let scroll = self.scroll;
         let page = screen.transcript.height;
@@ -1647,6 +1817,39 @@ impl TuiView {
                 scroll,
             ));
             card_selected = Some(selected);
+        } else if let Some(state) = self.help.as_ref().filter(|_| screen.card.height > 0) {
+            let selected = state.selected;
+            let show_detail = screen.mode != LayoutMode::SlashTiny;
+            card_title = "Help".to_string();
+            let rows = help_overlay_rows(&state.session_id);
+            card_body_lines = rows
+                .iter()
+                .map(|row| {
+                    if row.heading {
+                        Line::from(Span::styled(
+                            row.label.clone(),
+                            Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
+                        ))
+                    } else {
+                        slash_row(&row.label, &row.detail, false, inner_w, show_detail)
+                    }
+                })
+                .collect();
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = Some(selected);
         } else if slash_open && screen.card.height > 0 {
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
@@ -1680,7 +1883,8 @@ impl TuiView {
             && self.permission.is_none()
             && self.delete.is_none()
             && self.rewind.is_none()
-            && self.session_picker.is_none();
+            && self.session_picker.is_none()
+            && self.help.is_none();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -2031,14 +2235,10 @@ impl TuiView {
                 return None;
             }
         }
-        if self.permission.is_some()
-            || self.delete.is_some()
-            || self.session_picker.is_some()
-            || self.slash_card_open()
-        {
+        if self.modal_overlay_open() || self.slash_card_open() {
             return None;
         }
-        if self.rewind.is_some() || self.confirmation_area.contains(pos) {
+        if self.confirmation_area.contains(pos) {
             return None;
         }
         if self.cue_area.height > 0 && self.cue_area.contains(pos) {
@@ -2066,11 +2266,8 @@ impl TuiView {
 
     fn handle_header_release(&mut self, col: u16, row: u16) {
         let pos = Position::new(col, row);
-        if self.permission.is_some()
-            || self.session_picker.is_some()
+        if self.modal_overlay_open()
             || self.slash_card_open()
-            || self.delete.is_some()
-            || self.rewind.is_some()
             || self.confirmation_area.contains(pos)
             || (self.cue_area.height > 0 && self.cue_area.contains(pos))
             || self.input_area.contains(pos)
@@ -2654,6 +2851,9 @@ impl SessionView for TuiView {
 
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
         self.cancel_esc_arm();
+        if ask.is_some() {
+            self.help = None;
+        }
         self.clear_permission_state();
         match ask {
             Some((name, summary)) => {
@@ -2674,6 +2874,7 @@ impl SessionView for TuiView {
 
     fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
         self.cancel_esc_arm();
+        self.help = None;
         self.clear_permission_state();
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
@@ -2704,12 +2905,18 @@ impl SessionView for TuiView {
 
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
         self.cancel_esc_arm();
+        if overlay.is_some() {
+            self.help = None;
+        }
         self.rewind = overlay;
         self.dirty = true;
     }
 
     fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
         self.cancel_esc_arm();
+        if overlay.is_some() {
+            self.help = None;
+        }
         self.delete = overlay;
         self.dirty = true;
     }
@@ -2840,10 +3047,24 @@ impl SessionView for TuiView {
 
     fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
         self.cancel_esc_arm();
+        if entries.is_some() {
+            self.help = None;
+        }
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
         self.focus = Focus::Input;
         self.dirty = true;
+    }
+
+    fn set_help_overlay(&mut self, overlay: Option<HelpOverlay>) -> bool {
+        self.cancel_esc_arm();
+        if overlay.is_some() {
+            self.session_picker = None;
+        }
+        self.help = overlay;
+        self.focus = Focus::Input;
+        self.dirty = true;
+        true
     }
 
     fn toast(&mut self, text: &str, duration: Duration) {
@@ -2865,7 +3086,13 @@ impl Drop for TuiView {
     }
 }
 
-fn layout_input(buffer: &str, cursor: usize, inner_width: usize, max_rows: usize) -> InputLayout {
+fn layout_input(
+    buffer: &str,
+    cursor: usize,
+    inner_width: usize,
+    max_rows: usize,
+    ghost: &str,
+) -> InputLayout {
     let inner_width = inner_width.max(1);
     let max_rows = max_rows.max(1);
     let prefix = if inner_width >= 2 { "› " } else { "" };
@@ -2908,7 +3135,29 @@ fn layout_input(buffer: &str, cursor: usize, inner_width: usize, max_rows: usize
     let (cursor_row, cursor_col) = cursor_pos.unwrap_or((row, prefix_width.saturating_add(col)));
     let start = cursor_row.saturating_sub(max_rows - 1);
     let end = (start + max_rows).min(rows.len());
-    let lines = rows[start..end].iter().cloned().map(Line::from).collect();
+    let show_ghost = !ghost.is_empty() && cursor == buffer.len();
+    let last_row = row;
+    let lines = rows[start..end]
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let abs_row = start + index;
+            if show_ghost && abs_row == last_row {
+                let used = UnicodeWidthStr::width(text.as_str());
+                let budget = inner_width.saturating_sub(used);
+                if budget == 0 {
+                    Line::from(text.clone())
+                } else {
+                    Line::from(vec![
+                        Span::raw(text.clone()),
+                        Span::styled(truncate_cols(ghost, budget), Style::default().fg(rgb(DIM))),
+                    ])
+                }
+            } else {
+                Line::from(text.clone())
+            }
+        })
+        .collect();
 
     InputLayout {
         lines,
@@ -4855,7 +5104,11 @@ mod tests {
         v.set_permission_ask(Some(("bash", "echo")));
         assert!(v.handle_crossterm(key('h')).is_none());
         assert!(v.input_is_empty());
-        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::Line(s)) if s == "n"
+        ));
     }
 
     #[test]
@@ -5762,6 +6015,59 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_is_ignored_while_modal_overlay_is_open() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[SessionPickerEntry {
+            path: PathBuf::from("/tmp/first.jsonl"),
+            title: "First conversation".into(),
+            detail: "first".into(),
+        }]));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(v.session_picker.is_some());
+        v.set_session_picker(None);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess".into(),
+            selected: 0,
+        })));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(v.help.is_some());
+    }
+
+    #[test]
+    fn ctrl_r_opens_resume_unless_permission_is_open() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Some(InputEvent::Line(s)) if s == "/resume"
+        ));
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .is_none());
+    }
+
+    #[test]
+    fn empty_input_question_mark_and_ctrl_dot_open_help() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(matches!(
+            v.handle_crossterm(key('?')),
+            Some(InputEvent::Line(s)) if s == "/help"
+        ));
+        v.handle_crossterm(key('x'));
+        assert!(v.handle_crossterm(key('?')).is_none());
+        assert_eq!(v.input.buffer(), "x?");
+        v.clear_input();
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('.'), KeyModifiers::CONTROL)),
+            Some(InputEvent::Line(s)) if s == "/help"
+        ));
+    }
+
+    #[test]
     fn ctrl_a_e_w_edit_the_input_box() {
         let mut v = TuiView::headless_for_test(80, 24);
         for ch in "git hello-world".chars() {
@@ -5869,6 +6175,204 @@ mod tests {
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(s)) if s == "/exit"
         ));
+    }
+
+    #[test]
+    fn slash_fuzzy_accept_edits_and_argument_ghost() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for ch in "/ae".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "/always-approve") && buffer_has(&v, "/accept-edits"),
+            "{}",
+            v.test_backend()
+        );
+        v.clear_input();
+        for ch in "/comp".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        let _ = v.draw();
+        assert_eq!(v.input.buffer(), "/comp");
+        assert!(
+            (0..v.test_backend().buffer().area().height).any(|y| {
+                let row = buffer_row(&v, y);
+                row.contains("/compact [focus]") && !row.contains("conversation")
+            }),
+            "ghost missing\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn help_overlay_lists_shortcuts_and_esc_closes() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("hello");
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
+        for _ in 0..4 {
+            assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        }
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "/exit") || buffer_has(&v, "/resume") || buffer_has(&v, "Commands"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(
+            !v.transcript
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, TranscriptEntry::System { text, .. } if text.contains("session sess-1"))),
+            "help overlay must not dump into transcript"
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.help.is_none());
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "Keyboard") || buffer_has(&v, "hello"));
+    }
+
+    #[test]
+    fn help_overlay_unfocuses_input_box() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let input = v.input_area;
+        let cell = &v.test_backend().buffer()[(input.x, input.y)];
+        assert_eq!(
+            cell.fg,
+            rgb(INPUT_BORDER),
+            "help overlay must not keep the input box focused\n{}",
+            v.test_backend()
+        );
+        assert_ne!(cell.fg, rgb(INPUT_FOCUS));
+    }
+
+    fn seed_clickable_bash(v: &mut TuiView) {
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "help-click".into(),
+            name: "bash".into(),
+            summary: "echo help-click-target".into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "help-click".into(),
+            name: "bash".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "echo help-click-target".into(),
+            preview: "help-click-target\n".into(),
+            preview_truncated: false,
+            display: None,
+        });
+    }
+
+    #[test]
+    fn help_overlay_swallows_clicks_outside_the_card() {
+        let mut baseline = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut baseline);
+        let _ = baseline.draw();
+        let (col, row) = baseline
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        assert!(baseline.handle_crossterm(mouse_down(col, row)).is_none());
+        assert_eq!(
+            baseline.focus,
+            Focus::Scrollback,
+            "sanity: tool header click selects without overlay"
+        );
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut v);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let card = v.card_layout.as_ref().expect("help card").outer;
+        assert!(
+            row < card.y,
+            "click target must be above the help card ({row} < {})",
+            card.y
+        );
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "click outside help must not enter scrollback"
+        );
+        assert!(v.selection.is_none());
+        assert!(v.help.is_some());
+    }
+
+    #[test]
+    fn overlay_page_keys_move_selection_by_page() {
+        let points: Vec<RewindPick> = (0..10)
+            .map(|i| RewindPick {
+                prompt_index: i,
+                preview: format!("turn {i}"),
+            })
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rewind_overlay(RewindOverlay::picker(points));
+        assert_eq!(
+            v.rewind.as_ref().map(|overlay| match overlay {
+                RewindOverlay::Picker { selected, .. } => *selected,
+                RewindOverlay::Confirm { selected, .. } => *selected,
+            }),
+            Some(9)
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert_eq!(
+            v.rewind.as_ref().map(|overlay| match overlay {
+                RewindOverlay::Picker { selected, .. } => *selected,
+                RewindOverlay::Confirm { selected, .. } => *selected,
+            }),
+            Some(1)
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        assert_eq!(
+            v.rewind.as_ref().map(|overlay| match overlay {
+                RewindOverlay::Picker { selected, .. } => *selected,
+                RewindOverlay::Confirm { selected, .. } => *selected,
+            }),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn footer_shows_overlay_hints() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_model("grok-4");
+        v.set_permission_ask(Some(("bash", "echo")));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "w always") && buffer_has(&v, "n/Esc deny"),
+            "{}",
+            v.test_backend()
+        );
+        v.permission_resolved(false);
+        v.handle_crossterm(key('/'));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Tab") && buffer_has(&v, "grok-4"),
+            "{}",
+            v.test_backend()
+        );
     }
 
     #[test]
@@ -6291,7 +6795,7 @@ mod tests {
 
     #[test]
     fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
-        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2);
+        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "");
         let lines: Vec<String> = layout
             .lines
             .iter()

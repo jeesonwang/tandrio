@@ -44,7 +44,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
         let cmd = parts.next().unwrap_or(line);
         return ParsedInput::Slash(match cmd {
             "/help" => SlashCommand::Help,
-            "/exit" => SlashCommand::Exit,
+            "/exit" | "/quit" => SlashCommand::Exit,
             "/always-approve" => SlashCommand::AlwaysApprove,
             "/accept-edits" => SlashCommand::AcceptEdits,
             "/new" if parts.next().is_none() => SlashCommand::New,
@@ -313,6 +313,18 @@ mod tests {
                 command: "/delete",
                 usage: "/delete"
             })
+        ));
+    }
+
+    #[test]
+    fn quit_is_hidden_exit_alias() {
+        assert!(matches!(
+            parse_input("/quit"),
+            ParsedInput::Slash(SlashCommand::Exit)
+        ));
+        assert!(matches!(
+            parse_input("/exit"),
+            ParsedInput::Slash(SlashCommand::Exit)
         ));
     }
 

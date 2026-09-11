@@ -490,6 +490,10 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::Exit)
     ));
     assert!(matches!(
+        parse_input("/quit"),
+        ParsedInput::Slash(SlashCommand::Exit)
+    ));
+    assert!(matches!(
         parse_input("/always-approve"),
         ParsedInput::Slash(SlashCommand::AlwaysApprove)
     ));
@@ -1145,6 +1149,51 @@ async fn injected_permission_receives_slash_accept_edits() {
     .expect("ui should finish");
     assert_eq!(code, 0);
     assert!(permission.accept_edits());
+}
+
+#[tokio::test]
+async fn slash_always_approve_and_accept_edits_toggle_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("/accept-edits".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("/accept-edits".into()))
+        .unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission.clone(),
+            asks_rx,
+            Some(path),
+            None,
+            Some(input_rx),
+            test_wiring(),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+    assert!(!permission.bypass());
+    assert!(!permission.accept_edits());
 }
 
 #[tokio::test]
