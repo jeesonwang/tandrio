@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -7,20 +8,24 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use nanobuild_agent::AgentDefinition;
+use nanobuild_mcp::{McpServerInfo, McpServerStatus};
 use nanobuild_sampler::SamplerConfig;
 use nanobuild_shell::{
     AgentHost, HostError, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
     SessionHandle, SessionWiring,
 };
+use nanobuild_skills::{SkillDiagnostic, SkillInfo};
 use nanobuild_tools::PermissionDecision;
 use nanobuild_types::ConversationItem;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::extensions_ui::{format_mcp_status, format_skills_status};
-use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand};
+use crate::config::write_skills_disabled;
+use crate::extensions_ui::{format_mcp_status, format_skills_status, mcp_tools_by_server};
+use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
-use crate::tui::{git_branch, slash_commands, NullView, SessionView, SystemKind, TuiView};
-use nanobuild_skills::SkillInfo;
+use crate::tui::{
+    git_branch, skill_slash_entries, slash_commands, NullView, SessionView, SystemKind, TuiView,
+};
 
 pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
@@ -46,6 +51,9 @@ pub enum InputEvent {
     RewindCancel,
     DeleteConfirm,
     DeleteCancel,
+    McpsReconnect { server: String },
+    SkillsReload,
+    SkillsToggle { name: String },
     CtrlC,
     Eof,
     Error(String),
@@ -85,6 +93,53 @@ pub enum DeleteOverlay {
 impl DeleteOverlay {
     pub fn confirm() -> Self {
         Self::Confirm { selected: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpsOverlayRow {
+    pub name: String,
+    pub status: McpServerStatus,
+    pub tool_count: usize,
+    pub last_error: Option<String>,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpsOverlay {
+    pub servers: Vec<McpsOverlayRow>,
+    pub selected: usize,
+    pub expanded: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillsOverlayItem {
+    Skill(SkillInfo),
+    Diagnostic(SkillDiagnostic),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillsOverlay {
+    pub items: Vec<SkillsOverlayItem>,
+    pub selected: usize,
+}
+
+#[derive(Default)]
+struct McpsSkillsUi {
+    mcps: Option<McpsOverlay>,
+    skills: Option<SkillsOverlay>,
+    mcps_open: bool,
+    skills_open: bool,
+}
+
+impl McpsSkillsUi {
+    fn close(&mut self, view: &mut dyn SessionView) {
+        self.mcps = None;
+        self.skills = None;
+        self.mcps_open = false;
+        self.skills_open = false;
+        let _ = view.set_mcps_overlay(None);
+        let _ = view.set_skills_overlay(None);
     }
 }
 
@@ -405,8 +460,10 @@ fn request_session_replace(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
+    overlays: &mut McpsSkillsUi,
     view: &mut dyn SessionView,
 ) {
+    overlays.close(view);
     let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx);
     if (busy.queue || busy.compact) && !busy.rewind {
         request_cancel(handle, cancel_ack);
@@ -427,9 +484,11 @@ fn install_prepared_session(
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    mcp_cache: &mut Vec<nanobuild_mcp::McpServerInfo>,
+    mcp_cache: &mut Vec<McpServerInfo>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &mut Vec<SkillInfo>,
+    overlays: &mut McpsSkillsUi,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<PendingRewind>,
@@ -454,7 +513,9 @@ fn install_prepared_session(
     *mcp_rx = None;
     *mcp_cache = handle.mcp_status();
     *skills_rx = None;
+    *skill_toggle_rx = None;
     *skills_cache = handle.skills_status();
+    overlays.close(view);
     *delete_rx = None;
     *pending_line = None;
     *pending_rewind = None;
@@ -462,6 +523,7 @@ fn install_prepared_session(
     while asks_rx.try_recv().is_ok() {}
     apply_replaced_session_to_view(view, queue, &prepared.items);
     view.set_header(branch, &handle.cwd());
+    view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
 }
 
 fn host_session_factory(
@@ -534,6 +596,7 @@ pub struct SessionUiOptions {
     pub first_prompt: Option<String>,
     pub max_turns: Option<u32>,
     pub wiring: SessionWiring,
+    pub config_path: Option<PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,6 +621,7 @@ pub async fn run_session_ui(
             first_prompt,
             max_turns: None,
             wiring,
+            config_path: None,
         },
     )
     .await
@@ -598,6 +662,7 @@ pub async fn run_session_ui_with_input(
             first_prompt,
             max_turns: None,
             wiring,
+            config_path: None,
         },
         input_rx,
     )
@@ -618,6 +683,7 @@ pub async fn run_session_ui_with_input_options(
         first_prompt,
         max_turns,
         wiring,
+        config_path,
     } = options;
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
@@ -669,6 +735,7 @@ pub async fn run_session_ui_with_input_options(
             sampler,
             branch,
             factory,
+            config_path,
             &mut view,
         )
         .await
@@ -696,6 +763,7 @@ pub async fn run_session_ui_with_input_options(
             sampler,
             branch,
             factory,
+            config_path,
             &mut view,
         )
         .await
@@ -767,6 +835,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         sampler,
         branch,
         factory,
+        None,
         view,
     )
     .await
@@ -802,6 +871,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     sampler: SamplerConfig,
     branch: Option<String>,
     factory: SessionFactory,
+    config_path: Option<PathBuf>,
     view: &mut V,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
@@ -812,7 +882,9 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     let mut mcp_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
     let mut mcp_cache = handle.mcp_status();
     let mut skills_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
+    let mut skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
     let mut skills_cache = handle.skills_status();
+    let mut overlays = McpsSkillsUi::default();
     let mut delete_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
     let mut delete_overlay_open = false;
     let mut pending_rewind: Option<PendingRewind> = None;
@@ -828,6 +900,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     view.set_context_window(sampler.context_window);
     view.set_permission_mode(permission.bypass(), permission.accept_edits());
     view.set_queue(&queue);
+    view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -863,6 +936,14 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     {
                         if *epoch == handle.extension_snapshot().epoch {
                             mcp_cache = servers.clone();
+                            if overlays.mcps_open {
+                                refresh_mcps_overlay(
+                                    view,
+                                    &mcp_cache,
+                                    &mcp_tools_map(&handle),
+                                    &mut overlays,
+                                );
+                            }
                         }
                     }
                     if matches!(event, SessionEvent::PromptQueueState { .. }) {
@@ -951,9 +1032,27 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 mcp_rx = None;
                 mcp_cache = handle.mcp_status();
                 match mcp {
-                    Some(Ok(Ok(()))) => view.system("mcp reconnect completed", SystemKind::Info),
-                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
-                    Some(Err(_)) | None => view.system("mcp reconnect failed", SystemKind::Error),
+                    Some(Ok(Ok(()))) => notify_user(
+                        view,
+                        overlays.mcps_open,
+                        "mcp reconnect completed",
+                        SystemKind::Info,
+                    ),
+                    Some(Ok(Err(err))) => notify_user(view, overlays.mcps_open, &err, SystemKind::Error),
+                    Some(Err(_)) | None => notify_user(
+                        view,
+                        overlays.mcps_open,
+                        "mcp reconnect failed",
+                        SystemKind::Error,
+                    ),
+                }
+                if overlays.mcps_open {
+                    refresh_mcps_overlay(
+                        view,
+                        &mcp_cache,
+                        &mcp_tools_map(&handle),
+                        &mut overlays,
+                    );
                 }
             },
             skills = async {
@@ -964,20 +1063,80 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             }, if skills_rx.is_some() => {
                 skills_rx = None;
                 skills_cache = handle.skills_status();
+                view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));
                 match skills {
                     Some(Ok(Ok(()))) => {
-                        view.system("skills reloaded", SystemKind::Info);
-                        for line in format_skills_status(
-                            &skills_cache,
-                            &handle.skills_diagnostics(),
-                            &handle.cwd(),
-                            dirs::home_dir().as_deref(),
-                        ) {
-                            view.system(&line, SystemKind::Info);
+                        if overlays.skills_open {
+                            notify_user(
+                                view,
+                                true,
+                                "skills reloaded",
+                                SystemKind::Info,
+                            );
+                            refresh_skills_overlay(
+                                view,
+                                &skills_cache,
+                                &handle.skills_diagnostics(),
+                                &mut overlays,
+                            );
+                        } else {
+                            view.system("skills reloaded", SystemKind::Info);
+                            open_skills_overlay(
+                                view,
+                                &skills_cache,
+                                &handle.skills_diagnostics(),
+                                &handle.cwd(),
+                                dirs::home_dir().as_deref(),
+                                &mut overlays,
+                            );
                         }
                     }
-                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
-                    Some(Err(_)) | None => view.system("skills reload failed", SystemKind::Error),
+                    Some(Ok(Err(err))) => {
+                        notify_user(view, overlays.skills_open, &err, SystemKind::Error)
+                    }
+                    Some(Err(_)) | None => notify_user(
+                        view,
+                        overlays.skills_open,
+                        "skills reload failed",
+                        SystemKind::Error,
+                    ),
+                }
+            },
+            skill_toggle = async {
+                match skill_toggle_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if skill_toggle_rx.is_some() => {
+                skill_toggle_rx = None;
+                match skill_toggle {
+                    Some(Ok(Ok(()))) => {
+                        skills_cache = handle.skills_status();
+                        view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));
+                        if overlays.skills_open {
+                            refresh_skills_overlay(
+                                view,
+                                &skills_cache,
+                                &handle.skills_diagnostics(),
+                                &mut overlays,
+                            );
+                        }
+                    }
+                    Some(Ok(Err(err))) if err == "busy" => notify_user(
+                        view,
+                        overlays.skills_open,
+                        "saved to config; press r to apply",
+                        SystemKind::Error,
+                    ),
+                    Some(Ok(Err(err))) => {
+                        notify_user(view, overlays.skills_open, &err, SystemKind::Error)
+                    }
+                    Some(Err(_)) | None => notify_user(
+                        view,
+                        overlays.skills_open,
+                        "skill toggle failed",
+                        SystemKind::Error,
+                    ),
                 }
             },
             deleted = async {
@@ -1008,6 +1167,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 match rewind {
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
+                            overlays.close(view);
                             view.replace_items(&handle.items().await.unwrap_or_default());
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
@@ -1051,7 +1211,9 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut mcp_rx,
                         &mut mcp_cache,
                         &mut skills_rx,
+                        &mut skill_toggle_rx,
                         &mut skills_cache,
+                        &mut overlays,
                         &mut delete_rx,
                         &mut pending_line,
                         &mut pending_rewind,
@@ -1085,7 +1247,10 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mut mcp_rx,
                         &mcp_cache,
                         &mut skills_rx,
+                        &mut skill_toggle_rx,
                         &skills_cache,
+                        &mut overlays,
+                        config_path.as_deref(),
                         &mut delete_rx,
                         &mut delete_overlay_open,
                         &mut pending_rewind,
@@ -1130,7 +1295,10 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mut mcp_rx,
                             &mcp_cache,
                             &mut skills_rx,
+                            &mut skill_toggle_rx,
                             &skills_cache,
+                            &mut overlays,
+                            config_path.as_deref(),
                             &mut delete_rx,
                             &mut delete_overlay_open,
                             &mut pending_rewind,
@@ -1379,6 +1547,8 @@ fn apply_replaced_session_to_view(
     view.set_permission_ask(None);
     view.set_rewind_overlay(None);
     view.set_delete_overlay(None);
+    let _ = view.set_mcps_overlay(None);
+    let _ = view.set_skills_overlay(None);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);
@@ -1434,10 +1604,334 @@ fn unknown_skill_parts(raw: &str) -> Option<(String, String)> {
     }
 }
 
-fn skill_is_user_invocable(skills: &[SkillInfo], name: &str) -> bool {
-    skills
+fn preview_skill_invoke(skills: &[SkillInfo], name: &str) -> Result<(), &'static str> {
+    match skills.iter().find(|s| s.name == name) {
+        Some(s) if s.enabled && s.user_invocable => Ok(()),
+        Some(s) if !s.enabled => Err("skill is disabled"),
+        Some(_) => Err("skill is not user-invocable"),
+        None => Err("unknown skill"),
+    }
+}
+
+fn is_removed_skill_slash(cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix("/skill") else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+fn notify_user(view: &mut dyn SessionView, overlay_open: bool, text: &str, kind: SystemKind) {
+    if overlay_open {
+        view.toast(text, Duration::from_secs(2));
+    } else {
+        view.system(text, kind);
+    }
+}
+
+fn report_skill_preview_error(
+    view: &mut dyn SessionView,
+    overlay_open: bool,
+    name: &str,
+    err: &'static str,
+) {
+    let message = if err == "unknown skill" {
+        format!("unknown skill: {name}")
+    } else {
+        err.to_string()
+    };
+    notify_user(view, overlay_open, &message, SystemKind::Error);
+}
+
+fn mcp_tools_map(handle: &SessionHandle) -> BTreeMap<String, Vec<String>> {
+    handle
+        .mcp_snapshot()
+        .as_ref()
+        .map(mcp_tools_by_server)
+        .unwrap_or_default()
+}
+
+fn clamp_selected(len: usize, selected: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        selected.min(len - 1)
+    }
+}
+
+fn build_mcps_overlay(
+    servers: &[McpServerInfo],
+    tools_by_server: &BTreeMap<String, Vec<String>>,
+    selected_name: Option<&str>,
+    expanded: BTreeSet<String>,
+) -> McpsOverlay {
+    let servers: Vec<McpsOverlayRow> = servers
         .iter()
-        .any(|skill| skill.name == name && skill.enabled && skill.user_invocable)
+        .map(|server| McpsOverlayRow {
+            name: server.name.clone(),
+            status: server.status,
+            tool_count: server.tool_count,
+            last_error: server.last_error.clone(),
+            tools: tools_by_server
+                .get(&server.name)
+                .cloned()
+                .unwrap_or_default(),
+        })
+        .collect();
+    let selected = selected_name
+        .and_then(|name| servers.iter().position(|row| row.name == name))
+        .unwrap_or(0);
+    let expanded = expanded
+        .into_iter()
+        .filter(|name| servers.iter().any(|row| &row.name == name))
+        .collect();
+    McpsOverlay {
+        selected: clamp_selected(servers.len(), selected),
+        expanded,
+        servers,
+    }
+}
+
+fn skills_item_key(item: &SkillsOverlayItem) -> String {
+    match item {
+        SkillsOverlayItem::Skill(skill) => format!("s:{}", skill.name),
+        SkillsOverlayItem::Diagnostic(diagnostic) => {
+            format!("d:{}", diagnostic.path.display())
+        }
+    }
+}
+
+fn build_skills_overlay(
+    skills: &[SkillInfo],
+    diagnostics: &[SkillDiagnostic],
+    selected_key: Option<&str>,
+) -> SkillsOverlay {
+    let items: Vec<SkillsOverlayItem> = skills
+        .iter()
+        .cloned()
+        .map(SkillsOverlayItem::Skill)
+        .chain(
+            diagnostics
+                .iter()
+                .cloned()
+                .map(SkillsOverlayItem::Diagnostic),
+        )
+        .collect();
+    let selected = selected_key
+        .and_then(|key| items.iter().position(|item| skills_item_key(item) == key))
+        .unwrap_or(0);
+    SkillsOverlay {
+        selected: clamp_selected(items.len(), selected),
+        items,
+    }
+}
+
+fn open_mcps_overlay(
+    view: &mut dyn SessionView,
+    servers: &[McpServerInfo],
+    tools_by_server: &BTreeMap<String, Vec<String>>,
+    overlays: &mut McpsSkillsUi,
+) {
+    let overlay = build_mcps_overlay(servers, tools_by_server, None, BTreeSet::new());
+    let hosted = view.set_mcps_overlay(Some(overlay.clone()));
+    let _ = view.set_skills_overlay(None);
+    overlays.skills = None;
+    overlays.skills_open = false;
+    if hosted {
+        overlays.mcps = Some(overlay);
+        overlays.mcps_open = true;
+    } else {
+        overlays.mcps = None;
+        overlays.mcps_open = false;
+        for line in format_mcp_status(servers) {
+            view.system(&line, SystemKind::Info);
+        }
+    }
+}
+
+fn refresh_mcps_overlay(
+    view: &mut dyn SessionView,
+    servers: &[McpServerInfo],
+    tools_by_server: &BTreeMap<String, Vec<String>>,
+    overlays: &mut McpsSkillsUi,
+) {
+    if !overlays.mcps_open {
+        return;
+    }
+    let (selected_name, expanded) = overlays
+        .mcps
+        .as_ref()
+        .map(|overlay| {
+            (
+                overlay
+                    .servers
+                    .get(overlay.selected)
+                    .map(|row| row.name.clone()),
+                overlay.expanded.clone(),
+            )
+        })
+        .unwrap_or((None, BTreeSet::new()));
+    let overlay = build_mcps_overlay(servers, tools_by_server, selected_name.as_deref(), expanded);
+    let hosted = view.set_mcps_overlay(Some(overlay.clone()));
+    overlays.mcps_open = hosted;
+    overlays.mcps = hosted.then_some(overlay);
+}
+
+fn open_skills_overlay(
+    view: &mut dyn SessionView,
+    skills: &[SkillInfo],
+    diagnostics: &[SkillDiagnostic],
+    cwd: &Path,
+    home: Option<&Path>,
+    overlays: &mut McpsSkillsUi,
+) {
+    let overlay = build_skills_overlay(skills, diagnostics, None);
+    let hosted = view.set_skills_overlay(Some(overlay.clone()));
+    let _ = view.set_mcps_overlay(None);
+    overlays.mcps = None;
+    overlays.mcps_open = false;
+    if hosted {
+        overlays.skills = Some(overlay);
+        overlays.skills_open = true;
+    } else {
+        overlays.skills = None;
+        overlays.skills_open = false;
+        for line in format_skills_status(skills, diagnostics, cwd, home) {
+            view.system(&line, SystemKind::Info);
+        }
+    }
+}
+
+fn refresh_skills_overlay(
+    view: &mut dyn SessionView,
+    skills: &[SkillInfo],
+    diagnostics: &[SkillDiagnostic],
+    overlays: &mut McpsSkillsUi,
+) {
+    if !overlays.skills_open {
+        return;
+    }
+    let selected_key = overlays
+        .skills
+        .as_ref()
+        .and_then(|overlay| overlay.items.get(overlay.selected).map(skills_item_key));
+    let overlay = build_skills_overlay(skills, diagnostics, selected_key.as_deref());
+    let hosted = view.set_skills_overlay(Some(overlay.clone()));
+    overlays.skills_open = hosted;
+    overlays.skills = hosted.then_some(overlay);
+}
+
+fn start_mcp_reconnect(
+    handle: &SessionHandle,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    overlays: &McpsSkillsUi,
+    view: &mut dyn SessionView,
+    server: String,
+) {
+    if session_busy(queue, compact_rx, rewind_rx) || handle.extension_snapshot().in_flight.is_some()
+    {
+        notify_user(view, overlays.mcps_open, "busy", SystemKind::Error);
+        return;
+    }
+    let submitted = handle.submit_mcp_reconnect(server.clone());
+    *mcp_rx = Some(submitted.completion);
+    notify_user(
+        view,
+        overlays.mcps_open,
+        &format!("reconnecting {server}"),
+        SystemKind::Info,
+    );
+}
+
+fn start_skills_reload(
+    handle: &SessionHandle,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    overlays: &McpsSkillsUi,
+    view: &mut dyn SessionView,
+) {
+    if session_busy(queue, compact_rx, rewind_rx) || handle.extension_snapshot().in_flight.is_some()
+    {
+        notify_user(view, overlays.skills_open, "busy", SystemKind::Error);
+        return;
+    }
+    let submitted = handle.submit_skills_reload();
+    *skills_rx = Some(submitted.completion);
+    notify_user(
+        view,
+        overlays.skills_open,
+        "reloading skills",
+        SystemKind::Info,
+    );
+}
+
+fn try_invoke_skill(
+    handle: &SessionHandle,
+    queue: &mut PromptQueueView,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    skills_cache: &[SkillInfo],
+    overlays: &McpsSkillsUi,
+    view: &mut dyn SessionView,
+    name: String,
+    args: String,
+    original_input: String,
+) {
+    if rewind_rx.is_some() {
+        view.system(reject_rewind_message(true), SystemKind::Error);
+        return;
+    }
+    match preview_skill_invoke(skills_cache, &name) {
+        Ok(()) => submit_skill_turn(handle, queue, view, name, args, original_input),
+        Err(err) => report_skill_preview_error(view, overlays.skills_open, &name, err),
+    }
+}
+
+fn toggle_skill_enabled(
+    handle: &SessionHandle,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    skills_cache: &[SkillInfo],
+    overlays: &McpsSkillsUi,
+    config_path: Option<&Path>,
+    view: &mut dyn SessionView,
+    name: String,
+) {
+    if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() {
+        notify_user(view, overlays.skills_open, "busy", SystemKind::Error);
+        return;
+    }
+    let Some(path) = config_path else {
+        notify_user(
+            view,
+            overlays.skills_open,
+            "no user config path",
+            SystemKind::Error,
+        );
+        return;
+    };
+    let enabled = skills_cache
+        .iter()
+        .find(|skill| skill.name == name)
+        .map(|skill| skill.enabled)
+        .unwrap_or(true);
+    if let Err(err) = write_skills_disabled(path, &name, !enabled) {
+        notify_user(
+            view,
+            overlays.skills_open,
+            &err.to_string(),
+            SystemKind::Error,
+        );
+        return;
+    }
+    let submitted = handle.submit_set_skill_enabled(name, !enabled);
+    *skill_toggle_rx = Some(submitted.completion);
 }
 
 fn start_rewind(
@@ -1473,9 +1967,12 @@ async fn dispatch_input(
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    mcp_cache: &[nanobuild_mcp::McpServerInfo],
+    mcp_cache: &[McpServerInfo],
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &[SkillInfo],
+    overlays: &mut McpsSkillsUi,
+    config_path: Option<&Path>,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
@@ -1504,6 +2001,7 @@ async fn dispatch_input(
                 mcp_cache,
                 skills_rx,
                 skills_cache,
+                overlays,
                 delete_overlay_open,
                 pending_rewind,
                 after_cancel,
@@ -1535,6 +2033,7 @@ async fn dispatch_input(
         InputEvent::DeleteConfirm => {
             *delete_overlay_open = false;
             view.set_delete_overlay(None);
+            overlays.close(view);
             if rewind_rx.is_some() {
                 view.system("cannot delete while rewind is running", SystemKind::Error);
                 return None;
@@ -1581,7 +2080,36 @@ async fn dispatch_input(
                 cancel_ack,
                 replace_phase,
                 factory,
+                overlays,
                 view,
+            );
+            None
+        }
+        InputEvent::McpsReconnect { server } => {
+            start_mcp_reconnect(
+                handle, queue, compact_rx, rewind_rx, mcp_rx, overlays, view, server,
+            );
+            None
+        }
+        InputEvent::SkillsReload => {
+            start_skills_reload(
+                handle, queue, compact_rx, rewind_rx, skills_rx, overlays, view,
+            );
+            None
+        }
+        InputEvent::SkillsToggle { name } => {
+            toggle_skill_enabled(
+                handle,
+                queue,
+                compact_rx,
+                rewind_rx,
+                skills_rx,
+                skill_toggle_rx,
+                skills_cache,
+                overlays,
+                config_path,
+                view,
+                name,
             );
             None
         }
@@ -1693,9 +2221,10 @@ async fn handle_line(
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    mcp_cache: &[nanobuild_mcp::McpServerInfo],
+    mcp_cache: &[McpServerInfo],
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &[SkillInfo],
+    overlays: &mut McpsSkillsUi,
     delete_overlay_open: &mut bool,
     pending_rewind: &mut Option<PendingRewind>,
     after_cancel: &mut AfterCancel,
@@ -1865,6 +2394,7 @@ async fn handle_line(
                 cancel_ack,
                 replace_phase,
                 factory,
+                overlays,
                 view,
             );
         }
@@ -1891,48 +2421,40 @@ async fn handle_line(
             }
         }
         ParsedInput::Slash(SlashCommand::McpList) => {
-            for line in format_mcp_status(mcp_cache) {
-                view.system(&line, SystemKind::Info);
-            }
+            open_mcps_overlay(view, mcp_cache, &mcp_tools_map(handle), overlays);
         }
         ParsedInput::Slash(SlashCommand::McpReconnect(server)) => {
-            if session_busy(queue, compact_rx, rewind_rx)
-                || handle.extension_snapshot().in_flight.is_some()
-            {
-                view.system("busy", SystemKind::Error);
-                return None;
-            }
-            let submitted = handle.submit_mcp_reconnect(server.clone());
-            *mcp_rx = Some(submitted.completion);
-            view.system(&format!("reconnecting {server}"), SystemKind::Info);
+            start_mcp_reconnect(
+                handle, queue, compact_rx, rewind_rx, mcp_rx, overlays, view, server,
+            );
         }
         ParsedInput::Slash(SlashCommand::SkillsList) => {
-            for line in format_skills_status(
+            open_skills_overlay(
+                view,
                 skills_cache,
                 &handle.skills_diagnostics(),
                 &handle.cwd(),
                 dirs::home_dir().as_deref(),
-            ) {
-                view.system(&line, SystemKind::Info);
-            }
+                overlays,
+            );
         }
         ParsedInput::Slash(SlashCommand::SkillsReload) => {
-            if session_busy(queue, compact_rx, rewind_rx)
-                || handle.extension_snapshot().in_flight.is_some()
-            {
-                view.system("busy", SystemKind::Error);
-                return None;
-            }
-            let submitted = handle.submit_skills_reload();
-            *skills_rx = Some(submitted.completion);
-            view.system("reloading skills", SystemKind::Info);
+            start_skills_reload(
+                handle, queue, compact_rx, rewind_rx, skills_rx, overlays, view,
+            );
         }
         ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
-            if rewind_rx.is_some() {
-                view.system(reject_rewind_message(true), SystemKind::Error);
-                return None;
-            }
-            submit_skill_turn(handle, queue, view, name, args, text);
+            try_invoke_skill(
+                handle,
+                queue,
+                rewind_rx,
+                skills_cache,
+                overlays,
+                view,
+                name,
+                args,
+                text,
+            );
         }
         ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
             view.system(
@@ -1941,13 +2463,23 @@ async fn handle_line(
             );
         }
         ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
+            if is_removed_skill_slash(&cmd) {
+                view.system(SKILL_GONE, SystemKind::Info);
+                return None;
+            }
             if let Some((name, args)) = unknown_skill_parts(&cmd) {
-                if skill_is_user_invocable(skills_cache, &name) {
-                    if rewind_rx.is_some() {
-                        view.system(reject_rewind_message(true), SystemKind::Error);
-                        return None;
-                    }
-                    submit_skill_turn(handle, queue, view, name, args, text);
+                if skills_cache.iter().any(|skill| skill.name == name) {
+                    try_invoke_skill(
+                        handle,
+                        queue,
+                        rewind_rx,
+                        skills_cache,
+                        overlays,
+                        view,
+                        name,
+                        args,
+                        text,
+                    );
                     return None;
                 }
             }
@@ -2325,7 +2857,9 @@ mod tests {
         let mut mcp_rx = None;
         let mut mcp_cache = handle.mcp_status();
         let mut skills_rx = None;
+        let mut skill_toggle_rx = None;
         let mut skills_cache = handle.skills_status();
+        let mut overlays = McpsSkillsUi::default();
         let mut delete_rx = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
@@ -2343,7 +2877,9 @@ mod tests {
             &mut mcp_rx,
             &mut mcp_cache,
             &mut skills_rx,
+            &mut skill_toggle_rx,
             &mut skills_cache,
+            &mut overlays,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,

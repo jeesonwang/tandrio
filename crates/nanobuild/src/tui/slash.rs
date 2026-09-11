@@ -1,7 +1,39 @@
+use nanobuild_skills::SkillInfo;
+
+use crate::extensions_ui::truncate_ellipsis;
+use crate::input::BUILTIN_SLASH_NAMES;
+
 pub struct SlashEntry {
     pub command: &'static str,
     pub help: &'static str,
     pub tab: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillSlashEntry {
+    pub command: String,
+    pub help: String,
+    pub tab: String,
+}
+
+pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
+    let mut rows: Vec<_> = skills
+        .iter()
+        .filter(|s| {
+            s.enabled && s.user_invocable && !BUILTIN_SLASH_NAMES.contains(&s.name.as_str())
+        })
+        .map(|s| SkillSlashEntry {
+            command: format!("/{}", s.name),
+            help: truncate_ellipsis(&s.description, 60),
+            tab: if s.argument_hint.is_some() {
+                format!("/{} ", s.name)
+            } else {
+                format!("/{}", s.name)
+            },
+        })
+        .collect();
+    rows.sort_by(|a, b| a.command.cmp(&b.command));
+    rows
 }
 
 const COMMANDS: &[SlashEntry] = &[
@@ -132,5 +164,43 @@ mod tests {
                 ("/exit", "Quit the application", "/exit"),
             ]
         );
+    }
+
+    fn sample_skill(
+        name: &str,
+        enabled: bool,
+        user_invocable: bool,
+        hint: Option<&str>,
+        description: &str,
+    ) -> SkillInfo {
+        SkillInfo {
+            name: name.into(),
+            description: description.into(),
+            path: std::path::PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+            base_directory: std::path::PathBuf::from(format!("/tmp/{name}")),
+            source: "/tmp".into(),
+            hash: "h".into(),
+            enabled,
+            user_invocable,
+            disable_model_invocation: false,
+            argument_hint: hint.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn skill_slash_entries_filters_sorts_and_sets_tab() {
+        let skills = vec![
+            sample_skill("zeta", true, true, None, "Z last"),
+            sample_skill("review", true, true, Some("path"), "Review the diff."),
+            sample_skill("help", true, true, None, "must not collide"),
+            sample_skill("off", false, true, None, "disabled"),
+            sample_skill("silent", true, false, None, "model only"),
+        ];
+        let rows = skill_slash_entries(&skills);
+        let commands: Vec<_> = rows.iter().map(|row| row.command.as_str()).collect();
+        assert_eq!(commands, vec!["/review", "/zeta"]);
+        assert_eq!(rows[0].tab, "/review ");
+        assert_eq!(rows[0].help, "Review the diff.");
+        assert_eq!(rows[1].tab, "/zeta");
     }
 }

@@ -72,7 +72,7 @@ impl SessionHandle {
         self
     }
 
-    pub(crate) fn with_extensions(mut self, extensions: ExtensionOps) -> Self {
+    pub fn with_extensions(mut self, extensions: ExtensionOps) -> Self {
         self.extensions = extensions;
         self
     }

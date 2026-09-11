@@ -183,6 +183,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 first_prompt: cli.prompt,
                 max_turns: cli.max_turns,
                 wiring: wiring.clone(),
+                config_path: home.as_deref().map(config_path),
             },
         )
         .await;

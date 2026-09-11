@@ -18,11 +18,12 @@ use tokio::time::{sleep, timeout};
 
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    run_session_loop_with_factory, DeleteOverlay, InputEvent, PromptQueueView, RewindOverlay,
-    SessionFactory, SessionPickerEntry, TerminalEvents, UiOperation,
+    run_session_loop_with_factory, DeleteOverlay, InputEvent, McpsOverlay, PromptQueueView,
+    RewindOverlay, SessionFactory, SessionPickerEntry, SkillsOverlay, TerminalEvents, UiOperation,
 };
 use crate::tui::{
-    render_entry, SessionView, SystemKind, ToolStatus, TranscriptEntry, TranscriptModel,
+    render_entry, SessionView, SkillSlashEntry, SystemKind, ToolStatus, TranscriptEntry,
+    TranscriptModel,
 };
 
 const SKILL_BODY: &str =
@@ -245,6 +246,13 @@ impl SessionView for CaptureView {
     fn set_session_replace_pending(&mut self, _pending: bool) {}
     fn set_session_picker(&mut self, _entries: Option<&[SessionPickerEntry]>) {}
     fn toast(&mut self, _text: &str, _duration: Duration) {}
+    fn set_mcps_overlay(&mut self, _overlay: Option<McpsOverlay>) -> bool {
+        false
+    }
+    fn set_skills_overlay(&mut self, _overlay: Option<SkillsOverlay>) -> bool {
+        false
+    }
+    fn set_skill_slash_entries(&mut self, _entries: &[SkillSlashEntry]) {}
 }
 
 impl TerminalEvents for CaptureView {}

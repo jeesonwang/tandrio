@@ -91,7 +91,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
 
 const MCP_USAGE: &str = "/mcps [reconnect <server>]";
 const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
-const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
+pub(crate) const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
 
 pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "help",
