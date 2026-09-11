@@ -3090,6 +3090,92 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
 }
 
 #[tokio::test]
+async fn hanging_mcp_reconnect_second_submit_is_busy() {
+    let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("/mcp reconnect docs".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while reconnects.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first reconnect must be submitted");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("reconnecting docs"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reconnect start must be visible");
+
+    input_tx
+        .send(InputEvent::McpsReconnect {
+            server: "docs".into(),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("busy"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("in-flight mcp_rx must report busy");
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        1,
+        "second reconnect must not overwrite the in-flight oneshot"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging reconnect")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
 async fn stale_epoch_mcp_status_after_clear_does_not_update_new_session() {
     let (handle, inject, _, _) = spawn_hanging_reconnect_handle();
     let cleared = Arc::new(AtomicUsize::new(0));
@@ -3341,6 +3427,86 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
     assert!(
         cancels.load(Ordering::SeqCst) >= 1,
         "idle skills reload must be cancellable with Ctrl-C"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("quit must not wait for hanging reload")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn hanging_skills_reload_second_submit_is_busy() {
+    let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx.send(InputEvent::SkillsReload).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while reconnects.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first reload must be submitted");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("reloading skills"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reload start must be visible");
+
+    input_tx.send(InputEvent::SkillsReload).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|line| line.contains("busy"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("in-flight skills_rx must report busy");
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        1,
+        "second reload must not overwrite the in-flight oneshot"
     );
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();

@@ -897,9 +897,7 @@ impl TuiView {
         let SkillsOverlayItem::Skill(skill) = overlay.items.get(overlay.selected)? else {
             return None;
         };
-        let line = format!("/skills {}", skill.name);
-        self.skills = None;
-        Some(InputEvent::Line(line))
+        Some(InputEvent::Line(format!("/skills {}", skill.name)))
     }
 
     fn skills_toggle_selected(&self) -> Option<InputEvent> {
@@ -9115,33 +9113,80 @@ Untracked files:
         assert!(!v.mcps_overlay_is_open());
     }
 
-    #[test]
-    fn skills_overlay_enter_invokes_and_space_toggles() {
-        let mut v = TuiView::headless_for_test(80, 24);
-        let skill = SkillInfo {
+    fn overlay_skill(enabled: bool, user_invocable: bool) -> SkillInfo {
+        SkillInfo {
             name: "review".into(),
             description: "Review the diff.".into(),
             path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
             base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
             source: "/repo/.nanobuild/skills".into(),
             hash: "h".into(),
-            enabled: true,
-            user_invocable: true,
+            enabled,
+            user_invocable,
             disable_model_invocation: false,
             argument_hint: None,
-        };
+        }
+    }
+
+    #[test]
+    fn skills_overlay_enter_invokes_and_space_toggles() {
+        let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.set_skills_overlay(Some(SkillsOverlay {
-            items: vec![SkillsOverlayItem::Skill(skill)],
+            items: vec![SkillsOverlayItem::Skill(overlay_skill(true, true))],
             selected: 0,
         })));
         assert!(matches!(
             v.handle_crossterm(key(' ')),
             Some(InputEvent::SkillsToggle { ref name }) if name == "review"
         ));
+        assert!(v.skills_overlay_is_open());
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(ref s)) if s == "/skills review"
         ));
+        assert!(
+            v.skills_overlay_is_open(),
+            "Enter must leave the overlay open so session_ui can preview first"
+        );
+    }
+
+    #[test]
+    fn skills_overlay_enter_on_disabled_skill_keeps_overlay_open() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![SkillsOverlayItem::Skill(overlay_skill(false, true))],
+            selected: 0,
+        })));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(ref s)) if s == "/skills review"
+        ));
+        assert!(
+            v.skills_overlay_is_open(),
+            "disabled skill Enter still emits Line and must not close the overlay"
+        );
+    }
+
+    #[test]
+    fn skills_overlay_enter_on_diagnostic_and_empty_is_noop() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![SkillsOverlayItem::Diagnostic(SkillDiagnostic {
+                path: PathBuf::from("/repo/.nanobuild/skills/bad/SKILL.md"),
+                kind: nanobuild_skills::SkillDiagnosticKind::InvalidName,
+                message: "invalid skill name".into(),
+            })],
+            selected: 0,
+        })));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.skills_overlay_is_open());
+
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![],
+            selected: 0,
+        })));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.skills_overlay_is_open());
     }
 
     #[test]

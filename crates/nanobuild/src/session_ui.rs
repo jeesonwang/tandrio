@@ -1844,7 +1844,9 @@ fn start_mcp_reconnect(
     view: &mut dyn SessionView,
     server: String,
 ) {
-    if session_busy(queue, compact_rx, rewind_rx) || handle.extension_snapshot().in_flight.is_some()
+    if session_busy(queue, compact_rx, rewind_rx)
+        || handle.extension_snapshot().in_flight.is_some()
+        || mcp_rx.is_some()
     {
         notify_user(view, overlays.mcps_open, "busy", SystemKind::Error);
         return;
@@ -1868,7 +1870,9 @@ fn start_skills_reload(
     overlays: &McpsSkillsUi,
     view: &mut dyn SessionView,
 ) {
-    if session_busy(queue, compact_rx, rewind_rx) || handle.extension_snapshot().in_flight.is_some()
+    if session_busy(queue, compact_rx, rewind_rx)
+        || handle.extension_snapshot().in_flight.is_some()
+        || skills_rx.is_some()
     {
         notify_user(view, overlays.skills_open, "busy", SystemKind::Error);
         return;
@@ -1888,7 +1892,7 @@ fn try_invoke_skill(
     queue: &mut PromptQueueView,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_cache: &[SkillInfo],
-    overlays: &McpsSkillsUi,
+    overlays: &mut McpsSkillsUi,
     view: &mut dyn SessionView,
     name: String,
     args: String,
@@ -1899,7 +1903,10 @@ fn try_invoke_skill(
         return;
     }
     match preview_skill_invoke(skills_cache, &name) {
-        Ok(()) => submit_skill_turn(handle, queue, view, name, args, original_input),
+        Ok(()) => {
+            overlays.close(view);
+            submit_skill_turn(handle, queue, view, name, args, original_input);
+        }
         Err(err) => report_skill_preview_error(view, overlays.skills_open, &name, err),
     }
 }
@@ -2511,10 +2518,27 @@ mod tests {
     };
     use clap::Parser;
     use nanobuild_sampler::derive_provider_scope;
-    use nanobuild_tools::{PolicyVerdict, ToolAccess};
+    use nanobuild_shell::session_event_channel;
+    use nanobuild_tools::{AtomicPermission, PolicyVerdict, ToolAccess};
     use nanobuild_types::ProviderScope;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::timeout;
+
+    fn dummy_session_handle() -> (SessionHandle, mpsc::UnboundedReceiver<SessionCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = session_event_channel();
+        (
+            SessionHandle::from_parts(
+                cmd_tx,
+                event_rx,
+                "test".into(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/test.jsonl"),
+                Arc::new(AtomicPermission::deny_by_default()),
+            ),
+            cmd_rx,
+        )
+    }
 
     fn counting_hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
         Arc::new(move |_| {
@@ -2765,6 +2789,70 @@ mod tests {
         assert!(!view.skills_overlay_is_open());
         assert!(!overlays.skills_open);
         assert!(overlays.skills.is_none());
+    }
+
+    #[tokio::test]
+    async fn skills_overlay_try_invoke_closes_only_on_preview_success() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let mut overlays = McpsSkillsUi::default();
+        let mut disabled = sample_skill();
+        disabled.enabled = false;
+        open_skills_overlay(
+            &mut view,
+            &[disabled.clone()],
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        assert!(view.skills_overlay_is_open());
+
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut queue = PromptQueueView::default();
+        let rewind_rx = None;
+        try_invoke_skill(
+            &handle,
+            &mut queue,
+            &rewind_rx,
+            &[disabled],
+            &mut overlays,
+            &mut view,
+            "review".into(),
+            String::new(),
+            "/skills review".into(),
+        );
+        assert!(
+            view.skills_overlay_is_open(),
+            "preview failure must keep the overlay open"
+        );
+        assert!(overlays.skills_open);
+
+        let ready = sample_skill();
+        open_skills_overlay(
+            &mut view,
+            &[ready.clone()],
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        try_invoke_skill(
+            &handle,
+            &mut queue,
+            &rewind_rx,
+            &[ready],
+            &mut overlays,
+            &mut view,
+            "review".into(),
+            String::new(),
+            "/skills review".into(),
+        );
+        assert!(
+            !view.skills_overlay_is_open(),
+            "preview success must close the overlay"
+        );
+        assert!(!overlays.skills_open);
+        assert!(!overlays.mcps_open);
     }
 
     #[test]
