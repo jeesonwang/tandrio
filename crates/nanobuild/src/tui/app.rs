@@ -1125,10 +1125,7 @@ impl TuiView {
                 self.toast("session operation in progress", Duration::from_secs(2));
                 None
             }
-            KeyCode::Enter => {
-                if n == 0 {
-                    return None;
-                }
+            KeyCode::Enter if n > 0 => {
                 self.complete_selected_mention();
                 None
             }
@@ -1701,7 +1698,6 @@ impl TuiView {
             || self.model_overlay.is_some()
             || self.rename.is_some()
             || self.slash_card_open()
-            || self.mention_card_open()
         {
             return;
         }
@@ -3182,7 +3178,7 @@ impl TuiView {
                 return None;
             }
         }
-        if self.modal_overlay_open() || self.slash_card_open() || self.mention_card_open() {
+        if self.modal_overlay_open() || self.slash_card_open() {
             return None;
         }
         if self.confirmation_area.contains(pos) {
@@ -3215,7 +3211,6 @@ impl TuiView {
         let pos = Position::new(col, row);
         if self.modal_overlay_open()
             || self.slash_card_open()
-            || self.mention_card_open()
             || self.confirmation_area.contains(pos)
             || (self.cue_area.height > 0 && self.cue_area.contains(pos))
             || self.input_area.contains(pos)
@@ -7803,6 +7798,8 @@ mod tests {
             "Esc must close the mention list and leave typed text\n{}",
             v.test_backend()
         );
+        v.handle_crossterm(key_code(KeyCode::Backspace));
+        assert_eq!(v.input.buffer(), "@sr");
     }
 
     #[test]
@@ -7950,6 +7947,122 @@ mod tests {
             "reopening must toast truncation again\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn mention_outside_click_is_not_swallowed() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        seed_clickable_bash(&mut v);
+        type_chars(&mut v, "@src");
+        let _ = v.draw();
+        assert!(v.input.mention_open());
+        assert!(!v.modal_overlay_open());
+        let card = v.card_layout.as_ref().expect("mention card").outer;
+        let (col, row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        assert!(
+            row < card.y,
+            "click target must be above the mention card ({row} < {})",
+            card.y
+        );
+        let y = find_row(&v, "help-click-target").expect("transcript target");
+        let text = buffer_row(&v, y);
+        let x = UnicodeWidthStr::width(&text[..text.find("help-click-target").unwrap()]) as u16;
+        v.begin_text_selection(x, y);
+        assert!(
+            v.text_selection.is_some(),
+            "transcript drag must work while mention is open\n{}",
+            v.test_backend()
+        );
+
+        let id = v.transcript.entries()[0].id();
+        assert!(matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ));
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(v.selection.is_some());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert!(
+            matches!(
+                v.transcript.entry(id),
+                Some(TranscriptEntry::Tool {
+                    collapsed: true,
+                    ..
+                })
+            ),
+            "header release must toggle collapse while mention is open"
+        );
+
+        let input = v.input_area;
+        assert!(v.handle_crossterm(mouse_down(input.x, input.y)).is_none());
+        assert_eq!(v.focus, Focus::Input);
+        assert!(v.input.mention_open());
+    }
+
+    #[test]
+    fn mention_in_card_click_changes_highlight() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.stub_mention_listing(vec!["src/a.rs".into(), "src/b.rs".into()], false);
+        type_chars(&mut v, "@");
+        let _ = v.draw();
+        assert!(v.input.mention_open());
+        assert_eq!(v.input.mention_index(2), 0);
+        let rect = v
+            .card_layout
+            .as_ref()
+            .expect("mention card")
+            .row_hits
+            .get(1)
+            .map(|(_, rect)| *rect)
+            .expect("second mention row");
+        assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
+        assert_eq!(v.input.mention_index(2), 1);
+        assert!(v.input.mention_open());
+    }
+
+    #[test]
+    fn mention_history_recall_does_not_steal_arrows() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        v.input.remember("first @src".into());
+        v.input.remember("second".into());
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), "second");
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), "first @src");
+        assert!(!v.input.mention_open());
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "src/main.rs"),
+            "recalling history must not reopen the mention list\n{}",
+            v.test_backend()
+        );
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(v.input.buffer(), "second");
+    }
+
+    #[test]
+    fn mention_enter_with_no_matches_submits() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@someone");
+        let _ = v.draw();
+        assert!(v.input.mention_open());
+        assert!(
+            buffer_has(&v, "no files"),
+            "unmatched filter must show no files\n{}",
+            v.test_backend()
+        );
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(ref line)) if line == "@someone"
+        ));
     }
 
     #[test]

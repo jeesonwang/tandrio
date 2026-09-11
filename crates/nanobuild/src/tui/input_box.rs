@@ -74,6 +74,7 @@ pub struct InputBox {
     slash_dismissed: bool,
     mention_idx: usize,
     mention_dismissed: bool,
+    mention_chip_completed: bool,
     hist_draft: Option<String>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
@@ -402,6 +403,8 @@ impl InputBox {
                     self.buffer = self.hist_draft.take().unwrap_or_default();
                     self.cursor = self.buffer.len();
                     self.slash_dismissed = true;
+                    self.mention_dismissed = true;
+                    self.mention_chip_completed = false;
                     self.undo.last_cursor = self.cursor;
                     return;
                 }
@@ -417,6 +420,8 @@ impl InputBox {
                 self.buffer = line.clone();
                 self.cursor = self.buffer.len();
                 self.slash_dismissed = true;
+                self.mention_dismissed = true;
+                self.mention_chip_completed = false;
                 self.undo.last_cursor = self.cursor;
             }
         }
@@ -441,6 +446,7 @@ impl InputBox {
         self.slash_dismissed = false;
         self.mention_idx = 0;
         self.mention_dismissed = false;
+        self.mention_chip_completed = false;
 
         if let Some(part) = split_continuation(&line) {
             self.pending_cont = Some(match self.pending_cont.take() {
@@ -466,6 +472,7 @@ impl InputBox {
 
     pub fn dismiss_mention(&mut self) {
         self.mention_dismissed = true;
+        self.mention_chip_completed = false;
     }
 
     pub fn mention_token(&self) -> Option<(usize, usize)> {
@@ -486,6 +493,7 @@ impl InputBox {
         self.cursor = start + replacement.len();
         self.mention_idx = 0;
         self.mention_dismissed = true;
+        self.mention_chip_completed = true;
         self.undo.last_cursor = self.cursor;
     }
 
@@ -526,6 +534,7 @@ impl InputBox {
         self.slash_dismissed = true;
         self.mention_idx = 0;
         self.mention_dismissed = true;
+        self.mention_chip_completed = false;
         self.pending_cont = None;
         self.undo.last_cursor = self.cursor;
     }
@@ -538,6 +547,7 @@ impl InputBox {
             self.slash_dismissed = false;
             self.mention_idx = 0;
             self.mention_dismissed = false;
+            self.mention_chip_completed = false;
             return;
         }
         self.pre_mutate(MutationKind::Replace);
@@ -549,6 +559,7 @@ impl InputBox {
         self.slash_dismissed = false;
         self.mention_idx = 0;
         self.mention_dismissed = false;
+        self.mention_chip_completed = false;
         self.pending_cont = None;
         self.post_mutate();
     }
@@ -729,11 +740,12 @@ impl InputBox {
         }
         self.slash_dismissed = false;
         self.mention_dismissed = false;
+        self.mention_chip_completed = false;
         self.clamp_slash_idx();
     }
 
     fn mention_chip_range_for_delete(&self, forward: bool) -> Option<(usize, usize)> {
-        if self.mention_open() {
+        if !self.mention_chip_completed || self.mention_open() {
             return None;
         }
         let (start, end) = self.mention_token()?;
@@ -1384,5 +1396,33 @@ mod tests {
         box_.dismiss_mention();
         assert!(!box_.mention_open());
         assert_eq!(box_.buffer(), "@src");
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@sr");
+        assert_eq!(box_.cursor(), 3);
+    }
+
+    #[test]
+    fn history_recall_dismisses_mention() {
+        let mut box_ = InputBox::default();
+        box_.remember("first @src".into());
+        box_.remember("second".into());
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "second");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "first @src");
+        assert!(!box_.mention_open());
+        box_.history(1);
+        assert_eq!(box_.buffer(), "second");
+    }
+
+    #[test]
+    fn mention_chip_delete_clears_after_further_edits() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        box_.insert(' ');
+        box_.backspace();
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@src/main.r");
     }
 }
