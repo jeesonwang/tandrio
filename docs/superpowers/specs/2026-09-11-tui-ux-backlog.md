@@ -6,6 +6,8 @@
 
 nanobuild 会话壳已经齐（顶栏、transcript 块、权限卡、rewind、resume 叠层、readline、Esc 双击）。不抄 dashboard、欢迎屏、多 agent、worktree、command palette、vim、keymap remap、theme live preview、statusline 脚本、图片粘贴、fork、plan mode。
 
+视觉间距 A 档（全屏左右 inset + 圆角输入框）见 `2026-09-11-tui-outer-inset-design.md`。Codex 风 User 条 + 上下留白见 `2026-09-11-tui-user-bar-vpad-design.md`。B 档其余（模型名进输入框）尚未写 spec。
+
 ## 第二档能力（规格已写）
 
 深度对齐 Grok/Codex（自动命名除外：标题默认第一句 User，只有 `/rename` 改）。实现顺序：chrome → copy/status/model → rename → `@` → queue。

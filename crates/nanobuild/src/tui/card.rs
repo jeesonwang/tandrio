@@ -7,11 +7,31 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::{wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_HOVER, SLASH_SEL, USER_BG};
+use super::{
+    wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_BG, PERMISSION_HOVER, SLASH_SEL,
+};
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
 pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
 const ACCENT_BAR: &str = "┃";
+
+pub(crate) fn outer_hpad(width: u16) -> u16 {
+    if width >= 40 {
+        2
+    } else if width >= 8 {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn outer_vpad(height: u16) -> u16 {
+    if height >= 16 {
+        1
+    } else {
+        0
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PermissionChoice {
@@ -237,7 +257,7 @@ pub(crate) fn permission_option_line(
     } else if hovered {
         rgb(PERMISSION_HOVER)
     } else {
-        rgb(USER_BG)
+        rgb(PERMISSION_BG)
     };
     let marker = if selected { "●" } else { "○" };
     let mark = format!("({marker}) ");
@@ -654,11 +674,17 @@ fn useful_card_height(req: &LayoutRequest) -> u16 {
 }
 
 fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 9]) -> ScreenLayout {
+    let vpad = if mode == LayoutMode::Normal {
+        outer_vpad(height)
+    } else {
+        0
+    };
+    let pack_h = height.saturating_sub(vpad.saturating_mul(2));
     let mut total = parts
         .iter()
         .fold(0u16, |acc, part| acc.saturating_add(*part));
-    if total > height {
-        let mut extra = total.saturating_sub(height);
+    if total > pack_h {
+        let mut extra = total.saturating_sub(pack_h);
         for part in parts.iter_mut().rev() {
             let cut = (*part).min(extra);
             *part = part.saturating_sub(cut);
@@ -671,16 +697,19 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 9]) 
     total = parts
         .iter()
         .fold(0u16, |acc, part| acc.saturating_add(*part));
-    if total > height {
+    if total > pack_h {
         parts = [0; 9];
     }
-    let mut y = 0u16;
-    let rects = parts.map(|part| {
-        let h = part.min(height.saturating_sub(y));
-        let rect = Rect::new(0, y, width, h);
+    let pad = outer_hpad(width);
+    let inner_w = width.saturating_sub(pad.saturating_mul(2));
+    let x = if inner_w == 0 { 0 } else { pad };
+    let mut y = vpad;
+    let mut rects = [Rect::default(); 9];
+    for (i, part) in parts.into_iter().enumerate() {
+        let h = part.min(height.saturating_sub(y).saturating_sub(vpad));
+        rects[i] = Rect::new(x, y, inner_w, h);
         y = y.saturating_add(h);
-        rect
-    });
+    }
     ScreenLayout {
         mode,
         header: rects[0],
@@ -706,13 +735,15 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     let has_slash = !has_perm && req.slash_rows > 0;
     let preferred_card = preferred_card_height(&req);
     let useful_card = useful_card_height(&req);
+    let vpad = outer_vpad(h);
+    let pack_h = h.saturating_sub(vpad.saturating_mul(2)).max(1);
 
     let mut header = 1u16;
     let mut footer = 1u16;
     let mut status = u16::from(req.status);
     let mut toast = u16::from(req.toast);
     let mut cue = u16::from(req.cue && !has_perm && !has_slash);
-    let mut confirmation = if req.confirmation { 2u16 } else { 0 }.min(h);
+    let mut confirmation = if req.confirmation { 2u16 } else { 0 }.min(pack_h);
     let desired_input = req.input_content_rows.clamp(1, 6).saturating_add(2);
     let mut input = desired_input;
     let mut card = preferred_card;
@@ -753,7 +784,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             footer,
         )
         .saturating_add(1)
-            <= h
+            <= pack_h
     };
     let mut fits_with_trans = refresh(
         header,
@@ -897,7 +928,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             status,
             input,
             footer,
-        ) > h
+        ) > pack_h
     {
         confirmation = confirmation.min(h.saturating_sub(input.min(h)));
         input = input.min(h);
@@ -909,7 +940,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
         cue = 0;
     }
 
-    let mut extra = h.saturating_sub(chrome(
+    let mut extra = pack_h.saturating_sub(chrome(
         header,
         card,
         confirmation,
@@ -954,6 +985,36 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     )
 }
 
+fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) -> ScreenLayout {
+    let mode = if req.permission {
+        LayoutMode::PermissionTiny
+    } else {
+        LayoutMode::SlashTiny
+    };
+    let extra = outer_vpad(req.height).saturating_mul(2);
+    let mut parts = [
+        stacked.header.height,
+        stacked.transcript.height,
+        stacked.card.height,
+        stacked.confirmation.height,
+        stacked.cue.height,
+        stacked.toast.height,
+        stacked.status.height,
+        stacked.input.height,
+        stacked.footer.height,
+    ];
+    if extra > 0 {
+        if parts[2] > 0 {
+            parts[2] = parts[2].saturating_add(extra);
+        } else if parts[1] > 0 {
+            parts[1] = parts[1].saturating_add(extra);
+        } else {
+            parts[2] = extra;
+        }
+    }
+    stack_screen(mode, req.width, req.height, parts)
+}
+
 pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     let has_card = req.permission || req.slash_rows > 0;
     if !has_card {
@@ -969,11 +1030,7 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     let useful = useful_card_height(&req);
     if base.transcript.height < useful {
         if fallback.mode == LayoutMode::Normal {
-            fallback.mode = if req.permission {
-                LayoutMode::PermissionTiny
-            } else {
-                LayoutMode::SlashTiny
-            };
+            fallback = restack_overlay_fallback_as_tiny(&req, fallback);
         }
         return fallback;
     }
@@ -1112,7 +1169,7 @@ pub(crate) fn render_permission_card(
 
     frame.render_widget(Clear, layout.outer);
     frame.render_widget(
-        Block::default().style(Style::default().bg(rgb(USER_BG))),
+        Block::default().style(Style::default().bg(rgb(PERMISSION_BG))),
         layout.outer,
     );
 
@@ -1120,7 +1177,7 @@ pub(crate) fn render_permission_card(
     for y in layout.outer.y..layout.outer.bottom() {
         if let Some(cell) = buf.cell_mut((layout.outer.x, y)) {
             cell.set_symbol(ACCENT_BAR);
-            cell.set_style(Style::default().fg(rgb(BRANCH)).bg(rgb(USER_BG)));
+            cell.set_style(Style::default().fg(rgb(BRANCH)).bg(rgb(PERMISSION_BG)));
         }
     }
 
@@ -1131,7 +1188,7 @@ pub(crate) fn render_permission_card(
                 truncate_width(title, layout.header.width as usize),
                 Style::default()
                     .fg(rgb(FG))
-                    .bg(rgb(USER_BG))
+                    .bg(rgb(PERMISSION_BG))
                     .add_modifier(Modifier::BOLD),
             )));
         }
@@ -1139,7 +1196,7 @@ pub(crate) fn render_permission_card(
             let tool = header_lines.first().cloned().unwrap_or_default();
             rows.push(Line::from(Span::styled(
                 truncate_width(&tool, layout.header.width as usize),
-                Style::default().fg(rgb(BRANCH)).bg(rgb(USER_BG)),
+                Style::default().fg(rgb(BRANCH)).bg(rgb(PERMISSION_BG)),
             )));
         }
         while rows.len() < layout.header.height as usize {
@@ -1157,12 +1214,12 @@ pub(crate) fn render_permission_card(
                     .get(start.saturating_add(row))
                     .cloned()
                     .unwrap_or_default();
-                line = line.patch_style(Style::default().bg(rgb(USER_BG)));
+                line = line.patch_style(Style::default().bg(rgb(PERMISSION_BG)));
                 let used = line.width();
                 if used < width {
                     line.push_span(Span::styled(
                         " ".repeat(width - used),
-                        Style::default().bg(rgb(USER_BG)),
+                        Style::default().bg(rgb(PERMISSION_BG)),
                     ));
                 }
                 line
@@ -1187,7 +1244,7 @@ pub(crate) fn render_permission_card(
                 } else if hovered == Some(idx) {
                     rgb(PERMISSION_HOVER)
                 } else {
-                    rgb(USER_BG)
+                    rgb(PERMISSION_BG)
                 }
             })
             .collect();
@@ -1228,6 +1285,86 @@ mod tests {
             toast: false,
             status: false,
             input_content_rows: 1,
+        }
+    }
+
+    fn assert_inset(screen: &ScreenLayout, pad: u16, term_width: u16) {
+        let inner = term_width.saturating_sub(pad.saturating_mul(2));
+        for (name, rect) in [
+            ("header", screen.header),
+            ("transcript", screen.transcript),
+            ("input", screen.input),
+            ("footer", screen.footer),
+        ] {
+            if rect.height == 0 {
+                continue;
+            }
+            assert_eq!(rect.x, pad, "{name} x");
+            assert_eq!(rect.width, inner, "{name} width");
+        }
+    }
+
+    #[test]
+    fn outer_hpad_uses_two_cols_on_wide_terminals() {
+        assert_eq!(outer_hpad(80), 2);
+        assert_eq!(outer_hpad(40), 2);
+        assert_eq!(outer_hpad(39), 1);
+        assert_eq!(outer_hpad(20), 1);
+        assert_eq!(outer_hpad(8), 1);
+        assert_eq!(outer_hpad(7), 0);
+        assert_eq!(outer_hpad(1), 0);
+    }
+
+    #[test]
+    fn outer_vpad_uses_one_row_when_tall_enough() {
+        assert_eq!(outer_vpad(24), 1);
+        assert_eq!(outer_vpad(16), 1);
+        assert_eq!(outer_vpad(15), 0);
+        assert_eq!(outer_vpad(10), 0);
+        assert_eq!(outer_vpad(6), 0);
+    }
+
+    #[test]
+    fn allocate_screen_adds_vertical_pad_when_tall() {
+        let wide = allocate_screen(req(80, 24));
+        assert_eq!(wide.header.y, 1);
+        assert_eq!(wide.footer.bottom(), 23);
+        let above_input = if wide.status.height > 0 {
+            wide.status.bottom()
+        } else {
+            wide.transcript.bottom()
+        };
+        assert_eq!(
+            wide.input.y, above_input,
+            "status sits on the input top border like Grok, not a blank row"
+        );
+        let short = allocate_screen(req(20, 6));
+        assert_eq!(short.header.y, 0);
+    }
+
+    #[test]
+    fn allocate_screen_keeps_status_flush_with_input_when_status_shown() {
+        let mut r = req(80, 24);
+        r.status = true;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.status.height, 1);
+        assert_eq!(
+            screen.input.y,
+            screen.status.bottom(),
+            "Thinking/status must sit against ╭, not a spacer row"
+        );
+    }
+
+    #[test]
+    fn allocate_screen_insets_wide_and_narrow_stacks() {
+        let wide = allocate_screen(req(80, 24));
+        assert_inset(&wide, 2, 80);
+        let narrow = allocate_screen(req(20, 6));
+        assert_inset(&narrow, 1, 20);
+        let tiny = allocate_screen(req(1, 1));
+        assert_eq!(tiny.header.x, 0);
+        if tiny.header.height > 0 {
+            assert_eq!(tiny.header.width, 1);
         }
     }
 
@@ -1295,6 +1432,21 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(unselected_text.starts_with("(○) 2. Allow for this session"));
+        let panel = Color::Rgb(0x1B, 0x1F, 0x27);
+        assert!(
+            unselected
+                .spans
+                .iter()
+                .any(|span| span.style.bg == Some(panel)),
+            "unselected permission option keeps the original panel fill, not USER_BG"
+        );
+        assert!(
+            unselected
+                .spans
+                .iter()
+                .all(|span| span.style.bg != Some(Color::Rgb(0x2A, 0x2F, 0x38))),
+            "permission options must not pick up the lifted user-bar fill"
+        );
     }
 
     #[test]
@@ -1417,6 +1569,7 @@ mod tests {
             (10, 5),
             (1, 1),
             (80, 12),
+            (80, 16),
         ];
         for (w, h) in sizes {
             for permission in [false, true] {
@@ -1466,7 +1619,12 @@ mod tests {
                                         screen.input,
                                         screen.footer,
                                     ]);
-                                    let mut y = 0u16;
+                                    let vpad = if screen.mode == LayoutMode::Normal {
+                                        outer_vpad(h)
+                                    } else {
+                                        0
+                                    };
+                                    let mut y = vpad;
                                     for part in parts {
                                         if part.height == 0 {
                                             continue;
@@ -1485,6 +1643,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlay_fallback_tiny_drops_vertical_pad_and_keeps_composer() {
+        let mut perm = req(80, 16);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        perm.cue = true;
+        perm.toast = true;
+        perm.status = true;
+        perm.input_content_rows = 6;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert!(
+            screen.input.height >= 3,
+            "overlay fallback keeps the composer; it is not full-screen PermissionTiny"
+        );
+        assert!(
+            screen.card.height >= 5,
+            "useful permission chrome stays visible"
+        );
+        let first = [screen.header, screen.transcript, screen.card]
+            .into_iter()
+            .find(|part| part.height > 0)
+            .expect("tiny overlay has a first band");
+        assert_eq!(first.y, 0, "Tiny must not keep Normal outer_vpad");
+        let last = [
+            screen.header,
+            screen.transcript,
+            screen.card,
+            screen.confirmation,
+            screen.cue,
+            screen.toast,
+            screen.status,
+            screen.input,
+            screen.footer,
+        ]
+        .into_iter()
+        .rev()
+        .find(|part| part.height > 0)
+        .expect("tiny overlay has a last band");
+        assert_eq!(
+            last.bottom(),
+            16,
+            "recovered vpad rows must fill the screen, not sit empty"
+        );
+
+        let mut slash = req(80, 16);
+        slash.slash_rows = 8;
+        slash.cue = true;
+        slash.toast = true;
+        slash.status = true;
+        slash.input_content_rows = 6;
+        let screen = allocate_screen(slash);
+        assert_eq!(screen.mode, LayoutMode::SlashTiny);
+        assert!(
+            screen.input.height >= 3,
+            "overlay fallback keeps the composer; it is not full-screen SlashTiny"
+        );
+        let first = [screen.header, screen.transcript, screen.card]
+            .into_iter()
+            .find(|part| part.height > 0)
+            .expect("slash tiny overlay has a first band");
+        assert_eq!(first.y, 0, "SlashTiny must not keep Normal outer_vpad");
+        let last = [
+            screen.header,
+            screen.transcript,
+            screen.card,
+            screen.confirmation,
+            screen.cue,
+            screen.toast,
+            screen.status,
+            screen.input,
+            screen.footer,
+        ]
+        .into_iter()
+        .rev()
+        .find(|part| part.height > 0)
+        .expect("slash tiny overlay has a last band");
+        assert_eq!(last.bottom(), 16);
     }
 
     #[test]

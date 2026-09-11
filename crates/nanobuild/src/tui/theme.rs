@@ -1,8 +1,11 @@
 /// Terminal default background (ratatui `Color::Reset`).
 pub const BG_RESET: Option<(u8, u8, u8)> = None;
 
-/// User row background `#1B1F27`.
-pub const USER_BG: (u8, u8, u8) = (0x1B, 0x1F, 0x27);
+/// User row background `#2A2F38`.
+pub const USER_BG: (u8, u8, u8) = (0x2A, 0x2F, 0x38);
+
+/// Permission panel background `#1B1F27`.
+pub const PERMISSION_BG: (u8, u8, u8) = (0x1B, 0x1F, 0x27);
 
 /// Near-white body text.
 pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);

@@ -1533,6 +1533,8 @@ fn skill_header_text(summary: &str, display: Option<&ToolDisplayData>) -> Option
     Some(skill_header_summary(&skill.name, SKILL_STATUS_LOADING))
 }
 
+const USER_GUTTER_COLS: usize = 2;
+
 fn painted_user(
     text: &str,
     time: Option<&str>,
@@ -1540,19 +1542,67 @@ fn painted_user(
     width: usize,
 ) -> Vec<PaintedLine> {
     let visible = sanitize_user_visible(text);
-    let mut lines = painted_timed(
+    // `width` is already inset `content_cols`; timestamps stay gated on that
+    // paint width (terminal 40–43 hide clocks).
+    let show_time = width >= 40 && time.is_some();
+    let inner = if show_time {
+        content_width(width)
+    } else {
+        width
+    };
+    let gutter = if inner >= USER_GUTTER_COLS {
+        USER_GUTTER_COLS
+    } else {
+        0
+    };
+    let wrap_w = inner.saturating_sub(gutter).max(1);
+    let mut lines = wrap_plain(
         &visible,
-        time,
-        width,
-        LineStyle::User,
+        wrap_w,
         SpanStyle::default(),
+        LineStyle::User,
         Some(0),
         true,
     );
+    if gutter > 0 {
+        prefix_user_lines(&mut lines);
+    }
+    if show_time {
+        if let Some(stamp) = time {
+            apply_timestamp(&mut lines, stamp, wrap_w.saturating_add(gutter));
+        }
+    }
     if let Some(skill) = skill {
         lines.extend(painted_user_skill(skill, width));
     }
     lines
+}
+
+fn prefix_user_lines(lines: &mut [PaintedLine]) {
+    for (index, line) in lines.iter_mut().enumerate() {
+        let joiner = line.selectable.as_ref().map(|sel| sel.joiner);
+        line.spans.insert(0, user_gutter_span(index == 0));
+        if let Some(joiner) = joiner {
+            line.selectable = selectable_from_painted(&line.spans, 0, joiner);
+        }
+    }
+}
+
+fn user_gutter_span(first: bool) -> PaintedSpan {
+    PaintedSpan {
+        text: if first {
+            "› ".to_string()
+        } else {
+            "  ".to_string()
+        },
+        style: SpanStyle {
+            role: SpanRole::ToolIndicator,
+            bold: first,
+            dim: true,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    }
 }
 
 fn painted_user_skill(skill: &UserSkillState, width: usize) -> Vec<PaintedLine> {
@@ -2048,32 +2098,8 @@ fn display_search_line(line: &str, cwd: &Path) -> String {
     line.to_string()
 }
 
-fn painted_timed(
-    text: &str,
-    time: Option<&str>,
-    width: usize,
-    line_style: LineStyle,
-    style: SpanStyle,
-    source_base: Option<u64>,
-    selectable: bool,
-) -> Vec<PaintedLine> {
-    let show_time = width >= 40 && time.is_some();
-    let wrap_w = if show_time {
-        content_width(width)
-    } else {
-        width
-    };
-    let mut lines = wrap_plain(text, wrap_w, style, line_style, source_base, selectable);
-    if show_time {
-        if let Some(stamp) = time {
-            apply_timestamp(&mut lines, stamp, wrap_w);
-        }
-    }
-    lines
-}
-
 fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
-    let show_time = width >= 40 && time.is_some();
+    let show_time = width >= 40 && time.is_some(); // paint width, already inset
     let wrap_w = if show_time {
         content_width(width)
     } else {
@@ -2663,6 +2689,47 @@ mod tests {
             render_footer("grok-4", true, true, 0),
             "grok-4 · always-approve"
         );
+    }
+
+    #[test]
+    fn user_lines_use_codex_prefix_and_hanging_indent() {
+        let mut t = TranscriptModel::default();
+        t.echo_user(&"x".repeat(70), chrono::Local::now());
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert!(
+            painted[0]
+                .spans
+                .first()
+                .is_some_and(|span| span.text == "› "),
+            "first user row starts with › "
+        );
+        assert_eq!(
+            painted[0].spans.first().map(|span| span.style.role),
+            Some(SpanRole::ToolIndicator)
+        );
+        let wrapped = painted
+            .iter()
+            .filter(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.text.contains('x') || span.text == "  ")
+            })
+            .count();
+        assert!(wrapped >= 2, "70 x's must wrap after reserving › ");
+        let cont = painted
+            .iter()
+            .find(|line| line.spans.first().is_some_and(|span| span.text == "  "))
+            .expect("hanging indent on wrapped user row");
+        assert_eq!(cont.spans[0].style.role, SpanRole::ToolIndicator);
+        let copied: String = painted
+            .iter()
+            .filter_map(|line| line.selectable.as_ref().map(|sel| sel.text.as_str()))
+            .collect();
+        assert!(
+            !copied.contains('›'),
+            "copy must omit the user prefix: {copied:?}"
+        );
+        assert!(copied.contains('x'), "{copied:?}");
     }
 
     #[test]
@@ -4001,6 +4068,22 @@ diff --git a/script.sql b/script.sql
             .find(|s| s.text.contains("hello"))
             .expect("output body");
         assert_eq!(body.source_range, Some(0..5));
+    }
+
+    #[test]
+    fn timestamps_require_forty_paint_columns() {
+        let mut t = TranscriptModel::default();
+        t.echo_user("hello", chrono::Local::now());
+        let narrow = render_entry_painted(&t.entries()[0], 36);
+        assert!(
+            narrow[0].timestamp.is_none(),
+            "inset 40-col terminals paint 36 cols and must not steal timestamp space"
+        );
+        let wide = render_entry_painted(&t.entries()[0], 40);
+        assert!(
+            wide[0].timestamp.is_some(),
+            "paint width 40 (terminal 44 with hpad 2) still shows clocks"
+        );
     }
 
     #[test]

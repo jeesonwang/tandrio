@@ -1945,8 +1945,10 @@ mod tests {
         cache.sync(&model, 5);
 
         let selection = TextSelection {
-            anchor: cache.text_point(0, 0, true).expect("first character"),
-            head: cache.text_point(1, 4, true).expect("last character"),
+            anchor: cache.text_point(0, 2, true).expect("first character"),
+            head: cache
+                .text_point(cache.total_lines().saturating_sub(2), 3, true)
+                .expect("last character"),
         };
 
         assert_eq!(
@@ -1957,9 +1959,10 @@ mod tests {
         let mut model = TranscriptModel::default();
         model.echo_user("abcdefgh", now());
         cache.sync(&model, 4);
+        let last = cache.total_lines().saturating_sub(2);
         let selection = TextSelection {
-            anchor: cache.text_point(0, 0, true).expect("first character"),
-            head: cache.text_point(1, 3, true).expect("last character"),
+            anchor: cache.text_point(0, 2, true).expect("first character"),
+            head: cache.text_point(last, 3, true).expect("last character"),
         };
         assert_eq!(cache.selected_text(selection).as_deref(), Some("abcdefgh"));
 
@@ -1967,8 +1970,8 @@ mod tests {
         model.echo_user("hello\nworld", now());
         cache.sync(&model, 20);
         let selection = TextSelection {
-            anchor: cache.text_point(0, 0, true).expect("first character"),
-            head: cache.text_point(1, 4, true).expect("last character"),
+            anchor: cache.text_point(0, 2, true).expect("first character"),
+            head: cache.text_point(1, 6, true).expect("last character"),
         };
         assert_eq!(
             cache.selected_text(selection).as_deref(),
@@ -1980,8 +1983,8 @@ mod tests {
         cache.sync(&model, 20);
         let last = cache.total_lines().saturating_sub(2);
         let selection = TextSelection {
-            anchor: cache.text_point(0, 0, true).expect("first character"),
-            head: cache.text_point(last, 4, true).expect("last character"),
+            anchor: cache.text_point(0, 2, true).expect("first character"),
+            head: cache.text_point(last, 6, true).expect("last character"),
         };
         assert_eq!(
             cache.selected_text(selection).as_deref(),
@@ -2061,7 +2064,7 @@ mod tests {
         );
         let copied = cache
             .selected_text(TextSelection {
-                anchor: cache.text_point(0, 0, true).expect("user body"),
+                anchor: cache.text_point(0, 2, true).expect("user body"),
                 head: end,
             })
             .expect("cross-card copy");

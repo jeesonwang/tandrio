@@ -24,13 +24,13 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::{Alignment, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
-    allocate_screen, layout_card, layout_permission_card, permission_digit_index,
+    allocate_screen, layout_card, layout_permission_card, outer_hpad, permission_digit_index,
     permission_option_line, permission_title, plain_selection_row, plain_selection_row_with_detail,
     render_card, render_permission_card, selection_row, slash_row, wrap_card_lines, CardLayout,
     LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
@@ -1665,6 +1665,7 @@ impl TuiView {
         self.permission_text_selection = None;
         self.permission_press = None;
         self.last_permission_click = None;
+        let fallback_inner = self.content_cols().saturating_sub(3);
         let Some(state) = self.permission.as_mut() else {
             return;
         };
@@ -1678,7 +1679,7 @@ impl TuiView {
             .card_layout
             .as_ref()
             .map(|layout| layout.body.width as usize)
-            .unwrap_or(self.width.saturating_sub(3) as usize);
+            .unwrap_or(fallback_inner);
         if !state.expanded {
             let collapsed_len = permission_body_rows(state, inner).len();
             state.expanded = true;
@@ -1709,19 +1710,24 @@ impl TuiView {
         }
     }
 
+    fn content_cols(&self) -> usize {
+        let pad = outer_hpad(self.width);
+        self.width.saturating_sub(pad.saturating_mul(2)).max(1) as usize
+    }
+
     fn draw_at(&mut self, now: Instant) -> io::Result<()> {
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
             self.height = size.height;
         }
-        let width = self.width.max(1) as usize;
+        let width = self.content_cols();
         self.sync_scrollback();
         if !self.follow {
             if let Some(anchor) = self.anchor {
                 self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
             }
         }
-        let inner_w = self.width.saturating_sub(2) as usize;
+        let inner_w = width.saturating_sub(2);
         let slash_open = self.slash_card_open();
         let slash_entries = if slash_open {
             slash_matches_with(self.input.buffer(), &self.skill_slash)
@@ -1758,7 +1764,7 @@ impl TuiView {
         let permission_body_lines = self
             .permission
             .as_ref()
-            .map(|state| permission_body_rows(state, self.width.saturating_sub(3) as usize).len())
+            .map(|state| permission_body_rows(state, width.saturating_sub(3)).len())
             .unwrap_or(0);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
@@ -1770,13 +1776,7 @@ impl TuiView {
         } else {
             String::new()
         };
-        let estimated = layout_input(
-            &buffer,
-            cursor,
-            self.width.saturating_sub(2) as usize,
-            6,
-            &ghost,
-        );
+        let estimated = layout_input(&buffer, cursor, width.saturating_sub(2), 6, &ghost);
         let status_line = self.turn_status.line(now, width, self.used_tokens);
         let cue_active = !self.follow
             && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0 || self.new_output);
@@ -1848,9 +1848,9 @@ impl TuiView {
         });
         let max_input_rows = screen.input.height.saturating_sub(2).clamp(1, 6) as usize;
         let input_inner = if screen.input.height >= 2 {
-            self.width.saturating_sub(2) as usize
+            screen.input.width.saturating_sub(2) as usize
         } else {
-            self.width.max(1) as usize
+            screen.input.width.max(1) as usize
         };
         let input_layout = layout_input(&buffer, cursor, input_inner, max_input_rows, &ghost);
         let follow = self.follow;
@@ -2172,7 +2172,7 @@ impl TuiView {
                 };
                 let mut block = Block::default().border_style(Style::default().fg(border));
                 if input_a.height >= 2 {
-                    block = block.borders(Borders::ALL);
+                    block = block.borders(Borders::ALL).border_type(BorderType::Rounded);
                 }
                 f.render_widget(
                     Paragraph::new(input_lines)
@@ -2258,7 +2258,7 @@ impl TuiView {
     }
 
     fn sync_scrollback(&mut self) {
-        let width = self.width.max(1) as usize;
+        let width = self.content_cols();
         let keep_visible = if self.scrollback.session_epoch() == Some(self.session_epoch) {
             self.scrollback
                 .keep_visible_members(self.selection, self.anchor.as_ref())
@@ -2326,7 +2326,7 @@ impl TuiView {
     }
 
     fn visible_transcript_lines(&self, offset: usize, height: usize) -> Vec<Line<'static>> {
-        let width = self.width.max(1) as usize;
+        let width = self.content_cols();
         let mut highlighted = false;
         self.scrollback
             .visible_painted(offset, height)
@@ -4444,10 +4444,15 @@ fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
     let mut spans = Vec::new();
     for span in line.spans {
         used += UnicodeWidthStr::width(span.text.as_str());
-        spans.push(Span::styled(
-            span.text,
-            compose_style(LineStyle::User, &span.style, None, false),
-        ));
+        let style = if span.style.role == SpanRole::ToolIndicator {
+            Style::default()
+                .fg(rgb(DIM))
+                .bg(rgb(USER_BG))
+                .add_modifier(Modifier::BOLD | Modifier::DIM)
+        } else {
+            compose_style(LineStyle::User, &span.style, None, false)
+        };
+        spans.push(Span::styled(span.text, style));
     }
     if let Some(ts) = line.timestamp {
         used += UnicodeWidthStr::width(ts.as_str());
@@ -4989,9 +4994,14 @@ mod tests {
         let _ = v.draw();
         let header_y = find_row(&v, "Read 2 files").expect("header after member click");
         let expanded = v.activity_state.expanded(first);
-        assert!(v.handle_crossterm(mouse_down(2, header_y)).is_none());
-        assert!(v.handle_crossterm(mouse_drag(18, header_y)).is_none());
-        assert!(v.handle_crossterm(mouse_up(18, header_y)).is_none());
+        let text_x = content_x(&v).saturating_add(2);
+        assert!(v.handle_crossterm(mouse_down(text_x, header_y)).is_none());
+        assert!(v
+            .handle_crossterm(mouse_drag(text_x.saturating_add(16), header_y))
+            .is_none());
+        assert!(v
+            .handle_crossterm(mouse_up(text_x.saturating_add(16), header_y))
+            .is_none());
         assert_eq!(
             v.activity_state.expanded(first),
             expanded,
@@ -5754,9 +5764,15 @@ mod tests {
             "permission card uses a left accent bar\n{}",
             v.test_backend()
         );
-        assert!(
-            !(0..v.test_backend().buffer().area().height).any(|y| buffer_row(&v, y).contains('╭')),
-            "permission card must not use a rounded box\n{}",
+        let perm_origin = v
+            .card_layout
+            .as_ref()
+            .map(|layout| (layout.outer.x, layout.outer.y))
+            .expect("permission card");
+        assert_eq!(
+            v.test_backend().buffer()[perm_origin].symbol(),
+            "┃",
+            "permission card must keep the accent bar, not a rounded box\n{}",
             v.test_backend()
         );
 
@@ -7040,7 +7056,7 @@ mod tests {
         });
         v.replace_items(&[]);
         v.tick(Instant::now());
-        let header = buffer_row(&v, 0);
+        let header = buffer_row(&v, header_y(&v));
         assert!(
             header.contains("12K") || header.contains(&fmt_tokens(12_000)),
             "rewind usage should survive replace_items: {header:?}"
@@ -7057,7 +7073,7 @@ mod tests {
         v.replace_items(&[]);
         v.reset_usage();
         v.tick(Instant::now());
-        let header = buffer_row(&v, 0);
+        let header = buffer_row(&v, header_y(&v));
         assert!(
             !header.contains("12K"),
             "reset_usage should hide used tokens: {header:?}"
@@ -7159,10 +7175,25 @@ mod tests {
         s
     }
 
+    fn content_x(v: &TuiView) -> u16 {
+        if v.transcript_area.width > 0 {
+            v.transcript_area.x
+        } else {
+            v.input_area.x
+        }
+    }
+
+    fn header_y(v: &TuiView) -> u16 {
+        v.transcript_area.y.saturating_sub(1)
+    }
+
     fn row_above_input(v: &TuiView) -> (u16, String) {
-        let input_y = (1..v.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(v, y).starts_with('┌'))
-            .expect("input top border");
+        let input_y = v.input_area.y;
+        assert!(
+            input_y > 0 && v.input_area.height > 0,
+            "input has no row above it\n{}",
+            v.test_backend()
+        );
         let y = input_y - 1;
         (y, buffer_row(v, y))
     }
@@ -7172,7 +7203,8 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
         v.tick(Instant::now());
-        let header = buffer_row(&v, 0);
+        let y = header_y(&v);
+        let header = buffer_row(&v, y);
         assert!(
             header.contains("nanobuild-mvp"),
             "header missing branch: {header:?}"
@@ -7180,7 +7212,7 @@ mod tests {
         let buf = v.test_backend().buffer();
         let branch_fg = Color::Rgb(BRANCH.0, BRANCH.1, BRANCH.2);
         assert!(
-            (0..buf.area().width).any(|x| buf[(x, 0)].fg == branch_fg),
+            (0..buf.area().width).any(|x| buf[(x, y)].fg == branch_fg),
             "BRANCH color not painted: {header:?}"
         );
     }
@@ -7605,7 +7637,7 @@ mod tests {
         v.transcript.set_collapsed(id, false);
         v.draw().expect("draw search output");
 
-        let visible = (1..v.test_backend().buffer().area().height)
+        let visible = (v.transcript_area.y..v.test_backend().buffer().area().height)
             .map(|y| buffer_row(&v, y))
             .collect::<Vec<_>>()
             .join("\n");
@@ -7684,7 +7716,7 @@ mod tests {
         let (thinking_y, thinking) = row_above_input(&v);
         assert!(thinking.contains("Thinking…"), "{thinking:?}");
         assert_eq!(
-            v.test_backend().buffer()[(0, thinking_y)].fg,
+            v.test_backend().buffer()[(content_x(&v), thinking_y)].fg,
             Color::Rgb(0xC4, 0xB5, 0xFD),
             "thinking spinner should be purple"
         );
@@ -7694,7 +7726,7 @@ mod tests {
         let (responding_y, responding) = row_above_input(&v);
         assert!(responding.contains("Responding…"), "{responding:?}");
         assert_eq!(
-            v.test_backend().buffer()[(0, responding_y)].fg,
+            v.test_backend().buffer()[(content_x(&v), responding_y)].fg,
             Color::Rgb(0x79, 0xC0, 0xFF),
             "responding spinner should be blue"
         );
@@ -7716,7 +7748,10 @@ mod tests {
         v.tick(started);
         let (writing_y, writing) = row_above_input(&v);
         assert!(writing.contains("Writing edit…"), "{writing:?}");
-        assert_eq!(v.test_backend().buffer()[(0, writing_y)].fg, rgb(WRITING));
+        assert_eq!(
+            v.test_backend().buffer()[(content_x(&v), writing_y)].fg,
+            rgb(WRITING)
+        );
 
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
@@ -7727,7 +7762,10 @@ mod tests {
         v.tick(started);
         let (running_y, running) = row_above_input(&v);
         assert!(running.contains("Running cargo test…"), "{running:?}");
-        assert_eq!(v.test_backend().buffer()[(0, running_y)].fg, rgb(OK));
+        assert_eq!(
+            v.test_backend().buffer()[(content_x(&v), running_y)].fg,
+            rgb(OK)
+        );
     }
 
     #[test]
@@ -7885,11 +7923,11 @@ mod tests {
         assert!(first_text.contains("0.0s"), "{first_text:?}");
 
         v.tick(started);
-        let first_symbol = v.test_backend().buffer()[(0, row_above_input(&v).0)]
+        let first_symbol = v.test_backend().buffer()[(content_x(&v), row_above_input(&v).0)]
             .symbol()
             .to_string();
         v.tick(started + STATUS_ANIMATION_INTERVAL);
-        let second_symbol = v.test_backend().buffer()[(0, row_above_input(&v).0)]
+        let second_symbol = v.test_backend().buffer()[(content_x(&v), row_above_input(&v).0)]
             .symbol()
             .to_string();
         assert_ne!(first_symbol, second_symbol, "Braille frame must advance");
@@ -7914,7 +7952,10 @@ mod tests {
         v.tick(now);
         let (status_y, status) = row_above_input(&v);
         assert!(status.contains("Cancelling…"), "{status:?}");
-        assert_eq!(v.test_backend().buffer()[(0, status_y)].fg, rgb(FAILED));
+        assert_eq!(
+            v.test_backend().buffer()[(content_x(&v), status_y)].fg,
+            rgb(FAILED)
+        );
     }
 
     #[test]
@@ -8057,7 +8098,7 @@ mod tests {
         let started = Instant::now();
         for frame in 0..3 {
             v.tick(started + TOOL_ANIMATION_INTERVAL * frame);
-            let header = buffer_row(&v, 0);
+            let header = buffer_row(&v, header_y(&v));
             assert!(
                 header.contains("12K / 256K"),
                 "context disappeared on animation frame {frame}: {header:?}"
@@ -8875,7 +8916,7 @@ Untracked files:
 
     #[test]
     fn tool_frame_selection_and_narrow_layout_regression() {
-        let mut v = TuiView::headless_for_test(28, 18);
+        let mut v = TuiView::headless_for_test(28, 24);
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
             name: "bash".into(),
@@ -8894,7 +8935,7 @@ Untracked files:
         });
         v.draw().expect("draw narrow tool");
         assert_no_horizontal_overflow(&v);
-        let header = find_row(&v, "Run").expect("header");
+        let header = find_row(&v, "Run").unwrap_or_else(|| panic!("header\n{}", v.test_backend()));
         assert!(
             buffer_row(&v, header).contains('│'),
             "narrow titles must keep a rail column\n{}",
@@ -8932,7 +8973,7 @@ Untracked files:
         v.tick(now + TOOL_ANIMATION_INTERVAL);
         let tool_tick = v.animation_tick;
         let (status_y, status) = row_above_input(&v);
-        let diamond_color = v.test_backend().buffer()[(0, status_y)].fg;
+        let diamond_color = v.test_backend().buffer()[(content_x(&v), status_y)].fg;
         assert!(status.contains("◆ Waiting for approval…"), "{status:?}");
         assert!(v.needs_frame());
 
@@ -8942,7 +8983,7 @@ Untracked files:
             "Braille tool animation must freeze"
         );
         assert_ne!(
-            v.test_backend().buffer()[(0, status_y)].fg,
+            v.test_backend().buffer()[(content_x(&v), status_y)].fg,
             diamond_color,
             "approval diamond should keep pulsing"
         );
@@ -8987,7 +9028,7 @@ Untracked files:
         });
         let now = Instant::now();
         v.tick(now);
-        let header = buffer_row(&v, 0);
+        let header = buffer_row(&v, header_y(&v));
         assert!(
             header.contains("12K / 256K"),
             "header context must stay visible during compact: {header:?}"
@@ -8997,7 +9038,7 @@ Untracked files:
         assert!(status.contains("Ctrl+C stop"), "{status:?}");
         assert!(status.contains("⇣12K"), "{status:?}");
         assert_eq!(
-            v.test_backend().buffer()[(0, status_y)].fg,
+            v.test_backend().buffer()[(content_x(&v), status_y)].fg,
             rgb(BRANCH),
             "compacting spinner should reuse BRANCH"
         );
@@ -9015,7 +9056,7 @@ Untracked files:
             "clear must not show a stop hint: {status:?}"
         );
         assert_eq!(
-            v.test_backend().buffer()[(0, status_y)].fg,
+            v.test_backend().buffer()[(content_x(&v), status_y)].fg,
             rgb(WRITING),
             "clearing spinner should reuse WRITING"
         );
@@ -9035,7 +9076,7 @@ Untracked files:
             "rewind must not show a stop hint: {status:?}"
         );
         assert_eq!(
-            v.test_backend().buffer()[(0, status_y)].fg,
+            v.test_backend().buffer()[(content_x(&v), status_y)].fg,
             rgb(RETRYING),
             "rewinding spinner should reuse RETRYING"
         );
@@ -9390,7 +9431,7 @@ Untracked files:
         let _ = v.draw();
         assert!(!v.follow);
         let jump_y = find_row(&v, JUMP_TO_BOTTOM_CUE).expect("jump cue");
-        v.handle_crossterm(mouse_down(0, jump_y));
+        v.handle_crossterm(mouse_down(content_x(&v), jump_y));
         let _ = v.draw();
         assert!(v.follow, "clicking the cue row must follow the bottom");
         assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
@@ -9403,7 +9444,7 @@ Untracked files:
         let _ = v.draw();
         assert!(v.new_output);
         let msg_y = find_row(&v, NEW_MESSAGES_CUE).expect("new-messages cue");
-        v.handle_crossterm(mouse_down(v.width.saturating_sub(1), msg_y));
+        v.handle_crossterm(mouse_down(v.cue_area.right().saturating_sub(1), msg_y));
         let _ = v.draw();
         assert!(v.follow);
         assert!(!v.new_output);
@@ -10366,9 +10407,9 @@ Untracked files:
         assert!(buffer_has(&perm, "Session"));
         assert!(buffer_has(&perm, "Always"));
         assert!(buffer_has(&perm, "Cancel"));
-        assert!(
-            !(0..perm.test_backend().buffer().area().height)
-                .any(|y| buffer_row(&perm, y).starts_with('┌')),
+        assert_eq!(
+            perm.input_area.height,
+            0,
             "permission tiny mode hides the input box\n{}",
             perm.test_backend()
         );
@@ -10383,13 +10424,12 @@ Untracked files:
             "slash tiny keeps the selected command\n{}",
             slash.test_backend()
         );
-        let input_top = (0..slash.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&slash, y).contains('┌'))
-            .expect("slash tiny keeps input");
-        let input_bot = (0..slash.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&slash, y).contains('└'))
-            .expect("input bottom");
-        assert_eq!(input_bot.saturating_sub(input_top) + 1, 3);
+        assert_eq!(
+            slash.input_area.height,
+            3,
+            "slash tiny keeps input\n{}",
+            slash.test_backend()
+        );
 
         let mut none = TuiView::headless_for_test(20, 6);
         none.echo_user("hello-transcript");
@@ -10399,13 +10439,12 @@ Untracked files:
             "no-card 20x6 keeps a transcript row\n{}",
             none.test_backend()
         );
-        let input_top = (0..none.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&none, y).contains('┌'))
-            .expect("no-card input");
-        let input_bot = (0..none.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&none, y).contains('└'))
-            .expect("no-card input bottom");
-        assert_eq!(input_bot.saturating_sub(input_top) + 1, 3);
+        assert_eq!(
+            none.input_area.height,
+            3,
+            "no-card 20x6 keeps input\n{}",
+            none.test_backend()
+        );
     }
 
     #[test]
@@ -10419,8 +10458,7 @@ Untracked files:
             buffer_has(&mid, "Run") || buffer_has(&mid, "(●) 1. Allow") || buffer_has(&mid, "(●)")
         );
         assert!(
-            (0..mid.test_backend().buffer().area().height)
-                .any(|y| buffer_row(&mid, y).contains('┌')),
+            mid.input_area.height >= 2,
             "40x10 permission keeps input\n{}",
             mid.test_backend()
         );
@@ -10444,8 +10482,121 @@ Untracked files:
             "cue stays hidden while the card is open"
         );
         assert!(
-            buffer_row(&wide, 0).contains('[') || !buffer_row(&wide, 0).contains("Permission"),
+            buffer_row(&wide, header_y(&wide)).contains('[')
+                || !buffer_row(&wide, header_y(&wide)).contains("Permission"),
             "80x24 keeps the screen header above the card"
+        );
+    }
+
+    #[test]
+    fn permission_panel_background_stays_distinct_from_user_bar() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("user-bar-probe");
+        v.set_permission_ask(Some(("bash", "echo")));
+        let _ = v.draw();
+        let buf = v.test_backend().buffer();
+        let user_y = find_row(&v, "user-bar-probe").expect("user row");
+        let user_x = content_x(&v).saturating_add(2);
+        assert_eq!(
+            buf[(user_x, user_y)].bg,
+            rgb(USER_BG),
+            "user bar uses the lifted fill\n{}",
+            v.test_backend()
+        );
+        let card = v.card_layout.as_ref().expect("permission card");
+        let panel = Color::Rgb(0x1B, 0x1F, 0x27);
+        assert_eq!(
+            buf[(card.header.x, card.header.y)].bg,
+            panel,
+            "permission panel keeps the original fill\n{}",
+            v.test_backend()
+        );
+        assert_ne!(
+            buf[(card.header.x, card.header.y)].bg,
+            rgb(USER_BG),
+            "lifting USER_BG must not brighten the permission card"
+        );
+    }
+
+    fn cell_symbol(v: &TuiView, x: u16, y: u16) -> String {
+        v.test_backend().buffer()[(x, y)].symbol().to_string()
+    }
+
+    #[test]
+    fn wide_layout_leaves_gutter_and_rounded_input() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+        v.echo_user("hello-gutter");
+        let _ = v.draw();
+
+        assert_eq!(v.input_area.x, 2);
+        assert_eq!(v.input_area.width, 76);
+        assert_eq!(v.transcript_area.x, 2);
+        assert_eq!(cell_symbol(&v, 0, 0), " ");
+        assert_eq!(cell_symbol(&v, 1, 0), " ");
+        assert!(buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"));
+
+        let user_y = find_row(&v, "hello-gutter").expect("user row");
+        assert_eq!(cell_symbol(&v, 0, user_y), " ");
+        assert_eq!(cell_symbol(&v, 1, user_y), " ");
+        assert_eq!(cell_symbol(&v, 2, user_y), "›");
+        assert_eq!(cell_symbol(&v, 4, user_y), "h");
+
+        let input = v.input_area;
+        assert_eq!(cell_symbol(&v, 0, input.y), " ");
+        assert_eq!(cell_symbol(&v, 1, input.y), " ");
+        assert_eq!(cell_symbol(&v, input.x, input.y), "╭");
+        assert_eq!(cell_symbol(&v, input.right() - 1, input.y), "╮");
+        assert_eq!(cell_symbol(&v, input.x, input.bottom() - 1), "╰");
+        assert_eq!(cell_symbol(&v, input.right() - 1, input.bottom() - 1), "╯");
+    }
+
+    #[test]
+    fn narrow_layout_uses_one_column_gutter_and_rounded_input() {
+        let mut v = TuiView::headless_for_test(20, 6);
+        v.echo_user("hello-gutter");
+        let _ = v.draw();
+        assert_eq!(v.input_area.x, 1);
+        assert_eq!(v.input_area.width, 18);
+        assert_eq!(cell_symbol(&v, 0, 0), " ");
+        assert_eq!(cell_symbol(&v, v.input_area.x, v.input_area.y), "╭");
+    }
+
+    #[test]
+    fn timestamps_follow_inset_content_width_gate() {
+        let mut narrow = TuiView::headless_for_test(40, 24);
+        narrow.echo_user("clock-probe");
+        let _ = narrow.draw();
+        let row = find_row(&narrow, "clock-probe").expect("user row");
+        let text = buffer_row(&narrow, row);
+        assert!(
+            !text.contains(" AM") && !text.contains(" PM"),
+            "40-col terminal content is 36 cols, so clocks stay off: {text:?}"
+        );
+
+        let mut wide = TuiView::headless_for_test(44, 24);
+        wide.echo_user("clock-probe");
+        let _ = wide.draw();
+        let row = find_row(&wide, "clock-probe").expect("user row");
+        let text = buffer_row(&wide, row);
+        assert!(
+            text.contains(" AM") || text.contains(" PM"),
+            "44-col terminal content is 40 cols, so clocks stay on: {text:?}"
+        );
+    }
+
+    #[test]
+    fn transcript_wraps_to_inset_content_width() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user(&"x".repeat(66));
+        let _ = v.draw();
+        let rows: Vec<u16> = (0..v.test_backend().buffer().area().height)
+            .filter(|&y| buffer_row(&v, y).contains('x'))
+            .collect();
+        assert!(
+            rows.len() >= 2,
+            "66 columns must wrap once timestamps reserve 11 of 76 inset cols\n{}",
+            v.test_backend()
         );
     }
 
@@ -10794,10 +10945,11 @@ Untracked files:
         assert_eq!(v.focus, Focus::Scrollback);
         v.draw().expect("scrollback draw");
 
-        let input_y = (1..v.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&v, y).starts_with('┌'))
-            .expect("input top border");
-        assert!(v.handle_crossterm(mouse_down(1, input_y)).is_none());
+        let input = v.input_area;
+        assert!(input.height >= 2, "input box missing\n{}", v.test_backend());
+        assert!(v
+            .handle_crossterm(mouse_down(input.x.saturating_add(1), input.y))
+            .is_none());
 
         assert_eq!(v.focus, Focus::Input);
     }
@@ -10810,11 +10962,9 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("scrollback draw");
 
-        let input_y = (1..v.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&v, y).starts_with('┌'))
-            .expect("input top border");
+        let input = v.input_area;
         assert_eq!(
-            v.test_backend().buffer()[(0, input_y)].fg,
+            v.test_backend().buffer()[(input.x, input.y)].fg,
             Color::Rgb(INPUT_BORDER.0, INPUT_BORDER.1, INPUT_BORDER.2)
         );
         assert!(buffer_has(&v, "↑/↓ select"));
@@ -11166,7 +11316,7 @@ Untracked files:
         v.draw().expect("initial draw");
 
         let row = find_row(&v, "alpha beta gamma").expect("user row");
-        let start = buffer_row(&v, row).find("alpha").expect("alpha column") as u16;
+        let start = content_x(&v).saturating_add(2);
         let end = start + "alpha beta".len() as u16 - 1;
 
         assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
@@ -11208,8 +11358,10 @@ Untracked files:
             .unwrap_or_else(|| panic!("first markdown row\n{}", v.test_backend()));
         let last_row = find_visual_row(&v, "第二行 代码")
             .unwrap_or_else(|| panic!("second markdown row\n{}", v.test_backend()));
-        let end = UnicodeWidthStr::width("第二行 代码") as u16 - 1;
-        assert!(v.handle_crossterm(mouse_down(0, first_row)).is_none());
+        let end = content_x(&v) + UnicodeWidthStr::width("第二行 代码") as u16 - 1;
+        assert!(v
+            .handle_crossterm(mouse_down(content_x(&v), first_row))
+            .is_none());
         assert!(v.handle_crossterm(mouse_drag(end, last_row)).is_none());
         assert!(v.handle_crossterm(mouse_up(end, last_row)).is_none());
 
@@ -11235,7 +11387,9 @@ Untracked files:
         v.draw().expect("initial draw");
 
         let row = find_row(&v, "select this text").expect("user row");
-        assert!(v.handle_crossterm(mouse_down(0, row)).is_none());
+        assert!(v
+            .handle_crossterm(mouse_down(content_x(&v).saturating_add(2), row))
+            .is_none());
         assert!(v.handle_crossterm(mouse_drag(5, row)).is_none());
         assert!(v.text_selection.is_some());
 
@@ -11555,7 +11709,7 @@ Untracked files:
         );
         let latest_y = find_row(&v, "latest turn").expect("latest rewind target");
         assert_eq!(
-            v.test_backend().buffer()[(2, latest_y)].bg,
+            v.test_backend().buffer()[(content_x(&v).saturating_add(2), latest_y)].bg,
             rgb(super::super::SLASH_SEL),
             "latest turn should still be selected by background"
         );
@@ -12008,8 +12162,7 @@ Untracked files:
             mid.test_backend()
         );
         assert!(
-            (0..mid.test_backend().buffer().area().height)
-                .any(|y| buffer_row(&mid, y).contains('┌')),
+            mid.input_area.height >= 2,
             "40x10 keeps input\n{}",
             mid.test_backend()
         );
@@ -12020,13 +12173,12 @@ Untracked files:
         });
         let _ = tiny.draw();
         assert_no_horizontal_overflow(&tiny);
-        let input_top = (0..tiny.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&tiny, y).contains('┌'))
-            .expect("20x6 no-card keeps input");
-        let input_bot = (0..tiny.test_backend().buffer().area().height)
-            .find(|&y| buffer_row(&tiny, y).contains('└'))
-            .expect("20x6 no-card input bottom");
-        assert_eq!(input_bot.saturating_sub(input_top) + 1, 3);
+        assert_eq!(
+            tiny.input_area.height,
+            3,
+            "20x6 no-card keeps input\n{}",
+            tiny.test_backend()
+        );
 
         tiny.set_permission_ask(Some(("bash", "cargo test --workspace")));
         let _ = tiny.draw();
