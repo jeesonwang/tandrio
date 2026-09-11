@@ -1076,43 +1076,20 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                 skills_rx = None;
                 skills_cache = handle.skills_status();
                 view.set_skill_slash_entries(&skill_slash_entries(&skills_cache));
-                match skills {
-                    Some(Ok(Ok(()))) => {
-                        if overlays.skills_open {
-                            notify_user(
-                                view,
-                                true,
-                                "skills reloaded",
-                                SystemKind::Info,
-                            );
-                            refresh_skills_overlay(
-                                view,
-                                &skills_cache,
-                                &handle.skills_diagnostics(),
-                                &mut overlays,
-                            );
-                        } else {
-                            view.system("skills reloaded", SystemKind::Info);
-                            open_skills_overlay(
-                                view,
-                                &skills_cache,
-                                &handle.skills_diagnostics(),
-                                &handle.cwd(),
-                                dirs::home_dir().as_deref(),
-                                &mut overlays,
-                            );
-                        }
-                    }
-                    Some(Ok(Err(err))) => {
-                        notify_user(view, overlays.skills_open, &err, SystemKind::Error)
-                    }
-                    Some(Err(_)) | None => notify_user(
-                        view,
-                        overlays.skills_open,
-                        "skills reload failed",
-                        SystemKind::Error,
-                    ),
-                }
+                let result = match skills {
+                    Some(Ok(Ok(()))) => Ok(()),
+                    Some(Ok(Err(err))) => Err(err),
+                    Some(Err(_)) | None => Err("skills reload failed".into()),
+                };
+                finish_skills_reload(
+                    view,
+                    &skills_cache,
+                    &handle.skills_diagnostics(),
+                    &handle.cwd(),
+                    dirs::home_dir().as_deref(),
+                    &mut overlays,
+                    result,
+                );
             },
             skill_toggle = async {
                 match skill_toggle_rx.as_mut() {
@@ -1260,7 +1237,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &mcp_cache,
                         &mut skills_rx,
                         &mut skill_toggle_rx,
-                        &skills_cache,
+                        &mut skills_cache,
                         &mut overlays,
                         config_path.as_deref(),
                         &mut delete_rx,
@@ -1308,7 +1285,7 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &mcp_cache,
                             &mut skills_rx,
                             &mut skill_toggle_rx,
-                            &skills_cache,
+                            &mut skills_cache,
                             &mut overlays,
                             config_path.as_deref(),
                             &mut delete_rx,
@@ -1861,6 +1838,34 @@ fn start_mcp_reconnect(
     );
 }
 
+fn finish_skills_reload(
+    view: &mut dyn SessionView,
+    skills: &[SkillInfo],
+    diagnostics: &[SkillDiagnostic],
+    cwd: &Path,
+    home: Option<&Path>,
+    overlays: &mut McpsSkillsUi,
+    result: Result<(), String>,
+) {
+    overlays.sync_from_view(view);
+    match result {
+        Ok(()) => {
+            if overlays.skills_open {
+                notify_user(view, true, "skills reloaded", SystemKind::Info);
+                refresh_skills_overlay(view, skills, diagnostics, overlays);
+            } else {
+                notify_user(view, false, "skills reloaded", SystemKind::Info);
+                if !view.hosts_extension_overlays() {
+                    for line in format_skills_status(skills, diagnostics, cwd, home) {
+                        view.system(&line, SystemKind::Info);
+                    }
+                }
+            }
+        }
+        Err(err) => notify_user(view, overlays.skills_open, &err, SystemKind::Error),
+    }
+}
+
 fn start_skills_reload(
     handle: &SessionHandle,
     queue: &PromptQueueView,
@@ -1918,13 +1923,16 @@ fn toggle_skill_enabled(
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    skills_cache: &[SkillInfo],
-    overlays: &McpsSkillsUi,
+    skills_cache: &mut [SkillInfo],
+    overlays: &mut McpsSkillsUi,
     config_path: Option<&Path>,
     view: &mut dyn SessionView,
     name: String,
 ) {
-    if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() {
+    if session_busy(queue, compact_rx, rewind_rx)
+        || skills_rx.is_some()
+        || skill_toggle_rx.is_some()
+    {
         notify_user(view, overlays.skills_open, "busy", SystemKind::Error);
         return;
     }
@@ -1950,6 +1958,13 @@ fn toggle_skill_enabled(
             SystemKind::Error,
         );
         return;
+    }
+    if let Some(skill) = skills_cache.iter_mut().find(|skill| skill.name == name) {
+        skill.enabled = !enabled;
+    }
+    view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
+    if overlays.skills_open {
+        refresh_skills_overlay(view, skills_cache, &handle.skills_diagnostics(), overlays);
     }
     let submitted = handle.submit_set_skill_enabled(name, !enabled);
     *skill_toggle_rx = Some(submitted.completion);
@@ -1991,7 +2006,7 @@ async fn dispatch_input(
     mcp_cache: &[McpServerInfo],
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    skills_cache: &[SkillInfo],
+    skills_cache: &mut [SkillInfo],
     overlays: &mut McpsSkillsUi,
     config_path: Option<&Path>,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -2853,6 +2868,211 @@ mod tests {
         );
         assert!(!overlays.skills_open);
         assert!(!overlays.mcps_open);
+    }
+
+    #[test]
+    fn finish_skills_reload_does_not_open_closed_tui_overlay() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let mut overlays = McpsSkillsUi::default();
+        finish_skills_reload(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+            Ok(()),
+        );
+        assert!(
+            !view.skills_overlay_is_open(),
+            "typed /skills reload must not open the TUI picker"
+        );
+        assert!(!overlays.skills_open);
+    }
+
+    #[test]
+    fn finish_skills_reload_does_not_steal_mcps_overlay() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let servers = vec![sample_mcp_server(McpServerStatus::Ready, 1)];
+        let tools = BTreeMap::new();
+        let mut overlays = McpsSkillsUi::default();
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        assert!(view.handle_crossterm(overlay_esc()).is_none());
+        open_mcps_overlay(&mut view, &servers, &tools, &mut overlays);
+        assert!(view.mcps_overlay_is_open());
+        assert!(!view.skills_overlay_is_open());
+
+        finish_skills_reload(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+            Ok(()),
+        );
+        assert!(
+            view.mcps_overlay_is_open(),
+            "reload completion must not replace an open MCP overlay"
+        );
+        assert!(!view.skills_overlay_is_open());
+    }
+
+    #[test]
+    fn finish_skills_reload_keeps_open_skills_overlay() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let mut overlays = McpsSkillsUi::default();
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        finish_skills_reload(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+            Ok(()),
+        );
+        assert!(view.skills_overlay_is_open());
+        assert!(overlays.skills_open);
+    }
+
+    #[tokio::test]
+    async fn toggle_skill_enabled_optimistic_cache_blocks_invoke() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let mut overlays = McpsSkillsUi::default();
+        let mut skills = vec![sample_skill()];
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let queue = PromptQueueView::default();
+        let compact_rx = None;
+        let rewind_rx = None;
+        let skills_rx = None;
+        let mut skill_toggle_rx = None;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        toggle_skill_enabled(
+            &handle,
+            &queue,
+            &compact_rx,
+            &rewind_rx,
+            &skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills,
+            &mut overlays,
+            Some(config_path.as_path()),
+            &mut view,
+            "review".into(),
+        );
+
+        assert!(
+            !skills[0].enabled,
+            "disk write must flip the live catalog before the actor returns"
+        );
+        assert!(skill_toggle_rx.is_some());
+        match overlays
+            .skills
+            .as_ref()
+            .and_then(|overlay| overlay.items.first())
+        {
+            Some(SkillsOverlayItem::Skill(skill)) => assert!(
+                !skill.enabled,
+                "open overlay must show the new badge before the actor returns"
+            ),
+            other => panic!("expected skill row, got {other:?}"),
+        }
+
+        let mut queue = PromptQueueView::default();
+        try_invoke_skill(
+            &handle,
+            &mut queue,
+            &rewind_rx,
+            &skills,
+            &mut overlays,
+            &mut view,
+            "review".into(),
+            String::new(),
+            "/skills review".into(),
+        );
+        assert!(
+            view.skills_overlay_is_open(),
+            "Enter after Space must see the disabled skill and keep the overlay"
+        );
+    }
+
+    #[test]
+    fn toggle_skill_enabled_in_flight_is_busy() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let mut overlays = McpsSkillsUi::default();
+        let mut skills = vec![sample_skill()];
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            &mut overlays,
+        );
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let queue = PromptQueueView::default();
+        let compact_rx = None;
+        let rewind_rx = None;
+        let skills_rx = None;
+        let (tx, rx) = oneshot::channel();
+        let mut skill_toggle_rx = Some(rx);
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        toggle_skill_enabled(
+            &handle,
+            &queue,
+            &compact_rx,
+            &rewind_rx,
+            &skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills,
+            &mut overlays,
+            Some(config_path.as_path()),
+            &mut view,
+            "review".into(),
+        );
+
+        assert!(
+            tx.send(Ok(())).is_ok(),
+            "second Space must not drop the in-flight toggle oneshot"
+        );
+        assert!(
+            !config_path.exists(),
+            "busy toggle must not write the config"
+        );
+        assert!(
+            skills[0].enabled,
+            "busy toggle must not change the live catalog"
+        );
     }
 
     #[test]

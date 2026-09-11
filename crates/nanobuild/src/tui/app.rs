@@ -2998,6 +2998,10 @@ impl SessionView for TuiView {
         self.skills.is_some()
     }
 
+    fn hosts_extension_overlays(&self) -> bool {
+        true
+    }
+
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         self.skill_slash = entries.to_vec();
         self.input.set_skill_slash_entries(entries);
