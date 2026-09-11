@@ -970,6 +970,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         for line in format_skills_status(
                             &skills_cache,
                             &handle.skills_diagnostics(),
+                            &handle.cwd(),
+                            dirs::home_dir().as_deref(),
                         ) {
                             view.system(&line, SystemKind::Info);
                         }
@@ -1905,7 +1907,12 @@ async fn handle_line(
             view.system(&format!("reconnecting {server}"), SystemKind::Info);
         }
         ParsedInput::Slash(SlashCommand::SkillsList) => {
-            for line in format_skills_status(skills_cache, &handle.skills_diagnostics()) {
+            for line in format_skills_status(
+                skills_cache,
+                &handle.skills_diagnostics(),
+                &handle.cwd(),
+                dirs::home_dir().as_deref(),
+            ) {
                 view.system(&line, SystemKind::Info);
             }
         }
