@@ -251,7 +251,7 @@ Status values: `disabled`, `connecting`, `ready`, `failed`, `auth required`, `st
 
 Not in this release: MCP resources/prompts/sampling, MCP Apps, native image/audio forwarding, a shared connection pool, or writing MCP config back from slash commands.
 
-Joint automated verification (2026-09-09): `cargo test -p nanobuild-shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `nanobuild_mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcps` reconnect, `/skills review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
+Joint automated verification (2026-09-09): `cargo test -p shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcps` reconnect, `/skills review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
 
 ### Skills
 
@@ -339,14 +339,14 @@ nanobuild/
 ├── rust-toolchain.toml        # pin 1.85.0 + rustfmt/clippy
 ├── rustfmt.toml
 ├── crates/                    # all library + binary crates
-│   ├── nanobuild-types/
-│   ├── nanobuild-sampler/
-│   ├── nanobuild-tools/
-│   ├── nanobuild-mcp/
-│   ├── nanobuild-skills/
-│   ├── nanobuild-agent/
-│   ├── nanobuild-chat/
-│   ├── nanobuild-shell/
+│   ├── types/
+│   ├── sampler/
+│   ├── tools/
+│   ├── mcp/
+│   ├── skills/
+│   ├── agent/
+│   ├── chat/
+│   ├── shell/
 │   └── nanobuild/             # the `nanobuild` binary
 └── docs/
     └── superpowers/
@@ -363,28 +363,28 @@ Dependencies go one way. Do not reverse an arrow.
 Library crates:
 
 ```text
-nanobuild-shell   → nanobuild-agent, nanobuild-chat, nanobuild-sampler,
-                    nanobuild-mcp, nanobuild-tools, nanobuild-types
-nanobuild-mcp     → nanobuild-tools, nanobuild-types
-nanobuild-agent   → nanobuild-tools, nanobuild-types
-nanobuild-tools   → nanobuild-types
-nanobuild-chat    → nanobuild-types
-nanobuild-sampler → nanobuild-types
+shell   → agent, chat, sampler,
+                    mcp, tools, types
+mcp     → tools, types
+agent   → tools, types
+tools   → types
+chat    → types
+sampler → types
 ```
 
 The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `types` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
 
 ```mermaid
 flowchart BT
-  types[nanobuild-types]
-  sampler[nanobuild-sampler] --> types
-  tools[nanobuild-tools] --> types
-  mcp[nanobuild-mcp] --> tools
+  types[types]
+  sampler[sampler] --> types
+  tools[tools] --> types
+  mcp[mcp] --> tools
   mcp --> types
-  agent[nanobuild-agent] --> tools
+  agent[agent] --> tools
   agent --> types
-  chat[nanobuild-chat] --> types
-  shell[nanobuild-shell] --> agent
+  chat[chat] --> types
+  shell[shell] --> agent
   shell --> chat
   shell --> sampler
   shell --> tools
@@ -399,22 +399,22 @@ flowchart BT
   bin --> mcp
 ```
 
-`PermissionHandle` is defined in `nanobuild-tools`. The binary crate injects the interactive or headless implementation into `SessionActor`. That is why `nanobuild` depends on `tools` without forming a cycle.
+`PermissionHandle` is defined in `tools`. The binary crate injects the interactive or headless implementation into `SessionActor`. That is why `nanobuild` depends on `tools` without forming a cycle.
 
 ## What each crate owns
 
 | Crate | Role |
 | --- | --- |
-| `nanobuild-types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
-| `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
-| `nanobuild-tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
-| `nanobuild-mcp` | MCP stdio/HTTP client, catalog, `McpRuntime` |
-| `nanobuild-agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
-| `nanobuild-chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
-| `nanobuild-shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
+| `types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
+| `sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
+| `tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
+| `mcp` | MCP stdio/HTTP client, catalog, `McpRuntime` |
+| `agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
+| `chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
+| `shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
 | `nanobuild` | CLI, config, session UI, headless `-p` |
 
-### `crates/nanobuild-types`
+### `crates/types`
 
 Internal conversation types plus one encoder per backend. Session code never branches on API shape.
 
@@ -435,7 +435,7 @@ tests/
 └── fixtures/{chat_completions,responses,messages}/
 ```
 
-### `crates/nanobuild-sampler`
+### `crates/sampler`
 
 Outbound HTTP. `submit(request_id, ConversationRequest)` is fire-and-forget; every `SamplingEvent` carries `request_id`.
 
@@ -448,7 +448,7 @@ src/
     └── messages.rs
 ```
 
-### `crates/nanobuild-tools`
+### `crates/tools`
 
 After permission preflight (parse, preview, deny, and prompts stay one-call-at-a-time in batch order), auto-allow reads (`read_file`, `list_dir`, `grep`) in the same batch overlap. Same-path writes/replaces are serialized; `bash` does not run concurrently with other mutating tools. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `search_replace` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `/rewind` does not restore workspace files. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
 
@@ -464,7 +464,7 @@ src/
     └── mod.rs
 ```
 
-### `crates/nanobuild-agent`
+### `crates/agent`
 
 ```text
 src/
@@ -474,7 +474,7 @@ src/
 └── prompt.rs      # builtin prompt, AGENTS.md from ~/.nanobuild then cwd → git root
 ```
 
-### `crates/nanobuild-chat`
+### `crates/chat`
 
 One actor per session. Every item is appended to JSONL after a successful flush. Missing `ToolResult`s for dangling `tool_calls` are filled as `interrupted` on load and on every `build_request`. JSONL and usage meta share `SCHEMA_VERSION = 2`.
 
@@ -486,7 +486,7 @@ src/
 └── session_id.rs   # cwd hash, UUIDv7 filenames, latest-by-mtime; rewind sidecar skipped
 ```
 
-### `crates/nanobuild-shell`
+### `crates/shell`
 
 Mailbox loop stays responsive. A `Prompt` spawns `RunningTurn`; `Cancel` / `Shutdown` are handled without inlining the whole turn.
 

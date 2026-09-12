@@ -251,7 +251,7 @@ action = "allow"
 
 本版本没有：MCP resources/prompts/sampling、MCP Apps、图像/音频原生转发、跨会话连接池，也不能用斜杠命令回写 MCP 配置。
 
-联合自动化验证（2026-09-09）：`cargo test -p nanobuild-shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `nanobuild_mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcps` reconnect、`/skills review`、Ctrl-C、clear/resume 和窄终端布局。
+联合自动化验证（2026-09-09）：`cargo test -p shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcps` reconnect、`/skills review`、Ctrl-C、clear/resume 和窄终端布局。
 
 ### Skill
 
@@ -339,14 +339,14 @@ nanobuild/
 ├── rust-toolchain.toml        # 钉死 1.85.0，带 rustfmt / clippy
 ├── rustfmt.toml
 ├── crates/                    # 全部库 crate 与二进制
-│   ├── nanobuild-types/
-│   ├── nanobuild-sampler/
-│   ├── nanobuild-tools/
-│   ├── nanobuild-mcp/
-│   ├── nanobuild-skills/
-│   ├── nanobuild-agent/
-│   ├── nanobuild-chat/
-│   ├── nanobuild-shell/
+│   ├── types/
+│   ├── sampler/
+│   ├── tools/
+│   ├── mcp/
+│   ├── skills/
+│   ├── agent/
+│   ├── chat/
+│   ├── shell/
 │   └── nanobuild/             # `nanobuild` 二进制
 └── docs/
     └── superpowers/
@@ -363,28 +363,28 @@ nanobuild/
 库 crate：
 
 ```text
-nanobuild-shell   → nanobuild-agent, nanobuild-chat, nanobuild-sampler,
-                    nanobuild-mcp, nanobuild-tools, nanobuild-types
-nanobuild-mcp     → nanobuild-tools, nanobuild-types
-nanobuild-agent   → nanobuild-tools, nanobuild-types
-nanobuild-tools   → nanobuild-types
-nanobuild-chat    → nanobuild-types
-nanobuild-sampler → nanobuild-types
+shell   → agent, chat, sampler,
+                    mcp, tools, types
+mcp     → tools, types
+agent   → tools, types
+tools   → types
+chat    → types
+sampler → types
 ```
 
 `nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `mcp` / `types` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
 
 ```mermaid
 flowchart BT
-  types[nanobuild-types]
-  sampler[nanobuild-sampler] --> types
-  tools[nanobuild-tools] --> types
-  mcp[nanobuild-mcp] --> tools
+  types[types]
+  sampler[sampler] --> types
+  tools[tools] --> types
+  mcp[mcp] --> tools
   mcp --> types
-  agent[nanobuild-agent] --> tools
+  agent[agent] --> tools
   agent --> types
-  chat[nanobuild-chat] --> types
-  shell[nanobuild-shell] --> agent
+  chat[chat] --> types
+  shell[shell] --> agent
   shell --> chat
   shell --> sampler
   shell --> tools
@@ -399,22 +399,22 @@ flowchart BT
   bin --> mcp
 ```
 
-`PermissionHandle` 的 trait 在 `nanobuild-tools`。二进制 crate 把会话界面或无头实现注入 `SessionActor`。因此 `nanobuild` 依赖 `tools` 但不会成环。
+`PermissionHandle` 的 trait 在 `tools`。二进制 crate 把会话界面或无头实现注入 `SessionActor`。因此 `nanobuild` 依赖 `tools` 但不会成环。
 
 ## 各 crate 职责
 
 | Crate | 职责 |
 | --- | --- |
-| `nanobuild-types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
-| `nanobuild-sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
-| `nanobuild-tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
-| `nanobuild-mcp` | MCP stdio/HTTP 客户端、目录、`McpRuntime` |
-| `nanobuild-agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
-| `nanobuild-chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
-| `nanobuild-shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
+| `types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
+| `sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
+| `tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
+| `mcp` | MCP stdio/HTTP 客户端、目录、`McpRuntime` |
+| `agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
+| `chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
+| `shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
 | `nanobuild` | CLI、配置、会话界面、无头 `-p` |
 
-### `crates/nanobuild-types`
+### `crates/types`
 
 内部对话类型 + 每种 backend 一个编码器。session 代码不按 API 形状分支。
 
@@ -435,7 +435,7 @@ tests/
 └── fixtures/{chat_completions,responses,messages}/
 ```
 
-### `crates/nanobuild-sampler`
+### `crates/sampler`
 
 出网 HTTP。`submit(request_id, ConversationRequest)` 是 fire-and-forget；每条 `SamplingEvent` 都带 `request_id`。
 
@@ -448,7 +448,7 @@ src/
     └── messages.rs
 ```
 
-### `crates/nanobuild-tools`
+### `crates/tools`
 
 权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`/rewind` 不会恢复工作区文件。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
 
@@ -464,7 +464,7 @@ src/
     └── mod.rs
 ```
 
-### `crates/nanobuild-agent`
+### `crates/agent`
 
 ```text
 src/
@@ -474,7 +474,7 @@ src/
 └── prompt.rs      # 内置 prompt；AGENTS.md 从 ~/.nanobuild 再从 cwd 走到 git 根
 ```
 
-### `crates/nanobuild-chat`
+### `crates/chat`
 
 一个会话一个 actor。每条 item 在 flush 成功后追加到 JSONL。缺 `ToolResult` 的 `tool_calls` 在加载和每次 `build_request` 时补成 `interrupted`。JSONL 与 usage meta 共用 `SCHEMA_VERSION = 2`。
 
@@ -486,7 +486,7 @@ src/
 └── session_id.rs   # cwd 哈希、UUIDv7 文件名、按 mtime 取最新；跳过 rewind sidecar
 ```
 
-### `crates/nanobuild-shell`
+### `crates/shell`
 
 邮箱循环始终可收命令。收到 `Prompt` 后启动 `RunningTurn`；`Cancel` / `Shutdown` 不必内联等待整轮 turn。
 
