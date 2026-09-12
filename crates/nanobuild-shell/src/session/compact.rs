@@ -245,8 +245,9 @@ async fn compact_full_replace(
         });
     };
 
+    let live_items = ctx.chat.items().await?;
     let new_items = match assemble_compacted_history(&items, &cleaned) {
-        Ok(new_items) => splice_session_meta(new_items, &items),
+        Ok(new_items) => splice_session_meta(new_items, &live_items),
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
                 message: "compaction failed: no system message in conversation history".into(),
@@ -535,7 +536,7 @@ mod tests {
     };
     use nanobuild_tools::AtomicPermission;
     use nanobuild_types::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Notify};
     use tokio::time::timeout;
 
     use crate::{SessionCommand, TurnOutcome};
@@ -1128,6 +1129,87 @@ mod tests {
         assert_eq!(
             nanobuild_chat::session_picker_title(&chat.path()).as_deref(),
             Some("Fix picker wrap")
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_session_meta_renamed_after_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(&"valid summary ".repeat(50), vec![]),
+            }],
+        }]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Old title".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("compact should start sampling");
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Renamed during compact".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+        release.notify_one();
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        let titles: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => meta.title.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            titles.contains(&"Renamed during compact"),
+            "compact must keep the rename pushed after snapshot: {titles:?}"
+        );
+        assert_eq!(
+            nanobuild_chat::session_picker_title(&chat.path()).as_deref(),
+            Some("Renamed during compact")
         );
     }
 }
