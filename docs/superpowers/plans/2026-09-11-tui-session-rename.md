@@ -22,9 +22,9 @@
 ### Task 1: `SessionMeta` variant + skip on encode/render/compact
 
 **Files:**
-- Modify: `crates/nanobuild-types/src/conversation.rs`
-- Modify: `crates/nanobuild-types/src/conversation/{chat_completions,messages,responses}.rs` (`SessionMeta(_) => None` / continue)
-- Modify: `crates/nanobuild-shell/src/session/compact.rs` — `format_item` must **omit** `SessionMeta` (do not emit an empty string; `pieces.join("\n")` would leave blank lines in the summarizer prompt). Filter metas out of the prefix text iterator.
+- Modify: `crates/types/src/conversation.rs`
+- Modify: `crates/types/src/conversation/{chat_completions,messages,responses}.rs` (`SessionMeta(_) => None` / continue)
+- Modify: `crates/shell/src/session/compact.rs` — `format_item` must **omit** `SessionMeta` (do not emit an empty string; `pieces.join("\n")` would leave blank lines in the summarizer prompt). Filter metas out of the prefix text iterator.
 - Modify: `crates/nanobuild/src/tui/transcript.rs` match arm: ignore
 - Modify: rewind candidate builder in `session_ui.rs` (skip)
 - Test: types encode test with a meta row in the middle; transcript replace_items does not panic; compact format does not contain the title text
@@ -61,7 +61,7 @@ JSON: `{"type":"session_meta","title":"Fix picker wrap","manual":true}` and `{"t
 ### Task 2: `session_picker_title`
 
 **Files:**
-- Modify: `crates/nanobuild-chat/src/session_preview.rs`
+- Modify: `crates/chat/src/session_preview.rs`
 - Modify: `crates/nanobuild/src/session_ui.rs` `resume_picker_entries` to use it
 - Test: `session_preview.rs`
 
@@ -87,7 +87,7 @@ JSON: `{"type":"session_meta","title":"Fix picker wrap","manual":true}` and `{"t
 
 **Files:**
 - Modify: `crates/nanobuild/src/input.rs`, `tui/slash.rs` (`BUILTIN_SLASH_NAMES` + COMMANDS)
-- Modify: `crates/nanobuild-chat/src/handle.rs` `push_item(SessionMeta)`
+- Modify: `crates/chat/src/handle.rs` `push_item(SessionMeta)`
 - Modify: `crates/nanobuild/src/session_ui.rs` handle slash: `/rename --reset` appends null title `manual: false`; `/rename Foo Bar` uses `strip_prefix("/rename")` rest (spaces preserved); toast `renamed` / `title reset`
 - Test: `input.rs`, `session_ui_tests.rs`
 
@@ -134,7 +134,7 @@ JSON: `{"type":"session_meta","title":"Fix picker wrap","manual":true}` and `{"t
 ### Task 5: Compact keeps `session_meta` + README
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/compact.rs` rewrite path — after building the compacted item list, splice **all original `SessionMeta` items** (original relative order) immediately after the System item
+- Modify: `crates/shell/src/session/compact.rs` rewrite path — after building the compacted item list, splice **all original `SessionMeta` items** (original relative order) immediately after the System item
 - Test: compact a chat that has user/assistant + a rename meta; JSONL/`items()` still contains the last meta title
 - Modify: `README.md`, `README.zh-CN.md`
 

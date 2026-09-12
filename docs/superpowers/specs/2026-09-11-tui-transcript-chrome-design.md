@@ -73,7 +73,7 @@ User / Assistant 块的标题行（角色名同一行）右侧或角色名后追
 | `used * 100 >= window * threshold` | `WRITING`（已有琥珀） |
 | 其它 | 今日 header 数字色 |
 
-`32768` 必须与 `nanobuild-shell` 的 `SUMMARY_BUDGET_RESERVE_TOKENS` 同源（抽成共享常量或测试锁定同一字面量），避免压缩预算改了颜色线没改。
+`32768` 必须与 `shell` 的 `SUMMARY_BUDGET_RESERVE_TOKENS` 同源（抽成共享常量或测试锁定同一字面量），避免压缩预算改了颜色线没改。
 
 ## 6. 8 行滚动条
 

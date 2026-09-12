@@ -102,13 +102,13 @@ SlashCommand::Model { id: Option<String> },
 ### Task 3: `SetModel` through session + sampler
 
 **Files:**
-- Modify: `crates/nanobuild-sampler/src/handle.rs` (`SamplerCommand::UpdateModel { model, context_window, max_completion_tokens }`)
-- Modify: `crates/nanobuild-sampler/src/actor.rs` (apply onto `config` after discovery finished; if `context_window`/`max_completion_tokens` Some, set runtime + overridden flags; if both None, keep window and optionally re-run discovery for the new id using existing discovery path)
-- Modify: `crates/nanobuild-shell/src/session/commands.rs` (`SessionCommand::SetModel { model, context_window, max_completion_tokens, respond_to: oneshot::Sender<Result<(), String>> }`)
-- Modify: `crates/nanobuild-shell/src/session/actor.rs` (busy → `Err("busy")`; else update `turn_ctx` provider_scope.model and sampler)
-- Modify: `crates/nanobuild-shell/src/session/handle.rs` (public `set_model` wrapper)
-- Modify: `crates/nanobuild-shell/src/session/mod.rs` / actor — `TurnCtx.provider_scope` is already a field; update it on the actor. Running turns already cloned it.
-- Test: `crates/nanobuild-shell/tests/turn_loop.rs` or a focused session test: idle SetModel then next prompt uses new model id in the encoded request; busy SetModel returns `busy`.
+- Modify: `crates/sampler/src/handle.rs` (`SamplerCommand::UpdateModel { model, context_window, max_completion_tokens }`)
+- Modify: `crates/sampler/src/actor.rs` (apply onto `config` after discovery finished; if `context_window`/`max_completion_tokens` Some, set runtime + overridden flags; if both None, keep window and optionally re-run discovery for the new id using existing discovery path)
+- Modify: `crates/shell/src/session/commands.rs` (`SessionCommand::SetModel { model, context_window, max_completion_tokens, respond_to: oneshot::Sender<Result<(), String>> }`)
+- Modify: `crates/shell/src/session/actor.rs` (busy → `Err("busy")`; else update `turn_ctx` provider_scope.model and sampler)
+- Modify: `crates/shell/src/session/handle.rs` (public `set_model` wrapper)
+- Modify: `crates/shell/src/session/mod.rs` / actor — `TurnCtx.provider_scope` is already a field; update it on the actor. Running turns already cloned it.
+- Test: `crates/shell/tests/turn_loop.rs` or a focused session test: idle SetModel then next prompt uses new model id in the encoded request; busy SetModel returns `busy`.
 
 **Interfaces:**
 - Consumes: catalog entry

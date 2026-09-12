@@ -23,7 +23,7 @@
 ### Task 1: Mention parse + attach reader
 
 **Files:**
-- Create: `crates/nanobuild-shell/src/session/mentions.rs` (`parse_file_mentions`, `attach_mentions`). `mod mentions` in `session/mod.rs`. Call from `turn.rs` only. TUI file listing is a separate module: `crates/nanobuild/src/tui/file_mentions.rs`.
+- Create: `crates/shell/src/session/mentions.rs` (`parse_file_mentions`, `attach_mentions`). `mod mentions` in `session/mod.rs`. Call from `turn.rs` only. TUI file listing is a separate module: `crates/nanobuild/src/tui/file_mentions.rs`.
 - Test: `mentions.rs`
 
 **Interfaces:**
@@ -128,7 +128,7 @@ Omit `lines` when no range.
 ### Task 4: Attach on the current User only
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/turn.rs` after persisting the User with **original** text, when building the sample request, clone items and append attach blocks to **that** User's `content` (the last user with this prompt_index) **in the request only**
+- Modify: `crates/shell/src/session/turn.rs` after persisting the User with **original** text, when building the sample request, clone items and append attach blocks to **that** User's `content` (the last user with this prompt_index) **in the request only**
 - Headless `-p` uses the same path
 - After `build_request_with_extension_context` in `turn.rs` (~line 464), clone `req.items`, find the User with this `prompt_index` (the one just pushed), append `"\n\n" + blocks` to that item's `content` **on the request only**. Persist already wrote the original `@path`.
 - Skips: add `SessionEvent::Notice { text: String }`. `TuiApp::apply_event` / session_ui: `Notice` → `view.toast(text, 2s)`. Do **not** use `SessionEvent::Error` — `apply_event` forwards it into transcript, not a toast.

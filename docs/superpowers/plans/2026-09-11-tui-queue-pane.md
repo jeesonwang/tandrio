@@ -22,9 +22,9 @@
 ### Task 1: Queue view + event payload
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/events.rs` `PromptQueueState`
+- Modify: `crates/shell/src/session/events.rs` `PromptQueueState`
 - Modify: `crates/nanobuild/src/session_ui.rs` `PromptQueueView`
-- Modify: `crates/nanobuild-shell/src/session/actor.rs` `publish_queue_state`
+- Modify: `crates/shell/src/session/actor.rs` `publish_queue_state`
 - Modify: every `PromptQueueState { queued_count` match in tests (`turn_loop.rs`, `session_ui.rs`, `transcript.rs`, `skills_cli.rs`, `session_ui_tests.rs`)
 
 **Interfaces:**
@@ -67,11 +67,11 @@ pub struct QueuedPromptView {
 ### Task 2: Queue commands + `Cancel.drop_queue`
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/commands.rs`
-- Modify: `crates/nanobuild-shell/src/session/actor.rs`
-- Modify: `crates/nanobuild-shell/src/session/handle.rs`
+- Modify: `crates/shell/src/session/commands.rs`
+- Modify: `crates/shell/src/session/actor.rs`
+- Modify: `crates/shell/src/session/handle.rs`
 - Modify: Ctrl+C path in `session_ui.rs` to pass `drop_queue: true`
-- Test: `crates/nanobuild-shell/tests/turn_loop.rs`
+- Test: `crates/shell/tests/turn_loop.rs`
 
 **Interfaces:**
 

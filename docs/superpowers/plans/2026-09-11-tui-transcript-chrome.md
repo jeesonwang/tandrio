@@ -4,7 +4,7 @@
 
 **Goal:** New User/Assistant rows store UTC `created_at` and show a local clock in replay; header token counts warn then error near compact/window limits; 8-row overlay cards draw a scrollbar when they have more than 8 rows.
 
-**Architecture:** Stamp time in `nanobuild-chat` persist `push`. Render clock in transcript user/assistant headers. Color only the `used / window` span in `paint_header`. Add `scrollbar_thumb` + gutter in `card.rs` and pass a narrower inner width from every `MAX_BODY_ROWS` list overlay.
+**Architecture:** Stamp time in `chat` persist `push`. Render clock in transcript user/assistant headers. Color only the `used / window` span in `paint_header`. Add `scrollbar_thumb` + gutter in `card.rs` and pass a narrower inner width from every `MAX_BODY_ROWS` list overlay.
 
 **Tech Stack:** Rust, serde JSONL, ratatui, workspace `chrono`.
 
@@ -24,10 +24,10 @@
 ### Task 1: `created_at` on User/Assistant + persist stamp
 
 **Files:**
-- Modify: `crates/nanobuild-types/src/conversation.rs` (`UserItem`, `AssistantItem`, `user` / `indexed_user` / `assistant` helpers)
-- Modify: `crates/nanobuild-chat/Cargo.toml` (add `chrono = { workspace = true }`)
-- Modify: `crates/nanobuild-chat/src/actor.rs` (`push` — stamp **before** `persistence.append`; there is no `persist::push`. Serializer is `write_item`.)
-- Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/nanobuild-shell/src/session/turn.rs`, `compact.rs`, `crates/nanobuild-chat/src/session_preview.rs` tests, `crates/nanobuild/src/tui/{app,transcript,render}.rs` tests, `crates/nanobuild-types/tests/*.rs`, `crates/nanobuild-shell/tests/skills_history.rs`
+- Modify: `crates/types/src/conversation.rs` (`UserItem`, `AssistantItem`, `user` / `indexed_user` / `assistant` helpers)
+- Modify: `crates/chat/Cargo.toml` (add `chrono = { workspace = true }`)
+- Modify: `crates/chat/src/actor.rs` (`push` — stamp **before** `persistence.append`; there is no `persist::push`. Serializer is `write_item`.)
+- Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/shell/src/session/turn.rs`, `compact.rs`, `crates/chat/src/session_preview.rs` tests, `crates/nanobuild/src/tui/{app,transcript,render}.rs` tests, `crates/types/tests/*.rs`, `crates/shell/tests/skills_history.rs`
 
 **Interfaces:**
 - Consumes: existing `ConversationItem` serde tag
@@ -35,7 +35,7 @@
 
 - [ ] **Step 1: Write the failing persist test**
 
-In `crates/nanobuild-chat/src/persist.rs` tests, after an append through `ChatStateHandle::push_user_message`:
+In `crates/chat/src/persist.rs` tests, after an append through `ChatStateHandle::push_user_message`:
 
 ```rust
 #[tokio::test]
@@ -63,11 +63,11 @@ fn old_user_json_without_created_at_still_loads() {
 
 Run **one filter per invocation** (cargo only accepts a single TESTNAME):
 
-`cargo test -p nanobuild-chat --lib push_user_message_writes_created_at -- --nocapture`
+`cargo test -p chat --lib push_user_message_writes_created_at -- --nocapture`
 
 then
 
-`cargo test -p nanobuild-chat --lib old_user_json_without_created_at_still_loads -- --nocapture`
+`cargo test -p chat --lib old_user_json_without_created_at_still_loads -- --nocapture`
 
 Put the tokio test on `ChatStateHandle` in `handle.rs` or `persist.rs` tests that already use the handle — not a fictional `ChatStateHandle::create`.
 
@@ -103,7 +103,7 @@ Run the two filters separately. Expected: PASS. Then `cargo test --workspace --l
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-types crates/nanobuild-chat crates/nanobuild-shell crates/nanobuild
+git add crates/types crates/chat crates/shell crates/nanobuild
 git commit -m "feat(chat): stamp created_at on persisted user and assistant rows"
 ```
 
@@ -183,9 +183,9 @@ git commit -m "feat(tui): show local clocks on user and assistant headers"
 ### Task 3: Header token warn/error colors
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/compact.rs` (`pub const SUMMARY_BUDGET_RESERVE_TOKENS`)
-- Modify: `crates/nanobuild-shell/src/session/mod.rs` (re-export)
-- Modify: `crates/nanobuild-shell/src/lib.rs` (re-export)
+- Modify: `crates/shell/src/session/compact.rs` (`pub const SUMMARY_BUDGET_RESERVE_TOKENS`)
+- Modify: `crates/shell/src/session/mod.rs` (re-export)
+- Modify: `crates/shell/src/lib.rs` (re-export)
 - Modify: `crates/nanobuild/src/tui/render.rs` (`token_usage_style` or similar)
 - Modify: `crates/nanobuild/src/tui/app.rs` (`paint_header` takes used/window/threshold; `TuiApp` already has `used_tokens`, `context_window`; add `auto_compact_threshold_percent: u8` default 85, set from sampler/session at startup)
 - Test: `crates/nanobuild/src/tui/app.rs` existing header tests + new color tests
@@ -211,7 +211,7 @@ fn token_usage_style_errors_at_95_percent() {
 #[test]
 fn token_usage_style_errors_when_reserve_exhausted_on_large_window() {
     let window = 256_000;
-    let used = window - nanobuild_shell::SUMMARY_BUDGET_RESERVE_TOKENS + 1;
+    let used = window - shell::SUMMARY_BUDGET_RESERVE_TOKENS + 1;
     assert_eq!(token_usage_style(used, window, 85), Some(ACCENT_ERROR));
 }
 
@@ -242,7 +242,7 @@ Expected: PASS. Existing `header.contains("12K")` still passes.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-shell/src/session/compact.rs crates/nanobuild-shell/src/session/mod.rs crates/nanobuild-shell/src/lib.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs
+git add crates/shell/src/session/compact.rs crates/shell/src/session/mod.rs crates/shell/src/lib.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs
 git commit -m "feat(tui): color header token counts at compact and window limits"
 ```
 
