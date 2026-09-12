@@ -22,8 +22,8 @@
 ### Task 1: `SessionMeta` variant + skip on encode/render/compact
 
 **Files:**
-- Modify: `crates/types/src/conversation.rs`
-- Modify: `crates/types/src/conversation/{chat_completions,messages,responses}.rs` (`SessionMeta(_) => None` / continue)
+- Modify: `crates/protocol/src/conversation.rs`
+- Modify: `crates/protocol/src/conversation/{chat_completions,messages,responses}.rs` (`SessionMeta(_) => None` / continue)
 - Modify: `crates/shell/src/session/compact.rs` — `format_item` must **omit** `SessionMeta` (do not emit an empty string; `pieces.join("\n")` would leave blank lines in the summarizer prompt). Filter metas out of the prefix text iterator.
 - Modify: `crates/nanobuild/src/tui/transcript.rs` match arm: ignore
 - Modify: rewind candidate builder in `session_ui.rs` (skip)

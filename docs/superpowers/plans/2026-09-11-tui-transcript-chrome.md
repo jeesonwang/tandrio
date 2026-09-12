@@ -24,10 +24,10 @@
 ### Task 1: `created_at` on User/Assistant + persist stamp
 
 **Files:**
-- Modify: `crates/types/src/conversation.rs` (`UserItem`, `AssistantItem`, `user` / `indexed_user` / `assistant` helpers)
+- Modify: `crates/protocol/src/conversation.rs` (`UserItem`, `AssistantItem`, `user` / `indexed_user` / `assistant` helpers)
 - Modify: `crates/chat/Cargo.toml` (add `chrono = { workspace = true }`)
 - Modify: `crates/chat/src/actor.rs` (`push` — stamp **before** `persistence.append`; there is no `persist::push`. Serializer is `write_item`.)
-- Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/shell/src/session/turn.rs`, `compact.rs`, `crates/chat/src/session_preview.rs` tests, `crates/nanobuild/src/tui/{app,transcript,render}.rs` tests, `crates/types/tests/*.rs`, `crates/shell/tests/skills_history.rs`
+- Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/shell/src/session/turn.rs`, `compact.rs`, `crates/chat/src/session_preview.rs` tests, `crates/nanobuild/src/tui/{app,transcript,render}.rs` tests, `crates/protocol/tests/*.rs`, `crates/shell/tests/skills_history.rs`
 
 **Interfaces:**
 - Consumes: existing `ConversationItem` serde tag
@@ -103,7 +103,7 @@ Run the two filters separately. Expected: PASS. Then `cargo test --workspace --l
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/types crates/chat crates/shell crates/nanobuild
+git add crates/protocol crates/chat crates/shell crates/nanobuild
 git commit -m "feat(chat): stamp created_at on persisted user and assistant rows"
 ```
 

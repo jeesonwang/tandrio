@@ -259,7 +259,7 @@ fn edit_headers_keep_running_and_failed_suffixes() {
 }
 ```
 
-`app.rs` 测试模块已有 `use types::InvocationOutcome;`，直接用 `InvocationOutcome::Failed`。
+`app.rs` 测试模块已有 `use protocol::InvocationOutcome;`，直接用 `InvocationOutcome::Failed`。
 
 Search 走 `tool_header_spans` 而不是 `painted_tool_status_header`，加一条对照以免改错函数：
 
