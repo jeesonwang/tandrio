@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use chat::{assemble_compacted_history, is_compactable, ChatError, CompactAssembleError};
-use sampler::estimate_request_token_budget;
 use protocol::{ConversationItem, ConversationRequest};
+use sampler::estimate_request_token_budget;
 use tokio_util::sync::CancellationToken;
 
 use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
@@ -247,7 +247,14 @@ async fn compact_full_replace(
 
     let live_items = ctx.chat.items().await?;
     let new_items = match assemble_compacted_history(&items, &cleaned) {
-        Ok(new_items) => splice_session_meta(new_items, &live_items),
+        Ok(new_items) => {
+            let mut new_items = splice_session_meta(new_items, &live_items);
+            protocol::apply_environment_context(
+                &mut new_items,
+                agent::render_current_environment_context(&ctx.cwd),
+            );
+            new_items
+        }
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
                 message: "compaction failed: no system message in conversation history".into(),
@@ -382,6 +389,9 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
 }
 
 fn format_item(item: &ConversationItem) -> Option<String> {
+    if item.is_environment_context() {
+        return None;
+    }
     match item {
         ConversationItem::System(s) => Some(format!("System: {}", s.content)),
         ConversationItem::User(u) => Some(format!("User: {}", u.content)),
@@ -530,14 +540,14 @@ mod tests {
 
     use agent::AgentDefinition;
     use chat::{ChatStateHandle, CONTINUATION_PREFIX};
+    use protocol::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
     use sampler::{
         scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent,
         ScriptedResponse,
     };
-    use tools::AtomicPermission;
-    use protocol::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
     use tokio::sync::{oneshot, Notify};
     use tokio::time::timeout;
+    use tools::AtomicPermission;
 
     use crate::{SessionCommand, TurnOutcome};
 
@@ -643,6 +653,60 @@ mod tests {
     }
 
     #[test]
+    fn format_omits_environment_context() {
+        let env = ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        assert!(format_item(&env).is_none());
+
+        let items = vec![
+            ConversationItem::system("sys"),
+            env,
+            ConversationItem::user("hi"),
+            ConversationItem::assistant("ok", vec![]),
+        ];
+        let text = flattened_text(&items);
+        assert!(!text.contains(protocol::ENVIRONMENT_CONTEXT_OPEN_TAG));
+        assert!(!text.contains("<cwd>"));
+        assert_eq!(text, "System: sys\nUser: hi\nAssistant: ok");
+        let formatted = format_prefix(&items, 10_000);
+        assert!(!formatted.contains(protocol::ENVIRONMENT_CONTEXT_OPEN_TAG));
+        assert_eq!(formatted, "System: sys\nUser: hi\nAssistant: ok");
+    }
+
+    #[test]
+    fn compact_places_env_immediately_after_system_even_with_session_meta() {
+        let assembled = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("last"),
+            ConversationItem::system_reminder("sum"),
+        ];
+        let original = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            }),
+            ConversationItem::user("last"),
+        ];
+        let mut items = splice_session_meta(assembled, &original);
+        protocol::apply_environment_context(
+            &mut items,
+            format!(
+                "{}\n<cwd>/repo</cwd>\n{}",
+                protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+                protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+            ),
+        );
+        assert!(matches!(&items[0], ConversationItem::System(_)));
+        assert!(items[1].is_environment_context());
+        assert!(matches!(&items[2], ConversationItem::SessionMeta(_)));
+        assert!(matches!(&items[3], ConversationItem::User(u) if u.content == "last"));
+    }
+
+    #[test]
     fn format_reasoning_uses_marker_and_omits_encrypted() {
         let item = ConversationItem::Reasoning(protocol::ReasoningItem {
             scope: protocol::ProviderScope::new(
@@ -663,21 +727,20 @@ mod tests {
 
     #[test]
     fn format_backend_tool_prefers_summary_then_name() {
-        let with_summary =
-            ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
-                scope: protocol::ProviderScope::new(
-                    protocol::ApiBackend::Responses,
-                    "openai",
-                    "gpt-test",
-                ),
-                id: "ws_1".into(),
-                name: "web_search_call".into(),
-                raw: protocol::ProviderRawItem::new(
-                    r#"{"type":"web_search_call","secret":"raw-sentinel"}"#.to_string(),
-                )
-                .unwrap(),
-                summary: Some("searched rust".into()),
-            });
+        let with_summary = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
+            scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::Responses,
+                "openai",
+                "gpt-test",
+            ),
+            id: "ws_1".into(),
+            name: "web_search_call".into(),
+            raw: protocol::ProviderRawItem::new(
+                r#"{"type":"web_search_call","secret":"raw-sentinel"}"#.to_string(),
+            )
+            .unwrap(),
+            summary: Some("searched rust".into()),
+        });
         let formatted = format_item(&with_summary).expect("backend tool is formatted");
         assert_eq!(formatted, "searched rust");
         assert!(!formatted.contains("raw-sentinel"));
@@ -974,9 +1037,10 @@ mod tests {
         );
         assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
         let items = chat.items().await.unwrap();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
+        assert!(items[1].is_environment_context());
         assert!(
-            matches!(&items[2], ConversationItem::SystemReminder(r) if r.content.contains("valid summary"))
+            matches!(&items[3], ConversationItem::SystemReminder(r) if r.content.contains("valid summary"))
         );
     }
 
@@ -1059,12 +1123,10 @@ mod tests {
         })
         .await
         .unwrap();
-        chat.push_item(ConversationItem::SessionMeta(
-            protocol::SessionMetaItem {
-                title: Some("Old title".into()),
-                manual: true,
-            },
-        ))
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Old title".into()),
+            manual: true,
+        }))
         .await
         .unwrap();
         chat.push_user_message("u2".into()).await.unwrap();
@@ -1075,12 +1137,10 @@ mod tests {
         })
         .await
         .unwrap();
-        chat.push_item(ConversationItem::SessionMeta(
-            protocol::SessionMetaItem {
-                title: Some("Fix picker wrap".into()),
-                manual: true,
-            },
-        ))
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Fix picker wrap".into()),
+            manual: true,
+        }))
         .await
         .unwrap();
 
@@ -1096,6 +1156,10 @@ mod tests {
 
         let items = chat.items().await.unwrap();
         assert!(matches!(&items[0], ConversationItem::System(_)));
+        assert!(
+            items[1].is_environment_context(),
+            "env must stay immediately after system: {items:?}"
+        );
         let metas: Vec<_> = items
             .iter()
             .filter_map(|item| match item {
@@ -1110,8 +1174,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("Old title"), Some("Fix picker wrap")]
         );
-        assert!(matches!(&items[1], ConversationItem::SessionMeta(_)));
         assert!(matches!(&items[2], ConversationItem::SessionMeta(_)));
+        assert!(matches!(&items[3], ConversationItem::SessionMeta(_)));
         assert_eq!(
             metas.last().and_then(|meta| meta.title.as_deref()),
             Some("Fix picker wrap")
@@ -1164,12 +1228,10 @@ mod tests {
         })
         .await
         .unwrap();
-        chat.push_item(ConversationItem::SessionMeta(
-            protocol::SessionMetaItem {
-                title: Some("Old title".into()),
-                manual: true,
-            },
-        ))
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Old title".into()),
+            manual: true,
+        }))
         .await
         .unwrap();
 
@@ -1181,12 +1243,10 @@ mod tests {
         timeout(Duration::from_secs(2), started.notified())
             .await
             .expect("compact should start sampling");
-        chat.push_item(ConversationItem::SessionMeta(
-            protocol::SessionMetaItem {
-                title: Some("Renamed during compact".into()),
-                manual: true,
-            },
-        ))
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Renamed during compact".into()),
+            manual: true,
+        }))
         .await
         .unwrap();
         release.notify_one();

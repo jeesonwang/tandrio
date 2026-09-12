@@ -86,10 +86,23 @@ pub struct ChatStateHandle {
 
 impl ChatStateHandle {
     pub async fn spawn(path: PathBuf, initial_system: String) -> ChatResult<Self> {
+        Self::spawn_with_environment(path, initial_system, None).await
+    }
+
+    pub async fn spawn_with_environment(
+        path: PathBuf,
+        initial_system: String,
+        environment: Option<String>,
+    ) -> ChatResult<Self> {
         let mut file = persist::open_private_create(&path).await?;
         persist::write_header(&mut file).await?;
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut file, &system).await?;
+        let mut items = vec![system];
+        if let Some(environment) = environment {
+            protocol::apply_environment_context(&mut items, environment);
+            persist::write_item(&mut file, &items[1]).await?;
+        }
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
@@ -98,18 +111,30 @@ impl ChatStateHandle {
         Ok(Self::start(
             path,
             persistence,
-            vec![system],
+            items,
             TokenLedger::default(),
             1,
         ))
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
+        Self::load_with_environment(path, current_system, None).await
+    }
+
+    pub async fn load_with_environment(
+        path: PathBuf,
+        current_system: String,
+        environment: Option<String>,
+    ) -> ChatResult<Self> {
         crate::rewind::recover_incomplete_rewind(&path).await?;
         let (version, mut items) = persist::read_jsonl(&path)?;
         let system_changed = persist::apply_current_system(&mut items, current_system);
+        let env_changed = match environment {
+            Some(environment) => protocol::apply_environment_context(&mut items, environment),
+            None => false,
+        };
         let repaired = persist::fill_missing_tool_results(&mut items);
-        let (file, format) = if system_changed || repaired > 0 {
+        let (file, format) = if system_changed || env_changed || repaired > 0 {
             (
                 persist::rewrite_jsonl(&path, &items).await?,
                 persist::PersistenceFormat::SchemaV2,

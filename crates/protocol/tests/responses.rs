@@ -90,6 +90,15 @@ fn runtime_options_bound_output() {
 }
 
 #[test]
+fn prompt_cache_key_is_omitted_when_unset_and_forwarded_when_set() {
+    let unset = encode_responses(&sample_req("{}", "")).unwrap();
+    assert!(unset.get("prompt_cache_key").is_none());
+
+    let set = encode_responses(&sample_req("{}", "").with_prompt_cache_key("session-abc")).unwrap();
+    assert_eq!(set["prompt_cache_key"], "session-abc");
+}
+
+#[test]
 fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
     let raw_json = r#"{ "type":"reasoning", "id":"rs_1", "encrypted_content":"enc-1", "summary":[{"type":"summary_text","text":"thought"}], "status":"completed", "unknown_future_field":"keep-me" }"#;
     let search_json = r#"{"type":"web_search_call","id":"ws_1","status":"completed","unknown_future_field":"keep-me"}"#;
@@ -115,6 +124,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         tools: vec![],
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+        prompt_cache_key: None,
     };
     let body = encode_responses(&req).unwrap();
     let input = body["input"].as_array().unwrap();
@@ -162,6 +172,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         tools: vec![],
         model: "model-b".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "model-b"),
+        prompt_cache_key: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -189,6 +200,7 @@ fn empty_id_only_reasoning_is_skipped() {
         tools: vec![],
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+        prompt_cache_key: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();

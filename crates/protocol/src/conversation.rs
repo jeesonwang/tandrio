@@ -296,6 +296,9 @@ pub struct ConversationRequest {
     pub tools: Vec<ToolSpec>,
     pub model: String,
     pub provider_scope: ProviderScope,
+    /// Sticky routing key for prompt-cache reuse. Only the Responses mapping sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 impl ConversationRequest {
@@ -313,7 +316,14 @@ impl ConversationRequest {
             tools,
             model: provider_scope.model.clone(),
             provider_scope,
+            prompt_cache_key: None,
         }
+    }
+
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.prompt_cache_key = (!key.is_empty()).then_some(key);
+        self
     }
 }
 
@@ -476,6 +486,9 @@ fn provider_state_meta(item: &ConversationItem) -> (&'static str, Option<String>
     }
 }
 
+pub const ENVIRONMENT_CONTEXT_OPEN_TAG: &str = "<environment_context>";
+pub const ENVIRONMENT_CONTEXT_CLOSE_TAG: &str = "</environment_context>";
+
 pub fn wrap_system_reminder(content: &str) -> String {
     if content.contains("<system-reminder>") {
         content.to_string()
@@ -538,6 +551,49 @@ impl ConversationItem {
             content: content.into(),
         })
     }
+
+    pub fn is_environment_context(&self) -> bool {
+        match self {
+            Self::User(user) => user
+                .content
+                .trim_start()
+                .starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG),
+            _ => false,
+        }
+    }
+}
+
+/// Insert or replace the harness-owned `<environment_context>` user message
+/// immediately after the first system item.
+pub fn apply_environment_context(items: &mut Vec<ConversationItem>, environment: String) -> bool {
+    let insert_at = items
+        .iter()
+        .position(|item| matches!(item, ConversationItem::System(_)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    if let Some(idx) = items
+        .iter()
+        .position(ConversationItem::is_environment_context)
+    {
+        let same = match &items[idx] {
+            ConversationItem::User(user) => user.content == environment,
+            _ => false,
+        };
+        if same && idx == insert_at {
+            return false;
+        }
+        items.remove(idx);
+        let at = if idx < insert_at {
+            insert_at.saturating_sub(1)
+        } else {
+            insert_at
+        };
+        items.insert(at, ConversationItem::user(environment));
+        true
+    } else {
+        items.insert(insert_at, ConversationItem::user(environment));
+        true
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +611,44 @@ mod tests {
 
     fn raw(json: &str) -> ProviderRawItem {
         ProviderRawItem::new(json.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn environment_context_user_is_detected_and_system_is_not() {
+        let env = ConversationItem::user(format!(
+            "{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<cwd>/repo</cwd>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+        ));
+        assert!(env.is_environment_context());
+        assert!(!ConversationItem::user("please fix the bug").is_environment_context());
+        assert!(!ConversationItem::system(
+            "<environment_context>\n<cwd>/repo</cwd>\n</environment_context>"
+        )
+        .is_environment_context());
+    }
+
+    #[test]
+    fn apply_environment_context_inserts_after_system_and_is_idempotent() {
+        let mut items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hello"),
+        ];
+        let env = format!(
+            "{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>macos</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+        );
+        assert!(apply_environment_context(&mut items, env.clone()));
+        assert!(items[1].is_environment_context());
+        assert!(!apply_environment_context(&mut items, env.clone()));
+        assert_eq!(items.len(), 3);
+        assert!(apply_environment_context(
+            &mut items,
+            format!(
+                "{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>linux</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+            )
+        ));
+        match &items[1] {
+            ConversationItem::User(user) => assert!(user.content.contains("<os>linux</os>")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

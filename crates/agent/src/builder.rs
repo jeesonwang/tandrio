@@ -5,7 +5,7 @@ use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
-use crate::prompt::{nanobuild_user_dir, render_system_prompt};
+use crate::prompt::{nanobuild_user_dir, render_environment_context, render_system_prompt};
 
 pub struct AgentBuilder {
     cwd: PathBuf,
@@ -34,9 +34,11 @@ impl AgentBuilder {
         }
         let now = chrono::Local::now().date_naive();
         let system_prompt = render_system_prompt(&self.cwd, &self.definition, now);
+        let environment_context = render_environment_context(&self.cwd, now);
         Agent {
             definition: self.definition,
             system_prompt,
+            environment_context,
             tools,
         }
     }

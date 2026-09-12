@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
+use protocol::{ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use skills::SkillCatalog;
 use tools::{git_root, startup_dir_chain, AGENTS_MD_FILENAME};
 
@@ -68,6 +69,13 @@ pub fn render_skill_catalog(catalog: &SkillCatalog) -> String {
 
 const MAX_BRANCH_CHARS: usize = 200;
 
+fn xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn current_shell() -> String {
     #[cfg(unix)]
     {
@@ -132,28 +140,31 @@ fn current_git_branch(cwd: &Path) -> Option<String> {
     Some(branch_from_head(&head))
 }
 
-fn format_runtime_context(cwd: &Path, now: NaiveDate) -> String {
-    let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let mut lines = vec![
-        format!("Working directory: {}", cwd_display.display()),
-        format!("OS: {}", std::env::consts::OS),
-        format!("Shell: {}", current_shell()),
-        format!("Date: {}", now.format("%Y-%m-%d")),
-    ];
-    if let Some(branch) = current_git_branch(cwd) {
-        lines.push(format!("Git branch: {branch}"));
-    }
-    lines.join("\n")
+pub fn render_current_environment_context(cwd: &Path) -> String {
+    render_environment_context(cwd, chrono::Local::now().date_naive())
 }
 
-pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: NaiveDate) -> String {
+pub fn render_environment_context(cwd: &Path, now: NaiveDate) -> String {
+    let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let mut body = format!(
+        "<cwd>{}</cwd>\n<os>{}</os>\n<shell>{}</shell>\n<current_date>{}</current_date>",
+        xml_text(&cwd_display.display().to_string()),
+        xml_text(std::env::consts::OS),
+        xml_text(&current_shell()),
+        now.format("%Y-%m-%d"),
+    );
+    if let Some(branch) = current_git_branch(cwd) {
+        body.push_str(&format!("\n<git_branch>{}</git_branch>", xml_text(&branch)));
+    }
+    format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n{body}\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}")
+}
+
+pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, _now: NaiveDate) -> String {
     let mut parts = Vec::new();
 
     if definition.prompt_mode == PromptMode::Extend {
         parts.push(BUILTIN_SYSTEM_PROMPT.to_string());
     }
-
-    parts.push(format_runtime_context(cwd, now));
 
     if definition.agents_md {
         let agents = collect_agents_md(cwd);

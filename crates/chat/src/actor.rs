@@ -375,8 +375,18 @@ async fn repair_and_build(
     let mut request_items = items.clone();
     attach_extension_context(&mut request_items, &extension_context);
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
+    let mut request = protocol::ConversationRequest::new(provider_scope, request_items, tools);
+    if let Some(path) = persistence.session_path() {
+        if let Some(key) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+        {
+            request.prompt_cache_key = Some(key.to_string());
+        }
+    }
     Ok(ChatRequest {
-        request: protocol::ConversationRequest::new(provider_scope, request_items, tools),
+        request,
         ledger: ledger.clone(),
     })
 }
@@ -780,11 +790,7 @@ mod tests {
         assert!(chat
             .build_request(
                 vec![],
-                protocol::ProviderScope::new(
-                    protocol::ApiBackend::ChatCompletions,
-                    "test",
-                    "m",
-                ),
+                protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "m",),
             )
             .await
             .is_err());

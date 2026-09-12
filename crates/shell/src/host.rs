@@ -9,10 +9,10 @@ use crate::session::{
 use agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use chat::ChatStateHandle;
 use mcp::McpServerConfig;
+use protocol::ProviderScope;
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
-use protocol::ProviderScope;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -190,9 +190,13 @@ impl AgentHost {
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let built = build_agent_and_bridge(cwd.clone(), definition);
         let chat = match resume_path {
-            Some(path) => ChatStateHandle::load(path, built.agent.system_prompt.clone())
-                .await
-                .map_err(|error| HostError::Resume(error.to_string()))?,
+            Some(path) => ChatStateHandle::load_with_environment(
+                path,
+                built.agent.system_prompt.clone(),
+                Some(built.agent.environment_context.clone()),
+            )
+            .await
+            .map_err(|error| HostError::Resume(error.to_string()))?,
             None => {
                 let home = dirs::home_dir().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "home directory not found")
@@ -200,7 +204,12 @@ impl AgentHost {
                 let dir = chat::sessions_dir(&home, &cwd)?;
                 chat::ensure_private_session_dir(&dir)?;
                 let (_id, path) = chat::create_session_file(&dir)?;
-                ChatStateHandle::spawn(path, built.agent.system_prompt.clone()).await?
+                ChatStateHandle::spawn_with_environment(
+                    path,
+                    built.agent.system_prompt.clone(),
+                    Some(built.agent.environment_context.clone()),
+                )
+                .await?
             }
         };
         let sampler = SamplerHandle::spawn(sampler);
@@ -241,8 +250,8 @@ mod tests {
     use super::*;
     use crate::SessionCommand;
     use agent::AgentDefinition;
-    use tools::AtomicPermission;
     use protocol::{ApiBackend, AuthScheme, ConversationItem};
+    use tools::AtomicPermission;
 
     fn unused_sampler(provider_scope: ProviderScope) -> SamplerConfig {
         SamplerConfig {

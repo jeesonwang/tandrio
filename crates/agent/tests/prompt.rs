@@ -6,9 +6,10 @@ use chrono::NaiveDate;
 use tempfile::tempdir;
 
 use agent::{
-    collect_agents_md_with_user_dir, render_system_prompt, AgentBuilder, AgentDefinition,
-    BUILTIN_SYSTEM_PROMPT,
+    collect_agents_md_with_user_dir, render_environment_context, render_system_prompt,
+    AgentBuilder, AgentDefinition, BUILTIN_SYSTEM_PROMPT,
 };
+use protocol::{ConversationItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use tools::ToolBridge;
 
 fn write(path: &Path, contents: &str) {
@@ -49,6 +50,17 @@ fn tool_descriptions_stay_small() {
         "tool descriptions grew past the budget: {}",
         joined.len()
     );
+}
+
+#[test]
+fn builder_puts_environment_context_on_agent_not_system() {
+    let tmp = tempdir().unwrap();
+    let agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin()).build();
+    assert!(agent
+        .environment_context
+        .starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG));
+    assert!(!agent.system_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
+    assert!(!agent.system_prompt.contains("<os>"));
 }
 
 #[test]
@@ -136,7 +148,7 @@ fn agents_md_prepends_user_dir_before_repo() {
 }
 
 #[test]
-fn render_includes_cwd_os_shell_and_date() {
+fn system_prompt_does_not_embed_runtime_environment() {
     let tmp = tempdir().unwrap();
     let cwd = tmp.path().canonicalize().unwrap();
     let s = render_system_prompt(
@@ -144,17 +156,38 @@ fn render_includes_cwd_os_shell_and_date() {
         &AgentDefinition::builtin(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
-    let prefix = format!(
-        "Working directory: {}\nOS: {}\nShell: ",
-        cwd.display(),
-        std::env::consts::OS
-    );
-    assert!(s.contains(&prefix), "missing runtime context:\n{s}");
-    assert!(s.contains("\nDate: 2026-08-18"), "missing date:\n{s}");
+    assert!(s.contains("You are nanobuild, a CLI coding assistant in a git checkout."));
+    assert!(!s.contains("Working directory:"), "{s}");
+    assert!(!s.contains(ENVIRONMENT_CONTEXT_OPEN_TAG), "{s}");
+    assert!(!s.contains(&format!("OS: {}", std::env::consts::OS)), "{s}");
+}
+
+#[test]
+fn environment_context_is_a_user_message_with_os_shell_cwd_date() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let s = render_environment_context(&cwd, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
     assert!(
-        !s.contains("Git branch:"),
-        "no-git workspace should omit branch:\n{s}"
+        s.starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG),
+        "expected environment_context wrapper:\n{s}"
     );
+    assert!(
+        s.contains(ENVIRONMENT_CONTEXT_CLOSE_TAG),
+        "expected closing tag:\n{s}"
+    );
+    assert!(s.contains(&format!("<cwd>{}</cwd>", cwd.display())), "{s}");
+    assert!(
+        s.contains(&format!("<os>{}</os>", std::env::consts::OS)),
+        "{s}"
+    );
+    assert!(s.contains("<shell>"), "{s}");
+    assert!(s.contains("<current_date>2026-08-18</current_date>"), "{s}");
+    assert!(!s.contains("<git_branch>"), "no-git omits branch:\n{s}");
+    assert!(
+        !s.contains("<git_status>"),
+        "environment_context must not dump git status:\n{s}"
+    );
+    assert!(ConversationItem::user(s).is_environment_context());
 }
 
 #[test]
@@ -171,9 +204,8 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     full.prompt_mode = agent::PromptMode::Full;
     let full_prompt = render_system_prompt(&cwd, &full, date);
     assert!(!full_prompt.contains(blurb));
-    assert!(full_prompt.contains("Working directory:"));
-    assert!(full_prompt.contains(&format!("OS: {}", std::env::consts::OS)));
-    assert!(full_prompt.contains("2026-08-18"));
+    assert!(full_prompt.contains("# AGENTS.md"));
+    assert!(!full_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
 }
 
 #[test]
@@ -186,13 +218,9 @@ fn render_includes_git_branch_from_head() {
         "ref: refs/heads/feature-x\n",
     );
 
-    let s = render_system_prompt(
-        &root,
-        &AgentDefinition::builtin(),
-        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
-    );
+    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
     assert!(
-        s.contains("Git branch: feature-x"),
+        s.contains("<git_branch>feature-x</git_branch>"),
         "expected branch from .git/HEAD:\n{s}"
     );
 }
@@ -210,13 +238,9 @@ fn render_includes_git_branch_from_gitdir_file() {
     );
     write(&git_dir.join("HEAD"), "ref: refs/heads/worktree-branch\n");
 
-    let s = render_system_prompt(
-        &root,
-        &AgentDefinition::builtin(),
-        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
-    );
+    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
     assert!(
-        s.contains("Git branch: worktree-branch"),
+        s.contains("<git_branch>worktree-branch</git_branch>"),
         "expected branch from gitdir file:\n{s}"
     );
 }
@@ -231,15 +255,37 @@ fn render_marks_detached_head() {
         "0123456789abcdef0123456789abcdef01234567\n",
     );
 
-    let s = render_system_prompt(
-        &root,
-        &AgentDefinition::builtin(),
-        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
-    );
+    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
     assert!(
-        s.contains("Git branch: detached"),
+        s.contains("<git_branch>detached</git_branch>"),
         "expected detached marker:\n{s}"
     );
+}
+
+#[test]
+fn environment_context_omits_git_status_for_real_repo() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&root)
+        .output()
+        .expect("git init");
+    if !init.status.success() {
+        return;
+    }
+    write(&root.join("tracked.txt"), "hello\n");
+    let _ = std::process::Command::new("git")
+        .args(["add", "tracked.txt"])
+        .current_dir(&root)
+        .status();
+    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
+    assert!(
+        !s.contains("<git_status>"),
+        "environment_context must not dump git status:\n{s}"
+    );
+    assert!(!s.contains("tracked.txt"), "{s}");
 }
 
 #[test]

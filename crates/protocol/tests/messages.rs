@@ -120,9 +120,62 @@ fn system_reminder_encodes_as_wrapped_user() {
     );
     let got = encode_messages(&req).unwrap();
     assert_eq!(got["messages"][0]["role"], "user");
-    let content = got["messages"][0]["content"].as_str().unwrap();
-    assert!(content.contains("<system-reminder>"));
-    assert!(content.contains("stop looping"));
+    let content = &got["messages"][0]["content"];
+    let text = content
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| content[0]["text"].as_str().unwrap().to_string());
+    assert!(text.contains("<system-reminder>"));
+    assert!(text.contains("stop looping"));
+}
+
+#[test]
+fn prompt_cache_key_is_never_forwarded() {
+    let got = encode_messages(
+        &make_req("grok-4", base_items("{}"), vec![]).with_prompt_cache_key("session-abc"),
+    )
+    .unwrap();
+    assert!(got.get("prompt_cache_key").is_none());
+}
+
+#[test]
+fn cache_control_marks_system_last_tool_and_conversation() {
+    let req = make_req(
+        "grok-4",
+        base_items(r#"{"target_file":"a.rs"}"#),
+        vec![
+            ToolSpec {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            ToolSpec {
+                name: "grep".into(),
+                description: "Search".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        ],
+    );
+    let got = encode_messages(&req).unwrap();
+    let system = got["system"]
+        .as_array()
+        .expect("system becomes cached blocks");
+    assert_eq!(system[0]["type"], "text");
+    assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+    let tools = got["tools"].as_array().unwrap();
+    assert!(tools[0].get("cache_control").is_none());
+    assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
+    let encoded = got.to_string();
+    let markers = encoded.matches(r#""cache_control""#).count();
+    assert!(
+        markers >= 3,
+        "expected system + last tool + conversation breakpoints, got {markers}: {encoded}"
+    );
+    assert!(
+        markers <= 4,
+        "Anthropic rejects more than 4 breakpoints, got {markers}: {encoded}"
+    );
+    assert!(got.get("prompt_cache_key").is_none());
 }
 
 #[test]
@@ -152,6 +205,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         tools: vec![],
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -160,10 +214,8 @@ fn reasoning_signature_replays_as_thinking_block() {
     assert_eq!(content[0]["type"], "thinking");
     assert_eq!(content[0]["thinking"], "thinking");
     assert_eq!(content[0]["signature"], "sig-1");
-    assert_eq!(
-        content[1],
-        serde_json::json!({"type": "text", "text": "answer"})
-    );
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(content[1]["text"], "answer");
 }
 
 #[test]
@@ -183,6 +235,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         tools: vec![],
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -208,6 +261,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         tools: vec![],
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -232,6 +286,7 @@ fn text_only_reasoning_is_skipped() {
         tools: vec![],
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -266,12 +321,18 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         tools: vec![],
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[0]["content"], "hi");
+    let first = &messages[0]["content"];
+    let first_text = first
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| first[0]["text"].as_str().unwrap().to_string());
+    assert_eq!(first_text, "hi");
     assert_eq!(messages[1]["role"], "assistant");
     let content = messages[1]["content"].as_array().unwrap();
     assert_eq!(content[0]["type"], "thinking");
@@ -282,7 +343,12 @@ fn reasoning_merges_into_assistant_before_tool_results() {
     assert_eq!(messages[2]["content"][0]["type"], "tool_result");
     assert_eq!(messages[2]["content"][0]["tool_use_id"], "c1");
     assert_eq!(messages[3]["role"], "user");
-    assert_eq!(messages[3]["content"], "next");
+    let last = &messages[3]["content"];
+    let last_text = last
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| last[0]["text"].as_str().unwrap().to_string());
+    assert_eq!(last_text, "next");
 }
 
 #[test]
@@ -298,6 +364,7 @@ fn user_images_encode_as_content_parts() {
         tools: vec![],
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
     };
     let body = encode_messages(&req).unwrap();
     let content = body["messages"][0]["content"].as_array().unwrap();
@@ -305,11 +372,6 @@ fn user_images_encode_as_content_parts() {
         content[0],
         serde_json::json!({"type": "text", "text": "look"})
     );
-    assert_eq!(
-        content[1],
-        serde_json::json!({
-            "type": "image",
-            "source": {"type": "url", "url": "https://x/i.png"}
-        })
-    );
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["url"], "https://x/i.png");
 }

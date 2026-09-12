@@ -2,7 +2,8 @@ use chat::{create_session_file, cwd_hash, ChatStateHandle};
 use protocol::conversation::messages::encode_messages;
 use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
-    SessionMetaItem, ToolCall, ToolResultItem, ToolSpec,
+    SessionMetaItem, ToolCall, ToolResultItem, ToolSpec, ENVIRONMENT_CONTEXT_CLOSE_TAG,
+    ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 use sha2::{Digest, Sha256};
 
@@ -31,6 +32,52 @@ fn cwd_hash_is_16_hex_of_canonical_sha256() {
     let digest = Sha256::digest(canon.to_str().unwrap().as_bytes());
     let expected: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     assert_eq!(hash, expected);
+}
+
+#[tokio::test]
+async fn spawn_with_environment_writes_user_prefix_after_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let env =
+        format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>macos</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
+    let chat =
+        ChatStateHandle::spawn_with_environment(path.clone(), "sys".into(), Some(env.clone()))
+            .await
+            .unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(matches!(&items[0], ConversationItem::System(s) if s.content == "sys"));
+    assert!(items[1].is_environment_context());
+    chat.push_user_message("hi".into()).await.unwrap();
+    let items = conversation_items_on_disk(&path);
+    assert_eq!(items.len(), 3);
+    assert!(items[1].is_environment_context());
+    match &items[2] {
+        ConversationItem::User(user) => assert_eq!(user.content, "hi"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn load_refreshes_environment_context_after_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let old =
+        format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>macos</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
+    ChatStateHandle::spawn_with_environment(path.clone(), "old-sys".into(), Some(old))
+        .await
+        .unwrap();
+    let new_env =
+        format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>linux</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
+    let chat =
+        ChatStateHandle::load_with_environment(path, "new-sys".into(), Some(new_env.clone()))
+            .await
+            .unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(matches!(&items[0], ConversationItem::System(s) if s.content == "new-sys"));
+    match &items[1] {
+        ConversationItem::User(user) => assert_eq!(user.content, new_env),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -279,6 +326,7 @@ async fn build_request_order_is_system_then_history() {
         .unwrap()
         .request;
     assert_eq!(req.model, "grok");
+    assert_eq!(req.prompt_cache_key.as_deref(), Some("s"));
     assert_eq!(req.tools, tools);
     assert_eq!(req.items.len(), 4);
     assert_eq!(req.items[0], ConversationItem::system("sys"));

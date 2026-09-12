@@ -83,6 +83,30 @@ fn system_reminder_encodes_as_wrapped_user() {
 }
 
 #[test]
+fn environment_context_encodes_as_bare_user_not_system_reminder() {
+    let env =
+        format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>macos</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
+    let req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user(env.clone()),
+            ConversationItem::user("fix the bug"),
+        ],
+        vec![],
+    );
+    let got = encode_chat_completions(&req).unwrap();
+    assert_eq!(got["messages"][0]["role"], "system");
+    assert_eq!(got["messages"][1]["role"], "user");
+    assert_eq!(got["messages"][1]["content"], env);
+    assert!(!got["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<system-reminder>"));
+    assert_eq!(got["messages"][2]["content"], "fix the bug");
+}
+
+#[test]
 fn runtime_options_request_usage_and_bound_output() {
     let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), true).unwrap();
     assert_eq!(got["stream_options"]["include_usage"], true);
@@ -95,6 +119,19 @@ fn stream_options_can_be_disabled() {
     let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), false).unwrap();
     assert!(got.get("stream_options").is_none());
     assert_eq!(got["max_tokens"], 4096);
+}
+
+#[test]
+fn prompt_cache_key_is_never_forwarded() {
+    let unset = encode_chat_completions(&sample_req("{}")).unwrap();
+    assert!(unset.get("prompt_cache_key").is_none());
+
+    let set =
+        encode_chat_completions(&sample_req("{}").with_prompt_cache_key("session-abc")).unwrap();
+    assert!(
+        set.get("prompt_cache_key").is_none(),
+        "Chat Completions must not send prompt_cache_key: {set}"
+    );
 }
 
 #[test]
@@ -163,6 +200,7 @@ fn opaque_items_are_skipped_entirely() {
         tools: vec![],
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
+        prompt_cache_key: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -188,6 +226,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         tools: vec![],
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
+        prompt_cache_key: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();

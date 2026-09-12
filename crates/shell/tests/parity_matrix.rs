@@ -5,21 +5,21 @@ use std::time::Duration;
 use agent::AgentDefinition;
 use chat::rewind::{load_points, rewind_points_path};
 use chat::{list_session_paths, ChatStateHandle};
-use sampler::{scripted_handle, MessagesAccumulator, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, RewindReport, SessionCommand, SessionWiring, TurnOutcome};
-use tools::{
-    default_sensitive_rules, preview_summary, AtomicPermission, BashEnforcement, PermissionPolicy,
-    PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, ToolAccess,
-    ToolContext, WritePathGuard,
-};
 use protocol::conversation::messages::encode_messages;
 use protocol::{
     ApiBackend, ConversationItem, ConversationRequest, ConversationResponse, ProviderScope,
     ReasoningItem, TokenUsage, ToolCall, UsageCompleteness,
 };
+use sampler::{scripted_handle, MessagesAccumulator, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, RewindReport, SessionCommand, SessionWiring, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tools::{
+    default_sensitive_rules, preview_summary, AtomicPermission, BashEnforcement, PermissionPolicy,
+    PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, ToolAccess,
+    ToolContext, WritePathGuard,
+};
 use uuid::Uuid;
 
 fn messages_scope() -> ProviderScope {
@@ -163,10 +163,7 @@ async fn compact_and_wait(handle: &shell::SessionHandle) -> Result<bool, String>
         .unwrap()
 }
 
-async fn rewind_and_wait(
-    handle: &shell::SessionHandle,
-    target: Option<u64>,
-) -> RewindReport {
+async fn rewind_and_wait(handle: &shell::SessionHandle, target: Option<u64>) -> RewindReport {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Rewind {
         target,
@@ -639,7 +636,7 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() {
     assert!(matches!(rewound.first(), Some(ConversationItem::System(_))));
     assert!(!rewound
         .iter()
-        .any(|item| matches!(item, ConversationItem::User(_))));
+        .any(|item| matches!(item, ConversationItem::User(_)) && !item.is_environment_context()));
 }
 
 #[tokio::test]

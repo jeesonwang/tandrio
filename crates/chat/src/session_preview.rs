@@ -117,6 +117,9 @@ fn skip_rest_of_line(reader: &mut impl BufRead) -> std::io::Result<()> {
 }
 
 fn user_turn_title(item: &ConversationItem) -> Option<String> {
+    if item.is_environment_context() {
+        return None;
+    }
     let ConversationItem::User(user) = item else {
         return None;
     };
@@ -212,6 +215,23 @@ mod tests {
     #[test]
     fn system_only_is_unused() {
         assert!(conversation_is_unused(&[ConversationItem::system("sys")]));
+    }
+
+    #[test]
+    fn environment_context_user_is_not_a_real_user_turn() {
+        let env = ConversationItem::user(format!(
+            "{}<cwd>/repo</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        assert!(!conversation_has_user_turn(&[
+            ConversationItem::system("sys"),
+            env.clone(),
+        ]));
+        assert!(conversation_is_unused(&[
+            ConversationItem::system("sys"),
+            env,
+        ]));
     }
 
     #[tokio::test]

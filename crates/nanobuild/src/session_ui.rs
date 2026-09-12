@@ -5,18 +5,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
 use agent::AgentDefinition;
+use futures::StreamExt;
 use mcp::{McpServerInfo, McpServerStatus};
+use protocol::{ConversationItem, SessionMetaItem};
 use sampler::SamplerConfig;
 use shell::{
     AgentHost, HostError, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
     SessionHandle, SessionWiring,
 };
 use skills::{SkillDiagnostic, SkillInfo};
-use tools::PermissionDecision;
-use protocol::{ConversationItem, SessionMetaItem};
 use tokio::sync::{mpsc, oneshot};
+use tools::PermissionDecision;
 
 use crate::config::{
     load_model_catalog, write_skills_disabled, ModelCatalogEntry, ModelCatalogLoad,
@@ -275,6 +275,9 @@ pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> Re
 
 fn first_user_title_from_items(items: &[ConversationItem]) -> Option<String> {
     items.iter().find_map(|item| {
+        if item.is_environment_context() {
+            return None;
+        }
         let ConversationItem::User(user) = item else {
             return None;
         };
@@ -479,6 +482,7 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
     items
         .iter()
         .filter_map(|item| match item {
+            ConversationItem::User(user) if item.is_environment_context() => None,
             ConversationItem::User(user) => Some(RewindPick {
                 prompt_index: user.prompt_index?,
                 preview: rewind_preview(&user.content),
@@ -3189,12 +3193,12 @@ mod tests {
         load_config, session_policy_from_app_config, ApiBackend, AuthScheme, Cli, EnvSnapshot,
     };
     use clap::Parser;
+    use protocol::ProviderScope;
     use sampler::derive_provider_scope;
     use shell::session_event_channel;
-    use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
-    use protocol::ProviderScope;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::timeout;
+    use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
 
     fn dummy_session_handle() -> (SessionHandle, mpsc::UnboundedReceiver<SessionCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -4180,6 +4184,22 @@ id = "grok-3"
             rename_overlay_from(&missing, &[ConversationItem::user("first user in memory")]);
         assert_eq!(overlay.buffer, "first user in memory");
         assert_eq!(overlay.cursor, "first user in memory".len());
+
+        let env = ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let overlay = rename_overlay_from(
+            &missing,
+            &[
+                ConversationItem::system("sys"),
+                env,
+                ConversationItem::user("real prompt"),
+            ],
+        );
+        assert_eq!(overlay.buffer, "real prompt");
+        assert_eq!(overlay.cursor, "real prompt".len());
     }
 
     #[test]
@@ -4246,6 +4266,34 @@ id = "grok-3"
 
         let (_tx, rx) = oneshot::channel();
         assert!(session_busy(&queue, &Some(rx), &idle_rewind));
+    }
+
+    #[test]
+    fn rewind_picks_skip_environment_context() {
+        let env = ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let items = vec![
+            ConversationItem::system("sys"),
+            env,
+            ConversationItem::indexed_user("first turn", 1),
+            ConversationItem::indexed_user("second turn", 2),
+        ];
+        assert_eq!(
+            rewind_picks_from_items(&items),
+            vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "second turn".into(),
+                },
+            ]
+        );
     }
 
     #[test]

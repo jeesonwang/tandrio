@@ -142,5 +142,99 @@ pub fn encode_messages_with_options(
             }))
             .collect::<Vec<_>>());
     }
+    apply_cache_control(&mut body);
     Ok(body)
+}
+
+fn ephemeral_cache_control() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+fn mark_message_cache_breakpoint(msg: &mut Value) -> bool {
+    let Some(content) = msg.get_mut("content") else {
+        return false;
+    };
+    if let Some(text) = content.as_str() {
+        let text = text.to_string();
+        *content = json!([{
+            "type": "text",
+            "text": text,
+            "cache_control": ephemeral_cache_control(),
+        }]);
+        return true;
+    }
+    let Some(blocks) = content.as_array_mut() else {
+        return false;
+    };
+    for block in blocks.iter_mut().rev() {
+        let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "thinking" || ty == "redacted_thinking" {
+            continue;
+        }
+        if block.is_object() {
+            block["cache_control"] = ephemeral_cache_control();
+            return true;
+        }
+    }
+    false
+}
+
+/// Anthropic allows at most four `cache_control` breakpoints. Prefix order is
+/// tools → system → messages, so the last tool and system cover the stable
+/// harness prefix; two conversation marks cover the previous turn and the tip.
+fn apply_cache_control(body: &mut Value) {
+    const MAX_BREAKPOINTS: usize = 4;
+    let mut used = 0usize;
+
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        if let Some(last) = tools.last_mut() {
+            if last.is_object() {
+                last["cache_control"] = ephemeral_cache_control();
+                used += 1;
+            }
+        }
+    }
+
+    if used < MAX_BREAKPOINTS {
+        if let Some(system) = body.get("system").and_then(Value::as_str) {
+            if !system.is_empty() {
+                let text = system.to_string();
+                body["system"] = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": ephemeral_cache_control(),
+                }]);
+                used += 1;
+            }
+        }
+    }
+
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if used >= MAX_BREAKPOINTS || messages.is_empty() {
+        return;
+    }
+
+    let tip = (0..messages.len())
+        .rev()
+        .find(|&i| mark_message_cache_breakpoint(&mut messages[i]));
+    used += usize::from(tip.is_some());
+    if used >= MAX_BREAKPOINTS {
+        return;
+    }
+    let Some(tip) = tip else {
+        return;
+    };
+    let prev = messages[..tip]
+        .iter()
+        .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("assistant"))
+        .and_then(|assistant| {
+            messages[..assistant]
+                .iter()
+                .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
+        });
+    if let Some(prev) = prev {
+        mark_message_cache_breakpoint(&mut messages[prev]);
+    }
 }

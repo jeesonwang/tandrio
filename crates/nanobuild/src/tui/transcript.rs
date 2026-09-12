@@ -4,15 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
+use protocol::{
+    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
+};
 use shell::{SessionEvent, TurnOutcome};
 use tools::{
     history_summary, mcp_header_summary, mcp_status_label, sanitize_display_text,
     sanitize_restored_display, sanitize_skill_display, skill_header_summary, skill_status_label,
     ListRow, SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES, SKILL_STATUS_LOADED,
     SKILL_STATUS_LOADING,
-};
-use protocol::{
-    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -408,11 +408,7 @@ impl TranscriptModel {
         self.upsert_permission_card(name, summary, None, None);
     }
 
-    pub fn set_permission_preview(
-        &mut self,
-        name: &str,
-        preview: &tools::PermissionPreview,
-    ) {
+    pub fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.upsert_permission_card(
             name,
             &preview.summary,
@@ -563,6 +559,7 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_) => {}
+                ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
                     entries.push(user_entry_from_item(self.alloc_id(), user, now_local));
                 }
@@ -1522,8 +1519,8 @@ mod tests {
     use super::*;
     use crate::tui::render::render_entry;
     use chrono::TimeZone;
-    use tools::{ExecuteDisplay, ToolDisplayData};
     use protocol::{ApiBackend, ProviderScope, ReasoningItem};
+    use tools::{ExecuteDisplay, ToolDisplayData};
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::Local::now()
@@ -3626,6 +3623,33 @@ mod tests {
     }
 
     #[test]
+    fn replace_items_ignores_environment_context() {
+        let mut t = TranscriptModel::default();
+        let env = ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        t.replace_items(&[
+            ConversationItem::system("sys"),
+            env,
+            ConversationItem::user("real prompt"),
+            ConversationItem::assistant("ok", vec![]),
+        ]);
+        assert_eq!(t.entries().len(), 2);
+        assert!(
+            matches!(&t.entries()[0], TranscriptEntry::User { text, .. } if text == "real prompt")
+        );
+        assert!(matches!(
+            &t.entries()[1],
+            TranscriptEntry::Assistant { text, .. } if text == "ok"
+        ));
+        let dumped = format!("{:?}", t.entries());
+        assert!(!dumped.contains("<environment_context>"));
+        assert!(!dumped.contains("<cwd>"));
+    }
+
+    #[test]
     fn replace_items_ignores_session_meta() {
         let mut t = TranscriptModel::default();
         t.replace_items(&[
@@ -4514,14 +4538,8 @@ mod tests {
         let id = t.entries()[0].id();
         t.set_collapsed(id, false);
         let rendered = render_entry(&t.entries()[0], 80).join("\n");
-        assert!(
-            rendered.contains(tools::MCP_UNKNOWN_RESULT),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(tools::MCP_REWIND_NOTE),
-            "{rendered}"
-        );
+        assert!(rendered.contains(tools::MCP_UNKNOWN_RESULT), "{rendered}");
+        assert!(rendered.contains(tools::MCP_REWIND_NOTE), "{rendered}");
     }
 
     fn skill_invocation(body_preview: &str, truncated: bool) -> SkillInvocationDisplay {

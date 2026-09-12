@@ -116,6 +116,15 @@ pub fn encode_responses_with_options(
     if let Some(max_tokens) = max_completion_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
+    if req.provider_scope.backend.forwards_prompt_cache_key() {
+        if let Some(key) = req
+            .prompt_cache_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+        {
+            body["prompt_cache_key"] = json!(key);
+        }
+    }
     Ok(body)
 }
 

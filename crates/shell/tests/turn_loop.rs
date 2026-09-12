@@ -10,6 +10,9 @@ use tokio::time::timeout;
 
 use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
+use protocol::{
+    ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+};
 use sampler::{
     scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
     ScriptedResponse,
@@ -20,9 +23,6 @@ use shell::{
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
-};
-use protocol::{
-    ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 
 fn test_wiring() -> SessionWiring {
@@ -933,19 +933,25 @@ async fn context_overflow_compacts_once_then_resamples() {
     );
     let items = chat.items().await.unwrap();
     assert!(matches!(items.first(), Some(ConversationItem::System(_))));
+    assert!(
+        items
+            .get(1)
+            .is_some_and(ConversationItem::is_environment_context),
+        "compact must re-apply env immediately after system: {items:?}"
+    );
     assert!(matches!(
-        items.get(1),
+        items.get(2),
         Some(ConversationItem::User(u)) if u.content == "go"
     ));
     assert!(matches!(
-        items.get(2),
+        items.get(3),
         Some(ConversationItem::SystemReminder(r))
             if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
     ));
     let users: Vec<_> = items
         .iter()
         .filter_map(|i| match i {
-            ConversationItem::User(u) => Some(u.content.as_str()),
+            ConversationItem::User(u) if !i.is_environment_context() => Some(u.content.as_str()),
             _ => None,
         })
         .collect();
@@ -1123,9 +1129,10 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
         .unwrap();
     assert_eq!(compacted, Ok(true));
     let items = chat.items().await.unwrap();
-    assert_eq!(items.len(), 3);
+    assert_eq!(items.len(), 4);
+    assert!(items[1].is_environment_context());
     assert!(matches!(
-        &items[1],
+        &items[2],
         ConversationItem::User(u) if u.content == "only" && u.prompt_index == Some(1)
     ));
     assert!(!items

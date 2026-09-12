@@ -9,14 +9,15 @@ pub enum CompactAssembleError {
 }
 
 pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
-    items
-        .iter()
-        .rposition(|item| matches!(item, ConversationItem::User(_)))
+    items.iter().rposition(|item| {
+        matches!(item, ConversationItem::User(_)) && !item.is_environment_context()
+    })
 }
 
 pub fn is_compactable(items: &[ConversationItem]) -> bool {
     let last_user = last_user_index(items);
     items.iter().enumerate().any(|(i, item)| match item {
+        ConversationItem::User(_) if item.is_environment_context() => false,
         ConversationItem::User(_) => last_user != Some(i),
         ConversationItem::Assistant(_)
         | ConversationItem::ToolResult(_)
@@ -137,6 +138,32 @@ mod tests {
         assert!(!out
             .iter()
             .any(|i| matches!(i, ConversationItem::User(u) if u.content == "u1")));
+    }
+
+    #[test]
+    fn environment_prefix_is_not_a_real_user_turn() {
+        let env = ConversationItem::user(format!(
+            "{}<cwd>/repo</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        assert!(!is_compactable(&[
+            ConversationItem::system("sys"),
+            env.clone(),
+        ]));
+        assert!(!is_compactable(&[
+            ConversationItem::system("sys"),
+            env.clone(),
+            ConversationItem::indexed_user("u1", 1),
+        ]));
+        assert_eq!(
+            last_user_index(&[
+                ConversationItem::system("sys"),
+                env,
+                ConversationItem::indexed_user("u1", 1),
+            ]),
+            Some(2)
+        );
     }
 
     #[test]
