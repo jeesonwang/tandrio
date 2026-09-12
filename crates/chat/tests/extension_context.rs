@@ -1,5 +1,5 @@
 use chat::{estimate_items_tokens, ChatStateHandle};
-use types::{ApiBackend, ConversationItem, ProviderScope, TokenUsage, UsageCompleteness};
+use protocol::{ApiBackend, ConversationItem, ProviderScope, TokenUsage, UsageCompleteness};
 
 fn scope() -> ProviderScope {
     ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok")

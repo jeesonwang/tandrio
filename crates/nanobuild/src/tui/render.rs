@@ -2223,7 +2223,7 @@ mod tests {
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
-    use types::{ConversationItem, InvocationOutcome};
+    use protocol::{ConversationItem, InvocationOutcome};
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
@@ -3038,10 +3038,10 @@ mod tests {
     #[test]
     fn expanded_thought_without_text_is_unavailable() {
         let mut t = TranscriptModel::default();
-        t.replace_items(&[types::ConversationItem::Reasoning(
-            types::ReasoningItem {
-                scope: types::ProviderScope::new(
-                    types::ApiBackend::Responses,
+        t.replace_items(&[protocol::ConversationItem::Reasoning(
+            protocol::ReasoningItem {
+                scope: protocol::ProviderScope::new(
+                    protocol::ApiBackend::Responses,
                     "test",
                     "test-model",
                 ),
@@ -4845,11 +4845,11 @@ diff --git a/script.sql b/script.sql
     #[test]
     fn user_skill_command_is_copyable_without_body() {
         let mut t = TranscriptModel::default();
-        t.replace_items(&[ConversationItem::User(types::UserItem {
+        t.replace_items(&[ConversationItem::User(protocol::UserItem {
             content: "B".repeat(200 * 1024),
             images: Vec::new(),
             prompt_index: Some(1),
-            skill_invocation: Some(types::SkillInvocationDisplay {
+            skill_invocation: Some(protocol::SkillInvocationDisplay {
                 version: 1,
                 name: "review".into(),
                 source: "project".into(),

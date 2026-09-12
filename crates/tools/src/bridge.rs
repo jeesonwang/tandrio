@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use types::ToolSpec;
+use protocol::ToolSpec;
 
 use ignore::gitignore::Gitignore;
 

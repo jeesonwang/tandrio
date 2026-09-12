@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use types::conversation::chat_completions::encode_chat_completions_with_options;
-use types::conversation::messages::encode_messages_with_options;
-use types::conversation::responses::encode_responses_with_options;
-use types::{
+use protocol::conversation::chat_completions::encode_chat_completions_with_options;
+use protocol::conversation::messages::encode_messages_with_options;
+use protocol::conversation::responses::encode_responses_with_options;
+use protocol::{
     ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, StopReason,
 };
 use tokio::sync::{broadcast, mpsc};

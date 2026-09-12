@@ -1,4 +1,4 @@
-use types::AuthScheme;
+use protocol::AuthScheme;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{RequestBuilder, Url};
 

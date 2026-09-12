@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tools::ToolDisplayData;
-use types::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
+use protocol::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
 
 use super::commands::{ExtensionOperationKind, TurnPreparation};

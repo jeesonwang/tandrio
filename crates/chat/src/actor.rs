@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use types::{ConversationItem, TokenUsage};
+use protocol::{ConversationItem, TokenUsage};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -359,8 +359,8 @@ async fn repair_and_build(
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
-    tools: Vec<types::ToolSpec>,
-    provider_scope: types::ProviderScope,
+    tools: Vec<protocol::ToolSpec>,
+    provider_scope: protocol::ProviderScope,
     extension_context: String,
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
@@ -376,7 +376,7 @@ async fn repair_and_build(
     attach_extension_context(&mut request_items, &extension_context);
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     Ok(ChatRequest {
-        request: types::ConversationRequest::new(provider_scope, request_items, tools),
+        request: protocol::ConversationRequest::new(provider_scope, request_items, tools),
         ledger: ledger.clone(),
     })
 }
@@ -780,8 +780,8 @@ mod tests {
         assert!(chat
             .build_request(
                 vec![],
-                types::ProviderScope::new(
-                    types::ApiBackend::ChatCompletions,
+                protocol::ProviderScope::new(
+                    protocol::ApiBackend::ChatCompletions,
                     "test",
                     "m",
                 ),

@@ -9,7 +9,7 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 skills = { path = "../skills" }
 tools = { path = "../tools" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 
 [dev-dependencies]
 skills = { path = "../skills" }

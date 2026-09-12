@@ -11,7 +11,7 @@ use chat::ChatStateHandle;
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SessionCommand, SessionHandle, TurnOutcome};
 use skills::{SkillDiagnosticKind, MAX_SKILL_DEPTH};
-use types::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
+use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
 use tokio::time::timeout;
 
 fn empty_cli() -> Cli {

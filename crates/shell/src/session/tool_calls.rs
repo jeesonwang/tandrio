@@ -8,7 +8,7 @@ use tools::{
     ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
     WritePathGuard, MCP_STATUS_RUNNING,
 };
-use types::{
+use protocol::{
     ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
 };
 use tokio::sync::mpsc;
@@ -988,7 +988,7 @@ mod tests {
         AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
         PermissionRule, RuleAction, RuleTool, SessionPolicy, ToolBridge,
     };
-    use types::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
+    use protocol::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
 

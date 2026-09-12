@@ -9,7 +9,7 @@ use shell::{
     SessionWiring, TurnOutcome,
 };
 use tools::AtomicPermission;
-use types::{ApiBackend, ConversationResponse, ProviderScope};
+use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
@@ -97,7 +97,7 @@ async fn get_items_returns_system_and_user() {
     let items = handle.items().await.expect("items");
     assert!(items
         .iter()
-        .any(|item| matches!(item, types::ConversationItem::User(_))));
+        .any(|item| matches!(item, protocol::ConversationItem::User(_))));
 }
 
 #[tokio::test]

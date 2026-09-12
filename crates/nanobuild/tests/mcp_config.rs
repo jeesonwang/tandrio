@@ -15,7 +15,7 @@ use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedRes
 use shell::{
     AgentHost, SamplerConfig, SessionCommand, SessionHandle, SessionWiring, TurnOutcome,
 };
-use types::{ConversationResponse, ProviderScope, ToolCall};
+use protocol::{ConversationResponse, ProviderScope, ToolCall};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 

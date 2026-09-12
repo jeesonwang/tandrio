@@ -70,7 +70,7 @@ pub enum SessionCommand {
         respond_to: oneshot::Sender<RewindReport>,
     },
     GetItems {
-        respond_to: oneshot::Sender<Result<Vec<types::ConversationItem>, String>>,
+        respond_to: oneshot::Sender<Result<Vec<protocol::ConversationItem>, String>>,
     },
     Delete {
         respond_to: oneshot::Sender<Result<(), String>>,

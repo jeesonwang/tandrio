@@ -1,4 +1,4 @@
-use types::ToolCall;
+use protocol::ToolCall;
 
 pub(crate) const MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS: u32 = 16;
 pub(crate) const NUDGE_AFTER_IDENTICAL_TOOL_CALLS: u32 = 8;
@@ -103,7 +103,7 @@ mod tests {
         MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS, MAX_CONSECUTIVE_TRUE_NOOPS,
         NUDGE_AFTER_IDENTICAL_TOOL_CALLS,
     };
-    use types::ToolCall;
+    use protocol::ToolCall;
 
     fn call(name: &str, arguments: &str) -> ToolCall {
         ToolCall {

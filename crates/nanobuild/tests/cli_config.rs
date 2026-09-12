@@ -13,7 +13,7 @@ use chat::ChatStateHandle;
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
 use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
-use types::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
+use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 

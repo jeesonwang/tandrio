@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use types::ToolSpec;
+use protocol::ToolSpec;
 
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 

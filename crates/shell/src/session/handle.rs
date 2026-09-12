@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use chat::ChatStateHandle;
 use skills::SkillInfo;
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
-use types::{ConversationItem, ToolSpec};
+use protocol::{ConversationItem, ToolSpec};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{

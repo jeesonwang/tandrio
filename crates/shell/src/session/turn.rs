@@ -11,7 +11,7 @@ use tools::{
     bounded_display_text, sanitize_display_text, PermissionDecision, PolicyVerdict, ToolAccess,
     TOOL_DISPLAY_VERSION,
 };
-use types::{
+use protocol::{
     validate_provider_state_limits, ConversationItem, ConversationResponse, InvocationOutcome,
     InvocationPhase, SkillInvocationDisplay, UserItem,
 };
@@ -870,7 +870,7 @@ mod tests {
         scripted_handle, scripted_handle_with_limits, SamplingEvent, ScriptedResponse,
     };
     use tools::AtomicPermission;
-    use types::{
+    use protocol::{
         ApiBackend, AssistantItem, BackendToolCallItem, ConversationItem, ConversationResponse,
         ProviderRawItem, ProviderScope, ReasoningItem, TokenUsage, UsageCompleteness,
         MAX_PROVIDER_ITEM_BYTES,
@@ -1559,7 +1559,7 @@ mod tests {
             ),
             "first request must attach current file: {first_users:?}"
         );
-        let encoded = types::encode_chat_completions(&requests[0]).unwrap();
+        let encoded = protocol::encode_chat_completions(&requests[0]).unwrap();
         assert!(
             encoded["messages"].as_array().is_some_and(|messages| {
                 messages.iter().any(|message| {

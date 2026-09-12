@@ -5,7 +5,7 @@ use tools::{
     mcp_display, mcp_header_summary, mcp_status_label, ErasedTool, McpResultPreview, ToolContext,
     ToolRunResult,
 };
-use types::{InvocationOutcome, ToolSpec};
+use protocol::{InvocationOutcome, ToolSpec};
 
 use crate::client::McpClient;
 use crate::config::McpError;

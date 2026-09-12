@@ -12,7 +12,7 @@ mcp = { path = "../mcp" }
 sampler = { path = "../sampler" }
 skills = { path = "../skills" }
 tools = { path = "../tools" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -23,7 +23,7 @@ uuid = { workspace = true }
 async-trait = { workspace = true }
 libc = "0.2"
 sampler = { path = "../sampler", features = ["test-util"] }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 schemars = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }

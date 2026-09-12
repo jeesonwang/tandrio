@@ -2,7 +2,7 @@ use std::fmt;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
-use types::ConversationItem;
+use protocol::ConversationItem;
 use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -600,7 +600,7 @@ mod tests {
         let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
         let assistant = serde_json::to_string(&ConversationItem::assistant(
             "",
-            vec![types::ToolCall {
+            vec![protocol::ToolCall {
                 id: "c1".into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
@@ -608,7 +608,7 @@ mod tests {
         ))
         .unwrap();
         let meta = serde_json::to_string(&ConversationItem::SessionMeta(
-            types::SessionMetaItem {
+            protocol::SessionMetaItem {
                 title: Some("Busy rename".into()),
                 manual: true,
             },
@@ -655,7 +655,7 @@ mod tests {
         let chat = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
             .await
             .unwrap();
-        chat.push_assistant(types::AssistantItem {
+        chat.push_assistant(protocol::AssistantItem {
             content: "ok".into(),
             tool_calls: vec![],
             created_at: None,
@@ -816,9 +816,9 @@ mod tests {
         let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
             .unwrap();
-        chat.record_usage(Some(types::TokenUsage {
+        chat.record_usage(Some(protocol::TokenUsage {
             total_tokens: Some(1),
-            completeness: types::UsageCompleteness::Complete,
+            completeness: protocol::UsageCompleteness::Complete,
             ..Default::default()
         }))
         .await
@@ -856,9 +856,9 @@ mod tests {
         let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
             .unwrap();
-        chat.record_usage(Some(types::TokenUsage {
+        chat.record_usage(Some(protocol::TokenUsage {
             total_tokens: Some(1),
-            completeness: types::UsageCompleteness::Complete,
+            completeness: protocol::UsageCompleteness::Complete,
             ..Default::default()
         }))
         .await

@@ -23,7 +23,7 @@ sampler = { path = "../sampler" }
 shell = { path = "../shell" }
 skills = { path = "../skills" }
 tools = { path = "../tools" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 ratatui = { workspace = true }
 serde = { workspace = true }
 syntect = { workspace = true }
@@ -47,7 +47,7 @@ sampler = { path = "../sampler", features = ["test-util"] }
 shell = { path = "../shell" }
 skills = { path = "../skills" }
 tools = { path = "../tools" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

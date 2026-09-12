@@ -264,7 +264,7 @@ mod tests {
 
     use chrono::Local;
     use shell::SessionEvent;
-    use types::InvocationOutcome;
+    use protocol::InvocationOutcome;
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 

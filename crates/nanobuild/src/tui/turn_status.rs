@@ -888,7 +888,7 @@ mod tests {
         status.apply_event(
             &SessionEvent::ToolPhaseChanged {
                 call_id: "c1".into(),
-                phase: types::InvocationPhase::AwaitingPermission,
+                phase: protocol::InvocationPhase::AwaitingPermission,
             },
             t0,
         );
@@ -903,7 +903,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
-                outcome: types::InvocationOutcome::Succeeded,
+                outcome: protocol::InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -926,7 +926,7 @@ mod tests {
         status.apply_event(
             &SessionEvent::SkillInvocationUpdated {
                 prompt_id: "p1".into(),
-                phase: Some(types::InvocationPhase::Running),
+                phase: Some(protocol::InvocationPhase::Running),
                 outcome: None,
                 display: None,
                 error: None,

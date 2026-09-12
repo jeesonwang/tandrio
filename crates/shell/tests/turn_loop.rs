@@ -21,7 +21,7 @@ use shell::{
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
 };
-use types::{
+use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 

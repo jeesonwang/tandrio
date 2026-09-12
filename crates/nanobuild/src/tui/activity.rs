@@ -222,7 +222,7 @@ mod tests {
 
     use chrono::Local;
     use shell::{SessionEvent, TurnOutcome};
-    use types::InvocationOutcome;
+    use protocol::InvocationOutcome;
 
     use super::super::transcript::{EntryId, TranscriptEntry, TranscriptModel};
     use super::*;

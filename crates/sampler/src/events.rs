@@ -1,4 +1,4 @@
-use types::{ConversationResponse, ProviderStateError};
+use protocol::{ConversationResponse, ProviderStateError};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

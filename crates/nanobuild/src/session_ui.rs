@@ -15,7 +15,7 @@ use shell::{
 };
 use skills::{SkillDiagnostic, SkillInfo};
 use tools::PermissionDecision;
-use types::{ConversationItem, SessionMetaItem};
+use protocol::{ConversationItem, SessionMetaItem};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{
@@ -3192,7 +3192,7 @@ mod tests {
     use sampler::derive_provider_scope;
     use shell::session_event_channel;
     use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
-    use types::ProviderScope;
+    use protocol::ProviderScope;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::timeout;
 
@@ -4253,7 +4253,7 @@ id = "grok-3"
         let items = vec![
             ConversationItem::system("sys"),
             ConversationItem::indexed_user("first turn", 1),
-            ConversationItem::SessionMeta(types::SessionMetaItem {
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
             }),

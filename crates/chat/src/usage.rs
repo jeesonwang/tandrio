@@ -1,4 +1,4 @@
-use types::{ConversationItem, TokenUsage, UsageCompleteness};
+use protocol::{ConversationItem, TokenUsage, UsageCompleteness};
 use serde::{Deserialize, Serialize};
 
 use crate::persist;

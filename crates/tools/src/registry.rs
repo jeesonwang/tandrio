@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use skills::{prepare_skill_call, InvocationSource, PreparedSkillCall, SkillCatalog};
-use types::ToolSpec;
+use protocol::ToolSpec;
 
 use crate::dispatch::ErasedTool;
 use crate::rules::{accesses_for, ToolAccess};

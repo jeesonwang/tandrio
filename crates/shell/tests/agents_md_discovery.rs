@@ -16,7 +16,7 @@ use shell::{
     AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
 };
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use types::{
+use protocol::{
     encode_chat_completions, ApiBackend, ConversationItem, ConversationRequest,
     ConversationResponse, ProviderScope, ToolCall,
 };
@@ -336,7 +336,7 @@ async fn multi_tool_batch_keeps_tool_results_contiguous_before_agents_md_reminde
         .position(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_calls.len() == 2))
         .expect("assistant with two tool calls");
     let after = &items[assistant_at + 1..];
-    let batch_results: Vec<&types::ToolResultItem> = after
+    let batch_results: Vec<&protocol::ToolResultItem> = after
         .iter()
         .take_while(|item| matches!(item, ConversationItem::ToolResult(_)))
         .map(|item| match item {
@@ -470,7 +470,7 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
         .position(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_calls.len() == 2))
         .expect("assistant with two tool calls");
     let after = &items[assistant_at + 1..];
-    let batch_results: Vec<&types::ToolResultItem> = after
+    let batch_results: Vec<&protocol::ToolResultItem> = after
         .iter()
         .take_while(|item| matches!(item, ConversationItem::ToolResult(_)))
         .map(|item| match item {

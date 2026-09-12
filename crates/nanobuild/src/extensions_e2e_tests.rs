@@ -10,7 +10,7 @@ use chat::ChatStateHandle;
 use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SessionEvent, SessionWiring};
-use types::{
+use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 use tokio::sync::mpsc;

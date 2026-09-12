@@ -12,10 +12,10 @@ use shell::{
 };
 use skills::{discover, DiscoveryRoots, SkillCatalog, SkillsConfig};
 use tools::{AtomicPermission, ToolBridge, ToolContext};
-use types::conversation::chat_completions::encode_chat_completions;
-use types::conversation::messages::encode_messages;
-use types::conversation::responses::encode_responses;
-use types::{
+use protocol::conversation::chat_completions::encode_chat_completions;
+use protocol::conversation::messages::encode_messages;
+use protocol::conversation::responses::encode_responses;
+use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ConversationResponse,
     InvocationOutcome, ProviderScope, SkillInvocationDisplay, ToolCall, ToolResultItem, UserItem,
 };

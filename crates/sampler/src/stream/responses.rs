@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use types::{
+use protocol::{
     validate_provider_state_limits, ApiBackend, BackendToolCallItem, ConversationItem,
     ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem,
     StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,

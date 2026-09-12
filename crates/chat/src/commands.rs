@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use types::{ConversationItem, ConversationRequest, ProviderScope, TokenUsage, ToolSpec};
+use protocol::{ConversationItem, ConversationRequest, ProviderScope, TokenUsage, ToolSpec};
 use tokio::sync::oneshot;
 
 use crate::usage::TokenLedger;

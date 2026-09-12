@@ -10,7 +10,7 @@ globset = { workspace = true }
 ignore = { workspace = true }
 libc = "0.2"
 skills = { path = "../skills" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 regex = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

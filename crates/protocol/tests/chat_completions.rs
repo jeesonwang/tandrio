@@ -1,7 +1,7 @@
-use ::types::conversation::chat_completions::{
+use protocol::conversation::chat_completions::{
     encode_chat_completions, encode_chat_completions_with_options,
 };
-use ::types::*;
+use protocol::*;
 
 fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
     ProviderScope::new(backend, provider_id, model)

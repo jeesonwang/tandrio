@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 tools = { path = "../tools" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

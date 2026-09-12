@@ -2,7 +2,7 @@ pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
-use types::{ApiBackend, ConversationItem, TokenUsage, ToolCall, UsageCompleteness};
+use protocol::{ApiBackend, ConversationItem, TokenUsage, ToolCall, UsageCompleteness};
 
 pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 

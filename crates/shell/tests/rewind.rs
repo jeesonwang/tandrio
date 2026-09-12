@@ -13,7 +13,7 @@ use shell::{
     TurnOutcome,
 };
 use tools::AtomicPermission;
-use types::{
+use protocol::{
     ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 use tokio::sync::oneshot;

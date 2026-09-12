@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use chat::{assemble_compacted_history, is_compactable, ChatError, CompactAssembleError};
 use sampler::estimate_request_token_budget;
-use types::{ConversationItem, ConversationRequest};
+use protocol::{ConversationItem, ConversationRequest};
 use tokio_util::sync::CancellationToken;
 
 use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
@@ -535,7 +535,7 @@ mod tests {
         ScriptedResponse,
     };
     use tools::AtomicPermission;
-    use types::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
+    use protocol::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
     use tokio::sync::{oneshot, Notify};
     use tokio::time::timeout;
 
@@ -571,7 +571,7 @@ mod tests {
         let prefix = vec![
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "call-1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -591,7 +591,7 @@ mod tests {
         let prefix = vec![
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "call-1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn format_omits_session_meta_title() {
         let title = "Fix picker wrap";
-        let meta = ConversationItem::SessionMeta(types::SessionMetaItem {
+        let meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some(title.into()),
             manual: true,
         });
@@ -644,9 +644,9 @@ mod tests {
 
     #[test]
     fn format_reasoning_uses_marker_and_omits_encrypted() {
-        let item = ConversationItem::Reasoning(types::ReasoningItem {
-            scope: types::ProviderScope::new(
-                types::ApiBackend::Messages,
+        let item = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::Messages,
                 "anthropic",
                 "claude-test",
             ),
@@ -664,15 +664,15 @@ mod tests {
     #[test]
     fn format_backend_tool_prefers_summary_then_name() {
         let with_summary =
-            ConversationItem::BackendToolCall(types::BackendToolCallItem {
-                scope: types::ProviderScope::new(
-                    types::ApiBackend::Responses,
+            ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
+                scope: protocol::ProviderScope::new(
+                    protocol::ApiBackend::Responses,
                     "openai",
                     "gpt-test",
                 ),
                 id: "ws_1".into(),
                 name: "web_search_call".into(),
-                raw: types::ProviderRawItem::new(
+                raw: protocol::ProviderRawItem::new(
                     r#"{"type":"web_search_call","secret":"raw-sentinel"}"#.to_string(),
                 )
                 .unwrap(),
@@ -682,15 +682,15 @@ mod tests {
         assert_eq!(formatted, "searched rust");
         assert!(!formatted.contains("raw-sentinel"));
 
-        let name_only = ConversationItem::BackendToolCall(types::BackendToolCallItem {
-            scope: types::ProviderScope::new(
-                types::ApiBackend::Responses,
+        let name_only = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
+            scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::Responses,
                 "openai",
                 "gpt-test",
             ),
             id: "ws_2".into(),
             name: "web_search_call".into(),
-            raw: types::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.to_string())
+            raw: protocol::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.to_string())
                 .unwrap(),
             summary: None,
         });
@@ -745,7 +745,7 @@ mod tests {
             ConversationItem::user("u"),
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "old".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -754,7 +754,7 @@ mod tests {
             ConversationItem::tool_result("old", "Y".repeat(200)),
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "new".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -778,7 +778,7 @@ mod tests {
             ConversationItem::user("keep me"),
             ConversationItem::assistant(
                 "said",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c".into(),
                     name: "bash".into(),
                     arguments: "{\"cmd\":\"secret\"}".into(),
@@ -1060,7 +1060,7 @@ mod tests {
         .await
         .unwrap();
         chat.push_item(ConversationItem::SessionMeta(
-            types::SessionMetaItem {
+            protocol::SessionMetaItem {
                 title: Some("Old title".into()),
                 manual: true,
             },
@@ -1076,7 +1076,7 @@ mod tests {
         .await
         .unwrap();
         chat.push_item(ConversationItem::SessionMeta(
-            types::SessionMetaItem {
+            protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
             },
@@ -1165,7 +1165,7 @@ mod tests {
         .await
         .unwrap();
         chat.push_item(ConversationItem::SessionMeta(
-            types::SessionMetaItem {
+            protocol::SessionMetaItem {
                 title: Some("Old title".into()),
                 manual: true,
             },
@@ -1182,7 +1182,7 @@ mod tests {
             .await
             .expect("compact should start sampling");
         chat.push_item(ConversationItem::SessionMeta(
-            types::SessionMetaItem {
+            protocol::SessionMetaItem {
                 title: Some("Renamed during compact".into()),
                 manual: true,
             },

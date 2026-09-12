@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use types::{
+use protocol::{
     validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
     ProviderScope, ProviderStateError, ReasoningItem, StopReason, TokenUsage, ToolCall,
     MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,

@@ -4,7 +4,7 @@ use sampler::{
     derive_provider_scope, ChatCompletionsAccumulator, SamplerConfig, SamplerHandle, SamplingError,
     SamplingEvent,
 };
-use types::{
+use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
     UsageCompleteness,
 };
@@ -60,7 +60,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
 fn req() -> ConversationRequest {
     ConversationRequest::new(
         ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
-        vec![types::ConversationItem::user("hi")],
+        vec![protocol::ConversationItem::user("hi")],
         vec![],
     )
 }

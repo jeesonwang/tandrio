@@ -1,5 +1,5 @@
 use mcp::render_result;
-use types::InvocationOutcome;
+use protocol::InvocationOutcome;
 use rmcp::model::{
     AudioContent, CallToolResult, ContentBlock, ImageContent, Resource, ResourceContents,
 };

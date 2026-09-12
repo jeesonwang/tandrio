@@ -12,8 +12,8 @@ use tools::{
     PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, ToolAccess,
     ToolContext, WritePathGuard,
 };
-use types::conversation::messages::encode_messages;
-use types::{
+use protocol::conversation::messages::encode_messages;
+use protocol::{
     ApiBackend, ConversationItem, ConversationRequest, ConversationResponse, ProviderScope,
     ReasoningItem, TokenUsage, ToolCall, UsageCompleteness,
 };

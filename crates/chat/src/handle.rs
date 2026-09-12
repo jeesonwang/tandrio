@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use types::{
+use protocol::{
     AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
@@ -300,7 +300,7 @@ impl ChatStateHandle {
 
     pub async fn prepare_rewind(
         &self,
-        new_items: Vec<types::ConversationItem>,
+        new_items: Vec<protocol::ConversationItem>,
         new_ledger: TokenLedger,
         txn_id: String,
     ) -> ChatResult<ChatRewindGuard> {
@@ -427,7 +427,7 @@ async fn reconcile_prompt_index(
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
-    use types::{
+    use protocol::{
         ApiBackend, AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem,
         UsageCompleteness,
     };

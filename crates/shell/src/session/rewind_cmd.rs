@@ -4,7 +4,7 @@ use chat::rewind::{
 };
 use chat::usage::TokenLedger;
 use chat::{ChatRewindGuard, ChatStateHandle};
-use types::ConversationItem;
+use protocol::ConversationItem;
 
 use super::commands::RewindReport;
 use super::TurnCtx;

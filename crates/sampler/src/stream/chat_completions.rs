@@ -1,6 +1,6 @@
 use crate::events::SamplingError;
 use crate::stream::{opt_u64, pointer_u64, token_usage_from_fields, AccumTool, Delta};
-use types::{
+use protocol::{
     validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
     ProviderScope, ProviderStateError, ReasoningItem, StopReason, TokenUsage, ToolCall,
 };

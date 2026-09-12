@@ -14,7 +14,7 @@ use chat::ChatStateHandle;
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SamplerConfig, SessionWiring};
-use types::{ConversationResponse, ProviderScope, ToolCall};
+use protocol::{ConversationResponse, ProviderScope, ToolCall};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

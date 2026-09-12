@@ -988,7 +988,7 @@ mod tests {
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
-    use types::InvocationOutcome;
+    use protocol::InvocationOutcome;
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -3036,10 +3036,10 @@ mod tests {
     #[test]
     fn thought_details_unavailable_is_body_not_header() {
         let mut model = TranscriptModel::default();
-        model.replace_items(&[types::ConversationItem::Reasoning(
-            types::ReasoningItem {
-                scope: types::ProviderScope::new(
-                    types::ApiBackend::Responses,
+        model.replace_items(&[protocol::ConversationItem::Reasoning(
+            protocol::ReasoningItem {
+                scope: protocol::ProviderScope::new(
+                    protocol::ApiBackend::Responses,
                     "test",
                     "test-model",
                 ),

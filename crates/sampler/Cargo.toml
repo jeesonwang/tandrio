@@ -11,7 +11,7 @@ test-util = []
 [dependencies]
 chrono = { workspace = true }
 futures = { workspace = true }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

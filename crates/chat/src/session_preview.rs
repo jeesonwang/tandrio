@@ -1,7 +1,7 @@
 use std::io::{BufRead, Read};
 use std::path::Path;
 
-use types::{ConversationItem, SessionMetaItem, UserItem};
+use protocol::{ConversationItem, SessionMetaItem, UserItem};
 
 const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
 const SESSION_PREVIEW_MAX_LINES: usize = 64;
@@ -156,7 +156,7 @@ fn title_from_user(user: &UserItem) -> Option<String> {
 mod tests {
     use std::io::Write;
 
-    use types::{ConversationItem, SessionMetaItem, UserItem};
+    use protocol::{ConversationItem, SessionMetaItem, UserItem};
 
     use super::{
         conversation_has_user_turn, conversation_is_unused, first_user_preview,

@@ -14,8 +14,8 @@ impl tools::ErasedTool for Echo {
     fn id(&self) -> &str {
         &self.0
     }
-    fn definition(&self) -> types::ToolSpec {
-        types::ToolSpec {
+    fn definition(&self) -> protocol::ToolSpec {
+        protocol::ToolSpec {
             name: self.0.clone(),
             description: "echo".into(),
             parameters: serde_json::json!({"type":"object"}),
@@ -54,7 +54,7 @@ fn snapshot_names(snapshot: &ToolSnapshot) -> Vec<String> {
         .collect()
 }
 
-fn builtin_read_file_spec(bridge: &ToolBridge) -> types::ToolSpec {
+fn builtin_read_file_spec(bridge: &ToolBridge) -> protocol::ToolSpec {
     bridge
         .tool_definitions()
         .into_iter()

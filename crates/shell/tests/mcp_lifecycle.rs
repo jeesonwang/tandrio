@@ -17,7 +17,7 @@ use shell::{
     SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tools::{AtomicPermission, ToolBridge};
-use types::{ApiBackend, ConversationResponse, ProviderScope};
+use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;

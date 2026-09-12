@@ -32,7 +32,7 @@ use mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use sampler::{SamplerHandle, SamplingEvent};
 use skills::{discover, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
-use types::ProviderScope;
+use protocol::ProviderScope;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

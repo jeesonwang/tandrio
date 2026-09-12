@@ -14,7 +14,7 @@ pub use compact::{
     CONTINUATION_PREFIX,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
-pub use types::UsageCompleteness;
+pub use protocol::UsageCompleteness;
 pub use persist::{
     ensure_private_session_dir, remove_session_artifacts, session_artifact_paths,
     validate_jsonl_items,

@@ -1,4 +1,4 @@
-use types::ConversationItem;
+use protocol::ConversationItem;
 
 pub const CONTINUATION_PREFIX: &str =
     "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
@@ -50,7 +50,7 @@ pub fn assemble_compacted_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::ToolCall;
+    use protocol::ToolCall;
 
     fn tool_pair(id: &str, out: &str) -> (ConversationItem, ConversationItem) {
         (
@@ -165,9 +165,9 @@ mod tests {
 
     #[test]
     fn reasoning_is_droppable_and_does_not_enter_skeleton() {
-        let reasoning = ConversationItem::Reasoning(types::ReasoningItem {
-            scope: types::ProviderScope::new(
-                types::ApiBackend::Messages,
+        let reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::Messages,
                 "anthropic",
                 "claude-test",
             ),

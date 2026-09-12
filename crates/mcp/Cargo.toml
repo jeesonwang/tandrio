@@ -14,7 +14,7 @@ bytes = "1"
 futures = { workspace = true }
 http = "1"
 tools = { path = "../tools" }
-types = { path = "../types" }
+protocol = { path = "../protocol" }
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "rustls",

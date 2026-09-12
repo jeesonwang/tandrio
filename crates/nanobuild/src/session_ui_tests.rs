@@ -25,7 +25,7 @@ use shell::{
 };
 use skills::{discover, DiscoveryRoots, SkillsConfig};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use types::{
+use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
     ToolCall,
 };
@@ -178,7 +178,7 @@ impl SessionView for RecordingView {
     fn set_context_window(&mut self, window: u64) {
         self.inner.set_context_window(window);
     }
-    fn replace_items(&mut self, items: &[types::ConversationItem]) {
+    fn replace_items(&mut self, items: &[protocol::ConversationItem]) {
         self.inner.replace_items(items);
     }
     fn reset_usage(&mut self) {

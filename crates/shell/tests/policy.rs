@@ -13,7 +13,7 @@ use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
     PermissionRule, RuleAction, RuleTool, SessionPolicy, ToolAccess,
 };
-use types::{
+use protocol::{
     ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 use tokio::sync::oneshot;

@@ -12,7 +12,7 @@ use mcp::McpServerConfig;
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
-use types::ProviderScope;
+use protocol::ProviderScope;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -242,7 +242,7 @@ mod tests {
     use crate::SessionCommand;
     use agent::AgentDefinition;
     use tools::AtomicPermission;
-    use types::{ApiBackend, AuthScheme, ConversationItem};
+    use protocol::{ApiBackend, AuthScheme, ConversationItem};
 
     fn unused_sampler(provider_scope: ProviderScope) -> SamplerConfig {
         SamplerConfig {

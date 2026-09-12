@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use tools::{open_snapshot_nofollow, relative_to_root, SnapshotOpen};
-use types::ConversationItem;
+use protocol::ConversationItem;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
@@ -1128,7 +1128,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let cut = items
             .iter()
-            .position(|item| matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
@@ -1215,7 +1215,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let cut = items
             .iter()
-            .position(|item| matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
@@ -1336,7 +1336,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let cut = items
             .iter()
-            .position(|item| matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
             .unwrap();
         let new_items = items[..cut].to_vec();
         let remaining_points = vec![point_one];
@@ -1458,7 +1458,7 @@ mod tests {
         assert!(!rewind_txn_path(&session).exists());
         let items = loaded.items().await.unwrap();
         assert!(items.iter().any(|item| {
-            matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2))
+            matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2))
         }));
     }
 
@@ -1482,13 +1482,13 @@ mod tests {
         assert!(!rewind_txn_path(&session).exists());
         let items = loaded.items().await.unwrap();
         assert!(items.iter().any(|item| {
-            matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2))
+            matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2))
         }));
     }
 
-    fn has_prompt(items: &[types::ConversationItem], index: u64) -> bool {
+    fn has_prompt(items: &[protocol::ConversationItem], index: u64) -> bool {
         items.iter().any(|item| {
-            matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(index))
+            matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(index))
         })
     }
 
@@ -1553,7 +1553,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let cut = items
             .iter()
-            .position(|item| matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
@@ -1719,7 +1719,7 @@ mod tests {
         assert!(!rewind_txn_path(&session).exists());
         let items = loaded.items().await.unwrap();
         assert!(items.iter().any(|item| {
-            matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2))
+            matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2))
         }));
     }
 
@@ -1772,7 +1772,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let cut = items
             .iter()
-            .position(|item| matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
@@ -1813,7 +1813,7 @@ mod tests {
         assert!(!rewind_txn_path(&session).exists());
         let items = loaded.items().await.unwrap();
         assert!(items.iter().any(|item| {
-            matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2))
+            matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2))
         }));
     }
 
@@ -1915,7 +1915,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let cut = items
             .iter()
-            .position(|item| matches!(item, types::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat

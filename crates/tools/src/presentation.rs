@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::registry::ToolOrigin;
-use types::InvocationOutcome;
+use protocol::InvocationOutcome;
 
 pub const MAX_DISPLAY_BYTES: usize = 16 * 1024;
 pub const TOOL_DISPLAY_VERSION: u32 = 1;

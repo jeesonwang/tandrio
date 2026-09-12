@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use agent::Agent;
 use skills::SkillCatalog;
-use types::InvocationOutcome;
+use protocol::InvocationOutcome;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

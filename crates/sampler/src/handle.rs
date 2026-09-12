@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use types::ConversationRequest;
+use protocol::ConversationRequest;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::actor;
@@ -184,7 +184,7 @@ impl SamplerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{ApiBackend, AuthScheme, ProviderScope};
+    use protocol::{ApiBackend, AuthScheme, ProviderScope};
 
     fn sampler_config(provider_scope: ProviderScope) -> SamplerConfig {
         SamplerConfig {

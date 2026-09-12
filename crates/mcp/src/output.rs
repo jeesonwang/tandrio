@@ -1,5 +1,5 @@
 use tools::ToolRunResult;
-use types::InvocationOutcome;
+use protocol::InvocationOutcome;
 use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
 
 use crate::{MAX_PROMPT_TEXT_BYTES, MAX_SUMMARY_BYTES};

@@ -1,5 +1,5 @@
-use ::types::conversation::responses::{encode_responses, encode_responses_with_options};
-use ::types::*;
+use protocol::conversation::responses::{encode_responses, encode_responses_with_options};
+use protocol::*;
 
 fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
     ProviderScope::new(backend, provider_id, model)

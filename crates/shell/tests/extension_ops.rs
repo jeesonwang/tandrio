@@ -14,7 +14,7 @@ use shell::{
     SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tools::AtomicPermission;
-use types::{ApiBackend, ConversationResponse, ProviderScope};
+use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
@@ -184,7 +184,7 @@ async fn cancel_ends_hanging_initialize_without_user_prompt() {
     assert!(
         !items
             .iter()
-            .any(|item| matches!(item, types::ConversationItem::User(_))),
+            .any(|item| matches!(item, protocol::ConversationItem::User(_))),
         "cancel without a user turn must not persist a prompt: {items:?}"
     );
 }

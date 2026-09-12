@@ -20,7 +20,7 @@ use agent::{AgentDefinition, PermissionMode};
 use sampler::{derive_provider_scope, SamplerConfig};
 use shell::{AgentHost, SessionWiring};
 use tools::PermissionHandle;
-use types::ProviderScope;
+use protocol::ProviderScope;
 use tokio_util::sync::CancellationToken;
 
 pub use cli::{
@@ -36,7 +36,7 @@ pub use config::{
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 pub use skills::SkillsConfig;
-pub use types::{default_auth_scheme, ApiBackend, AuthScheme};
+pub use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use session_ui::{

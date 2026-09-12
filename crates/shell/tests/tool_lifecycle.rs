@@ -10,7 +10,7 @@ use sampler::scripted_handle;
 use shell::session::tool_calls::{execute_tool_calls, ToolBatch};
 
 async fn run_tool_calls(
-    calls: Vec<types::ToolCall>,
+    calls: Vec<protocol::ToolCall>,
     ctx: &shell::TurnCtx,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> ToolBatch {
@@ -26,7 +26,7 @@ use tools::{
     PermissionRule, RuleAction, RuleTool, SessionPolicy, Tool, ToolBridge, ToolContext,
     ToolOutputDelta, ToolRunResult,
 };
-use types::{
+use protocol::{
     ApiBackend, ConversationItem, InvocationOutcome, InvocationPhase, ProviderScope, ToolCall,
 };
 use schemars::JsonSchema;

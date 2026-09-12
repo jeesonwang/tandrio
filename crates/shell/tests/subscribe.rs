@@ -14,7 +14,7 @@ use shell::{
     SessionWiring, SubscribeError, TurnOutcome,
 };
 use tools::AtomicPermission;
-use types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
+use protocol::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

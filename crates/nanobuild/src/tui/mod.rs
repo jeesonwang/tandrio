@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use shell::SessionEvent;
-use types::ConversationItem;
+use protocol::ConversationItem;
 
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,

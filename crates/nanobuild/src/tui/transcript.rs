@@ -11,7 +11,7 @@ use tools::{
     ListRow, SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES, SKILL_STATUS_LOADED,
     SKILL_STATUS_LOADING,
 };
-use types::{
+use protocol::{
     ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -1274,7 +1274,7 @@ fn keep_started_display(stored: &Option<ToolDisplayData>) -> bool {
 
 fn user_entry_from_item(
     id: EntryId,
-    user: &types::UserItem,
+    user: &protocol::UserItem,
     now_local: DateTime<Local>,
 ) -> TranscriptEntry {
     let time = user
@@ -1523,7 +1523,7 @@ mod tests {
     use crate::tui::render::render_entry;
     use chrono::TimeZone;
     use tools::{ExecuteDisplay, ToolDisplayData};
-    use types::{ApiBackend, ProviderScope, ReasoningItem};
+    use protocol::{ApiBackend, ProviderScope, ReasoningItem};
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::Local::now()
@@ -2256,7 +2256,7 @@ mod tests {
             ConversationItem::user("q"),
             ConversationItem::assistant(
                 "ans",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
                     arguments: "{}".into(),
@@ -2289,7 +2289,7 @@ mod tests {
         let items = vec![
             ConversationItem::assistant(
                 "checking",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: r#"{"command":"git status"}"#.into(),
@@ -2315,7 +2315,7 @@ mod tests {
         let items = vec![
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
                     arguments: r#"{"path":"."}"#.into(),
@@ -2726,7 +2726,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::ToolPhaseChanged {
                 call_id: "c1".into(),
-                phase: types::InvocationPhase::Running,
+                phase: protocol::InvocationPhase::Running,
             },
             now(),
             tick(),
@@ -2826,7 +2826,7 @@ mod tests {
             t.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![types::ToolCall {
+                    vec![protocol::ToolCall {
                         id: "c1".into(),
                         name: "bash".into(),
                         arguments: r#"{"command":"echo"}"#.into(),
@@ -3027,12 +3027,12 @@ mod tests {
             ConversationItem::assistant(
                 "a",
                 vec![
-                    types::ToolCall {
+                    protocol::ToolCall {
                         id: "m".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
                     },
-                    types::ToolCall {
+                    protocol::ToolCall {
                         id: "i".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
@@ -3065,7 +3065,7 @@ mod tests {
         let items = vec![
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "write_file".into(),
                     arguments: "{\n  \"path\": \".\"\n}".into(),
@@ -3074,7 +3074,7 @@ mod tests {
             ConversationItem::tool_result("c1", "ok"),
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c2".into(),
                     name: "bash".into(),
                     arguments: long,
@@ -3083,7 +3083,7 @@ mod tests {
             ConversationItem::tool_result("c2", "ok"),
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c3".into(),
                     name: "bash".into(),
                     arguments: "not-json".into(),
@@ -3144,7 +3144,7 @@ mod tests {
         replay.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -3191,7 +3191,7 @@ mod tests {
             replay.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![types::ToolCall {
+                    vec![protocol::ToolCall {
                         id: "replay".into(),
                         name: name.into(),
                         arguments: "{}".into(),
@@ -3254,7 +3254,7 @@ mod tests {
             model.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![types::ToolCall {
+                    vec![protocol::ToolCall {
                         id: "c".into(),
                         name: name.into(),
                         arguments: "{}".into(),
@@ -3380,7 +3380,7 @@ mod tests {
             replay.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![types::ToolCall {
+                    vec![protocol::ToolCall {
                         id: "list".into(),
                         name: "list_dir".into(),
                         arguments: r#"{"target_directory":"."}"#.into(),
@@ -3631,7 +3631,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::system("sys"),
             ConversationItem::user("hi"),
-            ConversationItem::SessionMeta(types::SessionMetaItem {
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
             }),
@@ -3875,7 +3875,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "search_replace".into(),
                     arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
@@ -3903,7 +3903,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "search_replace".into(),
                     arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
@@ -3926,7 +3926,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
@@ -3962,7 +3962,7 @@ mod tests {
             t.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![types::ToolCall {
+                    vec![protocol::ToolCall {
                         id: "c1".into(),
                         name: "search_replace".into(),
                         arguments: r#"{"file_path":"a.rs"}"#.into(),
@@ -3989,7 +3989,7 @@ mod tests {
                 };
                 let mut t = TranscriptModel::default();
                 t.replace_items(&[
-                    ConversationItem::assistant("", ["c1", "c2"].into_iter().map(|id| types::ToolCall {
+                    ConversationItem::assistant("", ["c1", "c2"].into_iter().map(|id| protocol::ToolCall {
                         id: id.into(), name: name.into(), arguments: r#"{"target_file":"first.rs","target_directory":"."}"#.into(),
                     }).collect()),
                     ConversationItem::tool_result("c1", "FIRST_BODY"),
@@ -4032,7 +4032,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: r#"{"command":"printf hello"}"#.into(),
@@ -4076,7 +4076,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
                     arguments: r#"{"target_directory":"."}"#.into(),
@@ -4116,7 +4116,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -4372,13 +4372,13 @@ mod tests {
         replay.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "docs__search".into(),
                     arguments: r#"{"q":"中文"}"#.into(),
                 }],
             ),
-            ConversationItem::ToolResult(types::ToolResultItem {
+            ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "hits".into(),
                 ok: Some(true),
@@ -4438,13 +4438,13 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "docs__search".into(),
                     arguments: "{}".into(),
                 }],
             ),
-            ConversationItem::ToolResult(types::ToolResultItem {
+            ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "ok".into(),
                 ok: Some(true),
@@ -4469,7 +4469,7 @@ mod tests {
         generic.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "old".into(),
                     name: "docs__search".into(),
                     arguments: "{}".into(),
@@ -4550,7 +4550,7 @@ mod tests {
     }
 
     fn user_skill_item(content: String, invocation: SkillInvocationDisplay) -> ConversationItem {
-        ConversationItem::User(types::UserItem {
+        ConversationItem::User(protocol::UserItem {
             content,
             images: Vec::new(),
             prompt_index: Some(1),
@@ -4754,13 +4754,13 @@ mod tests {
         replay.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "load_skill".into(),
                     arguments: r#"{"name":"review","args":"a  \"b c\""}"#.into(),
                 }],
             ),
-            ConversationItem::ToolResult(types::ToolResultItem {
+            ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "FULL_CONTENT should stay for the model".into(),
                 ok: Some(true),
@@ -5035,14 +5035,14 @@ mod tests {
 
         let mut with_clock = TranscriptModel::default();
         with_clock.replace_items(&[
-            ConversationItem::User(types::UserItem {
+            ConversationItem::User(protocol::UserItem {
                 content: "hello".into(),
                 images: Vec::new(),
                 prompt_index: None,
                 skill_invocation: None,
                 created_at: Some(raw.clone()),
             }),
-            ConversationItem::Assistant(types::AssistantItem {
+            ConversationItem::Assistant(protocol::AssistantItem {
                 content: "hello".into(),
                 tool_calls: Vec::new(),
                 created_at: Some(raw),

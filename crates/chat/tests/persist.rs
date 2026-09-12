@@ -1,6 +1,6 @@
 use chat::{create_session_file, cwd_hash, ChatStateHandle};
-use types::conversation::messages::encode_messages;
-use types::{
+use protocol::conversation::messages::encode_messages;
+use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
     SessionMetaItem, ToolCall, ToolResultItem, ToolSpec,
 };

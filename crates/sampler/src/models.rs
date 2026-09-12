@@ -178,7 +178,7 @@ fn get_positive_u64(object: &Map<String, Value>, key: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use types::{ApiBackend, AuthScheme};
+    use protocol::{ApiBackend, AuthScheme};
     use serde_json::json;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Match, Request};
@@ -365,13 +365,13 @@ mod tests {
         let mut events = handle.subscribe();
         handle.submit(
             "cancel-during-discovery".into(),
-            types::ConversationRequest::new(
-                types::ProviderScope::new(
-                    types::ApiBackend::ChatCompletions,
+            protocol::ConversationRequest::new(
+                protocol::ProviderScope::new(
+                    protocol::ApiBackend::ChatCompletions,
                     "test",
                     "Qwen/Qwen3-32B",
                 ),
-                vec![types::ConversationItem::user("hi")],
+                vec![protocol::ConversationItem::user("hi")],
                 vec![],
             ),
         );

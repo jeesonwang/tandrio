@@ -18,7 +18,7 @@ use mcp::McpServerStatus;
 use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
 use shell::SessionEvent;
 use skills::{SkillDiagnostic, SkillInfo};
-use types::ConversationItem;
+use protocol::ConversationItem;
 use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
 use ratatui::backend::TestBackend;
@@ -5764,7 +5764,7 @@ mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use types::InvocationOutcome;
+    use protocol::InvocationOutcome;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -10126,7 +10126,7 @@ mod tests {
         v.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({
@@ -10151,7 +10151,7 @@ mod tests {
         v.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![types::ToolCall {
+                vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "grep".into(),
                     arguments: serde_json::json!({
@@ -14598,7 +14598,7 @@ Untracked files:
         let calls = files
             .iter()
             .enumerate()
-            .map(|(index, path)| types::ToolCall {
+            .map(|(index, path)| protocol::ToolCall {
                 id: format!("r{index}"),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "target_file": path }).to_string(),
@@ -15249,7 +15249,7 @@ Untracked files:
             prompt_id: "p1".into(),
             phase: None,
             outcome: Some(InvocationOutcome::Succeeded),
-            display: Some(types::SkillInvocationDisplay {
+            display: Some(protocol::SkillInvocationDisplay {
                 version: 1,
                 name: "review".into(),
                 source: "project".into(),
@@ -15272,11 +15272,11 @@ Untracked files:
             }) => assert!(!skill.collapsed),
             other => panic!("{other:?}"),
         }
-        v.replace_items(&[ConversationItem::User(types::UserItem {
+        v.replace_items(&[ConversationItem::User(protocol::UserItem {
             content: "body".into(),
             images: Vec::new(),
             prompt_index: Some(1),
-            skill_invocation: Some(types::SkillInvocationDisplay {
+            skill_invocation: Some(protocol::SkillInvocationDisplay {
                 version: 1,
                 name: "review".into(),
                 source: "project".into(),

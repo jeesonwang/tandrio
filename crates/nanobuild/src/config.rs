@@ -14,7 +14,7 @@ use tools::{
     canonicalize_nearest_existing, default_sensitive_rules, BashEnforcement, PermissionPolicy,
     PermissionRule, SessionPolicy,
 };
-use types::{default_auth_scheme, ApiBackend, AuthScheme};
+use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 use serde::Deserialize;
 
 use crate::cli::Cli;

@@ -18,7 +18,7 @@ use shell::{
     AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
 };
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use types::{
+use protocol::{
     ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 

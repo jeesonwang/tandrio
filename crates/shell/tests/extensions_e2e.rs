@@ -20,10 +20,10 @@ use tools::{
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy, PermissionRule,
     RuleAction, RuleTool, SessionPolicy,
 };
-use types::conversation::chat_completions::encode_chat_completions;
-use types::conversation::messages::encode_messages;
-use types::conversation::responses::encode_responses;
-use types::{
+use protocol::conversation::chat_completions::encode_chat_completions;
+use protocol::conversation::messages::encode_messages;
+use protocol::conversation::responses::encode_responses;
+use protocol::{
     ApiBackend, ConversationItem, ConversationRequest, ConversationResponse, ProviderScope,
     ToolCall,
 };
@@ -469,7 +469,7 @@ fn assert_no_display_leak(encoded: &str) {
     assert!(!encoded.contains("body_preview"), "{encoded}");
 }
 
-fn tool_results(items: &[ConversationItem]) -> Vec<&types::ToolResultItem> {
+fn tool_results(items: &[ConversationItem]) -> Vec<&protocol::ToolResultItem> {
     items
         .iter()
         .filter_map(|item| match item {

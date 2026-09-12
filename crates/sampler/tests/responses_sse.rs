@@ -4,8 +4,8 @@ use sampler::{
     derive_provider_scope, ResponsesAccumulator, SamplerConfig, SamplerHandle, SamplingError,
     SamplingEvent,
 };
-use types::conversation::responses::encode_responses;
-use types::{
+use protocol::conversation::responses::encode_responses;
+use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
     UsageCompleteness, MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
@@ -39,7 +39,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
 fn req() -> ConversationRequest {
     ConversationRequest::new(
         ProviderScope::new(ApiBackend::Responses, "test", "grok-4"),
-        vec![types::ConversationItem::user("hi")],
+        vec![protocol::ConversationItem::user("hi")],
         vec![],
     )
 }
@@ -602,7 +602,7 @@ fn done_item_aggregate_limit_is_enforced_before_terminal_event() {
     };
     assert!(matches!(
         err,
-        types::ProviderStateError::ResponseTooLarge { .. }
+        protocol::ProviderStateError::ResponseTooLarge { .. }
     ));
 }
 

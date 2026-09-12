@@ -1,4 +1,4 @@
-use types::{ConversationItem, ConversationRequest};
+use protocol::{ConversationItem, ConversationRequest};
 
 // Token estimates intentionally stay lightweight and provider-independent. Keep
 // additional room for chat templates and tokenizer differences that are not
@@ -126,8 +126,8 @@ mod tests {
 
     fn request(content: String) -> ConversationRequest {
         ConversationRequest::new(
-            types::ProviderScope::new(
-                types::ApiBackend::ChatCompletions,
+            protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
                 "test",
                 "test-model",
             ),

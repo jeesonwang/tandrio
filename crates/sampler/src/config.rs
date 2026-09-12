@@ -1,4 +1,4 @@
-use types::{ApiBackend, AuthScheme, ProviderScope};
+use protocol::{ApiBackend, AuthScheme, ProviderScope};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
 
