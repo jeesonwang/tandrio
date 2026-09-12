@@ -1566,9 +1566,11 @@ impl TuiView {
         if self.queued.is_empty() || target < 0 || target > last {
             return None;
         }
+        let target = target as usize;
         let prompt_id = self.queued.get(selected)?.prompt_id.clone();
+        self.queued.swap(selected, target);
         if let Some(pane) = self.queue_pane.as_mut() {
-            pane.selected = target as usize;
+            pane.selected = target;
         }
         Some(InputEvent::QueueReorder { prompt_id, delta })
     }
@@ -9284,6 +9286,47 @@ mod tests {
             v.queue_pane.is_none(),
             "↑ with a nonempty draft must keep input history / cursor behavior"
         );
+    }
+
+    #[test]
+    fn queue_pane_j_swaps_local_rows_before_actor_ack() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![
+                queued_view("a", "alpha"),
+                queued_view("b", "beta"),
+                queued_view("c", "gamma"),
+            ],
+        });
+        assert!(v.set_queue_pane(Some(QueuePane { selected: 0 })));
+        assert!(matches!(
+            v.handle_crossterm(key('j')),
+            Some(InputEvent::QueueReorder { ref prompt_id, delta })
+                if prompt_id == "a" && delta == 1
+        ));
+        assert_eq!(
+            v.queued
+                .iter()
+                .map(|item| item.prompt_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a", "c"],
+            "j must swap local rows so a repeated key uses the same prompt_id"
+        );
+        assert_eq!(v.queue_pane.as_ref().map(|pane| pane.selected), Some(1));
+        assert!(matches!(
+            v.handle_crossterm(key('j')),
+            Some(InputEvent::QueueReorder { ref prompt_id, delta })
+                if prompt_id == "a" && delta == 1
+        ));
+        assert_eq!(
+            v.queued
+                .iter()
+                .map(|item| item.prompt_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+        assert_eq!(v.queue_pane.as_ref().map(|pane| pane.selected), Some(2));
     }
 
     #[test]

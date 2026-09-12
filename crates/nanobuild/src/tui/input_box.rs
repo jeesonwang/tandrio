@@ -487,7 +487,8 @@ impl InputBox {
         let Some((start, end)) = self.mention_token() else {
             return;
         };
-        let replacement = format!("@{path}");
+        let range = mention_token_range_suffix(&self.buffer[start..end]).to_string();
+        let replacement = format!("@{path}{range}");
         self.pre_mutate(MutationKind::Replace);
         self.buffer.replace_range(start..end, &replacement);
         self.cursor = start + replacement.len();
@@ -738,10 +739,31 @@ impl InputBox {
         {
             self.edit_refreshes = self.edit_refreshes.saturating_add(1);
         }
+        let keep_completed_chip = self.should_keep_completed_mention_chip();
         self.slash_dismissed = false;
         self.mention_dismissed = false;
         self.mention_chip_completed = false;
+        if keep_completed_chip {
+            self.mention_dismissed = true;
+            self.mention_chip_completed = true;
+        }
         self.clamp_slash_idx();
+    }
+
+    fn should_keep_completed_mention_chip(&self) -> bool {
+        if !self.mention_chip_completed {
+            return false;
+        }
+        let Some((start, end)) = mention_token_at(&self.buffer, self.cursor) else {
+            return false;
+        };
+        if self.cursor != end {
+            return false;
+        }
+        let Some(rest) = self.buffer[start..end].strip_prefix('@') else {
+            return false;
+        };
+        mention_range_being_appended(rest)
     }
 
     fn mention_chip_range_for_delete(&self, forward: bool) -> Option<(usize, usize)> {
@@ -755,6 +777,31 @@ impl InputBox {
             (self.cursor > start && self.cursor <= end).then_some((start, end))
         }
     }
+}
+
+fn mention_token_range_suffix(token: &str) -> &str {
+    let rest = token.strip_prefix('@').unwrap_or(token);
+    let path = super::file_mentions::mention_filter_needle(token);
+    rest.strip_prefix(path).unwrap_or("")
+}
+
+fn mention_range_being_appended(rest: &str) -> bool {
+    let Some((path, suffix)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    !path.is_empty() && is_partial_line_range(suffix)
+}
+
+fn is_partial_line_range(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    if let Some((start, end)) = suffix.split_once('-') {
+        return !start.is_empty()
+            && start.bytes().all(|b| b.is_ascii_digit())
+            && end.bytes().all(|b| b.is_ascii_digit());
+    }
+    suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn mention_token_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
@@ -1424,5 +1471,44 @@ mod tests {
         box_.backspace();
         box_.backspace();
         assert_eq!(box_.buffer(), "@src/main.r");
+    }
+
+    #[test]
+    fn complete_mention_keeps_typed_line_range() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src/a.rs:2-3");
+        box_.complete_mention("src/a.rs");
+        assert_eq!(box_.buffer(), "@src/a.rs:2-3");
+        assert_eq!(box_.cursor(), "@src/a.rs:2-3".len());
+        assert!(!box_.mention_open());
+    }
+
+    #[test]
+    fn complete_mention_keeps_single_line_range() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@lib.rs:10");
+        box_.complete_mention("lib.rs");
+        assert_eq!(box_.buffer(), "@lib.rs:10");
+        assert!(!box_.mention_open());
+    }
+
+    #[test]
+    fn appending_range_after_complete_does_not_reopen_mention() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/a.rs");
+        assert!(!box_.mention_open());
+        box_.insert_str(":2-3");
+        assert_eq!(box_.buffer(), "@src/a.rs:2-3");
+        assert!(
+            !box_.mention_open(),
+            "typing :range after a completed chip must not reopen the dropdown"
+        );
+        box_.backspace();
+        assert_eq!(
+            box_.buffer(),
+            "",
+            "completed chip with range still deletes as one token"
+        );
     }
 }

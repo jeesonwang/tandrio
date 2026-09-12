@@ -81,12 +81,23 @@ fn parse_line_number(s: &str) -> Option<u32> {
 }
 
 fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
-    let output = run_git_timeout(cwd, &["ls-files", "-co", "--exclude-standard", "--", "."])?;
+    let output = run_git_timeout(
+        cwd,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "-co",
+            "-z",
+            "--exclude-standard",
+            "--",
+            ".",
+        ],
+    )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut files = Vec::new();
     let mut truncated = false;
-    for line in stdout.split('\n') {
-        let line = line.trim_end_matches('\r');
+    for line in stdout.split('\0') {
         if line.is_empty() {
             continue;
         }
@@ -263,6 +274,31 @@ mod tests {
         assert!(
             !files.iter().any(|f| f == "ignored_secret.bin"),
             "ignored file present: {files:?}"
+        );
+    }
+
+    #[test]
+    fn git_repo_lists_non_ascii_and_space_paths_unquoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git_init(p);
+        fs::write(p.join("中文.rs"), "fn x() {}\n").unwrap();
+        fs::write(p.join("my file.rs"), "fn y() {}\n").unwrap();
+        git(p, &["add", "--", "中文.rs", "my file.rs"]);
+
+        let (files, truncated) = list_mention_files(p);
+        assert!(!truncated);
+        assert!(
+            files.contains(&"中文.rs".to_string()),
+            "non-ASCII path missing or C-quoted: {files:?}"
+        );
+        assert!(
+            files.contains(&"my file.rs".to_string()),
+            "space path missing or quoted: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains('\\') || f.contains('"')),
+            "git quotePath leaked into mention list: {files:?}"
         );
     }
 
