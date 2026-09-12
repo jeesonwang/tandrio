@@ -339,7 +339,7 @@ nanobuild/
 ├── rust-toolchain.toml        # 钉死 1.85.0，带 rustfmt / clippy
 ├── rustfmt.toml
 ├── crates/                    # 全部库 crate 与二进制
-│   ├── types/
+│   ├── protocol/
 │   ├── sampler/
 │   ├── tools/
 │   ├── mcp/
@@ -364,37 +364,37 @@ nanobuild/
 
 ```text
 shell   → agent, chat, sampler,
-                    mcp, tools, types
-mcp     → tools, types
-agent   → tools, types
-tools   → types
-chat    → types
-sampler → types
+                    mcp, tools, protocol
+mcp     → tools, protocol
+agent   → tools, protocol
+tools   → protocol
+chat    → protocol
+sampler → protocol
 ```
 
-`nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `mcp` / `types` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
+`nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
 
 ```mermaid
 flowchart BT
-  types[types]
-  sampler[sampler] --> types
-  tools[tools] --> types
+  protocol[protocol]
+  sampler[sampler] --> protocol
+  tools[tools] --> protocol
   mcp[mcp] --> tools
-  mcp --> types
+  mcp --> protocol
   agent[agent] --> tools
-  agent --> types
-  chat[chat] --> types
+  agent --> protocol
+  chat[chat] --> protocol
   shell[shell] --> agent
   shell --> chat
   shell --> sampler
   shell --> tools
-  shell --> types
+  shell --> protocol
   shell --> mcp
   bin[nanobuild] --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
-  bin --> types
+  bin --> protocol
   bin --> tools
   bin --> mcp
 ```
@@ -405,7 +405,7 @@ flowchart BT
 
 | Crate | 职责 |
 | --- | --- |
-| `types` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
+| `protocol` | 与协议无关的 `ConversationItem` / `ConversationRequest`；`ApiBackend`、`AuthScheme`；编码到 Chat Completions / Responses / Messages |
 | `sampler` | `SamplerHandle` / `SamplerActor`，HTTP + SSE，仅在模型输出前重试 |
 | `tools` | `Tool` trait、`ToolBridge`、八个工具、`PermissionHandle` |
 | `mcp` | MCP stdio/HTTP 客户端、目录、`McpRuntime` |
@@ -414,7 +414,7 @@ flowchart BT
 | `shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
 | `nanobuild` | CLI、配置、会话界面、无头 `-p` |
 
-### `crates/types`
+### `crates/protocol`
 
 内部对话类型 + 每种 backend 一个编码器。session 代码不按 API 形状分支。
 

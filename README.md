@@ -339,7 +339,7 @@ nanobuild/
 ├── rust-toolchain.toml        # pin 1.85.0 + rustfmt/clippy
 ├── rustfmt.toml
 ├── crates/                    # all library + binary crates
-│   ├── types/
+│   ├── protocol/
 │   ├── sampler/
 │   ├── tools/
 │   ├── mcp/
@@ -364,37 +364,37 @@ Library crates:
 
 ```text
 shell   → agent, chat, sampler,
-                    mcp, tools, types
-mcp     → tools, types
-agent   → tools, types
-tools   → types
-chat    → types
-sampler → types
+                    mcp, tools, protocol
+mcp     → tools, protocol
+agent   → tools, protocol
+tools   → protocol
+chat    → protocol
+sampler → protocol
 ```
 
-The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `types` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
+The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
 
 ```mermaid
 flowchart BT
-  types[types]
-  sampler[sampler] --> types
-  tools[tools] --> types
+  protocol[protocol]
+  sampler[sampler] --> protocol
+  tools[tools] --> protocol
   mcp[mcp] --> tools
-  mcp --> types
+  mcp --> protocol
   agent[agent] --> tools
-  agent --> types
-  chat[chat] --> types
+  agent --> protocol
+  chat[chat] --> protocol
   shell[shell] --> agent
   shell --> chat
   shell --> sampler
   shell --> tools
-  shell --> types
+  shell --> protocol
   shell --> mcp
   bin[nanobuild] --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
-  bin --> types
+  bin --> protocol
   bin --> tools
   bin --> mcp
 ```
@@ -405,7 +405,7 @@ flowchart BT
 
 | Crate | Role |
 | --- | --- |
-| `types` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
+| `protocol` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
 | `sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
 | `tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
 | `mcp` | MCP stdio/HTTP client, catalog, `McpRuntime` |
@@ -414,7 +414,7 @@ flowchart BT
 | `shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
 | `nanobuild` | CLI, config, session UI, headless `-p` |
 
-### `crates/types`
+### `crates/protocol`
 
 Internal conversation types plus one encoder per backend. Session code never branches on API shape.
 
