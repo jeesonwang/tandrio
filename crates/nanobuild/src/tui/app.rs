@@ -9641,20 +9641,21 @@ mod tests {
             used_tokens: 217_600,
         });
         v.tick(Instant::now());
-        let header = buffer_row(&v, 0);
+        let y = header_y(&v);
+        let header = buffer_row(&v, y);
         let token = format!("{} / {}", fmt_tokens(217_600), fmt_tokens(256_000));
         assert!(
             header.contains(&token),
             "header missing token span {token:?}: {header:?}"
         );
         assert_eq!(
-            fg_of_text(&v, 0, &token),
+            fg_of_text(&v, y, &token),
             rgb(WRITING),
             "used / window span should use WRITING\n{}",
             v.test_backend()
         );
         assert_eq!(
-            fg_of_text(&v, 0, "token-color-cwd"),
+            fg_of_text(&v, y, "token-color-cwd"),
             rgb(FG),
             "cwd span should stay FG\n{}",
             v.test_backend()
@@ -9669,14 +9670,15 @@ mod tests {
         v.set_auto_compact_threshold_percent(80);
         v.apply_event(&SessionEvent::Usage { used_tokens: 80 });
         v.tick(Instant::now());
+        let y = header_y(&v);
         let token = format!("{} / {}", fmt_tokens(80), fmt_tokens(100));
         assert!(
-            buffer_row(&v, 0).contains(&token),
+            buffer_row(&v, y).contains(&token),
             "header missing token span {token:?}: {:?}",
-            buffer_row(&v, 0)
+            buffer_row(&v, y)
         );
         assert_eq!(
-            fg_of_text(&v, 0, &token),
+            fg_of_text(&v, y, &token),
             rgb(WRITING),
             "threshold 80 should warn at 80/100\n{}",
             v.test_backend()
@@ -9685,7 +9687,7 @@ mod tests {
         v.set_auto_compact_threshold_percent(85);
         v.tick(Instant::now());
         assert_eq!(
-            fg_of_text(&v, 0, &token),
+            fg_of_text(&v, y, &token),
             rgb(FG),
             "threshold 85 should keep FG at 80/100\n{}",
             v.test_backend()

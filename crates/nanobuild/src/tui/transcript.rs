@@ -5083,7 +5083,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let none_header = render_entry(&without.entries()[0], 80);
-        assert_eq!(none_header, vec!["hello".to_string()]);
+        assert_eq!(none_header, vec!["› hello".to_string()]);
         assert!(
             !none_header[0].contains(&clock),
             "None created_at must match today's layout with no extra clock token: {none_header:?}"
