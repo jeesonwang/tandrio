@@ -59,6 +59,9 @@ pub async fn run_headless(
                 Some(SessionEvent::Error { message }) => {
                     let _ = writeln!(stderr, "{message}");
                 }
+                Some(SessionEvent::Notice { text }) => {
+                    let _ = writeln!(stderr, "{text}");
+                }
                 Some(SessionEvent::TurnEnded { .. }) | None => saw_turn_end = true,
                 _ => {}
             }

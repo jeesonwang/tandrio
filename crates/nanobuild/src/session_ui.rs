@@ -1239,9 +1239,6 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
             event = events.recv(), if delete_rx.is_none() => match event {
                 Some(event) => {
                     view.apply_event(&event);
-                    if let SessionEvent::Notice { text } = &event {
-                        view.toast(text, Duration::from_secs(2));
-                    }
                     if let SessionEvent::Usage { used_tokens } = &event {
                         status_snapshot.used_tokens = Some(*used_tokens);
                     }
