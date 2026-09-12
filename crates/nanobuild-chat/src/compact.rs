@@ -22,7 +22,9 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::System(_) | ConversationItem::SystemReminder(_) => false,
+        ConversationItem::System(_)
+        | ConversationItem::SystemReminder(_)
+        | ConversationItem::SessionMeta(_) => false,
     })
 }
 

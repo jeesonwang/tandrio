@@ -16,7 +16,7 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
-- Mid-turn prompts queue; Ctrl-C cancels the current turn and drops the queue
+- Mid-turn Enter queues; `/queue` or empty ↑ reviews (`e`/`d`/`j`/`k`/Enter); Ctrl-C drops the queue, Send now only cancels the current turn
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
 - `/compact [focus]`; full-replace compaction keeps the system prompt, the latest user message, and a continuation summary (tool output is dropped). Auto-compacts at 85% of the context window, plus one compact-and-resample recovery on prompt overflow
 - `/rewind` opens a turn picker (latest selected); `/rewind [N]` confirms that prompt index; workspace files stay unchanged
@@ -69,7 +69,7 @@ Flags:
 | `--max-completion-tokens TOKENS` | Maximum output tokens requested per model response |
 | `--auto-compact-threshold PERCENT` | Compact at this percentage of the context window (default: 85) |
 
-Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcps`, `/skills`, `/exit`; `/mcp` is a hidden alias). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a shortcuts overlay instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. During a turn, prompts queue; Ctrl-C cancels the current turn and drops the queue. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by first user prompt and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). The header shows used / window tokens once usage arrives. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
+Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact [focus]`, `/rewind`, `/mcps`, `/skills`, `/copy`, `/status`, `/model`, `/rename`, `/queue`, `/exit`; `/mcp` is a hidden alias). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a shortcuts overlay instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. `@` mentions workspace files; on submit their contents go to the model; oversize or binary files are skipped with a toast. During a turn, Enter still queues; `/queue` or empty ↑ reviews (`e` edit into the input, `d` delete, `j`/`k` reorder, Enter Send now). Ctrl-C cancels the current turn and drops the queue; Send now only cancels the current turn. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by last `/rename` title (else first user line) and relative mtime; type to filter, `d` then `y` to delete a listed session (not the current one). `/copy` (or `/copy last`) opens a card of assistant replies (newest first) and copies the full selected content. `/status` shows a read-only session card (model, permission, tokens, session id, cwd, endpoint host). `/model` lists `[[models]]` from `config.toml` (re-read on open; catalog from that file, not `{base_url}/models`) and switches for this session only — it does not write the file; `/model <id>` switches without opening the card when the id is listed or is the current model. `/rename [title | --reset]` sets the resume-list title from the last `/rename`, else the first user line; bare `/rename` opens an input card. Replay User/Assistant headers show a local clock when `created_at` exists (older sessions may omit it). The header shows used / window tokens once usage arrives; that span turns warning color at the auto-compact threshold and error color near window exhaustion. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
 
 ## Configuration
 
@@ -96,6 +96,16 @@ auto_compact_threshold_percent = 85
 # models_url = "https://catalog.example/v1/models"           # separate catalog endpoint
 # models_inherit_request_config = false                       # trust cross-origin catalog with inference credentials
 # include_stream_options = true   # set false for servers rejecting stream_options
+
+# Session model picker for /model (file catalog only; not {base_url}/models). Startup still uses top-level `model`.
+# [[models]]
+# id = "grok-4"
+# name = "Grok 4"                   # optional; defaults to id
+# # context_window = 256000         # optional; overrides discovery when switching
+# # max_completion_tokens = 8192
+# [[models]]
+# id = "grok-3"
+# name = "Grok 3"
 
 # Default: sensitive read/edit deny ON, write boundary ON, bash unrestricted (no OS sandbox).
 # [[permission.rules]]
@@ -150,13 +160,15 @@ Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messag
 
 `context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
 
+`[[models]]` is the local picker list for `/model`. It is read from `config.toml`, not from `{base_url}/models`. Missing `[[models]]` leaves a one-row list of the current session model. `/model` switches are session-only and do not rewrite `config.toml`. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise the session keeps its current budget and `model_discovery` may still fill the **selected** model.
+
 Sessions are JSONL files:
 
 ```text
 ~/.nanobuild/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
 ```
 
-`--resume` picks the newest file in that directory that has a user turn (mtime, then filename); `--resume <id>` selects by exact stem or unique prefix, including an empty file. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd that have a user turn (title from the first user prompt, detail is relative mtime); leftover empty "Untitled" files stay on disk but are hidden. Type in the overlay to filter titles; `d` then `y` deletes the selected listed session and its sidecars. A new session that never received a user turn is deleted when you `/resume` another session or exit. `/new`/`/clear` on that empty session reuse the current file instead of creating a second one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
+`--resume` picks the newest file in that directory that has a user turn (mtime, then filename); `--resume <id>` selects by exact stem or unique prefix, including an empty file. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd that have a user turn (title from the last `/rename`, else the first user line; detail is relative mtime); leftover empty "Untitled" files stay on disk but are hidden. Type in the overlay to filter titles; `d` then `y` deletes the selected listed session and its sidecars. A new session that never received a user turn is deleted when you `/resume` another session or exit. `/new`/`/clear` on that empty session reuse the current file instead of creating a second one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
 
 JSONL conversation files and the usage meta sidecar share `SCHEMA_VERSION = 2`. Legacy v1 (headerless) load/append does not rewrite the file; the first atomic repair / replace / compact / rewind upgrades it. A future schema version is refused and the file is left untouched.
 
@@ -523,7 +535,7 @@ CLI  ─┬─ (no -p) → SessionUi
 
 ```text
 ~/.nanobuild/                         # or $NANOBUILD_HOME
-├── config.toml                       # MCP servers and [skills] live here
+├── config.toml                       # MCP servers, [skills], and [[models]] live here
 ├── skills/                           # user-level skills (each dir has SKILL.md)
 └── sessions/
     └── <16-hex cwd hash>/

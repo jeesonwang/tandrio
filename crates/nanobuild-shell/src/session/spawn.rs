@@ -13,6 +13,7 @@ pub(crate) fn spawn(
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
     let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+    let chat = turn_ctx.chat.clone();
     let session_path = turn_ctx.chat.path();
     let session_id = session_path
         .file_stem()
@@ -39,4 +40,5 @@ pub(crate) fn spawn(
         .with_session_policy(policy)
         .with_extensions(extensions)
         .with_bridge(bridge)
+        .with_chat(chat)
 }

@@ -376,6 +376,33 @@ fn without_p_print_is_false() {
 }
 
 #[tokio::test]
+async fn headless_prints_attach_skip_notice_to_stderr() {
+    let (handle, cwd) = spawn_headless(
+        vec![completed_text("ok")],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    std::fs::write(cwd.join("bin.dat"), b"ok\0no").unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "@bin.dat".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+    let err = String::from_utf8_lossy(&stderr);
+    assert!(
+        err.contains("skipped binary: bin.dat"),
+        "headless must print attach skip notices to stderr, got {err}"
+    );
+}
+
+#[tokio::test]
 async fn bash_output_delta_goes_to_stderr_not_stdout() {
     let (handle, _) = spawn_headless(
         vec![

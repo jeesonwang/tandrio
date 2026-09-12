@@ -112,6 +112,34 @@ fn empty_tools_are_omitted() {
 }
 
 #[test]
+fn session_meta_in_the_middle_is_not_encoded() {
+    let req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            ConversationItem::SessionMeta(SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            }),
+            ConversationItem::assistant("ok", vec![]),
+        ],
+        vec![],
+    );
+    let body = encode_chat_completions(&req).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "hi");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "ok");
+    let rendered = body["messages"].to_string();
+    assert!(!rendered.contains("Fix picker wrap"));
+    assert!(!rendered.contains("session_meta"));
+}
+
+#[test]
 fn opaque_items_are_skipped_entirely() {
     let req = ConversationRequest {
         items: vec![

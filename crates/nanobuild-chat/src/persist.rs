@@ -337,7 +337,11 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
         let mut insert_at = index + 1;
         loop {
             match items.get(insert_at) {
-                Some(ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)) => {
+                Some(
+                    ConversationItem::Reasoning(_)
+                    | ConversationItem::BackendToolCall(_)
+                    | ConversationItem::SessionMeta(_),
+                ) => {
                     insert_at += 1;
                 }
                 Some(ConversationItem::ToolResult(result)) => {
@@ -499,6 +503,7 @@ pub(crate) mod fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handle::ChatStateHandle;
 
     const SENTINEL: &str = "SECRET_PAYLOAD_SHOULD_NOT_APPEAR";
 
@@ -589,6 +594,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let assistant = serde_json::to_string(&ConversationItem::assistant(
+            "",
+            vec![nanobuild_types::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .unwrap();
+        let meta = serde_json::to_string(&ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Busy rename".into()),
+                manual: true,
+            },
+        ))
+        .unwrap();
+        let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
+        let original = format!("{system}\n{assistant}\n{meta}\n{result}\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let interrupted = items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+                )
+            })
+            .count();
+        assert_eq!(interrupted, 0);
+        assert_eq!(items.len(), 4);
+        match items.get(3) {
+            Some(ConversationItem::ToolResult(tr)) => {
+                assert_eq!(tr.tool_call_id, "c1");
+                assert_eq!(tr.content, "ok");
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(chat);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
     async fn legacy_append_stays_headerless_until_first_atomic_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
@@ -602,6 +658,7 @@ mod tests {
         chat.push_assistant(nanobuild_types::AssistantItem {
             content: "ok".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();
@@ -742,11 +799,14 @@ mod tests {
         let loaded = crate::handle::ChatStateHandle::load(path, "sys".into())
             .await
             .unwrap();
-        assert!(loaded
-            .items()
-            .await
-            .unwrap()
-            .contains(&ConversationItem::user("still-usable")));
+        let items = loaded.items().await.unwrap();
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                ConversationItem::User(user) if user.content == "still-usable"
+            )),
+            "{items:?}"
+        );
     }
 
     #[tokio::test]
@@ -850,5 +910,29 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0], ConversationItem::system("sys"));
         assert_eq!(items[1], ConversationItem::user("hi"));
+    }
+
+    #[tokio::test]
+    async fn push_user_message_writes_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("hi".into()).await.unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""created_at":"#), "{raw}");
+        assert!(raw.contains('Z'), "{raw}");
+    }
+
+    #[test]
+    fn old_user_json_without_created_at_still_loads() {
+        let json = r#"{"type":"user","content":"hi"}"#;
+        let item: ConversationItem = serde_json::from_str(json).unwrap();
+        let ConversationItem::User(user) = item else {
+            panic!()
+        };
+        assert_eq!(user.content, "hi");
+        assert_eq!(user.created_at, None);
     }
 }

@@ -610,4 +610,74 @@ mod tests {
 
         assert_eq!(config.context_window, 4_096);
     }
+
+    #[tokio::test]
+    async fn update_model_during_discovery_is_not_reverted_by_startup_discovery() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(150))
+                    .set_body_json(json!({
+                        "data": [{
+                            "id": "Qwen/Qwen3-32B",
+                            "max_model_len": 32768,
+                            "max_output_tokens": 4096
+                        }]
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let handle = crate::SamplerHandle::spawn(config(&server));
+        handle.update_model("switched-model".into(), Some(12_345), Some(99));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.context_window() != 12_345 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pending UpdateModel should apply after discovery");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(handle.max_completion_tokens(), 99);
+    }
+
+    #[tokio::test]
+    async fn update_model_after_discovery_overrides_runtime_windows() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "max_model_len": 32768,
+                    "max_output_tokens": 4096
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let handle = crate::SamplerHandle::spawn(config(&server));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handle.context_window() != 32_768 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("model discovery must update the sampler runtime");
+
+        handle.update_model("switched-model".into(), Some(11_111), Some(22));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handle.context_window() != 11_111 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("UpdateModel should update runtime windows");
+        assert_eq!(handle.max_completion_tokens(), 22);
+    }
 }

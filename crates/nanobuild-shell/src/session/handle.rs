@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use nanobuild_chat::ChatStateHandle;
 use nanobuild_skills::SkillInfo;
 use nanobuild_tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use nanobuild_types::{ConversationItem, ToolSpec};
@@ -33,6 +34,7 @@ pub struct SessionHandle {
     policy: SessionPolicy,
     extensions: ExtensionOps,
     bridge: Option<Arc<ToolBridge>>,
+    chat: Option<ChatStateHandle>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -64,6 +66,7 @@ impl SessionHandle {
             policy: SessionPolicy::default(),
             extensions: ExtensionOps::disabled(),
             bridge: None,
+            chat: None,
         }
     }
 
@@ -82,12 +85,38 @@ impl SessionHandle {
         self
     }
 
+    pub(crate) fn with_chat(mut self, chat: ChatStateHandle) -> Self {
+        self.chat = Some(chat);
+        self
+    }
+
     pub fn policy(&self) -> &SessionPolicy {
         &self.policy
     }
 
     pub fn send(&self, cmd: SessionCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn queue_remove(&self, prompt_id: String) {
+        self.send(SessionCommand::QueueRemove { prompt_id });
+    }
+
+    pub fn queue_reorder(&self, prompt_id: String, delta: i32) {
+        self.send(SessionCommand::QueueReorder { prompt_id, delta });
+    }
+
+    pub fn queue_take(&self, prompt_id: String) -> oneshot::Receiver<Option<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::QueueTake {
+            prompt_id,
+            respond_to: tx,
+        });
+        rx
+    }
+
+    pub fn queue_send_now(&self, prompt_id: String) {
+        self.send(SessionCommand::QueueSendNow { prompt_id });
     }
 
     pub fn subscribe(&self) -> Result<SessionEventReceiver, SubscribeError> {
@@ -116,9 +145,33 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
+    pub async fn push_item(&self, item: ConversationItem) -> Result<(), String> {
+        let chat = self
+            .chat
+            .as_ref()
+            .ok_or_else(|| "session chat unavailable".to_string())?;
+        chat.push_item(item).await.map_err(|err| err.to_string())
+    }
+
     pub async fn delete(&self) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::Delete { respond_to: tx });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn set_model(
+        &self,
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SetModel {
+            model,
+            context_window,
+            max_completion_tokens,
+            respond_to: tx,
+        });
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 

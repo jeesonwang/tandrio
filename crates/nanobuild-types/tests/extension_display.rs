@@ -52,6 +52,7 @@ fn extension_fields_roundtrip_through_jsonl() {
         images: Vec::new(),
         prompt_index: Some(3),
         skill_invocation: Some(sample_skill_invocation()),
+        created_at: None,
     });
     let user_line = serde_json::to_string(&user).unwrap();
     assert!(user_line.contains(r#""skill_invocation""#));
@@ -128,6 +129,7 @@ fn provider_encoders_do_not_leak_extension_fields() {
                 images: Vec::new(),
                 prompt_index: Some(1),
                 skill_invocation: Some(sample_skill_invocation()),
+                created_at: None,
             }),
             ConversationItem::assistant(
                 "",

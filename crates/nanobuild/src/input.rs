@@ -22,6 +22,16 @@ pub enum SlashCommand {
         name: String,
         args: String,
     },
+    Copy,
+    Status,
+    Model {
+        id: Option<String>,
+    },
+    Rename {
+        title: Option<String>,
+        reset: bool,
+    },
+    Queue,
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -82,6 +92,35 @@ pub fn parse_input(line: &str) -> ParsedInput {
             },
             "/mcps" | "/mcp" => parse_mcp_command(parts),
             "/skills" => parse_skills_command(line, parts),
+            "/copy" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Copy,
+                (Some("last"), None) => SlashCommand::Copy,
+                _ => SlashCommand::InvalidUsage {
+                    command: "/copy",
+                    usage: "/copy [last]",
+                },
+            },
+            "/status" if parts.next().is_none() => SlashCommand::Status,
+            "/status" => SlashCommand::InvalidUsage {
+                command: "/status",
+                usage: "/status",
+            },
+            "/model" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Model { id: None },
+                (Some(id), None) => SlashCommand::Model {
+                    id: Some(id.to_string()),
+                },
+                _ => SlashCommand::InvalidUsage {
+                    command: "/model",
+                    usage: "/model [id]",
+                },
+            },
+            "/rename" => parse_rename_command(line),
+            "/queue" if parts.next().is_none() => SlashCommand::Queue,
+            "/queue" => SlashCommand::InvalidUsage {
+                command: "/queue",
+                usage: "/queue",
+            },
             "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
@@ -91,6 +130,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
 
 const MCP_USAGE: &str = "/mcps [reconnect <server>]";
 const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
+pub(crate) const RENAME_USAGE: &str = "/rename [title | --reset]";
 pub(crate) const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
 
 pub const BUILTIN_SLASH_NAMES: &[&str] = &[
@@ -108,8 +148,40 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "mcps",
     "skills",
     "skill",
+    "copy",
+    "status",
+    "model",
+    "rename",
+    "queue",
     "quit",
 ];
+
+fn parse_rename_command(line: &str) -> SlashCommand {
+    let rest = line
+        .strip_prefix("/rename")
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty());
+    match rest {
+        None => SlashCommand::Rename {
+            title: None,
+            reset: false,
+        },
+        Some("--reset") => SlashCommand::Rename {
+            title: None,
+            reset: true,
+        },
+        Some(rest) if rest.split_whitespace().next() == Some("--reset") => {
+            SlashCommand::InvalidUsage {
+                command: "/rename",
+                usage: RENAME_USAGE,
+            }
+        }
+        Some(title) => SlashCommand::Rename {
+            title: Some(title.to_string()),
+            reset: false,
+        },
+    }
+}
 
 fn parse_mcp_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
     match parts.next() {
@@ -245,6 +317,11 @@ mod tests {
                 "mcps",
                 "skills",
                 "skill",
+                "copy",
+                "status",
+                "model",
+                "rename",
+                "queue",
                 "quit",
             ]
         );
@@ -333,6 +410,58 @@ mod tests {
     }
 
     #[test]
+    fn parse_copy_status_model_slash_commands() {
+        assert!(matches!(
+            parse_input("/copy"),
+            ParsedInput::Slash(SlashCommand::Copy)
+        ));
+        assert!(matches!(
+            parse_input("/copy last"),
+            ParsedInput::Slash(SlashCommand::Copy)
+        ));
+        assert!(matches!(
+            parse_input("/copy foo"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/copy",
+                usage: "/copy [last]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/copy last extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/copy",
+                usage: "/copy [last]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/status"),
+            ParsedInput::Slash(SlashCommand::Status)
+        ));
+        assert!(matches!(
+            parse_input("/status extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/status",
+                usage: "/status"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/model"),
+            ParsedInput::Slash(SlashCommand::Model { id: None })
+        ));
+        assert!(matches!(
+            parse_input("/model grok-3"),
+            ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+        ));
+        assert!(matches!(
+            parse_input("/model grok-3 extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/model",
+                usage: "/model [id]"
+            })
+        ));
+    }
+
+    #[test]
     fn parse_compact_optional_focus() {
         assert!(matches!(
             parse_input("/compact"),
@@ -345,6 +474,68 @@ mod tests {
         assert!(matches!(
             parse_input("/compacted"),
             ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/compacted"
+        ));
+    }
+
+    #[test]
+    fn parse_rename_keeps_full_title_and_reset_flag() {
+        match parse_input("/rename") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: None,
+                reset: false,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/rename Fix picker wrap") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: Some(title),
+                reset: false,
+            }) => assert_eq!(title, "Fix picker wrap"),
+            other => panic!("must not split title to first word: {other:?}"),
+        }
+        match parse_input("/rename --reset") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: None,
+                reset: true,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/rename --reset extra") {
+            ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+                assert_eq!(command, "/rename");
+                assert_eq!(usage, "/rename [title | --reset]");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/rename  Fix  picker wrap") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: Some(title),
+                reset: false,
+            }) => assert_eq!(title, "Fix  picker wrap"),
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/renamed") {
+            ParsedInput::Slash(SlashCommand::Unknown(cmd)) => assert_eq!(cmd, "/renamed"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_queue_slash_command() {
+        assert!(matches!(
+            parse_input("/queue"),
+            ParsedInput::Slash(SlashCommand::Queue)
+        ));
+        assert!(matches!(
+            parse_input("/queue extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/queue",
+                usage: "/queue"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/queued"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/queued"
         ));
     }
 }

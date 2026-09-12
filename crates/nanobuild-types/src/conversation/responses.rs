@@ -91,6 +91,7 @@ pub fn encode_responses_with_options(
                 strip_responses_output_only_fields(&mut wire);
                 input.push(wire);
             }
+            ConversationItem::SessionMeta(_) => continue,
         }
     }
 

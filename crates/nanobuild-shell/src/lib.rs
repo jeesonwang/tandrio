@@ -9,8 +9,8 @@ pub use nanobuild_sampler::SamplerConfig;
 pub use nanobuild_skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use session::{
     session_event_channel, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
-    ExtensionSnapshot, RewindReport, RewindState, RunningTurn, SessionCommand, SessionEvent,
-    SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation, SharedSamplerEvents,
-    SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnOutcome, TurnPreparation,
-    TurnRequest,
+    ExtensionSnapshot, QueuedKind, QueuedPromptView, RewindReport, RewindState, RunningTurn,
+    SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
+    SessionOperation, SharedSamplerEvents, SubmittedOperation, SubmittedSkill, SubscribeError,
+    TurnCtx, TurnOutcome, TurnPreparation, TurnRequest, SUMMARY_BUDGET_RESERVE_TOKENS,
 };

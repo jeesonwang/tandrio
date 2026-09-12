@@ -3,6 +3,7 @@ mod activity_header;
 mod app;
 mod card;
 mod clipboard;
+mod file_mentions;
 mod git_header;
 mod input_box;
 mod markdown;
@@ -37,9 +38,13 @@ use nanobuild_shell::SessionEvent;
 use nanobuild_types::ConversationItem;
 
 use crate::session_ui::{
-    DeleteOverlay, HelpOverlay, McpsOverlay, PromptQueueView, RewindOverlay, SessionPickerEntry,
-    SkillsOverlay, UiOperation,
+    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,
+    RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
 };
+
+pub(crate) fn copy_text_best_effort(text: String) {
+    clipboard::spawn_best_effort_copy(text);
+}
 
 pub fn can_start_interactive_tui(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -67,6 +72,9 @@ pub trait SessionView: Send {
     fn set_model(&mut self, model: &str);
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
     fn set_context_window(&mut self, window: u64);
+    fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
+        let _ = percent;
+    }
     fn replace_items(&mut self, items: &[ConversationItem]);
     fn reset_usage(&mut self);
     fn frame_interval(&self) -> Duration {
@@ -92,6 +100,26 @@ pub trait SessionView: Send {
         false
     }
     fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_status_overlay(&mut self, overlay: Option<StatusOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
         let _ = overlay;
         false
     }
@@ -198,6 +226,31 @@ impl SessionView for NullView {
         false
     }
 
+    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_status_overlay(&mut self, overlay: Option<StatusOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
+        let _ = overlay;
+        false
+    }
+
+    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
+        let _ = overlay;
+        false
+    }
+
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }
@@ -206,6 +259,45 @@ impl SessionView for NullView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_view_status_overlay_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_status_overlay(Some(StatusOverlay {
+            selected: 0,
+            lines: vec![("model".into(), "grok-4".into())],
+        })));
+    }
+
+    #[test]
+    fn null_view_model_overlay_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_model_overlay(Some(ModelOverlay {
+            selected: 0,
+            current: "grok-4".into(),
+            entries: vec![crate::config::ModelCatalogEntry {
+                id: "grok-4".into(),
+                name: "grok-4".into(),
+                context_window: None,
+                max_completion_tokens: None,
+            }],
+        })));
+    }
+
+    #[test]
+    fn null_view_rename_overlay_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_rename_overlay(Some(RenameOverlay {
+            buffer: "hello".into(),
+            cursor: 5,
+        })));
+    }
+
+    #[test]
+    fn null_view_queue_pane_is_not_hosted() {
+        let mut v = NullView::default();
+        assert!(!v.set_queue_pane(Some(crate::session_ui::QueuePane { selected: 0 })));
+    }
 
     #[test]
     fn null_view_permission_roundtrip_does_not_panic() {

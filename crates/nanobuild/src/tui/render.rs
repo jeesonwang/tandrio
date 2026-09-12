@@ -22,7 +22,7 @@ use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
     ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
-    TranscriptModel, WrappedRow, TIMESTAMP_COLS,
+    TranscriptModel, WrappedRow, ACCENT_ERROR, TIMESTAMP_COLS, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -136,6 +136,22 @@ pub fn fmt_tokens(n: u64) -> String {
     } else {
         format!("{}K", (n as f64 / 1000.0).round() as u64)
     }
+}
+
+pub fn token_usage_style(used: u64, window: u64, threshold: u8) -> Option<(u8, u8, u8)> {
+    if window == 0 {
+        return None;
+    }
+    let reserve = nanobuild_shell::SUMMARY_BUDGET_RESERVE_TOKENS;
+    if used.saturating_mul(100) >= window.saturating_mul(95)
+        || (window > reserve && used.saturating_add(reserve) > window)
+    {
+        return Some(ACCENT_ERROR);
+    }
+    if used.saturating_mul(100) >= window.saturating_mul(u64::from(threshold)) {
+        return Some(WRITING);
+    }
+    None
 }
 
 pub fn permission_label(bypass: bool, accept_edits: bool) -> &'static str {
@@ -4843,6 +4859,7 @@ diff --git a/script.sql b/script.sql
                 body_preview: "preview-only".into(),
                 body_truncated: false,
             }),
+            created_at: None,
         })]);
         let painted = render_entry_painted(&t.entries()[0], 80);
         let text = painted

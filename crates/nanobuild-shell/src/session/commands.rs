@@ -44,7 +44,22 @@ pub enum SessionCommand {
         respond_to: oneshot::Sender<TurnOutcome>,
     },
     Cancel {
+        drop_queue: bool,
         respond_to: oneshot::Sender<()>,
+    },
+    QueueRemove {
+        prompt_id: String,
+    },
+    QueueReorder {
+        prompt_id: String,
+        delta: i32,
+    },
+    QueueTake {
+        prompt_id: String,
+        respond_to: oneshot::Sender<Option<String>>,
+    },
+    QueueSendNow {
+        prompt_id: String,
     },
     Compact {
         focus: Option<String>,
@@ -76,6 +91,12 @@ pub enum SessionCommand {
     SetSkillEnabled {
         name: String,
         enabled: bool,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SetModel {
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     SkillsReloadCompleted {

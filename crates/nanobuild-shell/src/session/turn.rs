@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+use super::mentions::{attach_mentions, AttachSkip};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
@@ -383,6 +384,34 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
     TurnOutcome::Error { message }
 }
 
+fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, AttachSkip)]) {
+    for (path, skip) in skips {
+        let text = match skip {
+            AttachSkip::Binary => format!("skipped binary: {path}"),
+            AttachSkip::TooLarge => format!("skipped (too large): {path}"),
+            AttachSkip::Denied => format!("skipped (denied): {path}"),
+        };
+        let _ = events.send(SessionEvent::Notice { text });
+    }
+}
+
+fn apply_current_user_attachments(
+    items: &mut [ConversationItem],
+    prompt_index: u64,
+    blocks: &[String],
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let Some(ConversationItem::User(user)) = items.iter_mut().rev().find(|item| {
+        matches!(item, ConversationItem::User(user) if user.prompt_index == Some(prompt_index))
+    }) else {
+        return;
+    };
+    user.content.push_str("\n\n");
+    user.content.push_str(&blocks.join("\n\n"));
+}
+
 /// Runs one user conversation turn until the model returns a final response,
 /// a tool execution stops the turn, or cancellation/error handling terminates it.
 ///
@@ -417,6 +446,7 @@ pub(crate) async fn process_conversation_turn(
         Err(error) => return persistence_outcome(&ctx.events, error),
     };
     ctx.rewind.begin_prompt(prompt_index);
+    let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
     if let Err(error) = ctx
         .chat
         .push_item(ConversationItem::User(UserItem {
@@ -424,6 +454,7 @@ pub(crate) async fn process_conversation_turn(
             images: Vec::new(),
             prompt_index: Some(prompt_index),
             skill_invocation: input.skill_invocation,
+            created_at: None,
         }))
         .await
     {
@@ -438,6 +469,7 @@ pub(crate) async fn process_conversation_turn(
         }
         return persistence_outcome(&ctx.events, error);
     }
+    emit_attach_skip_notices(&ctx.events, &attached.skips);
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut tool_turn_count = 1u32;
@@ -473,7 +505,8 @@ pub(crate) async fn process_conversation_turn(
             Ok(chat_request) => chat_request,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
-        let req = chat_request.request;
+        let mut req = chat_request.request;
+        apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
         let token_estimate = estimate_request_token_budget(&req);
         let estimated_input_tokens = chat_request
             .ledger
@@ -894,6 +927,7 @@ mod tests {
             chat.push_assistant(AssistantItem {
                 content: assistant_content.to_string(),
                 tool_calls: vec![],
+                created_at: None,
             })
             .await
             .unwrap();
@@ -1454,5 +1488,168 @@ mod tests {
             ledger.authoritative_total.is_some(),
             "compact must keep a scaled Complete baseline, got {ledger:?}"
         );
+    }
+
+    fn user_contents(items: &[ConversationItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(user) => Some(user.content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mention_attach_stays_on_current_user_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        let jsonl_path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text("ok"), completed_text("next")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "@src/a.rs".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "ok".into()
+            }
+        );
+
+        let persisted_items = chat.items().await.unwrap();
+        assert_eq!(user_contents(&persisted_items), vec!["@src/a.rs"]);
+        let jsonl = std::fs::read_to_string(&jsonl_path).unwrap();
+        assert!(
+            jsonl.lines().any(|line| {
+                serde_json::from_str::<ConversationItem>(line)
+                    .ok()
+                    .is_some_and(|item| {
+                        matches!(item, ConversationItem::User(user) if user.content == "@src/a.rs")
+                    })
+            }),
+            "jsonl user must stay @src/a.rs: {jsonl}"
+        );
+        assert!(
+            !jsonl.contains("<attached_file"),
+            "jsonl must not persist attach blocks: {jsonl}"
+        );
+
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 1);
+        let first_users = user_contents(&requests[0].items);
+        assert!(
+            first_users.iter().any(
+                |content| content.contains("<attached_file path=\"src/a.rs\">")
+                    && content.contains("fn a() {}")
+            ),
+            "first request must attach current file: {first_users:?}"
+        );
+        let encoded = nanobuild_types::encode_chat_completions(&requests[0]).unwrap();
+        assert!(
+            encoded["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["content"].as_str().is_some_and(|content| {
+                        content.contains("<attached_file path=\"src/a.rs\">")
+                    })
+                })
+            }),
+            "encoded request must contain attach block: {encoded}"
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p2".into(),
+            text: "next".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "next".into()
+            }
+        );
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let second_users = user_contents(&requests[1].items);
+        assert!(
+            second_users.iter().any(|content| *content == "@src/a.rs"),
+            "history user must keep original @path: {second_users:?}"
+        );
+        assert!(
+            second_users
+                .iter()
+                .all(|content| !content.contains("<attached_file")),
+            "second turn must not re-attach history files: {second_users:?}"
+        );
+        let persisted_items = chat.items().await.unwrap();
+        assert_eq!(user_contents(&persisted_items), vec!["@src/a.rs", "next"]);
+    }
+
+    #[tokio::test]
+    async fn mention_skip_emits_notice_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"ok\0no").unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "@bin.dat".into(),
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "ok".into()
+            }
+        );
+        let persisted_items = chat.items().await.unwrap();
+        assert_eq!(user_contents(&persisted_items), vec!["@bin.dat"]);
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            user_contents(&requests[0].items)
+                .iter()
+                .all(|content| !content.contains("<attached_file")),
+            "skipped binary must not attach: {:?}",
+            user_contents(&requests[0].items)
+        );
+        let mut notices = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                SessionEvent::Notice { text } => notices.push(text),
+                SessionEvent::Error { message } => errors.push(message),
+                _ => {}
+            }
+        }
+        assert_eq!(notices, vec!["skipped binary: bin.dat".to_string()]);
+        assert!(errors.is_empty(), "skips must not use Error: {errors:?}");
     }
 }

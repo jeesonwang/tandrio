@@ -27,6 +27,11 @@ pub(crate) enum SamplerCommand {
     DiscoveryFinished {
         config: SamplerConfig,
     },
+    UpdateModel {
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+    },
 }
 
 /// Handle for a background sampler actor.
@@ -57,6 +62,17 @@ impl Default for SamplerRuntimeConfig {
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
         }
     }
+}
+
+pub(crate) fn spawn_model_discovery(
+    mut config: SamplerConfig,
+    client: reqwest::Client,
+    discovery_tx: mpsc::UnboundedSender<SamplerCommand>,
+) {
+    tokio::spawn(async move {
+        crate::models::apply_discovered_model_capabilities_with_client(&mut config, &client).await;
+        let _ = discovery_tx.send(SamplerCommand::DiscoveryFinished { config });
+    });
 }
 
 pub(crate) fn lock_runtime(
@@ -95,13 +111,7 @@ impl SamplerHandle {
             runtime.clone(),
             client.clone(),
         ));
-        let discovery_tx = cmd_tx.clone();
-        tokio::spawn(async move {
-            let mut config = config;
-            crate::models::apply_discovered_model_capabilities_with_client(&mut config, &client)
-                .await;
-            let _ = discovery_tx.send(SamplerCommand::DiscoveryFinished { config });
-        });
+        spawn_model_discovery(config, client, cmd_tx.clone());
         Self {
             cmd_tx,
             event_tx,
@@ -135,6 +145,20 @@ impl SamplerHandle {
     pub fn cancel(&self, request_id: &str) {
         let _ = self.cmd_tx.send(SamplerCommand::Cancel {
             request_id: request_id.to_string(),
+        });
+    }
+
+    /// Updates the model used for subsequent sampling requests.
+    pub fn update_model(
+        &self,
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+    ) {
+        let _ = self.cmd_tx.send(SamplerCommand::UpdateModel {
+            model,
+            context_window,
+            max_completion_tokens,
         });
     }
 

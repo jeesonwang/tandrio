@@ -151,6 +151,7 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
             ConversationItem::BackendToolCall(i) => {
                 bytes += i.raw.byte_len();
             }
+            ConversationItem::SessionMeta(_) => {}
         }
     }
     bytes.div_ceil(4) as u64

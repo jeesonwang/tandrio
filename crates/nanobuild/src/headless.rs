@@ -28,7 +28,7 @@ pub async fn run_headless(
         tokio::select! {
             _ = interrupt.cancelled(), if !sent_cancel => {
                 let (tx, rx) = oneshot::channel();
-                handle.send(SessionCommand::Cancel { respond_to: tx });
+                handle.send(SessionCommand::Cancel { drop_queue: true, respond_to: tx });
                 cancel_ack = Some(rx);
                 sent_cancel = true;
             }
@@ -58,6 +58,9 @@ pub async fn run_headless(
                 }
                 Some(SessionEvent::Error { message }) => {
                     let _ = writeln!(stderr, "{message}");
+                }
+                Some(SessionEvent::Notice { text }) => {
+                    let _ = writeln!(stderr, "{text}");
                 }
                 Some(SessionEvent::TurnEnded { .. }) | None => saw_turn_end = true,
                 _ => {}

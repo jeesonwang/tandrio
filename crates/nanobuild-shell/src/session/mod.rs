@@ -3,6 +3,7 @@ mod commands;
 mod compact;
 mod events;
 mod handle;
+mod mentions;
 mod rewind_cmd;
 pub mod rewind_state;
 mod spawn;
@@ -13,9 +14,10 @@ pub mod turn;
 pub use commands::{
     ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
 };
+pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use events::{
-    session_event_channel, SessionEvent, SessionEventReceiver, SessionEventSender,
-    SessionOperation, SubscribeError,
+    session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
+    SessionEventSender, SessionOperation, SubscribeError,
 };
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;

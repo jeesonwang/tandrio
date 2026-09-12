@@ -34,6 +34,7 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
+url = "2"
 uuid = { workspace = true }
 vte = { workspace = true }
 

@@ -1330,6 +1330,7 @@ dependencies = [
  "toml_edit",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+ "url",
  "uuid",
  "vte",
 ]
@@ -1350,6 +1351,7 @@ dependencies = [
 name = "nanobuild-chat"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "nanobuild-tools",
  "nanobuild-types",
  "serde",

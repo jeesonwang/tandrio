@@ -19,13 +19,15 @@ use nanobuild_mcp::{McpServerInfo, McpServerStatus};
 use nanobuild_sampler::derive_provider_scope;
 use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use nanobuild_shell::{
-    session_event_channel, AgentHost, ExtensionOps, HostError, RewindReport, SamplerConfig,
-    SessionCommand, SessionEvent, SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
+    session_event_channel, AgentHost, ExtensionOps, HostError, QueuedKind, QueuedPromptView,
+    RewindReport, SamplerConfig, SessionCommand, SessionEvent, SessionEventSender, SessionHandle,
+    SessionWiring, TurnOutcome,
 };
 use nanobuild_skills::{discover, DiscoveryRoots, SkillsConfig};
 use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use nanobuild_types::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
+    ToolCall,
 };
 
 fn test_wiring() -> SessionWiring {
@@ -100,6 +102,7 @@ struct RecordingView {
     systems: Arc<Mutex<Vec<String>>>,
     delete_overlay: Arc<Mutex<Option<DeleteOverlay>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
+    queue: Arc<Mutex<PromptQueueView>>,
 }
 
 impl RecordingView {
@@ -116,6 +119,7 @@ impl RecordingView {
             systems: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
+            queue: Arc::new(Mutex::new(PromptQueueView::default())),
         }
     }
 }
@@ -162,6 +166,7 @@ impl SessionView for RecordingView {
         self.inner.set_cancelling();
     }
     fn set_queue(&mut self, queue: &PromptQueueView) {
+        *self.queue.lock().expect("queue") = queue.clone();
         self.inner.set_queue(queue);
     }
     fn set_model(&mut self, model: &str) {
@@ -190,7 +195,11 @@ impl SessionView for RecordingView {
         self.inner.tick(now);
     }
     fn input_is_empty(&self) -> bool {
-        self.inner.input_is_empty()
+        self.input_text
+            .lock()
+            .expect("input_text")
+            .as_ref()
+            .map_or(true, |text| text.is_empty())
     }
     fn clear_input(&mut self) {
         self.inner.clear_input();
@@ -301,7 +310,7 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Delete { respond_to } => {
@@ -323,8 +332,15 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -357,7 +373,7 @@ fn spawn_latched_handle_at(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -386,7 +402,12 @@ fn spawn_latched_handle_at(
                     if emit_queued {
                         let _ = event_tx.send(SessionEvent::PromptQueueState {
                             running_prompt_id: Some(prompt_id),
-                            queued_count: 1,
+                            queued: vec![QueuedPromptView {
+                                prompt_id: "queued".into(),
+                                preview: "queued".into(),
+                                text: "queued".into(),
+                                kind: QueuedKind::Prompt,
+                            }],
                         });
                     }
                     let _ = respond_to.send(TurnOutcome::Completed {
@@ -403,8 +424,15 @@ fn spawn_latched_handle_at(
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -562,6 +590,47 @@ fn parse_slash_commands() {
             if name == "review" && args == "a  \"b c\""
     ));
     assert!(matches!(
+        parse_input("/copy"),
+        ParsedInput::Slash(SlashCommand::Copy)
+    ));
+    assert!(matches!(
+        parse_input("/copy last"),
+        ParsedInput::Slash(SlashCommand::Copy)
+    ));
+    assert!(matches!(
+        parse_input("/copy foo"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/copy",
+            usage: "/copy [last]"
+        })
+    ));
+    assert!(matches!(
+        parse_input("/status"),
+        ParsedInput::Slash(SlashCommand::Status)
+    ));
+    assert!(matches!(
+        parse_input("/status extra"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/status",
+            usage: "/status"
+        })
+    ));
+    assert!(matches!(
+        parse_input("/model"),
+        ParsedInput::Slash(SlashCommand::Model { id: None })
+    ));
+    assert!(matches!(
+        parse_input("/model grok-3"),
+        ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+    ));
+    assert!(matches!(
+        parse_input("/model grok-3 extra"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/model",
+            usage: "/model [id]"
+        })
+    ));
+    assert!(matches!(
         parse_input("/skill"),
         ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/skill"
     ));
@@ -584,6 +653,478 @@ fn parse_slash_commands() {
     assert!(matches!(parse_input("hello"), ParsedInput::Prompt(s) if s == "hello"));
 }
 
+fn last_session_meta(path: &std::path::Path) -> Option<SessionMetaItem> {
+    let text = std::fs::read_to_string(path).unwrap();
+    text.lines()
+        .rev()
+        .find_map(|line| match serde_json::from_str(line) {
+            Ok(ConversationItem::SessionMeta(meta)) => Some(meta),
+            _ => None,
+        })
+}
+
+async fn wait_for_recorded(texts: &Arc<Mutex<Vec<String>>>, expected: &str) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if texts
+                .lock()
+                .expect("recorded")
+                .iter()
+                .any(|text| text == expected)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected:?}"));
+}
+
+#[tokio::test]
+async fn rename_title_appends_session_meta_and_toasts() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx
+        .send(InputEvent::Line("/rename Fix picker wrap".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    assert_eq!(
+        last_session_meta(&path),
+        Some(SessionMetaItem {
+            title: Some("Fix picker wrap".into()),
+            manual: true,
+        })
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_reset_appends_null_title() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    input_tx
+        .send(InputEvent::Line("/rename Fix picker wrap".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    input_tx
+        .send(InputEvent::Line("/rename --reset".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "title reset").await;
+    assert_eq!(
+        last_session_meta(&path),
+        Some(SessionMetaItem {
+            title: None,
+            manual: false,
+        })
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_bare_prints_title_and_usage() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, r#"{{"type":"user","content":"hello from user"}}"#).unwrap();
+    }
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/rename".into())).unwrap();
+    wait_for_recorded(&systems, "title: hello from user").await;
+    wait_for_recorded(&systems, "usage: /rename [title | --reset]").await;
+    assert_eq!(last_session_meta(&path), None);
+    assert!(
+        !toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "renamed" || text == "title reset"),
+        "bare /rename on NullView must not persist"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_bare_does_not_append() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::Line("/rename".into())).unwrap();
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(last_session_meta(&path), None);
+    assert!(
+        !toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "renamed" || text == "title reset"),
+        "bare /rename must not persist"
+    );
+    assert!(
+        !systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .any(|text| text.contains("unknown command: /rename")),
+        "bare /rename is a known command"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_is_allowed_while_busy() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, cwd) = spawn_scripted(
+        vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("ok", vec![]),
+            }],
+        }],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, Some("hello".into())).await;
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    input_tx
+        .send(InputEvent::Line("/rename Fix picker wrap".into()))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    assert_eq!(
+        last_session_meta(&path),
+        Some(SessionMetaItem {
+            title: Some("Fix picker wrap".into()),
+            manual: true,
+        })
+    );
+    assert!(
+        !systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .chain(toasts.lock().expect("toasts").iter())
+            .any(|text| text.contains("busy")),
+        "/rename must not toast busy"
+    );
+
+    release.notify_one();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rename_truncates_title_to_preview_chars() {
+    let (handle, cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let path = cwd.join("session.jsonl");
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _systems, toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+    let title = "R".repeat(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS + 8);
+
+    input_tx
+        .send(InputEvent::Line(format!("/rename {title}")))
+        .unwrap();
+    wait_for_recorded(&toasts, "renamed").await;
+    assert_eq!(
+        last_session_meta(&path).and_then(|meta| meta.title),
+        Some("R".repeat(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS))
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+async fn spawn_recording_ui_tracked(
+    handle: SessionHandle,
+    factory: SessionFactory,
+    first_prompt: Option<String>,
+    draft: Option<String>,
+) -> (
+    tokio::task::JoinHandle<i32>,
+    mpsc::UnboundedSender<InputEvent>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<PromptQueueView>>,
+    Arc<Mutex<Option<String>>>,
+) {
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    if let Some(draft) = draft {
+        *view.input_text.lock().expect("input_text") = Some(draft);
+    }
+    let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
+    let queue = view.queue.clone();
+    let input_text = view.input_text.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            first_prompt,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    (ui, input_tx, systems, toasts, queue, input_text)
+}
+
+async fn wait_for_queued_count(queue: &Arc<Mutex<PromptQueueView>>, n: usize) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if queue.lock().expect("queue").queued.len() >= n {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {n} queued prompts"));
+}
+
+#[tokio::test]
+async fn queue_empty_prints_queue_empty() {
+    let (handle, _) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _, _) =
+        spawn_recording_ui_tracked(handle, factory, None, None).await;
+
+    input_tx.send(InputEvent::Line("/queue".into())).unwrap();
+    wait_for_recorded(&systems, "queue empty").await;
+    assert!(
+        !toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|text| text == "queue empty"),
+        "NullView dumps queue empty as a system line"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn queue_null_view_prints_preview_fifo() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, _) = spawn_scripted(
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            },
+            completed_text("two"),
+            completed_text("three"),
+        ],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, _, queue, _) =
+        spawn_recording_ui_tracked(handle, factory, Some("running".into()), None).await;
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    input_tx
+        .send(InputEvent::Line("first-queued".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("second-queued".into()))
+        .unwrap();
+    wait_for_queued_count(&queue, 2).await;
+
+    input_tx.send(InputEvent::Line("/queue".into())).unwrap();
+    wait_for_recorded(&systems, "1. first-queued").await;
+    wait_for_recorded(&systems, "2. second-queued").await;
+
+    release.notify_one();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn queue_take_replaces_draft_and_toasts() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, _) = spawn_scripted(
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            },
+            completed_text("two"),
+            completed_text("three"),
+        ],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, _, toasts, queue, input_text) = spawn_recording_ui_tracked(
+        handle,
+        factory,
+        Some("running".into()),
+        Some("old draft".into()),
+    )
+    .await;
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    input_tx
+        .send(InputEvent::Line("first-queued".into()))
+        .unwrap();
+    input_tx
+        .send(InputEvent::Line("second-queued".into()))
+        .unwrap();
+    wait_for_queued_count(&queue, 2).await;
+    let prompt_id = queue.lock().expect("queue").queued[0].prompt_id.clone();
+
+    input_tx.send(InputEvent::QueueTake(prompt_id)).unwrap();
+    wait_for_recorded(&toasts, "replaced draft").await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if input_text.lock().expect("input_text").as_deref() == Some("first-queued") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("take must replace the draft with queued text");
+    wait_for_queued_count_eq(&queue, 1).await;
+    assert_eq!(queue.lock().expect("queue").queued[0].text, "second-queued");
+
+    release.notify_one();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+async fn wait_for_queued_count_eq(queue: &Arc<Mutex<PromptQueueView>>, n: usize) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if queue.lock().expect("queue").queued.len() == n {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected queued count {n}"));
+}
+
 #[test]
 fn mid_turn_can_submit() {
     assert!(InputPolicy { turn_running: true }.can_submit());
@@ -598,7 +1139,20 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
     let mut queue = PromptQueueView::default();
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: Some("A".into()),
-        queued_count: 2,
+        queued: vec![
+            QueuedPromptView {
+                prompt_id: "B".into(),
+                preview: "b".into(),
+                text: "b".into(),
+                kind: QueuedKind::Prompt,
+            },
+            QueuedPromptView {
+                prompt_id: "C".into(),
+                preview: "c".into(),
+                text: "c".into(),
+                kind: QueuedKind::Prompt,
+            },
+        ],
     });
     assert!(queue.busy());
     assert!(InputPolicy { turn_running: true }.can_submit());
@@ -611,18 +1165,18 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         prompt_id: "B".into(),
         outcome: TurnOutcome::Cancelled,
     });
-    assert_eq!(queue.queued_count, 2);
+    assert_eq!(queue.queued_count(), 2);
     assert_eq!(queue.running_prompt_id.as_deref(), Some("A"));
 
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: Some("A".into()),
-        queued_count: 0,
+        queued: vec![],
     });
     assert!(queue.busy());
 
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: None,
-        queued_count: 0,
+        queued: vec![],
     });
     assert!(!queue.busy());
     assert!(InputPolicy {
@@ -1709,7 +2263,7 @@ fn spawn_latched_compact_handle(
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::error("compact is already running"));
                 }
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
@@ -1735,8 +2289,15 @@ fn spawn_latched_compact_handle(
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -1954,7 +2515,7 @@ fn spawn_latched_rewind_handle_at(
                     }
                     let _ = respond_to.send(report.clone());
                 }
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
@@ -1983,8 +2544,15 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2633,7 +3201,7 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact {
@@ -2652,8 +3220,15 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2685,7 +3260,7 @@ fn spawn_latched_counted_handle(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -2721,8 +3296,15 @@ fn spawn_latched_counted_handle(
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2751,7 +3333,7 @@ fn spawn_gated_delete_handle(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Shutdown => {
@@ -2787,8 +3369,15 @@ fn spawn_gated_delete_handle(
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2816,7 +3405,7 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Prompt { respond_to, .. }
@@ -2841,8 +3430,15 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -2873,7 +3469,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     shutdown.fetch_add(1, Ordering::SeqCst);
                     break;
                 }
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Prompt { respond_to, .. }
@@ -2899,8 +3495,15 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3240,7 +3843,7 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact {
@@ -3259,8 +3862,15 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3391,7 +4001,7 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(());
                 }
@@ -3411,8 +4021,15 @@ fn spawn_hanging_reconnect_handle() -> (
                     reconnect_count.fetch_add(1, Ordering::SeqCst);
                     held = Some(respond_to);
                 }
-                SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -3746,7 +4363,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to } => {
+                SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::Compact { respond_to, .. } => {
@@ -3762,8 +4379,15 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
-                | SessionCommand::SetSkillEnabled { respond_to, .. } => {
+                | SessionCommand::SetSkillEnabled { respond_to, .. }
+                | SessionCommand::SetModel { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueReorder { .. }
+                | SessionCommand::QueueSendNow { .. } => {}
+                SessionCommand::QueueTake { respond_to, .. } => {
+                    let _ = respond_to.send(None);
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}

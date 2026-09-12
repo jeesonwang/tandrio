@@ -367,7 +367,8 @@ impl TranscriptModel {
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
-            | SessionEvent::OperationFinished { .. } => {}
+            | SessionEvent::OperationFinished { .. }
+            | SessionEvent::Notice { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,
@@ -545,6 +546,7 @@ impl TranscriptModel {
         self.turn_started = None;
         self.thought_started = None;
         self.running_prompt_id = None;
+        let now_local = Local::now();
 
         let mut results = HashMap::new();
         for item in items {
@@ -559,9 +561,10 @@ impl TranscriptModel {
                 ConversationItem::System(_)
                 | ConversationItem::SystemReminder(_)
                 | ConversationItem::BackendToolCall(_)
-                | ConversationItem::ToolResult(_) => {}
+                | ConversationItem::ToolResult(_)
+                | ConversationItem::SessionMeta(_) => {}
                 ConversationItem::User(user) => {
-                    entries.push(user_entry_from_item(self.alloc_id(), user));
+                    entries.push(user_entry_from_item(self.alloc_id(), user, now_local));
                 }
                 ConversationItem::Reasoning(item) => {
                     let text = match item.text.as_deref() {
@@ -581,7 +584,10 @@ impl TranscriptModel {
                         entries.push(TranscriptEntry::Assistant {
                             id: self.alloc_id(),
                             text: assistant.content.clone(),
-                            time: None,
+                            time: assistant
+                                .created_at
+                                .as_deref()
+                                .and_then(|raw| format_replay_clock(raw, now_local)),
                         });
                     }
                     for call in &assistant.tool_calls {
@@ -1201,6 +1207,16 @@ fn format_timestamp(now: DateTime<Local>) -> String {
     now.format("%-I:%M %p").to_string().trim().to_string()
 }
 
+fn format_replay_clock(created_at: &str, now_local: DateTime<Local>) -> Option<String> {
+    let parsed = DateTime::parse_from_rfc3339(created_at).ok()?;
+    let local = parsed.with_timezone(&Local);
+    if local.date_naive() == now_local.date_naive() {
+        Some(local.format("%H:%M").to_string())
+    } else {
+        Some(local.format("%m-%d %H:%M").to_string())
+    }
+}
+
 fn tool_status_from_outcome(outcome: InvocationOutcome) -> ToolStatus {
     if outcome == InvocationOutcome::Succeeded {
         ToolStatus::Ok
@@ -1256,14 +1272,22 @@ fn keep_started_display(stored: &Option<ToolDisplayData>) -> bool {
     )
 }
 
-fn user_entry_from_item(id: EntryId, user: &nanobuild_types::UserItem) -> TranscriptEntry {
+fn user_entry_from_item(
+    id: EntryId,
+    user: &nanobuild_types::UserItem,
+    now_local: DateTime<Local>,
+) -> TranscriptEntry {
+    let time = user
+        .created_at
+        .as_deref()
+        .and_then(|raw| format_replay_clock(raw, now_local));
     match user.skill_invocation.as_ref() {
         Some(invocation) => {
             let restored = restore_skill_invocation(invocation.clone());
             TranscriptEntry::User {
                 id,
                 text: restored.original_input.clone(),
-                time: None,
+                time,
                 prompt_id: None,
                 skill: Some(UserSkillState {
                     name: restored.name.clone(),
@@ -1278,7 +1302,7 @@ fn user_entry_from_item(id: EntryId, user: &nanobuild_types::UserItem) -> Transc
         None => TranscriptEntry::User {
             id,
             text: user.content.clone(),
-            time: None,
+            time,
             prompt_id: None,
             skill: None,
         },
@@ -1497,6 +1521,7 @@ fn truncate_display(text: &str, max_cols: usize) -> String {
 mod tests {
     use super::*;
     use crate::tui::render::render_entry;
+    use chrono::TimeZone;
     use nanobuild_tools::{ExecuteDisplay, ToolDisplayData};
     use nanobuild_types::{ApiBackend, ProviderScope, ReasoningItem};
 
@@ -2931,7 +2956,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: None,
-                queued_count: 1,
+                queued: vec![],
             },
             now(),
             tick(),
@@ -3598,6 +3623,28 @@ mod tests {
         }
         let lines = render_entry(&t.entries()[0], 80);
         assert!(lines.iter().any(|line| line.contains("plan")));
+    }
+
+    #[test]
+    fn replace_items_ignores_session_meta() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            }),
+            ConversationItem::assistant("ok", vec![]),
+        ]);
+        assert_eq!(t.entries().len(), 2);
+        assert!(matches!(&t.entries()[0], TranscriptEntry::User { text, .. } if text == "hi"));
+        assert!(matches!(
+            &t.entries()[1],
+            TranscriptEntry::Assistant { text, .. } if text == "ok"
+        ));
+        let dumped = format!("{:?}", t.entries());
+        assert!(!dumped.contains("Fix picker wrap"));
     }
 
     #[test]
@@ -4508,6 +4555,7 @@ mod tests {
             images: Vec::new(),
             prompt_index: Some(1),
             skill_invocation: Some(invocation),
+            created_at: None,
         })
     }
 
@@ -4835,7 +4883,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
-                queued_count: 0,
+                queued: vec![],
             },
             now(),
             tick(),
@@ -4912,7 +4960,7 @@ mod tests {
         only.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
-                queued_count: 0,
+                queued: vec![],
             },
             now(),
             tick(),
@@ -4944,5 +4992,101 @@ mod tests {
         );
         empty.permission_resolved(false);
         assert!(empty.entries().is_empty());
+    }
+
+    #[test]
+    fn replay_clock_today_is_hh_mm() {
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 9, 11, 15, 4, 0)
+            .unwrap();
+        let raw = now
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let shown = format_replay_clock(&raw, now).unwrap();
+        assert_eq!(shown.chars().filter(|c| *c == ':').count(), 1);
+        assert!(!shown.contains('-'));
+    }
+
+    #[test]
+    fn replay_clock_other_day_is_mm_dd_hh_mm() {
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 9, 11, 15, 4, 0)
+            .unwrap();
+        let earlier = now - chrono::TimeDelta::hours(36);
+        let raw = earlier
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let shown = format_replay_clock(&raw, now).unwrap();
+        assert!(shown.contains('-'), "{shown}");
+    }
+
+    #[test]
+    fn replay_clock_none_or_junk_is_none() {
+        let now = chrono::Local::now();
+        assert_eq!(format_replay_clock("not-a-time", now), None);
+    }
+
+    #[test]
+    fn replay_clock_renders_on_user_header() {
+        let now = chrono::Local::now();
+        let raw = now
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let mut with_clock = TranscriptModel::default();
+        with_clock.replace_items(&[
+            ConversationItem::User(nanobuild_types::UserItem {
+                content: "hello".into(),
+                images: Vec::new(),
+                prompt_index: None,
+                skill_invocation: None,
+                created_at: Some(raw.clone()),
+            }),
+            ConversationItem::Assistant(nanobuild_types::AssistantItem {
+                content: "hello".into(),
+                tool_calls: Vec::new(),
+                created_at: Some(raw),
+            }),
+        ]);
+        let clock = match &with_clock.entries()[0] {
+            TranscriptEntry::User {
+                time: Some(time), ..
+            } => time.clone(),
+            other => panic!("{other:?}"),
+        };
+        match &with_clock.entries()[1] {
+            TranscriptEntry::Assistant {
+                time: Some(time), ..
+            } => assert_eq!(time, &clock),
+            other => panic!("{other:?}"),
+        }
+        let header = render_entry(&with_clock.entries()[0], 80);
+        assert!(
+            header[0].contains(&clock),
+            "header must contain replay clock {clock}: {header:?}"
+        );
+        let assistant_header = render_entry(&with_clock.entries()[1], 80);
+        assert!(
+            assistant_header[0].contains(&clock),
+            "assistant header must contain replay clock {clock}: {assistant_header:?}"
+        );
+        let narrow = render_entry(&with_clock.entries()[0], 20);
+        assert!(
+            !narrow.iter().any(|line| line.contains(&clock)),
+            "narrow row must drop clock rather than wrap: {narrow:?}"
+        );
+
+        let mut without = TranscriptModel::default();
+        without.replace_items(&[ConversationItem::user("hello")]);
+        match &without.entries()[0] {
+            TranscriptEntry::User { time: None, .. } => {}
+            other => panic!("{other:?}"),
+        }
+        let none_header = render_entry(&without.entries()[0], 80);
+        assert_eq!(none_header, vec!["hello".to_string()]);
+        assert!(
+            !none_header[0].contains(&clock),
+            "None created_at must match today's layout with no extra clock token: {none_header:?}"
+        );
     }
 }

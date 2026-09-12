@@ -576,6 +576,7 @@ mod tests {
         chat.push_assistant(AssistantItem {
             content: "unrecorded".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();

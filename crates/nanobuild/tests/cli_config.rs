@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use clap::Parser;
 use nanobuild::{
-    handle_clear, launch_plan, load_config, lookup_resume_path, resolve_resume_path, run,
-    session_policy_from_app_config, write_config_atomic, write_skills_disabled, ApiBackend,
-    AuthScheme, Cli, ConfigError, EnvSnapshot, ResumeError, SkillsDisabledError,
+    handle_clear, launch_plan, load_config, load_model_catalog, lookup_resume_path,
+    resolve_resume_path, run, session_policy_from_app_config, write_config_atomic,
+    write_skills_disabled, ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot,
+    ModelCatalogEntry, ResumeError, SkillsDisabledError,
 };
 use nanobuild_agent::AgentDefinition;
 use nanobuild_chat::ChatStateHandle;
@@ -418,6 +419,128 @@ fn bad_models_url_is_config_error() {
             Err(ConfigError::BadModelsUrl(_))
         ));
     }
+}
+
+#[test]
+fn load_model_catalog_reads_entries_and_last_duplicate_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+model = "startup-model"
+
+[[models]]
+id = "grok-4"
+name = "Grok 4"
+context_window = 256000
+max_completion_tokens = 8192
+
+[[models]]
+id = "grok-3"
+context_window = 128000
+max_completion_tokens = 4096
+
+[[models]]
+id = " grok-4 "
+name = "Grok 4 last"
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_model_catalog(&path, "current").unwrap();
+    assert_eq!(
+        loaded.entries,
+        vec![
+            ModelCatalogEntry {
+                id: "grok-4".into(),
+                name: "Grok 4 last".into(),
+                context_window: None,
+                max_completion_tokens: None,
+            },
+            ModelCatalogEntry {
+                id: "grok-3".into(),
+                name: "grok-3".into(),
+                context_window: Some(128000),
+                max_completion_tokens: Some(4096),
+            },
+        ]
+    );
+    assert_eq!(
+        loaded.warnings,
+        vec!["duplicate model id: grok-4".to_string()]
+    );
+
+    let cfg = load_config(
+        &empty_cli(),
+        &key_env(),
+        Some(&std::fs::read_to_string(&path).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(cfg.model, "startup-model");
+}
+
+#[test]
+fn load_model_catalog_missing_file_returns_current_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.toml");
+    let loaded = load_model_catalog(&path, "grok-4").unwrap();
+    assert_eq!(
+        loaded.entries,
+        vec![ModelCatalogEntry {
+            id: "grok-4".into(),
+            name: "grok-4".into(),
+            context_window: None,
+            max_completion_tokens: None,
+        }]
+    );
+    assert!(loaded.warnings.is_empty());
+}
+
+#[test]
+fn load_model_catalog_invalid_toml_is_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[[[ not toml").unwrap();
+    let err = load_model_catalog(&path, "grok-4").unwrap_err();
+    assert_eq!(err, "invalid TOML");
+}
+
+#[test]
+fn load_model_catalog_all_empty_ids_is_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[[models]]
+id = "  "
+
+[[models]]
+id = ""
+"#,
+    )
+    .unwrap();
+    let err = load_model_catalog(&path, "grok-4").unwrap_err();
+    assert_eq!(err, "no valid model ids");
+}
+
+#[test]
+fn load_model_catalog_without_models_section_returns_current_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"file-model\"\napi_key = \"k\"\n").unwrap();
+    let loaded = load_model_catalog(&path, "current").unwrap();
+    assert_eq!(
+        loaded.entries,
+        vec![ModelCatalogEntry {
+            id: "current".into(),
+            name: "current".into(),
+            context_window: None,
+            max_completion_tokens: None,
+        }]
+    );
+    assert!(loaded.warnings.is_empty());
 }
 
 #[tokio::test]

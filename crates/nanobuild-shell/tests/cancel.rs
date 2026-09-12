@@ -243,9 +243,10 @@ async fn cancel_during_http() {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let (ctx, crx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ctx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ctx,
+    });
     assert_eq!(
         timeout(Duration::from_secs(2), prx).await.unwrap().unwrap(),
         TurnOutcome::Cancelled
@@ -272,7 +273,10 @@ async fn cancel_immediately_after_prompt_cannot_miss_sampler_submit() {
             respond_to: ptx,
         });
         let (ctx, crx) = oneshot::channel();
-        h.send(SessionCommand::Cancel { respond_to: ctx });
+        h.send(SessionCommand::Cancel {
+            drop_queue: true,
+            respond_to: ctx,
+        });
         let outcome = timeout(Duration::from_secs(2), prx).await.unwrap().unwrap();
         assert!(
             matches!(outcome, TurnOutcome::Cancelled | TurnOutcome::Error { .. }),
@@ -299,7 +303,10 @@ async fn cancel_during_retry_backoff_completes_promptly() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let started = Instant::now();
     let (ctx, crx) = oneshot::channel();
-    h.send(SessionCommand::Cancel { respond_to: ctx });
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ctx,
+    });
     assert!(matches!(
         timeout(Duration::from_secs(2), prx).await.unwrap().unwrap(),
         TurnOutcome::Cancelled
@@ -341,9 +348,10 @@ async fn cancel_during_permission() {
     .expect("permission request not seen");
 
     let (ctx, crx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ctx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ctx,
+    });
     assert_eq!(
         timeout(Duration::from_secs(2), prx).await.unwrap().unwrap(),
         TurnOutcome::Cancelled
@@ -384,9 +392,10 @@ async fn cancel_during_bash() {
     .expect("ToolStarted");
 
     let (ctx, crx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ctx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ctx,
+    });
     assert_eq!(
         timeout(Duration::from_secs(2), prx).await.unwrap().unwrap(),
         TurnOutcome::Cancelled
@@ -478,9 +487,10 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
     .expect("permission request not seen");
 
     let (ctx, crx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: ctx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: ctx,
+    });
 
     let outcome = timeout(Duration::from_secs(2), prx).await.unwrap().unwrap();
     match outcome {
@@ -607,9 +617,10 @@ async fn cancel_drops_queued_prompt() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let (c_tx, c_rx) = oneshot::channel();
-    spawned
-        .handle
-        .send(SessionCommand::Cancel { respond_to: c_tx });
+    spawned.handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: c_tx,
+    });
 
     assert_eq!(
         timeout(Duration::from_secs(2), b_rx)
@@ -637,8 +648,8 @@ async fn cancel_drops_queued_prompt() {
         match event {
             SessionEvent::PromptQueueState {
                 running_prompt_id,
-                queued_count,
-            } => states.push((running_prompt_id, queued_count)),
+                queued,
+            } => states.push((running_prompt_id, queued.len())),
             SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "B" => {
                 saw_turn_ended_b = true;
             }

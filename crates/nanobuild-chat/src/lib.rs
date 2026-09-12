@@ -23,7 +23,10 @@ pub use session_id::{
     create_session_file, cwd_hash, format_time_ago, latest_session_path, list_session_paths,
     sessions_dir,
 };
-pub use session_preview::{conversation_has_user_turn, conversation_is_unused, first_user_preview};
+pub use session_preview::{
+    conversation_has_user_turn, conversation_is_unused, first_user_preview, session_picker_title,
+    SESSION_PREVIEW_TITLE_CHARS,
+};
 pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
 
 #[derive(Debug, thiserror::Error)]

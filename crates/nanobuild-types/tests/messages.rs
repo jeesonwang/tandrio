@@ -293,6 +293,7 @@ fn user_images_encode_as_content_parts() {
             images: vec!["https://x/i.png".into()],
             prompt_index: None,
             skill_invocation: None,
+            created_at: None,
         })],
         tools: vec![],
         model: "claude-test".into(),

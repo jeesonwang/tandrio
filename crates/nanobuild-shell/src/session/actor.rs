@@ -12,8 +12,8 @@ use super::compact::{compact_chat, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
-    ExtensionOperationKind, ExtensionServerStatus, RewindReport, RunningTurn, SessionCommand,
-    SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
+    ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
+    RunningTurn, SessionCommand, SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -96,33 +96,38 @@ impl SessionActor {
     fn publish_queue_state(&self) {
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
             running_prompt_id: self.running.as_ref().map(|run| run.prompt_id.clone()),
-            queued_count: self.queued.len(),
+            queued: self.queued.iter().map(queued_prompt_view).collect(),
         });
     }
 
+    fn complete_queued(&mut self, queued: QueuedPrompt, outcome: TurnOutcome) {
+        if let TurnRequest::Skill { .. } = &queued.request {
+            let invocation = match &outcome {
+                TurnOutcome::Cancelled => InvocationOutcome::Cancelled,
+                _ => InvocationOutcome::Failed,
+            };
+            let _ = self
+                .turn_ctx
+                .events
+                .send(SessionEvent::SkillInvocationUpdated {
+                    prompt_id: queued.prompt_id.clone(),
+                    phase: None,
+                    outcome: Some(invocation),
+                    display: None,
+                    error: Some(match &outcome {
+                        TurnOutcome::Cancelled => "cancelled".into(),
+                        TurnOutcome::Error { message } => message.clone(),
+                        _ => "failed".into(),
+                    }),
+                });
+        }
+        let _ = queued.respond_to.send(outcome);
+    }
+
     fn fail_queue(&mut self, outcome: TurnOutcome) {
-        for queued in self.queued.drain(..) {
-            if let TurnRequest::Skill { .. } = &queued.request {
-                let invocation = match &outcome {
-                    TurnOutcome::Cancelled => InvocationOutcome::Cancelled,
-                    _ => InvocationOutcome::Failed,
-                };
-                let _ = self
-                    .turn_ctx
-                    .events
-                    .send(SessionEvent::SkillInvocationUpdated {
-                        prompt_id: queued.prompt_id.clone(),
-                        phase: None,
-                        outcome: Some(invocation),
-                        display: None,
-                        error: Some(match &outcome {
-                            TurnOutcome::Cancelled => "cancelled".into(),
-                            TurnOutcome::Error { message } => message.clone(),
-                            _ => "failed".into(),
-                        }),
-                    });
-            }
-            let _ = queued.respond_to.send(outcome.clone());
+        let drained: Vec<_> = self.queued.drain(..).collect();
+        for queued in drained {
+            self.complete_queued(queued, outcome.clone());
         }
     }
 
@@ -180,6 +185,82 @@ impl SessionActor {
             respond_to,
         });
         self.publish_queue_state();
+    }
+
+    fn take_queued(&mut self, prompt_id: &str) -> Option<QueuedPrompt> {
+        let idx = self
+            .queued
+            .iter()
+            .position(|prompt| prompt.prompt_id == prompt_id)?;
+        self.queued.remove(idx)
+    }
+
+    fn queue_remove(&mut self, prompt_id: String) {
+        if let Some(queued) = self.take_queued(&prompt_id) {
+            self.complete_queued(queued, TurnOutcome::Cancelled);
+            self.publish_queue_state();
+        }
+    }
+
+    fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
+        if let Some(queued) = self.take_queued(&prompt_id) {
+            let text = queued_text(&queued);
+            self.complete_queued(queued, TurnOutcome::Cancelled);
+            self.publish_queue_state();
+            let _ = respond_to.send(Some(text));
+        } else {
+            let _ = respond_to.send(None);
+        }
+    }
+
+    fn queue_reorder(&mut self, prompt_id: String, delta: i32) {
+        let Some(idx) = self
+            .queued
+            .iter()
+            .position(|prompt| prompt.prompt_id == prompt_id)
+        else {
+            return;
+        };
+        let step = delta.clamp(-1, 1);
+        if step == 0 {
+            return;
+        }
+        let target = idx as i32 + step;
+        if target < 0 || target >= self.queued.len() as i32 {
+            return;
+        }
+        self.queued.swap(idx, target as usize);
+        self.publish_queue_state();
+    }
+
+    fn move_queued_to_front(&mut self, prompt_id: &str) -> bool {
+        let Some(idx) = self
+            .queued
+            .iter()
+            .position(|prompt| prompt.prompt_id == prompt_id)
+        else {
+            return false;
+        };
+        if idx != 0 {
+            if let Some(item) = self.queued.remove(idx) {
+                self.queued.push_front(item);
+            }
+        }
+        true
+    }
+
+    fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
+        if !self.move_queued_to_front(&prompt_id) {
+            return;
+        }
+        self.publish_queue_state();
+        if self.running.is_some() {
+            let (tx, _rx) = oneshot::channel();
+            self.cancel_running(tx);
+        } else if start_if_idle {
+            self.start_next_queued();
+            self.publish_queue_state();
+        }
     }
 
     fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
@@ -420,6 +501,24 @@ impl SessionActor {
         self.publish_mcp_status(&operation_id, next_generation);
     }
 
+    fn apply_set_model(
+        &mut self,
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        self.turn_ctx.provider_scope.model = model.clone();
+        self.turn_ctx
+            .sampler
+            .update_model(model, context_window, max_completion_tokens);
+        let _ = respond_to.send(Ok(()));
+    }
+
     fn submit_idle_extension_op(
         &mut self,
         kind: ExtensionOperationKind,
@@ -578,12 +677,26 @@ impl SessionActor {
                         self.publish_queue_state();
                         cancel.cancel();
                     }
-                    Some(SessionCommand::Cancel { respond_to }) => {
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                    Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
+                        if drop_queue {
+                            self.fail_queue(TurnOutcome::Cancelled);
+                            self.publish_queue_state();
+                        }
                         self.cancel_extension_op();
                         cancel.cancel();
                         cancel_acks.push(respond_to);
+                    }
+                    Some(SessionCommand::QueueRemove { prompt_id }) => {
+                        self.queue_remove(prompt_id);
+                    }
+                    Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
+                        self.queue_reorder(prompt_id, delta);
+                    }
+                    Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
+                        self.queue_take(prompt_id, respond_to);
+                    }
+                    Some(SessionCommand::QueueSendNow { prompt_id }) => {
+                        self.queue_send_now(prompt_id, false);
                     }
                     Some(SessionCommand::Prompt { prompt_id, text, respond_to }) => {
                         self.enqueue_prompt(prompt_id, TurnRequest::Prompt { text }, respond_to);
@@ -625,7 +738,8 @@ impl SessionActor {
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
                     | Some(SessionCommand::SkillsReload { respond_to, .. })
-                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. }) => {
+                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
+                    | Some(SessionCommand::SetModel { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
@@ -775,10 +889,24 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                         break;
                     }
-                    Some(SessionCommand::Cancel { respond_to }) => {
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                    Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
+                        if drop_queue {
+                            self.fail_queue(TurnOutcome::Cancelled);
+                            self.publish_queue_state();
+                        }
                         self.cancel_running(respond_to);
+                    }
+                    Some(SessionCommand::QueueRemove { prompt_id }) => {
+                        self.queue_remove(prompt_id);
+                    }
+                    Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
+                        self.queue_reorder(prompt_id, delta);
+                    }
+                    Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
+                        self.queue_take(prompt_id, respond_to);
+                    }
+                    Some(SessionCommand::QueueSendNow { prompt_id }) => {
+                        self.queue_send_now(prompt_id, true);
                     }
                     Some(SessionCommand::Reconnect {
                         operation_id,
@@ -823,6 +951,19 @@ impl SessionActor {
                             .extensions
                             .publish_skills(&self.turn_ctx.bridge);
                         let _ = respond_to.send(Ok(()));
+                    }
+                    Some(SessionCommand::SetModel {
+                        model,
+                        context_window,
+                        max_completion_tokens,
+                        respond_to,
+                    }) => {
+                        self.apply_set_model(
+                            model,
+                            context_window,
+                            max_completion_tokens,
+                            respond_to,
+                        );
                     }
                     Some(SessionCommand::SkillsReloadCompleted {
                         operation_id,
@@ -886,10 +1027,77 @@ impl SessionActor {
     }
 }
 
+fn queued_text(prompt: &QueuedPrompt) -> String {
+    match &prompt.request {
+        TurnRequest::Prompt { text } => text.clone(),
+        TurnRequest::Skill { original_input, .. } => original_input.clone(),
+    }
+}
+
+fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
+    let text = queued_text(prompt);
+    let kind = match &prompt.request {
+        TurnRequest::Prompt { .. } => QueuedKind::Prompt,
+        TurnRequest::Skill { .. } => QueuedKind::Skill,
+    };
+    QueuedPromptView {
+        prompt_id: prompt.prompt_id.clone(),
+        preview: first_line_truncated(&text, 80),
+        text,
+        kind,
+    }
+}
+
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
     let line = text
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     line.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
+        let (b_tx, _) = oneshot::channel();
+        let (c_tx, _) = oneshot::channel();
+        let long = format!("{}\nignored", "x".repeat(90));
+        let queued = VecDeque::from([
+            QueuedPrompt {
+                prompt_id: "B".into(),
+                request: TurnRequest::Prompt { text: long.clone() },
+                respond_to: b_tx,
+            },
+            QueuedPrompt {
+                prompt_id: "C".into(),
+                request: TurnRequest::Skill {
+                    name: "review".into(),
+                    args: "src".into(),
+                    original_input: "/skill review src".into(),
+                },
+                respond_to: c_tx,
+            },
+        ]);
+        let views: Vec<_> = queued.iter().map(queued_prompt_view).collect();
+        assert_eq!(
+            views,
+            vec![
+                QueuedPromptView {
+                    prompt_id: "B".into(),
+                    preview: "x".repeat(80),
+                    text: long,
+                    kind: QueuedKind::Prompt,
+                },
+                QueuedPromptView {
+                    prompt_id: "C".into(),
+                    preview: "/skill review src".into(),
+                    text: "/skill review src".into(),
+                    kind: QueuedKind::Skill,
+                },
+            ]
+        );
+    }
 }

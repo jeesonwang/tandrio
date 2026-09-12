@@ -9,6 +9,20 @@ use tokio::sync::mpsc;
 use super::commands::{ExtensionOperationKind, TurnPreparation};
 use super::TurnOutcome;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuedKind {
+    Prompt,
+    Skill,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPromptView {
+    pub prompt_id: String,
+    pub preview: String,
+    pub text: String,
+    pub kind: QueuedKind,
+}
+
 // Tool streaming is a best-effort preview. Bound only those events so terminal
 // backpressure cannot starve critical lifecycle and error notifications.
 const MAX_PENDING_TOOL_OUTPUT_COST: usize = 256 * 1024;
@@ -77,13 +91,16 @@ pub enum SessionEvent {
     Error {
         message: String,
     },
+    Notice {
+        text: String,
+    },
     PromptQueued {
         prompt_id: String,
         preview: String,
     },
     PromptQueueState {
         running_prompt_id: Option<String>,
-        queued_count: usize,
+        queued: Vec<QueuedPromptView>,
     },
     TurnEnded {
         prompt_id: String,

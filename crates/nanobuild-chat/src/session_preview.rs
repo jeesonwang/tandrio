@@ -1,11 +1,11 @@
 use std::io::{BufRead, Read};
 use std::path::Path;
 
-use nanobuild_types::{ConversationItem, UserItem};
+use nanobuild_types::{ConversationItem, SessionMetaItem, UserItem};
 
 const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
 const SESSION_PREVIEW_MAX_LINES: usize = 64;
-const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
+pub const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
 
 /// True when the conversation contains a User turn with non-whitespace text or images.
 pub fn conversation_has_user_turn(items: &[ConversationItem]) -> bool {
@@ -25,9 +25,52 @@ pub fn conversation_is_unused(items: &[ConversationItem]) -> bool {
 
 /// First User preview used as a session title, if any.
 pub fn first_user_preview(path: &Path) -> Option<String> {
+    let mut found = None;
+    scan_conversation_items(path, Some(SESSION_PREVIEW_MAX_LINES), |item| {
+        if let Some(title) = user_turn_title(&item) {
+            found = Some(title);
+            return false;
+        }
+        true
+    })?;
+    found
+}
+
+/// Resume-picker title: last `session_meta.title` if trim-nonempty (120 chars), else first user.
+///
+/// Files with no user turn stay hidden even if they contain `session_meta`.
+pub fn session_picker_title(path: &Path) -> Option<String> {
+    let mut first_user = None;
+    let mut last_meta_title: Option<Option<String>> = None;
+    scan_conversation_items(path, None, |item| {
+        if first_user.is_none() {
+            first_user = user_turn_title(&item);
+        }
+        if let ConversationItem::SessionMeta(meta) = item {
+            last_meta_title = Some(title_from_session_meta(&meta));
+        }
+        true
+    })?;
+    let first_user = first_user?;
+    match last_meta_title {
+        Some(Some(title)) => Some(title),
+        _ => Some(first_user),
+    }
+}
+
+fn scan_conversation_items(
+    path: &Path,
+    max_lines: Option<usize>,
+    mut on_item: impl FnMut(ConversationItem) -> bool,
+) -> Option<()> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
-    for _ in 0..SESSION_PREVIEW_MAX_LINES {
+    let mut seen = 0usize;
+    loop {
+        if max_lines.is_some_and(|max| seen >= max) {
+            break;
+        }
+        seen += 1;
         let mut bytes = Vec::new();
         let n = Read::by_ref(&mut reader)
             .take((SESSION_PREVIEW_MAX_LINE_BYTES + 1) as u64)
@@ -51,11 +94,11 @@ pub fn first_user_preview(path: &Path) -> Option<String> {
         let Ok(item) = serde_json::from_str::<ConversationItem>(line.trim()) else {
             continue;
         };
-        if let Some(title) = user_turn_title(&item) {
-            return Some(title);
+        if !on_item(item) {
+            break;
         }
     }
-    None
+    Some(())
 }
 
 fn skip_rest_of_line(reader: &mut impl BufRead) -> std::io::Result<()> {
@@ -80,6 +123,15 @@ fn user_turn_title(item: &ConversationItem) -> Option<String> {
     title_from_user(user)
 }
 
+fn title_from_session_meta(meta: &SessionMetaItem) -> Option<String> {
+    let trimmed = meta.title.as_deref()?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(SESSION_PREVIEW_TITLE_CHARS).collect())
+    }
+}
+
 fn title_from_user(user: &UserItem) -> Option<String> {
     let normalized = user
         .content
@@ -102,9 +154,14 @@ fn title_from_user(user: &UserItem) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_types::{ConversationItem, UserItem};
+    use std::io::Write;
 
-    use super::{conversation_has_user_turn, conversation_is_unused, first_user_preview};
+    use nanobuild_types::{ConversationItem, SessionMetaItem, UserItem};
+
+    use super::{
+        conversation_has_user_turn, conversation_is_unused, first_user_preview,
+        session_picker_title,
+    };
 
     fn image_user() -> ConversationItem {
         ConversationItem::User(UserItem {
@@ -112,6 +169,7 @@ mod tests {
             images: vec!["img".into()],
             prompt_index: None,
             skill_invocation: None,
+            created_at: None,
         })
     }
 
@@ -235,5 +293,118 @@ mod tests {
             ],
         );
         assert_eq!(first_user_preview(&path).as_deref(), Some("still listed"));
+    }
+
+    fn session_meta(title: Option<&str>, manual: bool) -> ConversationItem {
+        ConversationItem::SessionMeta(SessionMetaItem {
+            title: title.map(str::to_string),
+            manual,
+        })
+    }
+
+    #[test]
+    fn session_picker_title_prefers_last_session_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut lines = vec![
+            br#"{"schema_version":2}"#.to_vec(),
+            item_line(ConversationItem::system("sys")),
+            item_line(ConversationItem::user("hello")),
+        ];
+        for i in 0..80 {
+            if i % 2 == 0 {
+                lines.push(item_line(ConversationItem::assistant(
+                    format!("dummy-{i}"),
+                    Vec::new(),
+                )));
+            } else {
+                lines.push(item_line(ConversationItem::tool_result(
+                    format!("call-{i}"),
+                    "ok",
+                )));
+            }
+        }
+        lines.push(item_line(session_meta(Some("Renamed"), true)));
+        write_preview_jsonl(&path, lines);
+        assert_eq!(session_picker_title(&path).as_deref(), Some("Renamed"));
+        assert_eq!(first_user_preview(&path).as_deref(), Some("hello"));
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&item_line(session_meta(None, false)))
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        assert_eq!(session_picker_title(&path).as_deref(), Some("hello"));
+
+        let meta_only = dir.path().join("meta-only.jsonl");
+        write_preview_jsonl(
+            &meta_only,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(session_meta(Some("Orphan"), true)),
+            ],
+        );
+        assert_eq!(session_picker_title(&meta_only), None);
+    }
+
+    #[test]
+    fn session_picker_title_blank_last_meta_falls_back_to_first_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("hello")),
+                item_line(session_meta(Some("Renamed"), true)),
+                item_line(session_meta(Some("   \t  "), true)),
+            ],
+        );
+        assert_eq!(session_picker_title(&path).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn session_picker_title_truncates_meta_to_title_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let title = "R".repeat(super::SESSION_PREVIEW_TITLE_CHARS + 8);
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("hello")),
+                item_line(session_meta(Some(&title), true)),
+            ],
+        );
+        assert_eq!(
+            session_picker_title(&path),
+            Some("R".repeat(super::SESSION_PREVIEW_TITLE_CHARS))
+        );
+    }
+
+    #[test]
+    fn session_picker_title_skips_oversize_and_malformed_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let huge = "x".repeat(super::SESSION_PREVIEW_MAX_LINE_BYTES);
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("hello")),
+                item_line(ConversationItem::assistant(huge, Vec::new())),
+                vec![0xff, 0xfe, 0x00],
+                b"{not json}".to_vec(),
+                item_line(session_meta(Some("Renamed"), true)),
+            ],
+        );
+        assert_eq!(session_picker_title(&path).as_deref(), Some("Renamed"));
     }
 }

@@ -2,7 +2,7 @@ use nanobuild_chat::{create_session_file, cwd_hash, ChatStateHandle};
 use nanobuild_types::conversation::messages::encode_messages;
 use nanobuild_types::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
-    ToolCall, ToolResultItem, ToolSpec,
+    SessionMetaItem, ToolCall, ToolResultItem, ToolSpec,
 };
 use sha2::{Digest, Sha256};
 
@@ -44,6 +44,7 @@ async fn appends_one_json_object_per_item_and_flushes() {
     chat.push_assistant(AssistantItem {
         content: "ok".into(),
         tool_calls: vec![],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -58,8 +59,33 @@ async fn appends_one_json_object_per_item_and_flushes() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(items[0], ConversationItem::system("sys"));
-    assert_eq!(items[1], ConversationItem::user("hi"));
-    assert_eq!(items[2], ConversationItem::assistant("ok", Vec::new()));
+    match &items[1] {
+        ConversationItem::User(user) => {
+            assert_eq!(user.content, "hi");
+            assert!(
+                user.created_at
+                    .as_deref()
+                    .is_some_and(|ts| ts.ends_with('Z')),
+                "{:?}",
+                user.created_at
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match &items[2] {
+        ConversationItem::Assistant(assistant) => {
+            assert_eq!(assistant.content, "ok");
+            assert!(
+                assistant
+                    .created_at
+                    .as_deref()
+                    .is_some_and(|ts| ts.ends_with('Z')),
+                "{:?}",
+                assistant.created_at
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -172,6 +198,7 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
             name: "read_file".into(),
             arguments: "{}".into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -192,7 +219,10 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(req.items.get(4), Some(&ConversationItem::user("later")));
+    match req.items.get(4) {
+        Some(ConversationItem::User(user)) => assert_eq!(user.content, "later"),
+        other => panic!("{other:?}"),
+    }
 
     let on_disk = conversation_items_on_disk(&path);
     assert_eq!(on_disk, req.items, "disk order must match request order");
@@ -221,6 +251,7 @@ async fn build_request_order_is_system_then_history() {
             name: "read_file".into(),
             arguments: "{}".into(),
         }],
+        created_at: None,
     })
     .await
     .unwrap();
@@ -249,22 +280,27 @@ async fn build_request_order_is_system_then_history() {
         .request;
     assert_eq!(req.model, "grok");
     assert_eq!(req.tools, tools);
-    assert_eq!(
-        req.items,
-        vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user("hi"),
-            ConversationItem::assistant(
-                "ok",
+    assert_eq!(req.items.len(), 4);
+    assert_eq!(req.items[0], ConversationItem::system("sys"));
+    match &req.items[1] {
+        ConversationItem::User(user) => assert_eq!(user.content, "hi"),
+        other => panic!("{other:?}"),
+    }
+    match &req.items[2] {
+        ConversationItem::Assistant(assistant) => {
+            assert_eq!(assistant.content, "ok");
+            assert_eq!(
+                assistant.tool_calls,
                 vec![ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: "{}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("c1", "data"),
-        ]
-    );
+                }]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(req.items[3], ConversationItem::tool_result("c1", "data"));
 }
 
 #[tokio::test]
@@ -296,6 +332,50 @@ async fn fill_missing_tool_results_skips_reasoning_between_assistant_and_result(
         format!("{system}\n{assistant}\n{reasoning}\n{result}\n"),
     )
     .unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let items = chat.items().await.unwrap();
+    let interrupted = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+            )
+        })
+        .count();
+    assert_eq!(interrupted, 0);
+    assert_eq!(items.len(), 4);
+    match items.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.tool_call_id, "c1");
+            assert_eq!(tr.content, "ok");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let assistant = serde_json::to_string(&ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .unwrap();
+    let meta = serde_json::to_string(&ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("Busy rename".into()),
+        manual: true,
+    }))
+    .unwrap();
+    let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
+    std::fs::write(&path, format!("{system}\n{assistant}\n{meta}\n{result}\n")).unwrap();
 
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let items = chat.items().await.unwrap();

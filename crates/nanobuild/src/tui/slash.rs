@@ -139,6 +139,36 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [reload | <name>]",
     },
     SlashEntry {
+        command: "/copy",
+        help: "Copy an assistant reply",
+        tab: "/copy",
+        ghost: " [last]",
+    },
+    SlashEntry {
+        command: "/status",
+        help: "Show session status",
+        tab: "/status",
+        ghost: "",
+    },
+    SlashEntry {
+        command: "/model",
+        help: "Switch model for this session",
+        tab: "/model ",
+        ghost: " [id]",
+    },
+    SlashEntry {
+        command: "/rename",
+        help: "Rename this session",
+        tab: "/rename ",
+        ghost: " [title | --reset]",
+    },
+    SlashEntry {
+        command: "/queue",
+        help: "Review queued prompts",
+        tab: "/queue",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit",
@@ -151,7 +181,7 @@ pub fn slash_commands() -> &'static [SlashEntry] {
 }
 
 /// True iff `buffer` matches `^/[^\s]*$`.
-fn is_slash_prefix(buffer: &str) -> bool {
+pub(crate) fn is_slash_prefix(buffer: &str) -> bool {
     let Some(rest) = buffer.strip_prefix('/') else {
         return false;
     };
@@ -163,7 +193,7 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
     needle.chars().all(|want| chars.any(|got| got == want))
 }
 
-fn slash_match_rank(buffer: &str, command: &str, help: &str) -> Option<u8> {
+fn slash_match_rank(buffer: &str, command: &str) -> Option<u8> {
     if buffer == "/" {
         return Some(0);
     }
@@ -173,10 +203,6 @@ fn slash_match_rank(buffer: &str, command: &str, help: &str) -> Option<u8> {
     let needle = buffer.to_ascii_lowercase();
     if is_subsequence(&command.to_ascii_lowercase(), &needle) {
         return Some(2);
-    }
-    let help_needle = needle.trim_start_matches('/');
-    if help_needle.len() >= 3 && help.to_ascii_lowercase().contains(help_needle) {
-        return Some(3);
     }
     None
 }
@@ -190,7 +216,7 @@ pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            slash_match_rank(buffer, entry.command, entry.help).map(|rank| (rank, index, entry))
+            slash_match_rank(buffer, entry.command).map(|rank| (rank, index, entry))
         })
         .collect();
     ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
@@ -205,12 +231,12 @@ pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<Slash
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            slash_match_rank(buffer, entry.command, entry.help)
+            slash_match_rank(buffer, entry.command)
                 .map(|rank| (0, rank, index, SlashEntryView::from_static(entry)))
         })
         .collect();
     ranked.extend(skills.iter().enumerate().filter_map(|(index, entry)| {
-        slash_match_rank(buffer, &entry.command, &entry.help)
+        slash_match_rank(buffer, &entry.command)
             .map(|rank| (1, rank, index, SlashEntryView::from_skill(entry)))
     }));
     ranked.sort_by_key(|(group, rank, index, _)| (*group, *rank, *index));
@@ -297,21 +323,117 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 11);
+        assert_eq!(slash_matches("/").len(), 16);
     }
 
     #[test]
-    fn slash_fuzzy_matches_command_subsequence_and_help() {
+    fn slash_matches_root_lists_copy_status_model_before_exit() {
+        let names: Vec<_> = slash_matches("/").iter().map(|e| e.command).collect();
+        let skills = names.iter().position(|c| *c == "/skills").expect("/skills");
+        let copy = names.iter().position(|c| *c == "/copy").expect("/copy");
+        let status = names.iter().position(|c| *c == "/status").expect("/status");
+        let model = names.iter().position(|c| *c == "/model").expect("/model");
+        let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
+        let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
+        let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
+        assert!(
+            skills < copy
+                && copy < status
+                && status < model
+                && model < rename
+                && rename < queue
+                && queue < exit,
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 16);
+    }
+
+    #[test]
+    fn slash_matches_root_lists_queue_after_rename() {
+        let names: Vec<_> = slash_matches("/").iter().map(|e| e.command).collect();
+        let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
+        let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
+        let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
+        assert!(rename < queue && queue < exit, "{names:?}");
+        assert!(slash_commands()
+            .iter()
+            .any(|entry| entry.command == "/queue" && entry.help == "Review queued prompts"));
+    }
+
+    #[test]
+    fn slash_fuzzy_matches_command_subsequence_not_help() {
         let names: Vec<_> = slash_matches("/ae").iter().map(|e| e.command).collect();
-        assert_eq!(names, vec!["/always-approve", "/accept-edits"]);
-        let skip: Vec<_> = slash_matches("/skip").iter().map(|e| e.command).collect();
-        assert_eq!(skip, vec!["/always-approve"]);
+        assert_eq!(names, vec!["/always-approve", "/accept-edits", "/rename"]);
+        assert!(
+            slash_matches("/skip").is_empty(),
+            "help text must not rank commands: {:?}",
+            slash_matches("/skip")
+                .iter()
+                .map(|e| e.command)
+                .collect::<Vec<_>>()
+        );
         assert!(slash_matches("/a")
             .iter()
             .any(|entry| entry.command == "/accept-edits"));
         assert!(!slash_matches("/a")
             .iter()
             .any(|entry| entry.command == "/help"));
+    }
+
+    #[test]
+    fn slash_matches_review_does_not_rank_queue_first() {
+        let names: Vec<_> = slash_matches("/review").iter().map(|e| e.command).collect();
+        assert_ne!(names.first().copied(), Some("/queue"), "{names:?}");
+        assert!(
+            !names.contains(&"/queue"),
+            "/review must not match /queue via help: {names:?}"
+        );
+        let assistant: Vec<_> = slash_matches("/assistant")
+            .iter()
+            .map(|e| e.command)
+            .collect();
+        assert_ne!(assistant.first().copied(), Some("/copy"), "{assistant:?}");
+        assert!(
+            !assistant.contains(&"/copy"),
+            "/assistant must not match /copy via help: {assistant:?}"
+        );
+    }
+
+    #[test]
+    fn slash_matches_review_skill_beats_queue() {
+        let skills = vec![SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review".into(),
+        }];
+        let names: Vec<_> = slash_matches_with("/review", &skills)
+            .into_iter()
+            .map(|e| e.command)
+            .collect();
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("/review"),
+            "{names:?}"
+        );
+        let review = names.iter().position(|name| name == "/review");
+        let queue = names.iter().position(|name| name == "/queue");
+        assert!(
+            queue.is_none() || review < queue,
+            "review skill must beat /queue: {names:?}"
+        );
+        let revi: Vec<_> = slash_matches_with("/revi", &skills)
+            .into_iter()
+            .map(|e| e.command)
+            .collect();
+        assert_eq!(
+            revi.first().map(String::as_str),
+            Some("/review"),
+            "{revi:?}"
+        );
+        assert!(
+            !revi.iter().any(|name| name == "/queue"),
+            "/revi must not match /queue via help: {revi:?}"
+        );
     }
 
     #[test]
@@ -385,6 +507,21 @@ mod tests {
                     "/skills",
                     " [reload | <name>]"
                 ),
+                ("/copy", "Copy an assistant reply", "/copy", " [last]"),
+                ("/status", "Show session status", "/status", ""),
+                (
+                    "/model",
+                    "Switch model for this session",
+                    "/model ",
+                    " [id]"
+                ),
+                (
+                    "/rename",
+                    "Rename this session",
+                    "/rename ",
+                    " [title | --reset]"
+                ),
+                ("/queue", "Review queued prompts", "/queue", ""),
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
@@ -405,6 +542,21 @@ mod tests {
             .iter()
             .any(|row| row.label == "/help" && row.detail.contains("keyboard shortcuts")));
         assert!(rows.iter().any(|row| row.label == "/mcps"));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/copy" && row.detail.contains("assistant reply")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/status" && row.detail.contains("session status")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/model" && row.detail.contains("Switch model")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/rename" && row.detail.contains("Rename this session")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "/queue" && row.detail.contains("queued prompts")));
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
@@ -447,6 +599,7 @@ mod tests {
             vec![
                 "/resume".to_string(),
                 "/rewind".to_string(),
+                "/rename".to_string(),
                 "/always-approve".to_string(),
                 "/review".to_string()
             ]
@@ -467,6 +620,11 @@ mod tests {
             sample_skill("zeta", true, true, None, "Z last"),
             sample_skill("review", true, true, Some("path"), "Review the diff."),
             sample_skill("help", true, true, None, "must not collide"),
+            sample_skill("copy", true, true, None, "must not collide"),
+            sample_skill("status", true, true, None, "must not collide"),
+            sample_skill("model", true, true, None, "must not collide"),
+            sample_skill("rename", true, true, None, "must not collide"),
+            sample_skill("queue", true, true, None, "must not collide"),
             sample_skill("off", false, true, None, "disabled"),
             sample_skill("silent", true, false, None, "model only"),
         ];

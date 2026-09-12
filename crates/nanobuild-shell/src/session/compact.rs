@@ -32,7 +32,7 @@ impl Drop for SessionOperationGuard {
 
 pub(crate) const MIN_SUMMARY_SEED_CHARS: usize = 500;
 pub(crate) const TOOL_OUTPUT_STUB: &str = "Output truncated for compaction";
-const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
+pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
 
@@ -245,8 +245,9 @@ async fn compact_full_replace(
         });
     };
 
+    let live_items = ctx.chat.items().await?;
     let new_items = match assemble_compacted_history(&items, &cleaned) {
-        Ok(new_items) => new_items,
+        Ok(new_items) => splice_session_meta(new_items, &live_items),
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
                 message: "compaction failed: no system message in conversation history".into(),
@@ -265,6 +266,27 @@ async fn compact_full_replace(
     })
 }
 
+fn splice_session_meta(
+    compacted: Vec<ConversationItem>,
+    original: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let metas: Vec<ConversationItem> = original
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+        .cloned()
+        .collect();
+    if metas.is_empty() {
+        return compacted;
+    }
+    let mut out = compacted;
+    let insert_at = match out.first() {
+        Some(ConversationItem::System(_)) => 1,
+        _ => 0,
+    };
+    out.splice(insert_at..insert_at, metas);
+    out
+}
+
 fn compact_retry_delay() -> std::time::Duration {
     if cfg!(test) {
         std::time::Duration::ZERO
@@ -275,16 +297,19 @@ fn compact_retry_delay() -> std::time::Duration {
 
 fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
     let max_bytes = max_tokens.saturating_mul(4).min(usize::MAX as u64) as usize;
-    if max_bytes == 0 || prefix.is_empty() {
+    let pairs: Vec<(&ConversationItem, String)> = prefix
+        .iter()
+        .filter_map(|item| format_item(item).map(|text| (item, text)))
+        .collect();
+    if max_bytes == 0 || pairs.is_empty() {
         return String::new();
     }
 
-    let pieces = prefix.iter().map(format_item).collect::<Vec<_>>();
     let mut remaining = max_bytes;
-    let mut start = pieces.len();
-    for index in (0..pieces.len()).rev() {
-        let separator = usize::from(start < pieces.len());
-        let cost = pieces[index].len().saturating_add(separator);
+    let mut start = pairs.len();
+    for index in (0..pairs.len()).rev() {
+        let separator = usize::from(start < pairs.len());
+        let cost = pairs[index].1.len().saturating_add(separator);
         if cost > remaining {
             break;
         }
@@ -293,26 +318,40 @@ fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
     }
 
     // Do not start the summary on an orphaned tool result.
-    while start < prefix.len() && matches!(prefix[start], ConversationItem::ToolResult(_)) {
+    while start < pairs.len() && matches!(pairs[start].0, ConversationItem::ToolResult(_)) {
         start += 1;
     }
-    if start < pieces.len() {
-        return pieces[start..].join("\n");
+    if start < pairs.len() {
+        return pairs[start..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
 
     // If nothing fits, keep a byte-capped tail with its assistant owner.
-    let mut fallback_start = pieces.len() - 1;
-    if matches!(prefix.last(), Some(ConversationItem::ToolResult(_))) {
+    let mut fallback_start = pairs.len() - 1;
+    if matches!(
+        pairs.last().map(|(item, _)| *item),
+        Some(ConversationItem::ToolResult(_))
+    ) {
         while fallback_start > 0
-            && matches!(prefix[fallback_start], ConversationItem::ToolResult(_))
+            && matches!(pairs[fallback_start].0, ConversationItem::ToolResult(_))
         {
             fallback_start -= 1;
         }
-        if !matches!(prefix[fallback_start], ConversationItem::Assistant(_)) {
-            fallback_start = pieces.len() - 1;
+        if !matches!(pairs[fallback_start].0, ConversationItem::Assistant(_)) {
+            fallback_start = pairs.len() - 1;
         }
     }
-    truncate_utf8_bytes(&pieces[fallback_start..].join("\n"), max_bytes)
+    truncate_utf8_bytes(
+        &pairs[fallback_start..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        max_bytes,
+    )
 }
 
 fn compact_input_budget(context_window: u64) -> u64 {
@@ -342,10 +381,10 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-fn format_item(item: &ConversationItem) -> String {
+fn format_item(item: &ConversationItem) -> Option<String> {
     match item {
-        ConversationItem::System(s) => format!("System: {}", s.content),
-        ConversationItem::User(u) => format!("User: {}", u.content),
+        ConversationItem::System(s) => Some(format!("System: {}", s.content)),
+        ConversationItem::User(u) => Some(format!("User: {}", u.content)),
         ConversationItem::Assistant(a) => {
             let mut text = format!("Assistant: {}", a.content);
             for call in &a.tool_calls {
@@ -354,22 +393,26 @@ fn format_item(item: &ConversationItem) -> String {
                     call.id, call.name, call.arguments
                 ));
             }
-            text
+            Some(text)
         }
         ConversationItem::ToolResult(t) => {
-            format!("Tool result {}: {}", t.tool_call_id, t.content)
+            Some(format!("Tool result {}: {}", t.tool_call_id, t.content))
         }
-        ConversationItem::SystemReminder(r) => format!("Reminder: {}", r.content),
-        ConversationItem::Reasoning(r) => match r.text.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => format!("[reasoning] {text}"),
-            None => "[reasoning]".to_string(),
-        },
-        ConversationItem::BackendToolCall(b) => b
-            .summary
-            .as_deref()
-            .filter(|summary| !summary.is_empty())
-            .unwrap_or(b.name.as_str())
-            .to_string(),
+        ConversationItem::SystemReminder(r) => Some(format!("Reminder: {}", r.content)),
+        ConversationItem::Reasoning(r) => {
+            Some(match r.text.as_deref().filter(|text| !text.is_empty()) {
+                Some(text) => format!("[reasoning] {text}"),
+                None => "[reasoning]".to_string(),
+            })
+        }
+        ConversationItem::BackendToolCall(b) => Some(
+            b.summary
+                .as_deref()
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or(b.name.as_str())
+                .to_string(),
+        ),
+        ConversationItem::SessionMeta(_) => None,
     }
 }
 
@@ -433,7 +476,11 @@ pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
 }
 
 fn flattened_text(items: &[ConversationItem]) -> String {
-    items.iter().map(format_item).collect::<Vec<_>>().join("\n")
+    items
+        .iter()
+        .filter_map(format_item)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn stub_oldest_tool_results(items: &mut [ConversationItem], max_bytes: usize) {
@@ -489,7 +536,7 @@ mod tests {
     };
     use nanobuild_tools::AtomicPermission;
     use nanobuild_types::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Notify};
     use tokio::time::timeout;
 
     use crate::{SessionCommand, TurnOutcome};
@@ -573,6 +620,29 @@ mod tests {
     }
 
     #[test]
+    fn format_omits_session_meta_title() {
+        let title = "Fix picker wrap";
+        let meta = ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+            title: Some(title.into()),
+            manual: true,
+        });
+        assert!(format_item(&meta).is_none());
+
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            meta,
+            ConversationItem::assistant("ok", vec![]),
+        ];
+        let text = flattened_text(&items);
+        assert!(!text.contains(title));
+        assert_eq!(text, "System: sys\nUser: hi\nAssistant: ok");
+        let formatted = format_prefix(&items, 10_000);
+        assert!(!formatted.contains(title));
+        assert_eq!(formatted, "System: sys\nUser: hi\nAssistant: ok");
+    }
+
+    #[test]
     fn format_reasoning_uses_marker_and_omits_encrypted() {
         let item = ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
             scope: nanobuild_types::ProviderScope::new(
@@ -585,7 +655,7 @@ mod tests {
             id: None,
             raw: None,
         });
-        let formatted = format_item(&item);
+        let formatted = format_item(&item).expect("reasoning is formatted");
         assert!(formatted.contains("[reasoning]"));
         assert!(formatted.contains("visible thought"));
         assert!(!formatted.contains("secret-enc"));
@@ -608,7 +678,7 @@ mod tests {
                 .unwrap(),
                 summary: Some("searched rust".into()),
             });
-        let formatted = format_item(&with_summary);
+        let formatted = format_item(&with_summary).expect("backend tool is formatted");
         assert_eq!(formatted, "searched rust");
         assert!(!formatted.contains("raw-sentinel"));
 
@@ -624,7 +694,7 @@ mod tests {
                 .unwrap(),
             summary: None,
         });
-        assert_eq!(format_item(&name_only), "web_search_call");
+        assert_eq!(format_item(&name_only).as_deref(), Some("web_search_call"));
     }
 
     #[test]
@@ -759,6 +829,7 @@ mod tests {
             chat.push_assistant(AssistantItem {
                 content: assistant_content.to_string(),
                 tool_calls: vec![],
+                created_at: None,
             })
             .await
             .unwrap();
@@ -784,6 +855,7 @@ mod tests {
         chat.push_assistant(AssistantItem {
             content: "a1".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();
@@ -837,6 +909,7 @@ mod tests {
         chat.push_assistant(AssistantItem {
             content: "a1".into(),
             tool_calls: vec![],
+            created_at: None,
         })
         .await
         .unwrap();
@@ -961,5 +1034,182 @@ mod tests {
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
         assert_eq!(probe.submits.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_last_session_meta_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Old title".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+        chat.push_user_message("u2".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a2".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        assert!(matches!(&items[0], ConversationItem::System(_)));
+        let metas: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => Some(meta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            metas
+                .iter()
+                .map(|meta| meta.title.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("Old title"), Some("Fix picker wrap")]
+        );
+        assert!(matches!(&items[1], ConversationItem::SessionMeta(_)));
+        assert!(matches!(&items[2], ConversationItem::SessionMeta(_)));
+        assert_eq!(
+            metas.last().and_then(|meta| meta.title.as_deref()),
+            Some("Fix picker wrap")
+        );
+
+        let jsonl = std::fs::read_to_string(chat.path()).unwrap();
+        assert!(
+            jsonl.contains(r#""type":"session_meta""#),
+            "compacted JSONL must keep session_meta: {jsonl}"
+        );
+        assert!(
+            jsonl.contains("Fix picker wrap"),
+            "compacted JSONL must keep last meta title: {jsonl}"
+        );
+        assert_eq!(
+            nanobuild_chat::session_picker_title(&chat.path()).as_deref(),
+            Some("Fix picker wrap")
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_session_meta_renamed_after_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(&"valid summary ".repeat(50), vec![]),
+            }],
+        }]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Old title".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("compact should start sampling");
+        chat.push_item(ConversationItem::SessionMeta(
+            nanobuild_types::SessionMetaItem {
+                title: Some("Renamed during compact".into()),
+                manual: true,
+            },
+        ))
+        .await
+        .unwrap();
+        release.notify_one();
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        let titles: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => meta.title.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            titles.contains(&"Renamed during compact"),
+            "compact must keep the rename pushed after snapshot: {titles:?}"
+        );
+        assert_eq!(
+            nanobuild_chat::session_picker_title(&chat.path()).as_deref(),
+            Some("Renamed during compact")
+        );
     }
 }

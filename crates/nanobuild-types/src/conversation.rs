@@ -23,6 +23,7 @@ pub enum ConversationItem {
     SystemReminder(SystemReminderItem),
     Reasoning(ReasoningItem),
     BackendToolCall(BackendToolCallItem),
+    SessionMeta(SessionMetaItem),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub struct UserItem {
     pub prompt_index: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_invocation: Option<SkillInvocationDisplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,6 +81,8 @@ pub struct AssistantItem {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +242,13 @@ pub struct BackendToolCallItem {
     pub raw: ProviderRawItem,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionMetaItem {
+    pub title: Option<String>,
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -493,6 +505,7 @@ impl ConversationItem {
             images: Vec::new(),
             prompt_index: None,
             skill_invocation: None,
+            created_at: None,
         })
     }
     pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
@@ -501,12 +514,14 @@ impl ConversationItem {
             images: Vec::new(),
             prompt_index: Some(prompt_index),
             skill_invocation: None,
+            created_at: None,
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self::Assistant(AssistantItem {
             content: content.into(),
             tool_calls,
+            created_at: None,
         })
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -543,6 +558,40 @@ mod tests {
     }
 
     #[test]
+    fn session_meta_jsonl_roundtrip_includes_null_title() {
+        let named = ConversationItem::SessionMeta(SessionMetaItem {
+            title: Some("Fix picker wrap".into()),
+            manual: true,
+        });
+        let named_line = serde_json::to_string(&named).unwrap();
+        assert_eq!(
+            named_line,
+            r#"{"type":"session_meta","title":"Fix picker wrap","manual":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&named_line).unwrap(),
+            named
+        );
+
+        let reset = ConversationItem::SessionMeta(SessionMetaItem {
+            title: None,
+            manual: false,
+        });
+        let reset_line = serde_json::to_string(&reset).unwrap();
+        assert_eq!(
+            reset_line,
+            r#"{"type":"session_meta","title":null,"manual":false}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&reset_line).unwrap(),
+            reset
+        );
+        let parsed_null: ConversationItem =
+            serde_json::from_str(r#"{"type":"session_meta","title":null,"manual":false}"#).unwrap();
+        assert_eq!(parsed_null, reset);
+    }
+
+    #[test]
     fn jsonl_tagged_roundtrip() {
         let items = [
             ConversationItem::System(SystemItem {
@@ -556,6 +605,7 @@ mod tests {
                     name: "read_file".into(),
                     arguments: r#"{"target_file":"a.rs"}"#.into(),
                 }],
+                created_at: None,
             }),
             ConversationItem::ToolResult(ToolResultItem {
                 ok: None,
