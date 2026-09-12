@@ -3,20 +3,15 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
 use skills::SkillCatalog;
-use tools::{startup_dir_chain, AGENTS_MD_FILENAME};
+use tools::{git_root, startup_dir_chain, AGENTS_MD_FILENAME};
 
 use crate::config::{AgentDefinition, PromptMode};
 
 const ADDITIONAL_AGENTS_HINT: &str =
     "When working in subdirectories not listed above, check for additional AGENTS.md files.";
 
-pub const BUILTIN_SYSTEM_PROMPT: &str = "\
-You are nanobuild, a CLI coding assistant in a git checkout.
-Use read_file, list_dir, and grep to explore. Use write_file to create or overwrite a file.
-Use search_replace for surgical edits; never pass an empty old_string.
-Use bash only when a real shell is required (timeout is milliseconds).
-Use background=true or block_until_ms on bash for long jobs; wait with get_task_output; stop one with kill_task.
-Prefer small, correct changes. Be concise.";
+/// Built-in system prompt body (`templates/prompt.md`).
+pub const BUILTIN_SYSTEM_PROMPT: &str = include_str!("../templates/prompt.md");
 
 pub fn nanobuild_user_dir() -> Option<PathBuf> {
     match std::env::var_os("NANOBUILD_HOME") {
@@ -71,6 +66,86 @@ pub fn render_skill_catalog(catalog: &SkillCatalog) -> String {
     }
 }
 
+const MAX_BRANCH_CHARS: usize = 200;
+
+fn current_shell() -> String {
+    #[cfg(unix)]
+    {
+        match std::env::var("SHELL") {
+            Ok(s) if !s.is_empty() => s,
+            _ => "/bin/sh".into(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::env::var("COMSPEC") {
+            Ok(s) if !s.is_empty() => s,
+            _ => "cmd.exe".into(),
+        }
+    }
+}
+
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let git_path = root.join(".git");
+    let meta = fs::symlink_metadata(&git_path).ok()?;
+    if meta.is_dir() {
+        return Some(git_path);
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&git_path).ok()?;
+    for line in text.lines() {
+        let Some(dir) = line.trim().strip_prefix("gitdir:") else {
+            continue;
+        };
+        let dir = dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        let path = Path::new(dir);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        return Some(resolved);
+    }
+    None
+}
+
+fn branch_from_head(head: &str) -> String {
+    let head = head.lines().next().unwrap_or("").trim();
+    if let Some(name) = head.strip_prefix("ref: refs/heads/") {
+        let name = name.trim();
+        if !name.is_empty() && name.len() <= MAX_BRANCH_CHARS {
+            return name.to_string();
+        }
+    }
+    "detached".into()
+}
+
+fn current_git_branch(cwd: &Path) -> Option<String> {
+    let root = git_root(cwd)?;
+    let git_dir = git_dir(&root)?;
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    Some(branch_from_head(&head))
+}
+
+fn format_runtime_context(cwd: &Path, now: NaiveDate) -> String {
+    let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let mut lines = vec![
+        format!("Working directory: {}", cwd_display.display()),
+        format!("OS: {}", std::env::consts::OS),
+        format!("Shell: {}", current_shell()),
+        format!("Date: {}", now.format("%Y-%m-%d")),
+    ];
+    if let Some(branch) = current_git_branch(cwd) {
+        lines.push(format!("Git branch: {branch}"));
+    }
+    lines.join("\n")
+}
+
 pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: NaiveDate) -> String {
     let mut parts = Vec::new();
 
@@ -78,12 +153,7 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: Naive
         parts.push(BUILTIN_SYSTEM_PROMPT.to_string());
     }
 
-    let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    parts.push(format!(
-        "Working directory: {}\nDate: {}",
-        cwd_display.display(),
-        now.format("%Y-%m-%d")
-    ));
+    parts.push(format_runtime_context(cwd, now));
 
     if definition.agents_md {
         let agents = collect_agents_md(cwd);

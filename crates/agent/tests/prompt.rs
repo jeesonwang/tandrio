@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 use agent::{
     collect_agents_md_with_user_dir, render_system_prompt, AgentBuilder, AgentDefinition,
+    BUILTIN_SYSTEM_PROMPT,
 };
 use tools::ToolBridge;
 
@@ -135,7 +136,7 @@ fn agents_md_prepends_user_dir_before_repo() {
 }
 
 #[test]
-fn render_includes_cwd_and_date() {
+fn render_includes_cwd_os_shell_and_date() {
     let tmp = tempdir().unwrap();
     let cwd = tmp.path().canonicalize().unwrap();
     let s = render_system_prompt(
@@ -143,8 +144,17 @@ fn render_includes_cwd_and_date() {
         &AgentDefinition::builtin(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
-    assert!(s.contains("2026-08-18"));
-    assert!(s.contains(cwd.to_str().unwrap()));
+    let prefix = format!(
+        "Working directory: {}\nOS: {}\nShell: ",
+        cwd.display(),
+        std::env::consts::OS
+    );
+    assert!(s.contains(&prefix), "missing runtime context:\n{s}");
+    assert!(s.contains("\nDate: 2026-08-18"), "missing date:\n{s}");
+    assert!(
+        !s.contains("Git branch:"),
+        "no-git workspace should omit branch:\n{s}"
+    );
 }
 
 #[test]
@@ -162,5 +172,112 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     let full_prompt = render_system_prompt(&cwd, &full, date);
     assert!(!full_prompt.contains(blurb));
     assert!(full_prompt.contains("Working directory:"));
+    assert!(full_prompt.contains(&format!("OS: {}", std::env::consts::OS)));
     assert!(full_prompt.contains("2026-08-18"));
+}
+
+#[test]
+fn render_includes_git_branch_from_head() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(
+        &root.join(".git").join("HEAD"),
+        "ref: refs/heads/feature-x\n",
+    );
+
+    let s = render_system_prompt(
+        &root,
+        &AgentDefinition::builtin(),
+        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
+    );
+    assert!(
+        s.contains("Git branch: feature-x"),
+        "expected branch from .git/HEAD:\n{s}"
+    );
+}
+
+#[test]
+fn render_includes_git_branch_from_gitdir_file() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let git_dir = tmp.path().join("actual-git");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&git_dir).unwrap();
+    write(
+        &root.join(".git"),
+        &format!("gitdir: {}\n", git_dir.display()),
+    );
+    write(&git_dir.join("HEAD"), "ref: refs/heads/worktree-branch\n");
+
+    let s = render_system_prompt(
+        &root,
+        &AgentDefinition::builtin(),
+        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
+    );
+    assert!(
+        s.contains("Git branch: worktree-branch"),
+        "expected branch from gitdir file:\n{s}"
+    );
+}
+
+#[test]
+fn render_marks_detached_head() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(
+        &root.join(".git").join("HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
+
+    let s = render_system_prompt(
+        &root,
+        &AgentDefinition::builtin(),
+        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
+    );
+    assert!(
+        s.contains("Git branch: detached"),
+        "expected detached marker:\n{s}"
+    );
+}
+
+#[test]
+fn builtin_prompt_includes_git_safety_and_verification() {
+    let tmp = tempdir().unwrap();
+    let s = render_system_prompt(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
+    );
+    assert!(s.contains("You are nanobuild, a CLI coding assistant in a git checkout."));
+    assert!(
+        s.contains("git reset --hard"),
+        "builtin prompt should forbid destructive git"
+    );
+    assert!(
+        s.contains("tool output supports"),
+        "builtin prompt should require evidence before claiming done"
+    );
+    assert!(
+        s.contains("Do not add a test harness"),
+        "builtin prompt should require running existing tests without inventing a harness"
+    );
+}
+
+#[test]
+fn builtin_prompt_is_the_template_file() {
+    assert_eq!(
+        BUILTIN_SYSTEM_PROMPT,
+        include_str!("../templates/prompt.md")
+    );
+}
+
+#[test]
+fn builtin_prompt_stays_under_size_budget() {
+    assert!(
+        BUILTIN_SYSTEM_PROMPT.len() < 8_192,
+        "builtin prompt is {} bytes",
+        BUILTIN_SYSTEM_PROMPT.len()
+    );
 }
