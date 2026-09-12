@@ -193,7 +193,7 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
     needle.chars().all(|want| chars.any(|got| got == want))
 }
 
-fn slash_match_rank(buffer: &str, command: &str, help: &str) -> Option<u8> {
+fn slash_match_rank(buffer: &str, command: &str) -> Option<u8> {
     if buffer == "/" {
         return Some(0);
     }
@@ -203,10 +203,6 @@ fn slash_match_rank(buffer: &str, command: &str, help: &str) -> Option<u8> {
     let needle = buffer.to_ascii_lowercase();
     if is_subsequence(&command.to_ascii_lowercase(), &needle) {
         return Some(2);
-    }
-    let help_needle = needle.trim_start_matches('/');
-    if help_needle.len() >= 3 && help.to_ascii_lowercase().contains(help_needle) {
-        return Some(3);
     }
     None
 }
@@ -220,7 +216,7 @@ pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            slash_match_rank(buffer, entry.command, entry.help).map(|rank| (rank, index, entry))
+            slash_match_rank(buffer, entry.command).map(|rank| (rank, index, entry))
         })
         .collect();
     ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
@@ -235,12 +231,12 @@ pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<Slash
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            slash_match_rank(buffer, entry.command, entry.help)
+            slash_match_rank(buffer, entry.command)
                 .map(|rank| (0, rank, index, SlashEntryView::from_static(entry)))
         })
         .collect();
     ranked.extend(skills.iter().enumerate().filter_map(|(index, entry)| {
-        slash_match_rank(buffer, &entry.command, &entry.help)
+        slash_match_rank(buffer, &entry.command)
             .map(|rank| (1, rank, index, SlashEntryView::from_skill(entry)))
     }));
     ranked.sort_by_key(|(group, rank, index, _)| (*group, *rank, *index));
@@ -365,17 +361,79 @@ mod tests {
     }
 
     #[test]
-    fn slash_fuzzy_matches_command_subsequence_and_help() {
+    fn slash_fuzzy_matches_command_subsequence_not_help() {
         let names: Vec<_> = slash_matches("/ae").iter().map(|e| e.command).collect();
         assert_eq!(names, vec!["/always-approve", "/accept-edits", "/rename"]);
-        let skip: Vec<_> = slash_matches("/skip").iter().map(|e| e.command).collect();
-        assert_eq!(skip, vec!["/always-approve"]);
+        assert!(
+            slash_matches("/skip").is_empty(),
+            "help text must not rank commands: {:?}",
+            slash_matches("/skip")
+                .iter()
+                .map(|e| e.command)
+                .collect::<Vec<_>>()
+        );
         assert!(slash_matches("/a")
             .iter()
             .any(|entry| entry.command == "/accept-edits"));
         assert!(!slash_matches("/a")
             .iter()
             .any(|entry| entry.command == "/help"));
+    }
+
+    #[test]
+    fn slash_matches_review_does_not_rank_queue_first() {
+        let names: Vec<_> = slash_matches("/review").iter().map(|e| e.command).collect();
+        assert_ne!(names.first().copied(), Some("/queue"), "{names:?}");
+        assert!(
+            !names.contains(&"/queue"),
+            "/review must not match /queue via help: {names:?}"
+        );
+        let assistant: Vec<_> = slash_matches("/assistant")
+            .iter()
+            .map(|e| e.command)
+            .collect();
+        assert_ne!(assistant.first().copied(), Some("/copy"), "{assistant:?}");
+        assert!(
+            !assistant.contains(&"/copy"),
+            "/assistant must not match /copy via help: {assistant:?}"
+        );
+    }
+
+    #[test]
+    fn slash_matches_review_skill_beats_queue() {
+        let skills = vec![SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review".into(),
+        }];
+        let names: Vec<_> = slash_matches_with("/review", &skills)
+            .into_iter()
+            .map(|e| e.command)
+            .collect();
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("/review"),
+            "{names:?}"
+        );
+        let review = names.iter().position(|name| name == "/review");
+        let queue = names.iter().position(|name| name == "/queue");
+        assert!(
+            queue.is_none() || review < queue,
+            "review skill must beat /queue: {names:?}"
+        );
+        let revi: Vec<_> = slash_matches_with("/revi", &skills)
+            .into_iter()
+            .map(|e| e.command)
+            .collect();
+        assert_eq!(
+            revi.first().map(String::as_str),
+            Some("/review"),
+            "{revi:?}"
+        );
+        assert!(
+            !revi.iter().any(|name| name == "/queue"),
+            "/revi must not match /queue via help: {revi:?}"
+        );
     }
 
     #[test]
