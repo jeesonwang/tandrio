@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
-use nanobuild_shell::{SessionEvent, TurnOutcome};
-use nanobuild_tools::{
+use shell::{SessionEvent, TurnOutcome};
+use tools::{
     history_summary, mcp_header_summary, mcp_status_label, sanitize_display_text,
     sanitize_restored_display, sanitize_skill_display, skill_header_summary, skill_status_label,
     ListRow, SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES, SKILL_STATUS_LOADED,
     SKILL_STATUS_LOADING,
 };
-use nanobuild_types::{
+use types::{
     ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -411,7 +411,7 @@ impl TranscriptModel {
     pub fn set_permission_preview(
         &mut self,
         name: &str,
-        preview: &nanobuild_tools::PermissionPreview,
+        preview: &tools::PermissionPreview,
     ) {
         self.upsert_permission_card(
             name,
@@ -1274,7 +1274,7 @@ fn keep_started_display(stored: &Option<ToolDisplayData>) -> bool {
 
 fn user_entry_from_item(
     id: EntryId,
-    user: &nanobuild_types::UserItem,
+    user: &types::UserItem,
     now_local: DateTime<Local>,
 ) -> TranscriptEntry {
     let time = user
@@ -1522,8 +1522,8 @@ mod tests {
     use super::*;
     use crate::tui::render::render_entry;
     use chrono::TimeZone;
-    use nanobuild_tools::{ExecuteDisplay, ToolDisplayData};
-    use nanobuild_types::{ApiBackend, ProviderScope, ReasoningItem};
+    use tools::{ExecuteDisplay, ToolDisplayData};
+    use types::{ApiBackend, ProviderScope, ReasoningItem};
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::Local::now()
@@ -1860,26 +1860,26 @@ mod tests {
             .any(|e| matches!(e, TranscriptEntry::System { text, .. } if text == "cancelled")));
     }
 
-    fn permission_edit_preview() -> nanobuild_tools::PermissionPreview {
-        nanobuild_tools::PermissionPreview {
+    fn permission_edit_preview() -> tools::PermissionPreview {
+        tools::PermissionPreview {
             call_id: "edit-1".into(),
             summary: "docs/CHANGELOG.md".into(),
-            display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+            display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                 path: "docs/CHANGELOG.md".into(),
-                kind: nanobuild_tools::EditKind::Update,
-                hunks: vec![nanobuild_tools::DiffHunk {
+                kind: tools::EditKind::Update,
+                hunks: vec![tools::DiffHunk {
                     header: "@@ -1 +1 @@".into(),
                     lines: vec![
-                        nanobuild_tools::DiffLine {
+                        tools::DiffLine {
                             old_line: Some(1),
                             new_line: None,
-                            kind: nanobuild_tools::DiffLineKind::Delete,
+                            kind: tools::DiffLineKind::Delete,
                             text: "old_value".into(),
                         },
-                        nanobuild_tools::DiffLine {
+                        tools::DiffLine {
                             old_line: None,
                             new_line: Some(1),
-                            kind: nanobuild_tools::DiffLineKind::Insert,
+                            kind: tools::DiffLineKind::Insert,
                             text: "new_value".into(),
                         },
                     ],
@@ -1974,13 +1974,13 @@ mod tests {
     #[test]
     fn structured_permission_preview_merges_by_call_id() {
         let mut t = TranscriptModel::default();
-        let preview = nanobuild_tools::PermissionPreview {
+        let preview = tools::PermissionPreview {
             call_id: "edit-1".into(),
             summary: "src/main.rs".into(),
-            display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+            display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                 path: "src/main.rs".into(),
-                kind: nanobuild_tools::EditKind::Update,
-                hunks: vec![nanobuild_tools::DiffHunk {
+                kind: tools::EditKind::Update,
+                hunks: vec![tools::DiffHunk {
                     header: "@@ -1 +1 @@".into(),
                     lines: vec![],
                 }],
@@ -1999,7 +1999,7 @@ mod tests {
             }
         ));
         t.permission_resolved(true);
-        t.tool_started("edit-1", "search_replace", "src/main.rs", nanobuild_tools::started_display("search_replace", &serde_json::json!({"file_path":"src/main.rs","old_string":"old","new_string":"new"})));
+        t.tool_started("edit-1", "search_replace", "src/main.rs", tools::started_display("search_replace", &serde_json::json!({"file_path":"src/main.rs","old_string":"old","new_string":"new"})));
         assert_eq!(t.entries().len(), 1);
         assert!(
             matches!(&t.entries()[0], TranscriptEntry::Tool {display:Some(ToolDisplayData::Edit(edit)),..} if !edit.hunks.is_empty())
@@ -2019,13 +2019,13 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.set_permission_preview(
             "search_replace",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "edit-1".into(),
                 summary: "src/main.rs".into(),
-                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "src/main.rs".into(),
-                    kind: nanobuild_tools::EditKind::Update,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    kind: tools::EditKind::Update,
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![],
                     }],
@@ -2041,7 +2041,7 @@ mod tests {
             "edit-1",
             "search_replace",
             "src/main.rs",
-            nanobuild_tools::started_display(
+            tools::started_display(
                 "search_replace",
                 &serde_json::json!({
                     "file_path": "src/main.rs",
@@ -2087,13 +2087,13 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.set_permission_preview(
             "search_replace",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "edit-1".into(),
                 summary: "src/main.rs".into(),
-                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "src/main.rs".into(),
-                    kind: nanobuild_tools::EditKind::Update,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    kind: tools::EditKind::Update,
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![],
                     }],
@@ -2109,7 +2109,7 @@ mod tests {
             "edit-1",
             "search_replace",
             "src/main.rs",
-            nanobuild_tools::started_display(
+            tools::started_display(
                 "search_replace",
                 &serde_json::json!({
                     "file_path": "src/main.rs",
@@ -2256,7 +2256,7 @@ mod tests {
             ConversationItem::user("q"),
             ConversationItem::assistant(
                 "ans",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
                     arguments: "{}".into(),
@@ -2289,7 +2289,7 @@ mod tests {
         let items = vec![
             ConversationItem::assistant(
                 "checking",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: r#"{"command":"git status"}"#.into(),
@@ -2315,7 +2315,7 @@ mod tests {
         let items = vec![
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
                     arguments: r#"{"path":"."}"#.into(),
@@ -2505,8 +2505,8 @@ mod tests {
         );
     }
 
-    fn bash_permission_preview(call_id: &str, summary: &str) -> nanobuild_tools::PermissionPreview {
-        nanobuild_tools::PermissionPreview {
+    fn bash_permission_preview(call_id: &str, summary: &str) -> tools::PermissionPreview {
+        tools::PermissionPreview {
             call_id: call_id.into(),
             summary: summary.into(),
             display: Some(ToolDisplayData::Execute(ExecuteDisplay {
@@ -2726,7 +2726,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::ToolPhaseChanged {
                 call_id: "c1".into(),
-                phase: nanobuild_types::InvocationPhase::Running,
+                phase: types::InvocationPhase::Running,
             },
             now(),
             tick(),
@@ -2826,7 +2826,7 @@ mod tests {
             t.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![nanobuild_types::ToolCall {
+                    vec![types::ToolCall {
                         id: "c1".into(),
                         name: "bash".into(),
                         arguments: r#"{"command":"echo"}"#.into(),
@@ -3027,12 +3027,12 @@ mod tests {
             ConversationItem::assistant(
                 "a",
                 vec![
-                    nanobuild_types::ToolCall {
+                    types::ToolCall {
                         id: "m".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
                     },
-                    nanobuild_types::ToolCall {
+                    types::ToolCall {
                         id: "i".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
@@ -3065,7 +3065,7 @@ mod tests {
         let items = vec![
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "write_file".into(),
                     arguments: "{\n  \"path\": \".\"\n}".into(),
@@ -3074,7 +3074,7 @@ mod tests {
             ConversationItem::tool_result("c1", "ok"),
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c2".into(),
                     name: "bash".into(),
                     arguments: long,
@@ -3083,7 +3083,7 @@ mod tests {
             ConversationItem::tool_result("c2", "ok"),
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c3".into(),
                     name: "bash".into(),
                     arguments: "not-json".into(),
@@ -3144,7 +3144,7 @@ mod tests {
         replay.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -3191,7 +3191,7 @@ mod tests {
             replay.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![nanobuild_types::ToolCall {
+                    vec![types::ToolCall {
                         id: "replay".into(),
                         name: name.into(),
                         arguments: "{}".into(),
@@ -3254,7 +3254,7 @@ mod tests {
             model.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![nanobuild_types::ToolCall {
+                    vec![types::ToolCall {
                         id: "c".into(),
                         name: name.into(),
                         arguments: "{}".into(),
@@ -3380,7 +3380,7 @@ mod tests {
             replay.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![nanobuild_types::ToolCall {
+                    vec![types::ToolCall {
                         id: "list".into(),
                         name: "list_dir".into(),
                         arguments: r#"{"target_directory":"."}"#.into(),
@@ -3631,7 +3631,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::system("sys"),
             ConversationItem::user("hi"),
-            ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+            ConversationItem::SessionMeta(types::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
             }),
@@ -3875,7 +3875,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "search_replace".into(),
                     arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
@@ -3903,7 +3903,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "search_replace".into(),
                     arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
@@ -3926,7 +3926,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
@@ -3962,7 +3962,7 @@ mod tests {
             t.replace_items(&[
                 ConversationItem::assistant(
                     "",
-                    vec![nanobuild_types::ToolCall {
+                    vec![types::ToolCall {
                         id: "c1".into(),
                         name: "search_replace".into(),
                         arguments: r#"{"file_path":"a.rs"}"#.into(),
@@ -3989,7 +3989,7 @@ mod tests {
                 };
                 let mut t = TranscriptModel::default();
                 t.replace_items(&[
-                    ConversationItem::assistant("", ["c1", "c2"].into_iter().map(|id| nanobuild_types::ToolCall {
+                    ConversationItem::assistant("", ["c1", "c2"].into_iter().map(|id| types::ToolCall {
                         id: id.into(), name: name.into(), arguments: r#"{"target_file":"first.rs","target_directory":"."}"#.into(),
                     }).collect()),
                     ConversationItem::tool_result("c1", "FIRST_BODY"),
@@ -4032,7 +4032,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: r#"{"command":"printf hello"}"#.into(),
@@ -4076,7 +4076,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
                     arguments: r#"{"target_directory":"."}"#.into(),
@@ -4116,7 +4116,7 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -4143,7 +4143,7 @@ mod tests {
         result: &str,
         unknown: bool,
     ) -> ToolDisplayData {
-        ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+        ToolDisplayData::Mcp(tools::McpDisplay {
             version: 1,
             server: server.into(),
             tool: tool.into(),
@@ -4244,7 +4244,7 @@ mod tests {
         let id = only_tool(&t).id();
         t.set_permission_preview(
             "docs / search",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "c1".into(),
                 summary: "MCP · docs / search · 执行中".into(),
                 display: Some(mcp_display("docs", "search", "{}", "", false)),
@@ -4372,13 +4372,13 @@ mod tests {
         replay.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "docs__search".into(),
                     arguments: r#"{"q":"中文"}"#.into(),
                 }],
             ),
-            ConversationItem::ToolResult(nanobuild_types::ToolResultItem {
+            ConversationItem::ToolResult(types::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "hits".into(),
                 ok: Some(true),
@@ -4438,13 +4438,13 @@ mod tests {
         t.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "docs__search".into(),
                     arguments: "{}".into(),
                 }],
             ),
-            ConversationItem::ToolResult(nanobuild_types::ToolResultItem {
+            ConversationItem::ToolResult(types::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "ok".into(),
                 ok: Some(true),
@@ -4469,7 +4469,7 @@ mod tests {
         generic.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "old".into(),
                     name: "docs__search".into(),
                     arguments: "{}".into(),
@@ -4515,11 +4515,11 @@ mod tests {
         t.set_collapsed(id, false);
         let rendered = render_entry(&t.entries()[0], 80).join("\n");
         assert!(
-            rendered.contains(nanobuild_tools::MCP_UNKNOWN_RESULT),
+            rendered.contains(tools::MCP_UNKNOWN_RESULT),
             "{rendered}"
         );
         assert!(
-            rendered.contains(nanobuild_tools::MCP_REWIND_NOTE),
+            rendered.contains(tools::MCP_REWIND_NOTE),
             "{rendered}"
         );
     }
@@ -4538,7 +4538,7 @@ mod tests {
     }
 
     fn skill_tool_display(args: &str, body: &str, truncated: bool) -> ToolDisplayData {
-        ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+        ToolDisplayData::Skill(tools::SkillDisplay {
             version: 1,
             name: "review".into(),
             source: "project".into(),
@@ -4550,7 +4550,7 @@ mod tests {
     }
 
     fn user_skill_item(content: String, invocation: SkillInvocationDisplay) -> ConversationItem {
-        ConversationItem::User(nanobuild_types::UserItem {
+        ConversationItem::User(types::UserItem {
             content,
             images: Vec::new(),
             prompt_index: Some(1),
@@ -4754,13 +4754,13 @@ mod tests {
         replay.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "load_skill".into(),
                     arguments: r#"{"name":"review","args":"a  \"b c\""}"#.into(),
                 }],
             ),
-            ConversationItem::ToolResult(nanobuild_types::ToolResultItem {
+            ConversationItem::ToolResult(types::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "FULL_CONTENT should stay for the model".into(),
                 ok: Some(true),
@@ -5035,14 +5035,14 @@ mod tests {
 
         let mut with_clock = TranscriptModel::default();
         with_clock.replace_items(&[
-            ConversationItem::User(nanobuild_types::UserItem {
+            ConversationItem::User(types::UserItem {
                 content: "hello".into(),
                 images: Vec::new(),
                 prompt_index: None,
                 skill_invocation: None,
                 created_at: Some(raw.clone()),
             }),
-            ConversationItem::Assistant(nanobuild_types::AssistantItem {
+            ConversationItem::Assistant(types::AssistantItem {
                 content: "hello".into(),
                 tool_calls: Vec::new(),
                 created_at: Some(raw),

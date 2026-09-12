@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nanobuild_mcp::{McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
-use nanobuild_skills::{SkillDiagnostic, SkillDiagnosticKind, SkillInfo};
-use nanobuild_tools::ToolOrigin;
+use mcp::{McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
+use skills::{SkillDiagnostic, SkillDiagnosticKind, SkillInfo};
+use tools::ToolOrigin;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn skills_fallback_truncates_description_and_labels_diagnostics() {
-        use nanobuild_skills::{SkillDiagnostic, SkillDiagnosticKind};
+        use skills::{SkillDiagnostic, SkillDiagnosticKind};
         use std::path::PathBuf;
         let skill = SkillInfo {
             name: "codebase-memory".into(),

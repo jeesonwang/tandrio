@@ -1,20 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use nanobuild_mcp::{
+use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
 };
-use nanobuild_sampler::{
+use sampler::{
     validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
-use nanobuild_skills::SkillsConfig;
-use nanobuild_tools::{
+use skills::SkillsConfig;
+use tools::{
     canonicalize_nearest_existing, default_sensitive_rules, BashEnforcement, PermissionPolicy,
     PermissionRule, SessionPolicy,
 };
-use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
+use types::{default_auth_scheme, ApiBackend, AuthScheme};
 use serde::Deserialize;
 
 use crate::cli::Cli;

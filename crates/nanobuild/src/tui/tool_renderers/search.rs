@@ -1,4 +1,4 @@
-use nanobuild_tools::{SearchDisplay, SearchLine, SearchLineKind, ToolDisplayData};
+use tools::{SearchDisplay, SearchLine, SearchLineKind, ToolDisplayData};
 
 use super::render_generic;
 use crate::tui::text_selection::SelectionJoiner;
@@ -161,7 +161,7 @@ fn plain(text: &str) -> MdSpan {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
-    use nanobuild_tools::{
+    use tools::{
         SearchDisplay, SearchGroup, SearchLine, SearchLineKind, ToolDisplayData,
     };
 

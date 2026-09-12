@@ -9,12 +9,12 @@ use nanobuild::{
     merge_stdin_prompt, run, run_headless, ApiBackend, AuthScheme, Cli, EnvSnapshot,
     HeadlessPermission,
 };
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_sampler::derive_provider_scope;
-use nanobuild_sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SamplerConfig, SessionWiring};
-use nanobuild_types::{ConversationResponse, ProviderScope, ToolCall};
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use sampler::derive_provider_scope;
+use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SamplerConfig, SessionWiring};
+use types::{ConversationResponse, ProviderScope, ToolCall};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
@@ -62,7 +62,7 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 async fn spawn_headless(
     scripts: Vec<ScriptedResponse>,
     permission: Arc<HeadlessPermission>,
-) -> (nanobuild_shell::SessionHandle, PathBuf) {
+) -> (shell::SessionHandle, PathBuf) {
     let cwd = cwd();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await

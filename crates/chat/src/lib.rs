@@ -1,0 +1,54 @@
+mod actor;
+mod commands;
+mod compact;
+mod handle;
+mod persist;
+pub mod rewind;
+mod rewind_txn;
+mod session_id;
+mod session_preview;
+pub mod usage;
+
+pub use compact::{
+    assemble_compacted_history, is_compactable, last_user_index, CompactAssembleError,
+    CONTINUATION_PREFIX,
+};
+pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
+pub use types::UsageCompleteness;
+pub use persist::{
+    ensure_private_session_dir, remove_session_artifacts, session_artifact_paths,
+    validate_jsonl_items,
+};
+pub use session_id::{
+    create_session_file, cwd_hash, format_time_ago, latest_session_path, list_session_paths,
+    sessions_dir,
+};
+pub use session_preview::{
+    conversation_has_user_turn, conversation_is_unused, first_user_preview, session_picker_title,
+    SESSION_PREVIEW_TITLE_CHARS,
+};
+pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChatError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("chat state actor closed")]
+    ActorClosed,
+    #[error("chat state persistence failed: {0}")]
+    PersistenceFailed(String),
+    #[error("UnsupportedSchema: session JSONL schema version {found} exceeds supported version {supported}")]
+    UnsupportedSchema { found: u32, supported: u32 },
+    #[error("jsonl line {line} exceeds max {max} bytes (got {bytes}, kind=oversized)")]
+    OversizedJsonlLine { line: u64, bytes: usize, max: usize },
+    #[error("jsonl item exceeds max {max} bytes (got {bytes}, kind=oversized)")]
+    OversizedJsonlItem { bytes: usize, max: usize },
+    #[error("rewind points unavailable: {0}")]
+    Rewind(#[from] rewind::RewindLoadError),
+    #[error("rewind recovery failed: {0}")]
+    RewindRecovery(String),
+}
+
+pub type ChatResult<T> = Result<T, ChatError>;

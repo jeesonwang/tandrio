@@ -34,8 +34,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use nanobuild_shell::SessionEvent;
-use nanobuild_types::ConversationItem;
+use shell::SessionEvent;
+use types::ConversationItem;
 
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,
@@ -60,8 +60,8 @@ pub trait SessionView: Send {
     fn apply_event(&mut self, event: &SessionEvent);
     fn system(&mut self, text: &str, kind: SystemKind);
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>);
-    fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
-        self.set_permission_ask(Some((name, &nanobuild_tools::plain_text_preview(preview))));
+    fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+        self.set_permission_ask(Some((name, &tools::plain_text_preview(preview))));
     }
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>);
     fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>);

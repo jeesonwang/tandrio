@@ -6,12 +6,12 @@ use clap::Parser;
 use nanobuild::{
     load_config, session_wiring_from_app_config, Cli, EnvSnapshot, HeadlessPermission, SkillsConfig,
 };
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SessionCommand, SessionHandle, TurnOutcome};
-use nanobuild_skills::{SkillDiagnosticKind, MAX_SKILL_DEPTH};
-use nanobuild_types::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SessionCommand, SessionHandle, TurnOutcome};
+use skills::{SkillDiagnosticKind, MAX_SKILL_DEPTH};
+use types::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
 use tokio::time::timeout;
 
 fn empty_cli() -> Cli {
@@ -42,7 +42,7 @@ fn write_skill(dir: &Path, name: &str, frontmatter: &str, body: &str) {
     .unwrap();
 }
 
-fn wiring_from_toml(file: Option<&str>, cwd: &Path) -> nanobuild_shell::SessionWiring {
+fn wiring_from_toml(file: Option<&str>, cwd: &Path) -> shell::SessionWiring {
     let cfg = load_config(&empty_cli(), &key_env(), file).unwrap();
     session_wiring_from_app_config(
         &cfg,
@@ -54,7 +54,7 @@ fn wiring_from_toml(file: Option<&str>, cwd: &Path) -> nanobuild_shell::SessionW
 
 async fn spawn_host(
     cwd: PathBuf,
-    wiring: nanobuild_shell::SessionWiring,
+    wiring: shell::SessionWiring,
     scripts: Vec<ScriptedResponse>,
 ) -> SessionHandle {
     let (sampler, _) = scripted_handle(scripts);
@@ -373,9 +373,9 @@ async fn reload_busy_while_turn_running() {
     timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
-                Some(nanobuild_shell::SessionEvent::StreamStarted)
-                | Some(nanobuild_shell::SessionEvent::TurnPreparing { .. })
-                | Some(nanobuild_shell::SessionEvent::PromptQueueState {
+                Some(shell::SessionEvent::StreamStarted)
+                | Some(shell::SessionEvent::TurnPreparing { .. })
+                | Some(shell::SessionEvent::PromptQueueState {
                     running_prompt_id: Some(_),
                     ..
                 }) => break,
@@ -460,9 +460,9 @@ async fn set_skill_enabled_busy_during_turn() {
     timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
-                Some(nanobuild_shell::SessionEvent::StreamStarted)
-                | Some(nanobuild_shell::SessionEvent::TurnPreparing { .. })
-                | Some(nanobuild_shell::SessionEvent::PromptQueueState {
+                Some(shell::SessionEvent::StreamStarted)
+                | Some(shell::SessionEvent::TurnPreparing { .. })
+                | Some(shell::SessionEvent::PromptQueueState {
                     running_prompt_id: Some(_),
                     ..
                 }) => break,

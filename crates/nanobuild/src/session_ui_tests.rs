@@ -13,19 +13,19 @@ use crate::session_ui::{
     SessionPickerEntry, SkillsOverlay, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_mcp::{McpServerInfo, McpServerStatus};
-use nanobuild_sampler::derive_provider_scope;
-use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use mcp::{McpServerInfo, McpServerStatus};
+use sampler::derive_provider_scope;
+use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{
     session_event_channel, AgentHost, ExtensionOps, HostError, QueuedKind, QueuedPromptView,
     RewindReport, SamplerConfig, SessionCommand, SessionEvent, SessionEventSender, SessionHandle,
     SessionWiring, TurnOutcome,
 };
-use nanobuild_skills::{discover, DiscoveryRoots, SkillsConfig};
-use nanobuild_tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use nanobuild_types::{
+use skills::{discover, DiscoveryRoots, SkillsConfig};
+use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
+use types::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
     ToolCall,
 };
@@ -178,7 +178,7 @@ impl SessionView for RecordingView {
     fn set_context_window(&mut self, window: u64) {
         self.inner.set_context_window(window);
     }
-    fn replace_items(&mut self, items: &[nanobuild_types::ConversationItem]) {
+    fn replace_items(&mut self, items: &[types::ConversationItem]) {
         self.inner.replace_items(items);
     }
     fn reset_usage(&mut self) {
@@ -893,7 +893,7 @@ async fn rename_truncates_title_to_preview_chars() {
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (ui, input_tx, _systems, toasts, _overlay) =
         spawn_recording_ui(handle, factory, None).await;
-    let title = "R".repeat(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS + 8);
+    let title = "R".repeat(chat::SESSION_PREVIEW_TITLE_CHARS + 8);
 
     input_tx
         .send(InputEvent::Line(format!("/rename {title}")))
@@ -901,7 +901,7 @@ async fn rename_truncates_title_to_preview_chars() {
     wait_for_recorded(&toasts, "renamed").await;
     assert_eq!(
         last_session_meta(&path).and_then(|meta| meta.title),
-        Some("R".repeat(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS))
+        Some("R".repeat(chat::SESSION_PREVIEW_TITLE_CHARS))
     );
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
@@ -1622,7 +1622,7 @@ async fn reasoning_delta_does_not_change_final_text() {
 #[tokio::test]
 async fn slash_help_then_exit_returns_zero() {
     let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
@@ -1654,7 +1654,7 @@ async fn slash_help_then_exit_returns_zero() {
 #[tokio::test]
 async fn injected_permission_receives_slash_always_approve() {
     let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
@@ -1689,7 +1689,7 @@ async fn injected_permission_receives_slash_always_approve() {
 #[tokio::test]
 async fn injected_permission_receives_slash_accept_edits() {
     let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
@@ -1724,7 +1724,7 @@ async fn injected_permission_receives_slash_accept_edits() {
 #[tokio::test]
 async fn slash_always_approve_and_accept_edits_toggle_off() {
     let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
@@ -1769,7 +1769,7 @@ async fn slash_always_approve_and_accept_edits_toggle_off() {
 #[tokio::test]
 async fn session_ui_new_session_receives_resume_path() {
     let dir = tempfile::tempdir().unwrap();
-    let (id, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (id, path) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(path.clone(), "old-sys".into())
         .await
         .unwrap();
@@ -1795,8 +1795,8 @@ async fn session_ui_new_session_receives_resume_path() {
 #[tokio::test]
 async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
-    let (_, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
+    let (_, previous) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
         .await
         .unwrap();
@@ -1820,9 +1820,9 @@ async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
 #[tokio::test]
 async fn resume_picker_entries_hide_sessions_without_user_turns() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
-    let (_, empty) = nanobuild_chat::create_session_file(dir.path()).unwrap();
-    let (_, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
+    let (_, empty) = chat::create_session_file(dir.path()).unwrap();
+    let (_, previous) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(empty.clone(), "sys".into())
             .await
@@ -1852,19 +1852,19 @@ async fn resume_picker_entries_hide_sessions_without_user_turns() {
 #[tokio::test]
 async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(current.clone(), "sys".into())
             .await
             .unwrap(),
     );
-    let (_, listed) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, listed) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(listed.clone(), "sys".into())
         .await
         .unwrap();
     chat.push_user_message("delete me".into()).await.unwrap();
     drop(chat);
-    let (_, keep) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, keep) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(keep.clone(), "sys".into())
         .await
         .unwrap();
@@ -1936,13 +1936,13 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
 #[tokio::test]
 async fn resume_picker_delete_last_listed_session_closes_overlay() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(current.clone(), "sys".into())
             .await
             .unwrap(),
     );
-    let (_, listed) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, listed) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(listed.clone(), "sys".into())
         .await
         .unwrap();
@@ -2008,8 +2008,8 @@ async fn resume_picker_delete_last_listed_session_closes_overlay() {
 #[tokio::test]
 async fn resume_picker_selection_loads_selected_session() {
     let dir = tempfile::tempdir().unwrap();
-    let (id_a, path_a) = nanobuild_chat::create_session_file(dir.path()).unwrap();
-    let (id_b, path_b) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (id_a, path_a) = chat::create_session_file(dir.path()).unwrap();
+    let (id_b, path_b) = chat::create_session_file(dir.path()).unwrap();
     let chat_a = ChatStateHandle::spawn(path_a.clone(), "old-sys".into())
         .await
         .unwrap();
@@ -2061,13 +2061,13 @@ async fn resume_picker_selection_loads_selected_session() {
 #[tokio::test]
 async fn resume_from_empty_current_deletes_abandoned_session() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(current.clone(), "sys".into())
             .await
             .unwrap(),
     );
-    let (_, previous) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, previous) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
         .await
         .unwrap();
@@ -2121,7 +2121,7 @@ async fn resume_from_empty_current_deletes_abandoned_session() {
 #[tokio::test]
 async fn new_on_empty_session_does_not_create_another_file() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, current) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(current.clone(), "sys".into())
             .await
@@ -2146,7 +2146,7 @@ async fn new_on_empty_session_does_not_create_another_file() {
     sleep(Duration::from_millis(100)).await;
     assert_eq!(done.load(Ordering::SeqCst), 0);
     assert_eq!(
-        nanobuild_chat::list_session_paths(dir.path()).unwrap(),
+        chat::list_session_paths(dir.path()).unwrap(),
         vec![current.clone()]
     );
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
@@ -2160,7 +2160,7 @@ async fn new_on_empty_session_does_not_create_another_file() {
 #[tokio::test]
 async fn exit_without_user_turn_deletes_session() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, path) = chat::create_session_file(dir.path()).unwrap();
     drop(
         ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
@@ -2193,7 +2193,7 @@ async fn exit_without_user_turn_deletes_session() {
 #[tokio::test]
 async fn exit_after_user_turn_keeps_session() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, path) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (_, path) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
         .await
         .unwrap();
@@ -3066,8 +3066,8 @@ async fn permission_ask_dismisses_delete_overlay_and_ctrl_c_cancels_ask() {
 
 fn two_session_files() -> (tempfile::TempDir, String, PathBuf, String, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let (id_a, path_a) = nanobuild_chat::create_session_file(dir.path()).unwrap();
-    let (id_b, path_b) = nanobuild_chat::create_session_file(dir.path()).unwrap();
+    let (id_a, path_a) = chat::create_session_file(dir.path()).unwrap();
+    let (id_b, path_b) = chat::create_session_file(dir.path()).unwrap();
     std::fs::write(&path_a, "{\"type\":\"system\",\"content\":\"a\"}\n").unwrap();
     std::fs::write(&path_b, "{\"type\":\"system\",\"content\":\"b\"}\n").unwrap();
     (dir, id_a, path_a, id_b, path_b)

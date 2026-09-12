@@ -8,14 +8,14 @@ use nanobuild::{
     session_wiring_from_app_config, write_config_atomic, ApiBackend, AuthScheme, Cli, EnvSnapshot,
     HeadlessPermission, InputEvent, InteractivePermission, SessionUiOptions,
 };
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_mcp::{fixture_server_bin, McpServerStatus};
-use nanobuild_sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use mcp::{fixture_server_bin, McpServerStatus};
+use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{
     AgentHost, SamplerConfig, SessionCommand, SessionHandle, SessionWiring, TurnOutcome,
 };
-use nanobuild_types::{ConversationResponse, ProviderScope, ToolCall};
+use types::{ConversationResponse, ProviderScope, ToolCall};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 

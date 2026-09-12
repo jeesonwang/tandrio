@@ -263,8 +263,8 @@ mod tests {
     use std::time::Instant;
 
     use chrono::Local;
-    use nanobuild_shell::SessionEvent;
-    use nanobuild_types::InvocationOutcome;
+    use shell::SessionEvent;
+    use types::InvocationOutcome;
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 

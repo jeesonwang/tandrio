@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/nanobuild-types",
-    "crates/nanobuild-sampler",
-    "crates/nanobuild-tools",
-    "crates/nanobuild-agent",
-    "crates/nanobuild-chat",
-    "crates/nanobuild-shell",
-    "crates/nanobuild-mcp",
-    "crates/nanobuild-skills",
+    "crates/types",
+    "crates/sampler",
+    "crates/tools",
+    "crates/agent",
+    "crates/chat",
+    "crates/shell",
+    "crates/mcp",
+    "crates/skills",
     "crates/nanobuild",
 ]
 

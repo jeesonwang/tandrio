@@ -16,11 +16,11 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nanobuild_agent::{AgentDefinition, PermissionMode};
-use nanobuild_sampler::{derive_provider_scope, SamplerConfig};
-use nanobuild_shell::{AgentHost, SessionWiring};
-use nanobuild_tools::PermissionHandle;
-use nanobuild_types::ProviderScope;
+use agent::{AgentDefinition, PermissionMode};
+use sampler::{derive_provider_scope, SamplerConfig};
+use shell::{AgentHost, SessionWiring};
+use tools::PermissionHandle;
+use types::ProviderScope;
 use tokio_util::sync::CancellationToken;
 
 pub use cli::{
@@ -35,8 +35,8 @@ pub use config::{
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
-pub use nanobuild_skills::SkillsConfig;
-pub use nanobuild_types::{default_auth_scheme, ApiBackend, AuthScheme};
+pub use skills::SkillsConfig;
+pub use types::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use session_ui::{

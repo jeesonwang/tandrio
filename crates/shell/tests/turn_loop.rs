@@ -1,0 +1,2129 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::{oneshot, Notify};
+use tokio::time::timeout;
+
+use agent::{AgentDefinition, PermissionMode};
+use chat::{ChatStateHandle, CONTINUATION_PREFIX};
+use sampler::{
+    scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
+    ScriptedResponse,
+};
+use shell::{
+    AgentHost, QueuedKind, QueuedPromptView, SessionCommand, SessionEvent, SessionEventReceiver,
+    SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+};
+use tools::{
+    AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
+};
+use types::{
+    ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
+
+struct ScriptedPermission {
+    bypass: AtomicBool,
+    accept_edits: AtomicBool,
+    grants: Mutex<Vec<PermissionGrant>>,
+    decisions: Mutex<VecDeque<PermissionDecision>>,
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+impl ScriptedPermission {
+    fn new(decisions: impl IntoIterator<Item = PermissionDecision>) -> Self {
+        Self {
+            bypass: AtomicBool::new(false),
+            accept_edits: AtomicBool::new(false),
+            grants: Mutex::new(Vec::new()),
+            decisions: Mutex::new(decisions.into_iter().collect()),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for ScriptedPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.seen
+            .lock()
+            .expect("scripted permission seen")
+            .push((name.to_string(), summary.to_string()));
+        self.decisions
+            .lock()
+            .expect("scripted permission decisions")
+            .pop_front()
+            .unwrap_or(PermissionDecision::Deny)
+    }
+
+    fn set_bypass(&self, on: bool) {
+        self.bypass.store(on, Ordering::SeqCst);
+    }
+
+    fn bypass(&self) -> bool {
+        self.bypass.load(Ordering::SeqCst)
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.accept_edits.store(on, Ordering::SeqCst);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.accept_edits.load(Ordering::SeqCst)
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().expect("scripted grants").push(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .expect("scripted grants")
+            .iter()
+            .any(|stored| stored == grant)
+    }
+}
+
+struct RecordingPermission {
+    inner: AtomicPermission,
+    seen: Mutex<Vec<String>>,
+}
+
+impl RecordingPermission {
+    fn deny_by_default() -> Self {
+        Self {
+            inner: AtomicPermission::deny_by_default(),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for RecordingPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.seen.lock().unwrap().push(name.to_string());
+        self.inner.request(name, summary, grant).await
+    }
+    fn set_bypass(&self, on: bool) {
+        self.inner.set_bypass(on);
+    }
+    fn bypass(&self) -> bool {
+        self.inner.bypass()
+    }
+    fn set_accept_edits(&self, on: bool) {
+        self.inner.set_accept_edits(on);
+    }
+    fn accept_edits(&self) -> bool {
+        self.inner.accept_edits()
+    }
+    fn grant(&self, g: PermissionGrant) {
+        self.inner.grant(g);
+    }
+    fn is_granted(&self, g: &PermissionGrant) -> bool {
+        self.inner.is_granted(g)
+    }
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![completed_event(text)])
+}
+
+fn compacted_summary(marker: &str) -> String {
+    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+}
+
+fn completed_compact_summary(marker: &str) -> ScriptedResponse {
+    completed_text(&compacted_summary(marker))
+}
+
+#[tokio::test]
+async fn empty_chat_completions_is_turn_empty() {
+    let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(vec![]),
+        },
+    ])])
+    .await;
+    let outcome = prompt_and_wait(&h, "p-empty", "hi").await;
+    assert_eq!(outcome, TurnOutcome::Empty);
+    let items = chat.items().await.unwrap();
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::Assistant(_))));
+}
+
+fn completed_event(text: &str) -> SamplingEvent {
+    SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }
+}
+
+fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(content, tool_calls),
+    }])
+}
+
+fn context_overflow_error() -> SamplingError {
+    SamplingError::Api {
+        status: 400,
+        message: "prompt is too long for this model".into(),
+        error_code: Some("context_length_exceeded".into()),
+        should_retry: Some(false),
+    }
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+async fn spawn_session_with(
+    scripts: Vec<ScriptedResponse>,
+    permission: Arc<dyn PermissionHandle>,
+) -> (SessionHandle, ScriptedProbe, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        permission,
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, cwd)
+}
+
+async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, ScriptedProbe, PathBuf) {
+    spawn_session_with(scripts, Arc::new(AtomicPermission::deny_by_default())).await
+}
+
+async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: prompt_id.into(),
+        text: text.into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap()
+}
+
+fn gated_until_cancel(started: Arc<Notify>) -> ScriptedResponse {
+    ScriptedResponse::Gated {
+        started,
+        release: Arc::new(Notify::new()),
+        events: vec![completed_event("unused")],
+    }
+}
+
+async fn wait_queue_state(
+    ev: &mut SessionEventReceiver,
+    pred: impl Fn(&Option<String>, &[QueuedPromptView]) -> bool,
+) -> (Option<String>, Vec<QueuedPromptView>) {
+    loop {
+        let event = timeout(Duration::from_secs(2), ev.recv())
+            .await
+            .expect("queue state timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued,
+        } = event
+        {
+            if pred(&running_prompt_id, &queued) {
+                return (running_prompt_id, queued);
+            }
+        }
+    }
+}
+
+async fn recv_until_ended(ev: &mut SessionEventReceiver) -> Vec<SessionEvent> {
+    let mut out = Vec::new();
+    while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
+        let ended = matches!(event, SessionEvent::TurnEnded { .. });
+        out.push(event);
+        if ended {
+            break;
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn plain_text_returns_full_final_text() {
+    let (h, _, _) = spawn_session(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "Hel".into(),
+        },
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "lo".into(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("Hello", vec![]),
+        },
+    ])])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "say hello").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "Hello".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Hel", "lo"]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::TurnEnded {
+            prompt_id,
+            outcome: TurnOutcome::Completed { final_text }
+        } if prompt_id == "p1" && final_text == "Hello"
+    )));
+}
+
+#[tokio::test]
+async fn sampling_phases_are_forwarded_for_the_tui_status() {
+    let (h, _, _) = spawn_session(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::StreamStarted {
+            request_id: String::new(),
+        },
+        SamplingEvent::ReasoningDelta {
+            request_id: String::new(),
+            text: "thinking".into(),
+        },
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "answer".into(),
+        },
+        SamplingEvent::ToolCallDelta {
+            request_id: String::new(),
+            tool_index: 0,
+            id: Some("call-1".into()),
+            name: Some("search_replace".into()),
+            arguments_delta: Some("{}".into()),
+        },
+        SamplingEvent::Retrying {
+            request_id: String::new(),
+            attempt: 2,
+            reason: "temporary".into(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("answer", vec![]),
+        },
+    ])])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _ = prompt_and_wait(&h, "p1", "go").await;
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::StreamStarted)));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolCallWriting {
+            tool_index: 0,
+            name: Some(name),
+        } if name == "search_replace"
+    )));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::Retrying { attempt: 2 })));
+}
+
+#[tokio::test]
+async fn one_tool_then_final_text() {
+    let (h, _, _) = spawn_session(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+        ),
+        completed_text("done"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "read it").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolFinished {
+            call_id,
+            name,
+            ok: true,
+            summary,
+            preview,
+            preview_truncated: false,
+            ..
+        } if call_id == "c1"
+            && name == "read_file"
+            && summary == "README (1-1 of 1)"
+            && preview.is_empty()
+    )));
+}
+
+#[tokio::test]
+async fn illegal_json_arguments_do_not_panic_and_continue() {
+    let (h, probe, _) = spawn_session(vec![
+        completed_with_calls("", vec![tool_call("c1", "read_file", "not-json")]),
+        completed_text("recovered"),
+    ])
+    .await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "bad args").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn user_deny_ends_turn_without_second_sample() {
+    let perm = Arc::new(ScriptedPermission::new([PermissionDecision::Deny]));
+    let (h, probe, cwd) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"tmp/x","content":"secret"}"#,
+                )],
+            ),
+            completed_text("should-not-run"),
+        ],
+        perm.clone(),
+    )
+    .await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "write").await;
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(!cwd.join("tmp/x").exists());
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "user deny must not sample again"
+    );
+    let seen = perm.seen.lock().expect("seen");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "write_file");
+}
+
+#[tokio::test]
+async fn permission_cancelled_ends_turn_not_deny() {
+    let perm = Arc::new(ScriptedPermission::new([PermissionDecision::Cancelled]));
+    let (h, _, cwd) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"tmp/x","content":"secret"}"#,
+                )],
+            ),
+            completed_text("should-not-run"),
+        ],
+        perm,
+    )
+    .await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "write").await;
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(!cwd.join("tmp/x").exists());
+}
+
+#[tokio::test]
+async fn readonly_tools_skip_request() {
+    let perm = Arc::new(ScriptedPermission::new([]));
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("c1", "list_dir", r#"{"target_directory":"."}"#),
+                    tool_call("c2", "grep", r#"{"pattern":"readme"}"#),
+                    tool_call("c3", "read_file", r#"{"target_file":"README"}"#),
+                ],
+            ),
+            completed_text("readonly-ok"),
+        ],
+        perm.clone(),
+    )
+    .await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "look around").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "readonly-ok".into()
+        }
+    );
+    assert!(perm.seen.lock().expect("seen").is_empty());
+}
+
+fn identical_read(id: &str) -> ScriptedResponse {
+    completed_with_calls(
+        "",
+        vec![tool_call(id, "read_file", r#"{"target_file":"README"}"#)],
+    )
+}
+
+fn bash_true(id: &str, command: &str) -> ScriptedResponse {
+    completed_with_calls(
+        "",
+        vec![tool_call(
+            id,
+            "bash",
+            &format!(r#"{{"command":"{command}"}}"#),
+        )],
+    )
+}
+
+async fn spawn_session_with_max_turns(
+    scripts: Vec<ScriptedResponse>,
+    permission: Arc<dyn PermissionHandle>,
+    max_turns: Option<u32>,
+) -> (SessionHandle, ScriptedProbe, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        permission,
+        test_wiring(),
+        max_turns,
+    );
+    std::mem::forget(dir);
+    (handle, probe, cwd)
+}
+
+#[tokio::test]
+async fn sixteenth_identical_tool_call_stops_without_seventeenth_sample() {
+    let mut scripts: Vec<_> = (0..16).map(|i| identical_read(&format!("c{i}"))).collect();
+    scripts.push(completed_text("should-not-run"));
+    let (h, probe, _) = spawn_session(scripts).await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "loop").await;
+    assert_eq!(outcome, TurnOutcome::StationarityEnded);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 16);
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::TurnEnded {
+            prompt_id,
+            outcome: TurnOutcome::StationarityEnded
+        } if prompt_id == "p1"
+    )));
+}
+
+#[tokio::test]
+async fn eighth_identical_tool_call_injects_nudge_before_next_sample() {
+    let mut scripts: Vec<_> = (0..8).map(|i| identical_read(&format!("c{i}"))).collect();
+    scripts.push(completed_text("broke-out"));
+    let (h, probe, _) = spawn_session(scripts).await;
+    let outcome = prompt_and_wait(&h, "p1", "loop").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "broke-out".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    let jsonl = std::fs::read_to_string(h.session_path()).unwrap();
+    assert!(
+        jsonl.contains("read_file") && jsonl.contains("8"),
+        "{jsonl}"
+    );
+    let chat = ChatStateHandle::load(h.session_path(), "sys".into())
+        .await
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::SystemReminder(_))));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content.contains("system-reminder"))));
+}
+
+#[tokio::test]
+async fn four_true_noops_stop_without_fifth_sample() {
+    let scripts = vec![
+        bash_true("c1", "true"),
+        bash_true("c2", " TRUE "),
+        bash_true("c3", "true"),
+        bash_true("c4", "True"),
+        completed_text("should-not-run"),
+    ];
+    let (h, probe, _) = spawn_session_with(scripts, Arc::new(AtomicPermission::allow_all())).await;
+    let outcome = prompt_and_wait(&h, "p1", "noop").await;
+    assert_eq!(outcome, TurnOutcome::StationarityEnded);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn max_turns_stops_after_first_tool_batch() {
+    let (h, probe, _) = spawn_session_with_max_turns(
+        vec![identical_read("c1"), completed_text("should-not-run")],
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(1),
+    )
+    .await;
+    let outcome = prompt_and_wait(&h, "p1", "once").await;
+    assert_eq!(outcome, TurnOutcome::MaxTurnsReached { limit: 1 });
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stale_request_id_is_ignored() {
+    let (h, _, _) = spawn_session(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::TextDelta {
+            request_id: "old".into(),
+            text: "NO".into(),
+        },
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "YES".into(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("YES", vec![]),
+        },
+    ])])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "stale").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "YES".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(!events.iter().any(|event| match event {
+        SessionEvent::TextDelta { text } => text.contains("NO"),
+        _ => false,
+    }));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::TextDelta { text } if text == "YES")));
+}
+
+#[tokio::test]
+async fn accept_edits_skips_write_but_asks_bash() {
+    let perm = Arc::new(RecordingPermission::deny_by_default());
+    perm.set_accept_edits(true);
+    let (h, _, cwd) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("c1", "write_file", r#"{"path":"tmp/x","content":"ok"}"#),
+                    tool_call("c2", "bash", r#"{"command":"true"}"#),
+                ],
+            ),
+            completed_text("done"),
+        ],
+        perm.clone(),
+    )
+    .await;
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "write then bash").await;
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(cwd.join("tmp/x").exists(), "write_file should execute");
+    assert_eq!(
+        perm.seen.lock().expect("seen").as_slice(),
+        ["bash".to_string()].as_slice()
+    );
+}
+
+#[tokio::test]
+async fn granted_path_is_not_asked_again() {
+    let perm = Arc::new(RecordingPermission::deny_by_default());
+    let (h, _, cwd) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("c1", "write_file", r#"{"path":"out.txt","content":"one"}"#),
+                    tool_call("c2", "write_file", r#"{"path":"out.txt","content":"two"}"#),
+                ],
+            ),
+            completed_text("wrote"),
+        ],
+        perm.clone(),
+    )
+    .await;
+    std::fs::write(cwd.join("out.txt"), "seed").unwrap();
+    let dest = cwd
+        .join("out.txt")
+        .canonicalize()
+        .unwrap_or_else(|_| cwd.join("out.txt"));
+    perm.grant(PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: dest.to_string_lossy().into_owned(),
+    });
+    let _ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "write twice").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "wrote".into()
+        }
+    );
+    assert_eq!(std::fs::read_to_string(cwd.join("out.txt")).unwrap(), "two");
+    assert!(perm.seen.lock().expect("seen").is_empty());
+}
+
+#[tokio::test]
+async fn accept_edits_mode_sets_flag_on_session_start() {
+    let perm = Arc::new(AtomicPermission::deny_by_default());
+    assert!(!perm.accept_edits());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![completed_text("ok")]);
+    let mut definition = AgentDefinition::builtin();
+    definition.permission_mode = PermissionMode::AcceptEdits;
+    let _handle = AgentHost::new_session_with_handles(
+        cwd,
+        definition,
+        sampler,
+        chat,
+        perm.clone(),
+        test_wiring(),
+    );
+    assert!(perm.accept_edits());
+}
+
+async fn seed_user_turns(chat: &ChatStateHandle, n: usize) {
+    for i in 1..=n {
+        chat.push_user_message(format!("u{i}")).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: format!("a{i}"),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn spawn_session_with_chat(
+    scripts: Vec<ScriptedResponse>,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat)
+}
+
+async fn spawn_session_with_chat_context(
+    scripts: Vec<ScriptedResponse>,
+    context_window: u64,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle_with_limits(scripts, context_window, 8);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat)
+}
+
+#[tokio::test]
+async fn preflight_budget_compacts_before_first_user_sample() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_compact_summary("summary"),
+            completed_text("after compact"),
+        ],
+        64,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "preflight", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains(CONTINUATION_PREFIX) && reminder.content.contains("summary")
+    )));
+    let users: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => Some(user.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(users.contains(&"go"));
+    assert!(!users.contains(&"u1"));
+}
+
+#[tokio::test]
+async fn context_error_without_compactable_history_returns_original_error() {
+    let error = SamplingError::Api {
+        status: 400,
+        message: "prompt is too long for this model".into(),
+        error_code: Some("context_length_exceeded".into()),
+        should_retry: Some(false),
+    };
+    assert!(error.is_context_overflow_hint());
+    let (handle, probe, _) =
+        spawn_session_with_chat(vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error,
+        }])])
+        .await;
+    assert!(matches!(
+        prompt_and_wait(&handle, "not-overflow", "go").await,
+        TurnOutcome::Error { .. }
+    ));
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn context_overflow_compacts_once_then_resamples() {
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: context_overflow_error(),
+        }]),
+        completed_compact_summary("sum"),
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "after compact".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("after compact", vec![]),
+            },
+        ]),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(
+        !events.iter().any(|event| match event {
+            SessionEvent::TextDelta { text } => text.contains("sum"),
+            SessionEvent::ReasoningDelta { text } => text.contains("compact-think"),
+            _ => false,
+        }),
+        "compact sampling must not emit session deltas: {events:?}"
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::TextDelta { text } if text == "after compact")));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::CompactionCompleted {
+                before_tokens,
+                after_tokens,
+                ..
+            } if *before_tokens > 0 && *after_tokens > 0
+        )),
+        "automatic compaction must emit its completion summary: {events:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(matches!(items.first(), Some(ConversationItem::System(_))));
+    assert!(matches!(
+        items.get(1),
+        Some(ConversationItem::User(u)) if u.content == "go"
+    ));
+    assert!(matches!(
+        items.get(2),
+        Some(ConversationItem::SystemReminder(r))
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
+    ));
+    let users: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["go"]);
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content == "u1")));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "a1")));
+}
+
+#[tokio::test]
+async fn compact_sample_failure_leaves_history_and_fails_overflow() {
+    let (h, _, chat) = spawn_session_with_chat(
+        (0..6)
+            .map(|_| {
+                ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: context_overflow_error(),
+                }])
+            })
+            .collect(),
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&h, "p1", "go").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "overflow compact failure must return the original error, got {outcome:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r)
+            if r.content == "Earlier turns were dropped after a context overflow."
+    )));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+    )));
+}
+
+#[tokio::test]
+async fn manual_compact_serializes_prompt_behind_history_rewrite() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![
+                SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "sum".into(),
+                },
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(compacted_summary("sum"), vec![]),
+                },
+            ],
+        },
+        completed_text("after compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, mut compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (prompt_tx, mut prompt_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "after-compact".into(),
+        text: "go".into(),
+        respond_to: prompt_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        compact_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        prompt_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    release.notify_one();
+    let compacted = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let skeleton = chat.items().await.unwrap();
+    assert!(skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content == "u5")));
+    assert!(skeleton.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
+    )));
+    assert!(!skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::ToolResult(_))));
+    assert!(!skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(_))));
+    let outcome = timeout(Duration::from_secs(5), prompt_rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after compact".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(
+        !events.iter().any(|event| match event {
+            SessionEvent::TextDelta { text } => text.contains("sum"),
+            _ => false,
+        }),
+        "manual compact sampling must not emit session deltas: {events:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
+    )));
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content == "go")));
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "after compact")));
+}
+
+#[tokio::test]
+async fn manual_compact_one_user_with_tools_replaces_history() {
+    let (h, _, chat) = spawn_session_with_chat(vec![completed_compact_summary("sum")]).await;
+    chat.push_indexed_user_message("only".into(), 1)
+        .await
+        .unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c1", "bash", "{}")],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c1", "out"))
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compacted = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let items = chat.items().await.unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(matches!(
+        &items[1],
+        ConversationItem::User(u) if u.content == "only" && u.prompt_index == Some(1)
+    ));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(_))));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::Assistant(_))));
+}
+
+#[tokio::test]
+async fn manual_compact_with_focus_succeeds_and_writes_continuation() {
+    let (h, _, chat) = spawn_session_with_chat(vec![completed_compact_summary("sum")]).await;
+    seed_user_turns(&chat, 1).await;
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: Some("关注 auth".into()),
+        respond_to: compact_tx,
+    });
+    let compacted = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r) if r.content.contains(CONTINUATION_PREFIX)
+    )));
+}
+
+#[tokio::test]
+async fn manual_compact_user_without_assistant_is_nothing_to_compact() {
+    let (h, _, chat) = spawn_session_with_chat(vec![completed_text("unused")]).await;
+    chat.push_user_message("u1".into()).await.unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compacted = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(false));
+}
+
+#[tokio::test]
+async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release,
+            events: vec![completed_event("unused")],
+        },
+        completed_text("after cancel"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let before = chat.items().await.unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("compact cancel ack timed out")
+        .unwrap();
+    let compacted = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact reply timed out")
+        .unwrap();
+    assert_eq!(compacted, Err("compact cancelled".into()));
+    assert_eq!(chat.items().await.unwrap(), before);
+    assert_eq!(probe.active_requests.load(Ordering::SeqCst), 0);
+
+    let outcome = prompt_and_wait(&h, "after-cancel", "continue").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after cancel".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn delete_during_compact_cancels_queued_prompt() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release,
+        events: vec![completed_event("unused")],
+    }])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "queued-during-compact".into(),
+        text: "go".into(),
+        respond_to: prompt_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+
+    let (delete_tx, delete_rx) = oneshot::channel();
+    h.send(SessionCommand::Delete {
+        respond_to: delete_tx,
+    });
+    let outcome = timeout(Duration::from_secs(2), prompt_rx)
+        .await
+        .expect("queued prompt oneshot must not be dropped");
+    assert_eq!(outcome, Ok(TurnOutcome::Cancelled));
+    timeout(Duration::from_secs(2), delete_rx)
+        .await
+        .expect("delete oneshot timed out")
+        .expect("delete reply closed")
+        .expect("delete should succeed");
+    let _ = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+
+    let mut events = Vec::new();
+    while let Ok(Some(event)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        events.push(event);
+    }
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::PromptQueueState {
+                queued,
+                ..
+            } if queued.is_empty()
+        )),
+        "delete during compact must publish an empty queue: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_during_overflow_compact_keeps_history() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: context_overflow_error(),
+        }]),
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("sum", vec![]),
+            }],
+        },
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "go".into(),
+        respond_to: prompt_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: cancel_tx,
+    });
+    let outcome = timeout(Duration::from_secs(5), prompt_rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    let users: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["u1", "u2", "u3", "u4", "u5", "go"]);
+    assert!(!items.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content == "Earlier turns were dropped after a context overflow."
+                || r.content == "sum"
+    )));
+}
+
+#[tokio::test]
+async fn unsplittable_overflow_errors_without_retry() {
+    let (h, probe, _) =
+        spawn_session_with_chat(vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: context_overflow_error(),
+        }])])
+        .await;
+    let outcome = prompt_and_wait(&h, "p1", "go").await;
+    match outcome {
+        TurnOutcome::Error { message } => {
+            assert!(
+                message.contains("too long"),
+                "expected overflow error, got {message}"
+            );
+        }
+        other => panic!("expected overflow Error, got {other:?}"),
+    }
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "unsplittable overflow must not sample a compact summary or resample the user turn"
+    );
+}
+
+#[tokio::test]
+async fn second_prompt_queues_and_runs_after_first() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("one", vec![]),
+            }],
+        },
+        completed_text("two"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        respond_to: a_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample should start");
+
+    let (b_tx, mut b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second".into(),
+        respond_to: b_tx,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        matches!(b_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "B must stay queued while A is gated"
+    );
+
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "one".into()
+        }
+    );
+    let b_outcome = timeout(Duration::from_secs(5), b_rx)
+        .await
+        .expect("B oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        b_outcome,
+        TurnOutcome::Completed {
+            final_text: "two".into()
+        }
+    );
+
+    let mut events = Vec::new();
+    let mut saw_queued_b = false;
+    let mut queue_states = Vec::new();
+    while let Ok(Some(event)) = timeout(Duration::from_secs(1), ev.recv()).await {
+        if let SessionEvent::PromptQueued { prompt_id, preview } = &event {
+            if prompt_id == "B" && preview == "second" {
+                saw_queued_b = true;
+            }
+        }
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued,
+        } = &event
+        {
+            queue_states.push((running_prompt_id.clone(), queued.len()));
+        }
+        let ended_b = matches!(
+            &event,
+            SessionEvent::TurnEnded {
+                prompt_id,
+                outcome: TurnOutcome::Completed { final_text }
+            } if prompt_id == "B" && final_text == "two"
+        );
+        events.push(event);
+        if ended_b {
+            break;
+        }
+    }
+    assert!(saw_queued_b, "expected PromptQueued for B in {events:?}");
+    let mut saw_running_a_queued = false;
+    let mut saw_idle_between = false;
+    let mut saw_running_b = false;
+    for (running, queued) in &queue_states {
+        if running.as_deref() == Some("A") && *queued == 1 {
+            saw_running_a_queued = true;
+        } else if saw_running_a_queued && !saw_running_b && running.is_none() && *queued == 0 {
+            saw_idle_between = true;
+        } else if running.as_deref() == Some("B") {
+            saw_running_b = true;
+        }
+    }
+    assert!(
+        saw_running_a_queued,
+        "expected running=A queued=1: {queue_states:?}"
+    );
+    assert!(
+        saw_running_b,
+        "expected running=B after dequeue: {queue_states:?}"
+    );
+    assert!(
+        !saw_idle_between,
+        "must not publish idle between A and B: {queue_states:?}"
+    );
+}
+
+#[tokio::test]
+async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("one", vec![]),
+            }],
+        },
+        completed_text("two"),
+        completed_text("three"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        respond_to: a_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample should start");
+
+    let (b_tx, b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second".into(),
+        respond_to: b_tx,
+    });
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "third".into(),
+        respond_to: c_tx,
+    });
+
+    let mut found = None;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(1), ev.recv()).await {
+        if let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            queued,
+        } = &event
+        {
+            if running_prompt_id.as_deref() == Some("A") && queued.len() == 2 {
+                found = Some(queued.clone());
+                break;
+            }
+        }
+    }
+    let queued = found.expect("expected FIFO queued views while A is running");
+    assert_eq!(queued[0].prompt_id, "B");
+    assert_eq!(queued[0].text, "second");
+    assert_eq!(queued[0].preview, "second");
+    assert_eq!(queued[0].kind, QueuedKind::Prompt);
+    assert_eq!(queued[1].prompt_id, "C");
+    assert_eq!(queued[1].text, "third");
+    assert_eq!(queued[1].preview, "third");
+    assert_eq!(queued[1].kind, QueuedKind::Prompt);
+
+    release.notify_one();
+    let _ = timeout(Duration::from_secs(5), a_rx).await;
+    let _ = timeout(Duration::from_secs(5), b_rx).await;
+    let _ = timeout(Duration::from_secs(5), c_rx).await;
+}
+
+#[tokio::test]
+async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
+    let started_c = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+        completed_text("from-a"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (a_tx, mut a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        respond_to: a_tx,
+    });
+    let (b_tx, mut b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C")
+            && queued.len() == 2
+            && queued[0].prompt_id == "A"
+            && queued[1].prompt_id == "B"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+
+    let c_outcome = timeout(Duration::from_secs(5), c_rx)
+        .await
+        .expect("C oneshot timed out")
+        .unwrap();
+    assert_eq!(c_outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("B should start after send-now");
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("B") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("B"));
+    assert_eq!(queued[0].prompt_id, "A");
+    assert_eq!(queued[0].text, "first-queued");
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn cancel_drop_queue_true_cancels_running_and_queued() {
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        respond_to: a_tx,
+    });
+    let (b_tx, b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: cancel_tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx)
+            .await
+            .expect("B oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx)
+            .await
+            .expect("C oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.is_empty()
+    })
+    .await;
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_take_returns_text_and_decrements_count() {
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, mut c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        respond_to: a_tx,
+    });
+    let (b_tx, mut b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+
+    let (take_tx, take_rx) = oneshot::channel();
+    h.send(SessionCommand::QueueTake {
+        prompt_id: "A".into(),
+        respond_to: take_tx,
+    });
+    let taken = timeout(Duration::from_secs(2), take_rx)
+        .await
+        .expect("take oneshot timed out")
+        .unwrap();
+    assert_eq!(taken, Some("first-queued".into()));
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("C"));
+    assert_eq!(queued[0].prompt_id, "B");
+    assert!(matches!(
+        c_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (c_tx, c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+
+    let (s_tx, s_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s_tx,
+    });
+    let (a_tx, a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "plain".into(),
+        respond_to: a_tx,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C")
+            && queued.len() == 2
+            && queued[0].prompt_id == "S"
+            && queued[1].prompt_id == "A"
+    })
+    .await;
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+    assert_eq!(queued[0].text, "/skill review src");
+
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: 1,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[0].prompt_id == "A" && queued[1].prompt_id == "S"
+    })
+    .await;
+    assert_eq!(queued[1].kind, QueuedKind::Skill);
+    assert_eq!(queued[1].text, "/skill review src");
+
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: 1,
+    });
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: -1,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[0].prompt_id == "S" && queued[1].prompt_id == "A"
+    })
+    .await;
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "A".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(queued[0].prompt_id, "S");
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+
+    let (take_tx, take_rx) = oneshot::channel();
+    h.send(SessionCommand::QueueTake {
+        prompt_id: "S".into(),
+        respond_to: take_tx,
+    });
+    let taken = timeout(Duration::from_secs(2), take_rx)
+        .await
+        .expect("take oneshot timed out")
+        .unwrap();
+    assert_eq!(taken, Some("/skill review src".into()));
+    assert_eq!(
+        timeout(Duration::from_secs(2), s_rx)
+            .await
+            .expect("S oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.is_empty()
+    })
+    .await;
+
+    let (s2_tx, s2_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S2".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s2_tx,
+    });
+    let (a2_tx, mut a2_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A2".into(),
+        text: "after-skill".into(),
+        respond_to: a2_tx,
+    });
+    wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "S2"
+            && queued[0].kind == QueuedKind::Skill
+            && queued[1].prompt_id == "A2"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "S2".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx)
+            .await
+            .expect("C oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let mut saw_skill_prepare = false;
+    let mut a2_still_queued = false;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
+        match &event {
+            SessionEvent::TurnPreparing {
+                prompt_id,
+                step: TurnPreparation::LoadUserSkill,
+            } if prompt_id == "S2" => {
+                saw_skill_prepare = true;
+            }
+            SessionEvent::PromptQueueState {
+                running_prompt_id,
+                queued,
+            } if running_prompt_id.as_deref() == Some("S2") => {
+                a2_still_queued = queued.iter().any(|item| item.prompt_id == "A2");
+            }
+            _ => {}
+        }
+        if saw_skill_prepare && a2_still_queued {
+            break;
+        }
+    }
+    assert!(
+        saw_skill_prepare,
+        "send-now must start the queued skill request"
+    );
+    assert!(a2_still_queued, "remaining prompt must stay queued");
+    assert!(matches!(
+        a2_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let _ = timeout(Duration::from_secs(2), s2_rx).await;
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn background_bash_deltas_keep_name_bash_after_task_id() {
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","background":true}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_later = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(SessionEvent::ToolOutputDelta { name, text, .. })) =
+            timeout(Duration::from_millis(50), ev.recv()).await
+        {
+            if text.contains("later-chunk") {
+                assert_eq!(name, "bash");
+                saw_later = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_later, "later chunk should stream as name=bash");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn structured_display_on_bash_tool_started() {
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "bash", r#"{"command":"printf hello"}"#)],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolStarted {
+            name,
+            display: Some(ToolDisplayData::Execute(display)),
+            ..
+        } if name == "bash" && display.command == "printf hello" && display.task_id.is_none()
+    )));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn structured_display_on_background_bash_tool_finished() {
+    let (h, _, _) = spawn_session_with(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"sleep 30","background":true}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "run").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let events = recv_until_ended(&mut ev).await;
+    let chat = ChatStateHandle::load(h.session_path(), "sys".into())
+        .await
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    let prompt_text = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.as_str()),
+            _ => None,
+        })
+        .expect("tool result prompt_text");
+    let id = prompt_text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("task_id: "))
+        .map(str::trim)
+        .expect("task_id line still present in prompt_text");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolFinished {
+            display: Some(ToolDisplayData::Execute(display)),
+            ..
+        } if display.task_id.as_deref() == Some(id)
+    )));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn set_model_updates_next_prompt_model_id() {
+    let (h, probe, _) = spawn_session(vec![completed_text("ok")]).await;
+    h.set_model("grok-3".into(), None, None)
+        .await
+        .expect("idle set_model");
+    let outcome = prompt_and_wait(&h, "p-model", "hi").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "ok".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "grok-3");
+    assert_eq!(requests[0].provider_scope.model, "grok-3");
+    assert_eq!(requests[0].provider_scope.provider_id, "test");
+    assert_eq!(
+        requests[0].provider_scope.backend,
+        ApiBackend::ChatCompletions
+    );
+}
+
+#[tokio::test]
+async fn set_model_returns_busy_while_turn_is_running() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("ok")],
+        },
+        completed_text("after"),
+    ])
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p-busy".into(),
+        text: "hi".into(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn should start");
+    assert_eq!(
+        h.set_model("grok-3".into(), None, None).await,
+        Err("busy".into())
+    );
+    release.notify_one();
+    timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap();
+    let outcome = prompt_and_wait(&h, "p-after", "again").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.model == "grok-4" && request.provider_scope.model == "grok-4"));
+}

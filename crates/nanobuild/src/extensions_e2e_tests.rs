@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
-use nanobuild_sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SessionEvent, SessionWiring};
-use nanobuild_types::{
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
+use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SessionEvent, SessionWiring};
+use types::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 use tokio::sync::mpsc;
@@ -54,8 +54,8 @@ fn test_wiring() -> SessionWiring {
     ))
 }
 
-fn test_sampler_config() -> nanobuild_shell::SamplerConfig {
-    nanobuild_shell::SamplerConfig {
+fn test_sampler_config() -> shell::SamplerConfig {
+    shell::SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
         model: "grok-4".into(),

@@ -1,4 +1,4 @@
-use nanobuild_tools::{McpDisplay, ToolDisplayData, MCP_REWIND_NOTE, MCP_UNKNOWN_RESULT};
+use tools::{McpDisplay, ToolDisplayData, MCP_REWIND_NOTE, MCP_UNKNOWN_RESULT};
 
 use super::render_generic;
 use crate::tui::text_selection::SelectionJoiner;
@@ -122,7 +122,7 @@ fn plain(text: &str) -> MdSpan {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{McpDisplay, ToolDisplayData, MCP_REWIND_NOTE, MCP_UNKNOWN_RESULT};
+    use tools::{McpDisplay, ToolDisplayData, MCP_REWIND_NOTE, MCP_UNKNOWN_RESULT};
 
     use super::super::render;
     use crate::tui::tool_display::RenderToolContext;

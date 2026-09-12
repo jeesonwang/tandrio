@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use nanobuild_shell::{SessionEvent, SessionOperation};
+use shell::{SessionEvent, SessionOperation};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -540,7 +540,7 @@ fn rgb(c: (u8, u8, u8)) -> Color {
 mod tests {
     use std::time::Duration;
 
-    use nanobuild_shell::{SessionEvent, SessionOperation, TurnOutcome};
+    use shell::{SessionEvent, SessionOperation, TurnOutcome};
 
     use crate::session_ui::UiOperation;
 
@@ -888,7 +888,7 @@ mod tests {
         status.apply_event(
             &SessionEvent::ToolPhaseChanged {
                 call_id: "c1".into(),
-                phase: nanobuild_types::InvocationPhase::AwaitingPermission,
+                phase: types::InvocationPhase::AwaitingPermission,
             },
             t0,
         );
@@ -903,7 +903,7 @@ mod tests {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 ok: true,
-                outcome: nanobuild_types::InvocationOutcome::Succeeded,
+                outcome: types::InvocationOutcome::Succeeded,
                 summary: "exit 0".into(),
                 preview: String::new(),
                 preview_truncated: false,
@@ -926,7 +926,7 @@ mod tests {
         status.apply_event(
             &SessionEvent::SkillInvocationUpdated {
                 prompt_id: "p1".into(),
-                phase: Some(nanobuild_types::InvocationPhase::Running),
+                phase: Some(types::InvocationPhase::Running),
                 outcome: None,
                 display: None,
                 error: None,

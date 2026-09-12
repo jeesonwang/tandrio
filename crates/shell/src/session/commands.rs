@@ -1,0 +1,157 @@
+use std::path::PathBuf;
+
+use chat::rewind::{CheckpointTaint, Conflict};
+use tokio::sync::oneshot;
+
+use super::ExtensionServerStatus;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionOperationKind {
+    Initialize,
+    Reconnect,
+    Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPreparation {
+    WaitForExtensions,
+    RefreshCatalog,
+    LoadUserSkill,
+}
+
+pub enum TurnRequest {
+    Prompt {
+        text: String,
+    },
+    Skill {
+        name: String,
+        args: String,
+        original_input: String,
+    },
+}
+
+pub enum SessionCommand {
+    Prompt {
+        prompt_id: String,
+        text: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    SkillPrompt {
+        prompt_id: String,
+        name: String,
+        args: String,
+        original_input: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    Cancel {
+        drop_queue: bool,
+        respond_to: oneshot::Sender<()>,
+    },
+    QueueRemove {
+        prompt_id: String,
+    },
+    QueueReorder {
+        prompt_id: String,
+        delta: i32,
+    },
+    QueueTake {
+        prompt_id: String,
+        respond_to: oneshot::Sender<Option<String>>,
+    },
+    QueueSendNow {
+        prompt_id: String,
+    },
+    Compact {
+        focus: Option<String>,
+        respond_to: oneshot::Sender<Result<bool, String>>,
+    },
+    Rewind {
+        target: Option<u64>,
+        respond_to: oneshot::Sender<RewindReport>,
+    },
+    GetItems {
+        respond_to: oneshot::Sender<Result<Vec<types::ConversationItem>, String>>,
+    },
+    Delete {
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Reconnect {
+        operation_id: String,
+        server: Option<String>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Reload {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SkillsReload {
+        operation_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SetSkillEnabled {
+        name: String,
+        enabled: bool,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SetModel {
+        model: String,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SkillsReloadCompleted {
+        operation_id: String,
+        epoch: u64,
+        result: Result<std::sync::Arc<skills::SkillCatalog>, String>,
+    },
+    ExtensionCompleted {
+        operation_id: String,
+        epoch: u64,
+        generation: u64,
+        kind: ExtensionOperationKind,
+        result: Result<(), String>,
+        status: ExtensionServerStatus,
+        next_generation: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RewindReport {
+    pub target: Option<u64>,
+    pub prompt_text: Option<String>,
+    pub restored: Vec<PathBuf>,
+    pub deleted: Vec<PathBuf>,
+    pub conflicts: Vec<Conflict>,
+    pub taints: Vec<CheckpointTaint>,
+    pub recovered_transaction: bool,
+    pub message: String,
+}
+
+impl RewindReport {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn conflicts(target: u64, conflicts: Vec<Conflict>) -> Self {
+        Self {
+            target: Some(target),
+            conflicts,
+            message: "rewind refused: files were modified outside the session".into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed { final_text: String },
+    Cancelled,
+    Empty,
+    Error { message: String },
+    StationarityEnded,
+    MaxTurnsReached { limit: u32 },
+}

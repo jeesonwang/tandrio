@@ -1,4 +1,4 @@
-use nanobuild_skills::SkillInfo;
+use skills::SkillInfo;
 
 use crate::extensions_ui::truncate_ellipsis;
 use crate::input::BUILTIN_SLASH_NAMES;

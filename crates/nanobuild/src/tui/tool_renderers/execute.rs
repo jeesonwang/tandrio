@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use nanobuild_tools::ToolDisplayData;
+use tools::ToolDisplayData;
 
 use crate::tui::render::bash_display_output;
 use crate::tui::syntax_highlight::highlight_bash;
@@ -120,7 +120,7 @@ fn offset_spans(mut spans: Vec<MdSpan>, base: u64) -> Vec<MdSpan> {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{ExecuteDisplay, ToolDisplayData};
+    use tools::{ExecuteDisplay, ToolDisplayData};
 
     use super::super::render;
     use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};

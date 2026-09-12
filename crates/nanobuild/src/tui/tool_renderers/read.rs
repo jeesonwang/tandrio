@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use nanobuild_tools::{ReadDisplay, ToolDisplayData};
+use tools::{ReadDisplay, ToolDisplayData};
 
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
@@ -141,7 +141,7 @@ fn plain(text: &str) -> MdSpan {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{ReadDisplay, ToolDisplayData};
+    use tools::{ReadDisplay, ToolDisplayData};
 
     use super::super::render;
     use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};

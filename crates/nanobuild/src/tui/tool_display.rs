@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use nanobuild_tools::ToolDisplayData;
+use tools::ToolDisplayData;
 
 use super::markdown::MdSpan;
 use super::text_selection::SelectionJoiner;
@@ -137,7 +137,7 @@ mod tests {
             ToolProfile::Generic,
             "qualified names must not infer MCP without a host display"
         );
-        let mcp = ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+        let mcp = ToolDisplayData::Mcp(tools::McpDisplay {
             version: 1,
             server: "docs".into(),
             tool: "search".into(),
@@ -155,7 +155,7 @@ mod tests {
             ToolProfile::from_display("docs__search", None),
             ToolProfile::Generic
         );
-        let skill = ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+        let skill = ToolDisplayData::Skill(tools::SkillDisplay {
             version: 1,
             name: "review".into(),
             source: "project".into(),

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use nanobuild_tools::{PermissionDecision, PermissionGrant, PermissionHandle};
+use tools::{PermissionDecision, PermissionGrant, PermissionHandle};
 
 pub struct HeadlessPermission {
     bypass: AtomicBool,

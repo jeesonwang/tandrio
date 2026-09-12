@@ -983,12 +983,12 @@ fn nearest_surviving(entries: &[TranscriptEntry], lost_index: usize) -> Option<E
 mod tests {
     use std::time::Instant;
 
-    use nanobuild_shell::{SessionEvent, TurnOutcome};
-    use nanobuild_tools::{
+    use shell::{SessionEvent, TurnOutcome};
+    use tools::{
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
-    use nanobuild_types::InvocationOutcome;
+    use types::InvocationOutcome;
 
     use super::*;
     use crate::tui::TranscriptModel;
@@ -1261,7 +1261,7 @@ mod tests {
         truncated: bool,
         hits: usize,
     ) {
-        use nanobuild_tools::{SearchDisplay, SearchGroup, SearchLine, SearchLineKind};
+        use tools::{SearchDisplay, SearchGroup, SearchLine, SearchLineKind};
         let lines = (1..=hits)
             .map(|n| SearchLine {
                 line_number: n,
@@ -2238,18 +2238,18 @@ mod tests {
         model.system("unique-e2e-error: boom", crate::tui::SystemKind::Error);
         model.set_permission_preview(
             "search_replace",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
-                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "docs/CHANGELOG.md".into(),
-                    kind: nanobuild_tools::EditKind::Update,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    kind: tools::EditKind::Update,
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
-                        lines: vec![nanobuild_tools::DiffLine {
+                        lines: vec![tools::DiffLine {
                             old_line: None,
                             new_line: Some(1),
-                            kind: nanobuild_tools::DiffLineKind::Insert,
+                            kind: tools::DiffLineKind::Insert,
                             text: "unused-preview".into(),
                         }],
                     }],
@@ -2327,25 +2327,25 @@ mod tests {
         let mut model = TranscriptModel::default();
         model.set_permission_preview(
             "search_replace",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
-                display: Some(ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+                display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "docs/CHANGELOG.md".into(),
-                    kind: nanobuild_tools::EditKind::Update,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    kind: tools::EditKind::Update,
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: Some(1),
                                 new_line: None,
-                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                kind: tools::DiffLineKind::Delete,
                                 text: "old_value".into(),
                             },
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: None,
                                 new_line: Some(1),
-                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                kind: tools::DiffLineKind::Insert,
                                 text: "new_value".into(),
                             },
                         ],
@@ -2413,7 +2413,7 @@ mod tests {
 
     #[test]
     fn cached_tool_rows_follow_width_and_render_revision() {
-        use nanobuild_tools::ExecuteDisplay;
+        use tools::ExecuteDisplay;
 
         let output = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
         let mut model = TranscriptModel::default();
@@ -2709,7 +2709,7 @@ mod tests {
                 call_id: "bash-anchor".into(),
                 name: "bash".into(),
                 summary: "count".into(),
-                display: Some(ToolDisplayData::Execute(nanobuild_tools::ExecuteDisplay {
+                display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
                     task_id: None,
                 })),
@@ -3036,10 +3036,10 @@ mod tests {
     #[test]
     fn thought_details_unavailable_is_body_not_header() {
         let mut model = TranscriptModel::default();
-        model.replace_items(&[nanobuild_types::ConversationItem::Reasoning(
-            nanobuild_types::ReasoningItem {
-                scope: nanobuild_types::ProviderScope::new(
-                    nanobuild_types::ApiBackend::Responses,
+        model.replace_items(&[types::ConversationItem::Reasoning(
+            types::ReasoningItem {
+                scope: types::ProviderScope::new(
+                    types::ApiBackend::Responses,
                     "test",
                     "test-model",
                 ),
@@ -3266,7 +3266,7 @@ mod tests {
 
     #[test]
     fn structured_display_anchors_do_not_depend_on_prompt_preview() {
-        use nanobuild_tools::{
+        use tools::{
             DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, SearchDisplay, SearchGroup,
             SearchLine, SearchLineKind,
         };

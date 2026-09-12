@@ -1,4 +1,4 @@
-use nanobuild_tools::{SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
+use tools::{SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 
 use super::render_generic;
 use crate::tui::text_selection::SelectionJoiner;
@@ -115,7 +115,7 @@ fn plain(text: &str) -> MdSpan {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
+    use tools::{SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 
     use super::super::render;
     use super::render_display;

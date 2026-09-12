@@ -1,4 +1,4 @@
-use nanobuild_tools::{ListDisplay, ListRow, ToolDisplayData};
+use tools::{ListDisplay, ListRow, ToolDisplayData};
 
 use super::render_generic;
 use crate::tui::text_selection::SelectionJoiner;
@@ -112,7 +112,7 @@ fn plain(text: &str) -> MdSpan {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{ListDisplay, ListRow, ToolDisplayData};
+    use tools::{ListDisplay, ListRow, ToolDisplayData};
 
     use super::super::render;
     use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};

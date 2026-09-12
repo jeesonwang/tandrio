@@ -8,12 +8,12 @@ use nanobuild::{
     write_skills_disabled, ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot,
     ModelCatalogEntry, ResumeError, SkillsDisabledError,
 };
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
-use nanobuild_tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
-use nanobuild_types::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
+use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
+use types::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
@@ -599,7 +599,7 @@ fn launch_plan_resume_with_print_shares_same_resume_path() {
 fn lookup_resume_path_by_id_not_latest() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    let dir = nanobuild_chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let older_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let newer_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -609,7 +609,7 @@ fn lookup_resume_path_by_id_not_latest() {
     let listed = loop {
         std::thread::sleep(std::time::Duration::from_millis(2));
         std::fs::write(&newer, "").unwrap();
-        let listed = nanobuild_chat::list_session_paths(&dir).unwrap();
+        let listed = chat::list_session_paths(&dir).unwrap();
         if listed.first() == Some(&newer) {
             break listed;
         }
@@ -632,7 +632,7 @@ fn lookup_resume_path_by_id_not_latest() {
 fn lookup_resume_path_latest_skips_empty_newer_session() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    let dir = nanobuild_chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let older_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let newer_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -646,7 +646,7 @@ fn lookup_resume_path_latest_skips_empty_newer_session() {
     let listed = loop {
         std::thread::sleep(std::time::Duration::from_millis(2));
         std::fs::write(&newer, "{\"schema_version\":2}\n").unwrap();
-        let listed = nanobuild_chat::list_session_paths(&dir).unwrap();
+        let listed = chat::list_session_paths(&dir).unwrap();
         if listed.first() == Some(&newer) {
             break listed;
         }
@@ -680,7 +680,7 @@ fn empty_config_defaults_sensitive_deny_and_write_boundary() {
             .evaluate(&ToolAccess::Read(Some(cwd.path().join(".env"))), cwd.path()),
         Some(PolicyVerdict::Deny(_))
     ));
-    assert!(!nanobuild_tools::within_write_boundary(
+    assert!(!tools::within_write_boundary(
         std::path::Path::new("/etc/passwd"),
         cwd.path(),
         &policy.writable_roots
@@ -747,7 +747,7 @@ fn assert_empty_config_session_policy(policy: &SessionPolicy, cwd: &Path) {
     ));
 }
 
-async fn spawn_empty_config_host(cwd: PathBuf) -> nanobuild_shell::SessionHandle {
+async fn spawn_empty_config_host(cwd: PathBuf) -> shell::SessionHandle {
     let resume = cwd.join("session.jsonl");
     write_resume_jsonl(&resume);
     let wiring = empty_config_wiring(&cwd);
@@ -787,7 +787,7 @@ async fn empty_config_policy_survives_wiring_clone_used_by_clear() {
     .expect("handle_clear should rebuild via new_session_with_max_turns");
     assert_empty_config_session_policy(new_handle.policy(), &new_handle.cwd());
     let outside = tempfile::tempdir().unwrap();
-    assert!(!nanobuild_tools::within_write_boundary(
+    assert!(!tools::within_write_boundary(
         &outside.path().join("escaped.txt"),
         &new_handle.cwd(),
         &new_handle.policy().writable_roots
@@ -834,7 +834,7 @@ async fn empty_config_enforces_write_boundary() {
     let target = outside.path().join("escaped.txt");
     let handle = spawn_empty_config_host(dir.path().to_path_buf()).await;
     assert!(handle.policy().enforce_workspace_boundary);
-    assert!(!nanobuild_tools::within_write_boundary(
+    assert!(!tools::within_write_boundary(
         &target,
         &handle.cwd(),
         &handle.policy().writable_roots
@@ -866,7 +866,7 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 }
 
 async fn prompt_and_wait(
-    handle: &nanobuild_shell::SessionHandle,
+    handle: &shell::SessionHandle,
     prompt_id: &str,
     text: &str,
 ) -> TurnOutcome {

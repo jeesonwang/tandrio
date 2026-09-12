@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use nanobuild_tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData};
+use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData};
 
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
@@ -278,7 +278,7 @@ fn rgb(color: (u8, u8, u8)) -> TerminalColor {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{
+    use tools::{
         DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
     };
 

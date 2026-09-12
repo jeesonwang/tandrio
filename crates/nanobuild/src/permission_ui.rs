@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nanobuild_tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
+use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 use tokio::sync::{mpsc, oneshot};
 
 pub struct PermissionAsk {
@@ -169,7 +169,7 @@ impl InteractivePermission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanobuild_tools::PermissionGrant;
+    use tools::PermissionGrant;
 
     #[test]
     fn mcp_permission_ask_displays_server_and_tool_without_fingerprint() {

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
-use nanobuild_tools::{
+use tools::{
     skill_header_summary, workspace_display_path, EditDisplay, EditKind, ToolDisplayData,
     SKILL_STATUS_LOADING,
 };
@@ -142,7 +142,7 @@ pub fn token_usage_style(used: u64, window: u64, threshold: u8) -> Option<(u8, u
     if window == 0 {
         return None;
     }
-    let reserve = nanobuild_shell::SUMMARY_BUDGET_RESERVE_TOKENS;
+    let reserve = shell::SUMMARY_BUDGET_RESERVE_TOKENS;
     if used.saturating_mul(100) >= window.saturating_mul(95)
         || (window > reserve && used.saturating_add(reserve) > window)
     {
@@ -2218,19 +2218,19 @@ mod tests {
     use super::*;
     use crate::tui::text_selection::{selected_text, TextPoint, TextSelection};
     use crate::tui::SpanRole;
-    use nanobuild_shell::SessionEvent;
-    use nanobuild_tools::{
+    use shell::SessionEvent;
+    use tools::{
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
-    use nanobuild_types::{ConversationItem, InvocationOutcome};
+    use types::{ConversationItem, InvocationOutcome};
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
     }
 
     fn edit_fixture(collapsed: bool, inserted: usize) -> TranscriptEntry {
-        use nanobuild_tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind};
+        use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind};
         let mut diff_lines = Vec::new();
         for n in 1..=3 {
             diff_lines.push(DiffLine {
@@ -2412,10 +2412,10 @@ mod tests {
         let mut model = TranscriptModel::default();
         model.set_permission_preview(
             "bash",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "bash-1".into(),
                 summary: command.into(),
-                display: Some(ToolDisplayData::Execute(nanobuild_tools::ExecuteDisplay {
+                display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: command.into(),
                     task_id: None,
                 })),
@@ -3038,10 +3038,10 @@ mod tests {
     #[test]
     fn expanded_thought_without_text_is_unavailable() {
         let mut t = TranscriptModel::default();
-        t.replace_items(&[nanobuild_types::ConversationItem::Reasoning(
-            nanobuild_types::ReasoningItem {
-                scope: nanobuild_types::ProviderScope::new(
-                    nanobuild_types::ApiBackend::Responses,
+        t.replace_items(&[types::ConversationItem::Reasoning(
+            types::ReasoningItem {
+                scope: types::ProviderScope::new(
+                    types::ApiBackend::Responses,
                     "test",
                     "test-model",
                 ),
@@ -4615,7 +4615,7 @@ diff --git a/script.sql b/script.sql
         for output in ["abcdefghijklmno", "hello world extra", "hello\nworld"] {
             let t = task_entry(
                 "bash",
-                ToolDisplayData::Execute(nanobuild_tools::ExecuteDisplay {
+                ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: String::new(),
                     task_id: None,
                 }),
@@ -4675,7 +4675,7 @@ diff --git a/script.sql b/script.sql
                     call_id: "c1".into(),
                     name: name.into(),
                     summary: name.into(),
-                    display: nanobuild_tools::started_display(name, &args),
+                    display: tools::started_display(name, &args),
                 },
                 chrono::Local::now(),
                 std::time::Instant::now(),
@@ -4711,7 +4711,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "docs__search".into(),
                 summary: summary.into(),
-                display: Some(ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+                display: Some(ToolDisplayData::Mcp(tools::McpDisplay {
                     version: 1,
                     server: "docs".into(),
                     tool: "search".into(),
@@ -4765,7 +4765,7 @@ diff --git a/script.sql b/script.sql
             .join("\n");
         assert!(text.contains("中文查询"), "{text}");
         assert!(text.contains("hits"), "{text}");
-        assert!(text.contains(nanobuild_tools::MCP_REWIND_NOTE), "{text}");
+        assert!(text.contains(tools::MCP_REWIND_NOTE), "{text}");
         let copied = copy_painted(&painted, 0, painted.len() - 1);
         assert!(!copied.contains('◆'), "{copied}");
         assert!(!copied.contains('│'), "{copied}");
@@ -4779,7 +4779,7 @@ diff --git a/script.sql b/script.sql
                 call_id: "c1".into(),
                 name: "load_skill".into(),
                 summary: summary.into(),
-                display: Some(ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+                display: Some(ToolDisplayData::Skill(tools::SkillDisplay {
                     version: 1,
                     name: "review".into(),
                     source: "project".into(),
@@ -4845,11 +4845,11 @@ diff --git a/script.sql b/script.sql
     #[test]
     fn user_skill_command_is_copyable_without_body() {
         let mut t = TranscriptModel::default();
-        t.replace_items(&[ConversationItem::User(nanobuild_types::UserItem {
+        t.replace_items(&[ConversationItem::User(types::UserItem {
             content: "B".repeat(200 * 1024),
             images: Vec::new(),
             prompt_index: Some(1),
-            skill_invocation: Some(nanobuild_types::SkillInvocationDisplay {
+            skill_invocation: Some(types::SkillInvocationDisplay {
                 version: 1,
                 name: "review".into(),
                 source: "project".into(),

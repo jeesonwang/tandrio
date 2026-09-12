@@ -1,4 +1,4 @@
-use nanobuild_tools::{TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus};
+use tools::{TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus};
 
 use super::render_generic;
 use crate::tui::terminal_output::{TerminalLimits, TerminalOutput};
@@ -124,7 +124,7 @@ fn plain(text: &str) -> MdSpan {
 
 #[cfg(test)]
 mod tests {
-    use nanobuild_tools::{TaskDisplay, TaskItem, ToolDisplayStatus};
+    use tools::{TaskDisplay, TaskItem, ToolDisplayStatus};
 
     use super::render_task;
     use crate::tui::tool_display::ToolLogicalLine;

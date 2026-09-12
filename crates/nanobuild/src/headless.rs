@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use nanobuild_shell::{SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
+use shell::{SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;

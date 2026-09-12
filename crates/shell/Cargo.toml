@@ -1,0 +1,31 @@
+[package]
+name = "shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = { workspace = true }
+agent = { path = "../agent" }
+chat = { path = "../chat" }
+mcp = { path = "../mcp" }
+sampler = { path = "../sampler" }
+skills = { path = "../skills" }
+tools = { path = "../tools" }
+types = { path = "../types" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+libc = "0.2"
+sampler = { path = "../sampler", features = ["test-util"] }
+types = { path = "../types" }
+schemars = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+toml = { workspace = true }

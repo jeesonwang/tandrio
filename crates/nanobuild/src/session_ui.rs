@@ -6,16 +6,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use nanobuild_agent::AgentDefinition;
-use nanobuild_mcp::{McpServerInfo, McpServerStatus};
-use nanobuild_sampler::SamplerConfig;
-use nanobuild_shell::{
+use agent::AgentDefinition;
+use mcp::{McpServerInfo, McpServerStatus};
+use sampler::SamplerConfig;
+use shell::{
     AgentHost, HostError, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
     SessionHandle, SessionWiring,
 };
-use nanobuild_skills::{SkillDiagnostic, SkillInfo};
-use nanobuild_tools::PermissionDecision;
-use nanobuild_types::{ConversationItem, SessionMetaItem};
+use skills::{SkillDiagnostic, SkillInfo};
+use tools::PermissionDecision;
+use types::{ConversationItem, SessionMetaItem};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{
@@ -29,7 +29,7 @@ use crate::tui::{
     NullView, SessionView, SystemKind, TuiView,
 };
 
-pub use nanobuild_shell::{QueuedKind, QueuedPromptView};
+pub use shell::{QueuedKind, QueuedPromptView};
 
 pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
@@ -266,7 +266,7 @@ impl RenameOverlay {
 }
 
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> RenameOverlay {
-    let buffer = nanobuild_chat::session_picker_title(path)
+    let buffer = chat::session_picker_title(path)
         .or_else(|| first_user_title_from_items(items))
         .unwrap_or_default();
     let cursor = buffer.len();
@@ -287,7 +287,7 @@ fn first_user_title_from_items(items: &[ConversationItem]) -> Option<String> {
             Some(
                 normalized
                     .chars()
-                    .take(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS)
+                    .take(chat::SESSION_PREVIEW_TITLE_CHARS)
                     .collect(),
             )
         } else if !user.images.is_empty() {
@@ -1676,7 +1676,7 @@ async fn session_is_empty(handle: &SessionHandle) -> bool {
         .items()
         .await
         .ok()
-        .is_some_and(|items| nanobuild_chat::conversation_is_unused(&items))
+        .is_some_and(|items| chat::conversation_is_unused(&items))
 }
 
 async fn wait_cancel_ack(handle: &SessionHandle) {
@@ -1903,7 +1903,7 @@ async fn handle_rename_command(
     };
     let title: String = title
         .chars()
-        .take(nanobuild_chat::SESSION_PREVIEW_TITLE_CHARS)
+        .take(chat::SESSION_PREVIEW_TITLE_CHARS)
         .collect();
     persist_session_meta(
         handle,
@@ -2004,20 +2004,20 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
-    let paths = nanobuild_chat::list_session_paths(dir).map_err(|err| err.to_string())?;
+    let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let now = std::time::SystemTime::now();
     Ok(paths
         .into_iter()
         .filter(|path| path != current)
         .filter_map(|path| {
-            let title = nanobuild_chat::session_picker_title(&path)?;
+            let title = chat::session_picker_title(&path)?;
             let modified = std::fs::metadata(&path)
                 .and_then(|meta| meta.modified())
                 .unwrap_or(now);
             Some(SessionPickerEntry {
                 path,
                 title,
-                detail: nanobuild_chat::format_time_ago(modified, now),
+                detail: chat::format_time_ago(modified, now),
             })
         })
         .collect())
@@ -2663,7 +2663,7 @@ async fn dispatch_input(
                 view.toast("already on this session", Duration::from_secs(2));
                 return None;
             }
-            match nanobuild_chat::remove_session_artifacts(&path).await {
+            match chat::remove_session_artifacts(&path).await {
                 Ok(()) => {
                     view.toast("session deleted", Duration::from_secs(2));
                     open_session_picker(view, &handle.session_path());
@@ -3189,10 +3189,10 @@ mod tests {
         load_config, session_policy_from_app_config, ApiBackend, AuthScheme, Cli, EnvSnapshot,
     };
     use clap::Parser;
-    use nanobuild_sampler::derive_provider_scope;
-    use nanobuild_shell::session_event_channel;
-    use nanobuild_tools::{AtomicPermission, PolicyVerdict, ToolAccess};
-    use nanobuild_types::ProviderScope;
+    use sampler::derive_provider_scope;
+    use shell::session_event_channel;
+    use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
+    use types::ProviderScope;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::timeout;
 
@@ -4253,7 +4253,7 @@ id = "grok-3"
         let items = vec![
             ConversationItem::system("sys"),
             ConversationItem::indexed_user("first turn", 1),
-            ConversationItem::SessionMeta(nanobuild_types::SessionMetaItem {
+            ConversationItem::SessionMeta(types::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
             }),

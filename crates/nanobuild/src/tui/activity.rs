@@ -221,8 +221,8 @@ mod tests {
     use std::time::Instant;
 
     use chrono::Local;
-    use nanobuild_shell::{SessionEvent, TurnOutcome};
-    use nanobuild_types::InvocationOutcome;
+    use shell::{SessionEvent, TurnOutcome};
+    use types::InvocationOutcome;
 
     use super::super::transcript::{EntryId, TranscriptEntry, TranscriptModel};
     use super::*;
@@ -231,7 +231,7 @@ mod tests {
     fn activity_mixed_run_uses_first_tool_id() {
         use super::super::transcript::TranscriptModel;
         use chrono::Local;
-        use nanobuild_shell::SessionEvent;
+        use shell::SessionEvent;
         use std::time::Instant;
         let mut model = TranscriptModel::default();
         for (i, name) in ["read_file", "grep", "list_dir"].iter().enumerate() {

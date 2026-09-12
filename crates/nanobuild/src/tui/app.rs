@@ -14,11 +14,11 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use nanobuild_mcp::McpServerStatus;
-use nanobuild_sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
-use nanobuild_shell::SessionEvent;
-use nanobuild_skills::{SkillDiagnostic, SkillInfo};
-use nanobuild_types::ConversationItem;
+use mcp::McpServerStatus;
+use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
+use shell::SessionEvent;
+use skills::{SkillDiagnostic, SkillInfo};
+use types::ConversationItem;
 use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
 use ratatui::backend::TestBackend;
@@ -3994,7 +3994,7 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
-    fn set_permission_preview(&mut self, name: &str, preview: &nanobuild_tools::PermissionPreview) {
+    fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.cancel_esc_arm();
         self.help = None;
         self.copy = None;
@@ -4006,21 +4006,21 @@ impl SessionView for TuiView {
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
         state.command = match &preview.display {
-            Some(nanobuild_tools::ToolDisplayData::Execute(display)) => {
+            Some(tools::ToolDisplayData::Execute(display)) => {
                 Some(display.command.clone())
             }
-            Some(nanobuild_tools::ToolDisplayData::Mcp(mcp))
+            Some(tools::ToolDisplayData::Mcp(mcp))
                 if !mcp.arguments_preview.is_empty() =>
             {
                 Some(mcp.arguments_preview.clone())
             }
             _ => None,
         };
-        if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &preview.display {
+        if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
             state.edit_preview = true;
             state.summary = format!(
                 "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
-                nanobuild_tools::workspace_display_path(&self.cwd, &edit.path)
+                tools::workspace_display_path(&self.cwd, &edit.path)
             );
         }
         self.permission = Some(state);
@@ -5764,7 +5764,7 @@ mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use nanobuild_types::InvocationOutcome;
+    use types::InvocationOutcome;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -5787,10 +5787,10 @@ mod tests {
             output_truncated: false,
             collapsed: true,
             status: ToolStatus::Ok,
-            display: Some(nanobuild_tools::ToolDisplayData::Edit(
-                nanobuild_tools::EditDisplay {
+            display: Some(tools::ToolDisplayData::Edit(
+                tools::EditDisplay {
                     path: "/workspace/progress.md".into(),
-                    kind: nanobuild_tools::EditKind::Update,
+                    kind: tools::EditKind::Update,
                     hunks: vec![],
                     additions: 6,
                     deletions: 1,
@@ -5844,8 +5844,8 @@ mod tests {
         });
     }
 
-    fn view_read_display(path: &str, content: &str) -> nanobuild_tools::ToolDisplayData {
-        nanobuild_tools::ToolDisplayData::Read(nanobuild_tools::ReadDisplay {
+    fn view_read_display(path: &str, content: &str) -> tools::ToolDisplayData {
+        tools::ToolDisplayData::Read(tools::ReadDisplay {
             path: path.into(),
             start_line: 1,
             total_lines: content.lines().count().max(1),
@@ -5854,16 +5854,16 @@ mod tests {
         })
     }
 
-    fn view_search_display(pattern: &str, hit: &str) -> nanobuild_tools::ToolDisplayData {
-        nanobuild_tools::ToolDisplayData::Search(nanobuild_tools::SearchDisplay {
+    fn view_search_display(pattern: &str, hit: &str) -> tools::ToolDisplayData {
+        tools::ToolDisplayData::Search(tools::SearchDisplay {
             pattern: pattern.into(),
             scope: "src".into(),
             truncated: false,
-            groups: vec![nanobuild_tools::SearchGroup {
+            groups: vec![tools::SearchGroup {
                 path: "src/e2e.rs".into(),
-                lines: vec![nanobuild_tools::SearchLine {
+                lines: vec![tools::SearchLine {
                     line_number: 1,
-                    kind: nanobuild_tools::SearchLineKind::Match,
+                    kind: tools::SearchLineKind::Match,
                     text: hit.into(),
                     matched_ranges: Vec::new(),
                 }],
@@ -5871,23 +5871,23 @@ mod tests {
         })
     }
 
-    fn view_edit_display(path: &str, inserted: &str) -> nanobuild_tools::ToolDisplayData {
-        nanobuild_tools::ToolDisplayData::Edit(nanobuild_tools::EditDisplay {
+    fn view_edit_display(path: &str, inserted: &str) -> tools::ToolDisplayData {
+        tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: path.into(),
-            kind: nanobuild_tools::EditKind::Update,
-            hunks: vec![nanobuild_tools::DiffHunk {
+            kind: tools::EditKind::Update,
+            hunks: vec![tools::DiffHunk {
                 header: "@@ -1 +1 @@".into(),
                 lines: vec![
-                    nanobuild_tools::DiffLine {
+                    tools::DiffLine {
                         old_line: Some(1),
                         new_line: None,
-                        kind: nanobuild_tools::DiffLineKind::Delete,
+                        kind: tools::DiffLineKind::Delete,
                         text: "old-edit-body".into(),
                     },
-                    nanobuild_tools::DiffLine {
+                    tools::DiffLine {
                         old_line: None,
                         new_line: Some(1),
-                        kind: nanobuild_tools::DiffLineKind::Insert,
+                        kind: tools::DiffLineKind::Insert,
                         text: inserted.into(),
                     },
                 ],
@@ -7239,7 +7239,7 @@ mod tests {
 
         v.apply_event(&SessionEvent::TurnEnded {
             prompt_id: "p1".into(),
-            outcome: nanobuild_shell::TurnOutcome::Completed {
+            outcome: shell::TurnOutcome::Completed {
                 final_text: String::new(),
             },
         });
@@ -7308,30 +7308,30 @@ mod tests {
     #[test]
     fn permission_edit_preview_is_visible_above_compact_card() {
         let mut v = TuiView::headless_for_test(100, 30);
-        let mut preview = nanobuild_tools::PermissionPreview {
+        let mut preview = tools::PermissionPreview {
             call_id: "edit-ui".into(),
             summary: "src/main.rs".into(),
-            display: Some(nanobuild_tools::ToolDisplayData::Edit(
-                nanobuild_tools::EditDisplay {
+            display: Some(tools::ToolDisplayData::Edit(
+                tools::EditDisplay {
                     path: "src/main.rs".into(),
-                    kind: nanobuild_tools::EditKind::Update,
+                    kind: tools::EditKind::Update,
                     additions: 1,
                     deletions: 1,
                     line_count: None,
                     preview: None,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: Some(1),
                                 new_line: None,
-                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                kind: tools::DiffLineKind::Delete,
                                 text: "old_value".into(),
                             },
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: None,
                                 new_line: Some(1),
-                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                kind: tools::DiffLineKind::Insert,
                                 text: "new_value".into(),
                             },
                         ],
@@ -7351,13 +7351,13 @@ mod tests {
         v.begin_text_selection(x, preview_y);
         v.update_text_selection(x + 8, preview_y);
         assert!(v.text_selection.is_some_and(|s| s.dragging));
-        if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
+        if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
             edit.hunks[0]
                 .lines
-                .extend((2..60).map(|i| nanobuild_tools::DiffLine {
+                .extend((2..60).map(|i| tools::DiffLine {
                     old_line: None,
                     new_line: Some(i),
-                    kind: nanobuild_tools::DiffLineKind::Insert,
+                    kind: tools::DiffLineKind::Insert,
                     text: format!("long_diff_{i}"),
                 }));
         }
@@ -7385,31 +7385,31 @@ mod tests {
         )));
     }
 
-    fn edit_permission_preview(path: &str) -> nanobuild_tools::PermissionPreview {
-        nanobuild_tools::PermissionPreview {
+    fn edit_permission_preview(path: &str) -> tools::PermissionPreview {
+        tools::PermissionPreview {
             call_id: "edit-cancel".into(),
             summary: path.into(),
-            display: Some(nanobuild_tools::ToolDisplayData::Edit(
-                nanobuild_tools::EditDisplay {
+            display: Some(tools::ToolDisplayData::Edit(
+                tools::EditDisplay {
                     path: path.into(),
-                    kind: nanobuild_tools::EditKind::Update,
+                    kind: tools::EditKind::Update,
                     additions: 1,
                     deletions: 1,
                     line_count: None,
                     preview: None,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: Some(1),
                                 new_line: None,
-                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                kind: tools::DiffLineKind::Delete,
                                 text: "old_value".into(),
                             },
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: None,
                                 new_line: Some(1),
-                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                kind: tools::DiffLineKind::Insert,
                                 text: "new_value".into(),
                             },
                         ],
@@ -7521,23 +7521,23 @@ mod tests {
             plain.test_backend()
         );
 
-        let preview = nanobuild_tools::PermissionPreview {
+        let preview = tools::PermissionPreview {
             call_id: "edit-ui".into(),
             summary: "src/main.rs".into(),
-            display: Some(nanobuild_tools::ToolDisplayData::Edit(
-                nanobuild_tools::EditDisplay {
+            display: Some(tools::ToolDisplayData::Edit(
+                tools::EditDisplay {
                     path: "src/main.rs".into(),
-                    kind: nanobuild_tools::EditKind::Update,
+                    kind: tools::EditKind::Update,
                     additions: 1,
                     deletions: 1,
                     line_count: None,
                     preview: None,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
-                        lines: vec![nanobuild_tools::DiffLine {
+                        lines: vec![tools::DiffLine {
                             old_line: None,
                             new_line: Some(1),
-                            kind: nanobuild_tools::DiffLineKind::Insert,
+                            kind: tools::DiffLineKind::Insert,
                             text: "new_value".into(),
                         }],
                     }],
@@ -7560,14 +7560,14 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 32);
         v.set_permission_preview(
             "bash",
-            &nanobuild_tools::PermissionPreview {
+            &tools::PermissionPreview {
                 call_id: "bash-1".into(),
                 summary: (0..8)
                     .map(|i| format!("desc-line-{i}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                display: Some(nanobuild_tools::ToolDisplayData::Execute(
-                    nanobuild_tools::ExecuteDisplay {
+                display: Some(tools::ToolDisplayData::Execute(
+                    tools::ExecuteDisplay {
                         command: "unique-approved-command".into(),
                         task_id: None,
                     },
@@ -7589,30 +7589,30 @@ mod tests {
 
     #[test]
     fn permission_edit_preview_jk_scroll_transcript_not_options() {
-        let mut preview = nanobuild_tools::PermissionPreview {
+        let mut preview = tools::PermissionPreview {
             call_id: "edit-ui".into(),
             summary: "src/main.rs".into(),
-            display: Some(nanobuild_tools::ToolDisplayData::Edit(
-                nanobuild_tools::EditDisplay {
+            display: Some(tools::ToolDisplayData::Edit(
+                tools::EditDisplay {
                     path: "src/main.rs".into(),
-                    kind: nanobuild_tools::EditKind::Update,
+                    kind: tools::EditKind::Update,
                     additions: 1,
                     deletions: 1,
                     line_count: None,
                     preview: None,
-                    hunks: vec![nanobuild_tools::DiffHunk {
+                    hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: Some(1),
                                 new_line: None,
-                                kind: nanobuild_tools::DiffLineKind::Delete,
+                                kind: tools::DiffLineKind::Delete,
                                 text: "old_value".into(),
                             },
-                            nanobuild_tools::DiffLine {
+                            tools::DiffLine {
                                 old_line: None,
                                 new_line: Some(1),
-                                kind: nanobuild_tools::DiffLineKind::Insert,
+                                kind: tools::DiffLineKind::Insert,
                                 text: "new_value".into(),
                             },
                         ],
@@ -7620,13 +7620,13 @@ mod tests {
                 },
             )),
         };
-        if let Some(nanobuild_tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
+        if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
             edit.hunks[0]
                 .lines
-                .extend((2..60).map(|i| nanobuild_tools::DiffLine {
+                .extend((2..60).map(|i| tools::DiffLine {
                     old_line: None,
                     new_line: Some(i),
-                    kind: nanobuild_tools::DiffLineKind::Insert,
+                    kind: tools::DiffLineKind::Insert,
                     text: format!("long_diff_{i}"),
                 }));
         }
@@ -9617,7 +9617,7 @@ mod tests {
     #[test]
     fn token_usage_style_errors_when_reserve_exhausted_on_large_window() {
         let window = 256_000;
-        let used = window - nanobuild_shell::SUMMARY_BUDGET_RESERVE_TOKENS + 1;
+        let used = window - shell::SUMMARY_BUDGET_RESERVE_TOKENS + 1;
         assert_eq!(token_usage_style(used, window, 85), Some(ACCENT_ERROR));
     }
 
@@ -10126,7 +10126,7 @@ mod tests {
         v.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({
@@ -10151,7 +10151,7 @@ mod tests {
         v.replace_items(&[
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![types::ToolCall {
                     id: "c1".into(),
                     name: "grep".into(),
                     arguments: serde_json::json!({
@@ -10301,7 +10301,7 @@ mod tests {
 
         v.apply_event(&SessionEvent::TurnEnded {
             prompt_id: "p1".into(),
-            outcome: nanobuild_shell::TurnOutcome::Completed {
+            outcome: shell::TurnOutcome::Completed {
                 final_text: String::new(),
             },
         });
@@ -10597,7 +10597,7 @@ mod tests {
 
         v.apply_event(&SessionEvent::TurnEnded {
             prompt_id: "p1".into(),
-            outcome: nanobuild_shell::TurnOutcome::Cancelled,
+            outcome: shell::TurnOutcome::Cancelled,
         });
         assert!(v.turn_status.line(now, 80, None).is_none());
     }
@@ -10636,7 +10636,7 @@ mod tests {
         assert!(v.needs_frame());
         v.apply_event(&SessionEvent::TurnEnded {
             prompt_id: "p1".into(),
-            outcome: nanobuild_shell::TurnOutcome::Completed {
+            outcome: shell::TurnOutcome::Completed {
                 final_text: String::new(),
             },
         });
@@ -11609,7 +11609,7 @@ Untracked files:
 
         v.apply_event(&SessionEvent::TurnEnded {
             prompt_id: "p1".into(),
-            outcome: nanobuild_shell::TurnOutcome::Cancelled,
+            outcome: shell::TurnOutcome::Cancelled,
         });
 
         assert!(v.permission.is_none());
@@ -11634,7 +11634,7 @@ Untracked files:
         });
         v.begin_turn();
         v.apply_event(&SessionEvent::OperationStarted {
-            operation: nanobuild_shell::SessionOperation::Compacting,
+            operation: shell::SessionOperation::Compacting,
         });
         let now = Instant::now();
         v.tick(now);
@@ -11676,7 +11676,7 @@ Untracked files:
     fn rewind_status_omits_stop() {
         let mut v = TuiView::headless_for_test(80, 12);
         v.apply_event(&SessionEvent::OperationStarted {
-            operation: nanobuild_shell::SessionOperation::Rewinding,
+            operation: shell::SessionOperation::Rewinding,
         });
         v.tick(Instant::now());
         let (status_y, status) = row_above_input(&v);
@@ -11699,7 +11699,7 @@ Untracked files:
         status.begin_turn(t0);
         status.apply_event(
             &SessionEvent::OperationStarted {
-                operation: nanobuild_shell::SessionOperation::Compacting,
+                operation: shell::SessionOperation::Compacting,
             },
             t0,
         );
@@ -12276,8 +12276,8 @@ Untracked files:
     fn wheel_down_through_bash_blocks_reaches_bottom_without_bouncing() {
         let mut v = TuiView::headless_for_test(150, 16);
         for i in 0..12 {
-            let display = Some(nanobuild_tools::ToolDisplayData::Execute(
-                nanobuild_tools::ExecuteDisplay {
+            let display = Some(tools::ToolDisplayData::Execute(
+                tools::ExecuteDisplay {
                     command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
                     task_id: None,
                 },
@@ -12903,7 +12903,7 @@ Untracked files:
         assert!(v.set_skills_overlay(Some(SkillsOverlay {
             items: vec![SkillsOverlayItem::Diagnostic(SkillDiagnostic {
                 path: PathBuf::from("/repo/.nanobuild/skills/bad/SKILL.md"),
-                kind: nanobuild_skills::SkillDiagnosticKind::InvalidName,
+                kind: skills::SkillDiagnosticKind::InvalidName,
                 message: "invalid skill name".into(),
             })],
             selected: 0,
@@ -14598,7 +14598,7 @@ Untracked files:
         let calls = files
             .iter()
             .enumerate()
-            .map(|(index, path)| nanobuild_types::ToolCall {
+            .map(|(index, path)| types::ToolCall {
                 id: format!("r{index}"),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "target_file": path }).to_string(),
@@ -14699,12 +14699,12 @@ Untracked files:
 
         let compact_at = t0 + Duration::from_secs(10);
         v.apply_event(&SessionEvent::OperationStarted {
-            operation: nanobuild_shell::SessionOperation::Compacting,
+            operation: shell::SessionOperation::Compacting,
         });
         // apply_event stamps Instant::now(); restamp so draw_at can tell compact's clock from the turn.
         v.turn_status.apply_event(
             &SessionEvent::OperationStarted {
-                operation: nanobuild_shell::SessionOperation::Compacting,
+                operation: shell::SessionOperation::Compacting,
             },
             compact_at,
         );
@@ -14739,7 +14739,7 @@ Untracked files:
             v.test_backend()
         );
         v.apply_event(&SessionEvent::OperationFinished {
-            operation: nanobuild_shell::SessionOperation::Compacting,
+            operation: shell::SessionOperation::Compacting,
         });
         let _ = v.draw_at(compact_at + Duration::from_secs(2));
         let (_, restored) = row_above_input(&v);
@@ -14803,7 +14803,7 @@ Untracked files:
         v.set_ui_operation(Some(UiOperation::LoadingSession));
         v.apply_event(&SessionEvent::TurnEnded {
             prompt_id: "p1".into(),
-            outcome: nanobuild_shell::TurnOutcome::Completed {
+            outcome: shell::TurnOutcome::Completed {
                 final_text: String::new(),
             },
         });
@@ -15041,8 +15041,8 @@ Untracked files:
         result: &str,
         truncated: bool,
         unknown: bool,
-    ) -> nanobuild_tools::ToolDisplayData {
-        nanobuild_tools::ToolDisplayData::Mcp(nanobuild_tools::McpDisplay {
+    ) -> tools::ToolDisplayData {
+        tools::ToolDisplayData::Mcp(tools::McpDisplay {
             version: 1,
             server: "docs".into(),
             tool: "search".into(),
@@ -15058,7 +15058,7 @@ Untracked files:
         v: &mut TuiView,
         call_id: &str,
         summary: &str,
-        display: nanobuild_tools::ToolDisplayData,
+        display: tools::ToolDisplayData,
         finished: Option<(InvocationOutcome, &str)>,
     ) {
         v.apply_event(&SessionEvent::ToolStarted {
@@ -15109,7 +15109,7 @@ Untracked files:
                 id: card_id,
                 collapsed: false,
                 summary,
-                display: Some(nanobuild_tools::ToolDisplayData::Mcp(mcp)),
+                display: Some(tools::ToolDisplayData::Mcp(mcp)),
                 ..
             } => {
                 assert_eq!(*card_id, id);
@@ -15123,7 +15123,7 @@ Untracked files:
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(v.scroll, scroll);
         assert!(painted_has(&v, "中文"));
-        assert!(painted_has(&v, nanobuild_tools::MCP_REWIND_NOTE));
+        assert!(painted_has(&v, tools::MCP_REWIND_NOTE));
     }
 
     #[test]
@@ -15151,8 +15151,8 @@ Untracked files:
         }
     }
 
-    fn skill_display(body: &str) -> nanobuild_tools::ToolDisplayData {
-        nanobuild_tools::ToolDisplayData::Skill(nanobuild_tools::SkillDisplay {
+    fn skill_display(body: &str) -> tools::ToolDisplayData {
+        tools::ToolDisplayData::Skill(tools::SkillDisplay {
             version: 1,
             name: "review".into(),
             source: "project".into(),
@@ -15249,7 +15249,7 @@ Untracked files:
             prompt_id: "p1".into(),
             phase: None,
             outcome: Some(InvocationOutcome::Succeeded),
-            display: Some(nanobuild_types::SkillInvocationDisplay {
+            display: Some(types::SkillInvocationDisplay {
                 version: 1,
                 name: "review".into(),
                 source: "project".into(),
@@ -15272,11 +15272,11 @@ Untracked files:
             }) => assert!(!skill.collapsed),
             other => panic!("{other:?}"),
         }
-        v.replace_items(&[ConversationItem::User(nanobuild_types::UserItem {
+        v.replace_items(&[ConversationItem::User(types::UserItem {
             content: "body".into(),
             images: Vec::new(),
             prompt_index: Some(1),
-            skill_invocation: Some(nanobuild_types::SkillInvocationDisplay {
+            skill_invocation: Some(types::SkillInvocationDisplay {
                 version: 1,
                 name: "review".into(),
                 source: "project".into(),

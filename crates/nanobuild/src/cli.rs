@@ -65,7 +65,7 @@ pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
     if id.is_empty() {
         return Err("missing session id".into());
     }
-    let paths = nanobuild_chat::list_session_paths(dir).map_err(|err| err.to_string())?;
+    let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let stem_of = |path: &Path| -> String {
         path.file_stem()
             .and_then(|name| name.to_str())
@@ -104,9 +104,9 @@ pub fn lookup_resume_path(
         Some(None) => {
             let latest = match home {
                 Some(home) => {
-                    let dir = nanobuild_chat::sessions_dir(home, cwd)
+                    let dir = chat::sessions_dir(home, cwd)
                         .map_err(|err| ResumeError::Lookup(err.to_string()))?;
-                    nanobuild_chat::latest_session_path(&dir)
+                    chat::latest_session_path(&dir)
                         .map_err(|err| ResumeError::Lookup(err.to_string()))?
                 }
                 None => None,
@@ -117,7 +117,7 @@ pub fn lookup_resume_path(
             let Some(home) = home else {
                 return Err(ResumeError::NotFound);
             };
-            let dir = nanobuild_chat::sessions_dir(home, cwd)
+            let dir = chat::sessions_dir(home, cwd)
                 .map_err(|err| ResumeError::Lookup(err.to_string()))?;
             resolve_session_id(&dir, id)
                 .map(Some)
