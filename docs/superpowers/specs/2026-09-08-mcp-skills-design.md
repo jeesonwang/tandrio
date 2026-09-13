@@ -1,8 +1,8 @@
 # nanobuild MCP 与 Skill 功能规格
 
 日期：2026-09-08  
-修订：2026-09-09，补齐展示、事件、异步操作与回放契约。同日注明 stdio 为换行分隔 JSON-RPC；锁定会话级 MCP 初始化、以及无模型可调用 Skill 时不注册 `load_skill`。同日再锁定：Initialize mailbox 屏障、dirty refresh 由已登记 turn 启动、origin 指纹脱敏、stdio 8 MiB 包装。  
-状态：首期已实现（2026-09-09 自动化验收）。手动 TUI 与真实 MCP 登录未验证。  
+修订：2026-09-09，补齐展示、事件、异步操作与回放契约。同日注明 stdio 为换行分隔 JSON-RPC；锁定会话级 MCP 初始化、以及无模型可调用 Skill 时不注册 `load_skill`。同日再锁定：Initialize mailbox 屏障、dirty refresh 由已登记 turn 启动、origin 指纹脱敏、stdio 8 MiB 包装。2026-09-14，S2 名字改为加载时规范化，见 [2026-09-14-skill-name-normalize-design.md](./2026-09-14-skill-name-normalize-design.md)。  
+状态：首期已实现（2026-09-09 自动化验收）。手动 TUI 与真实 MCP 登录未验证。Skill 名规范化待实现。  
 实施计划：[2026-09-08-mcp-skills.md](../plans/2026-09-08-mcp-skills.md)
 
 ## 1. 目标与设计选择
@@ -213,7 +213,7 @@ disable-model-invocation: false
 审核范围：$ARGUMENTS
 ```
 
-name 缺失时取父目录名；只接受 1..64 个 `[a-z0-9-]` 且首尾不是 `-`。description 缺失时取正文第一个非标题段落，最多 512 个 Unicode 字符；空正文/空描述报无效。frontmatter 必须是 YAML mapping，支持多行 description、LF/CRLF、UTF-8 BOM。语法错误不能回退为正文；无 frontmatter 的普通 Markdown 可使用路径名和首段回退。
+name 先按 Grok `normalize_skill_name` 规范化（trim、ASCII 小写、非 `[a-z0-9]` 变 `-`、折叠连续 `-`、去掉首尾 `-`），再要求 1..64 个 `[a-z0-9-]` 且首尾不是 `-`。frontmatter `name` 缺失、空、或规范化后非法时用父目录名（同样规范化）；两边都非法才 `InvalidName`。slash、`load_skill`、`[skills].disabled` 查名时对查询串做同一规范化。细节见 [2026-09-14-skill-name-normalize-design.md](./2026-09-14-skill-name-normalize-design.md)。description 缺失时取正文第一个非标题段落，最多 512 个 Unicode 字符；空正文/空描述报无效。frontmatter 必须是 YAML mapping，支持多行 description、LF/CRLF、UTF-8 BOM。语法错误不能回退为正文；无 frontmatter 的普通 Markdown 可使用路径名和首段回退。
 
 识别 `name`、`description`、`user-invocable`、`disable-model-invocation`、`argument-hint`。两个布尔值默认 true/false。未知展示型字段保留在诊断中；`allowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`paths` 出现时明确警告“首期未应用”，绝不能默默赋权、换模型或执行。这些标记不改变普通正文加载。
 
@@ -229,7 +229,7 @@ name 缺失时取父目录名；只接受 1..64 个 `[a-z0-9-]` 且首尾不是 
 
 这张表是 nanobuild 的明确语义，不复制上游不同工具实现间可能存在的资格过滤差异。
 
-`load_skill` 参数为 `{ "name": "review", "args": "HEAD~1..HEAD" }`，name 必填、args 默认空。不接受任意文件路径，只从已发布 catalog 精确解析。关闭 skills、catalog 为空、或没有任何模型可调用条目时，都不注册该工具；用户 slash 仍可使用已发现的用户可调用 Skill。仅当 catalog 含至少一条模型可调用条目时才把 `load_skill` 加入工具表。
+`load_skill` 参数为 `{ "name": "review", "args": "HEAD~1..HEAD" }`，name 必填、args 默认空。不接受任意文件路径，只从已发布 catalog 解析（查询名先规范化再精确匹配规范键）。关闭 skills、catalog 为空、或没有任何模型可调用条目时，都不注册该工具；用户 slash 仍可使用已发现的用户可调用 Skill。仅当 catalog 含至少一条模型可调用条目时才把 `load_skill` 加入工具表。
 
 启动 prompt 仅含模型可调用条目的 name、description、来源及“使用 load_skill 加载正文”的说明；不含正文，目录上限 64 KiB，超限时整个 Skill 目录禁用并报告，不静默只露前 N 项。用户命令仍可使用已发现 catalog。目录拼接时转义标记字符。
 
