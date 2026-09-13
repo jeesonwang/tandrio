@@ -1015,32 +1015,26 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     }
     trans = trans.saturating_add(extra);
 
-    with_header_transcript_gap(
-        stack_screen(
-            LayoutMode::Normal,
-            w,
-            h,
-            [
-                header,
-                trans,
-                card,
-                confirmation,
-                cue,
-                toast,
-                status,
-                input,
-                footer,
-            ],
-        ),
+    with_header_transcript_gap(stack_screen(
+        LayoutMode::Normal,
+        w,
         h,
-    )
+        [
+            header,
+            trans,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            input,
+            footer,
+        ],
+    ))
 }
 
-fn with_header_transcript_gap(mut screen: ScreenLayout, height: u16) -> ScreenLayout {
+fn with_header_transcript_gap(mut screen: ScreenLayout) -> ScreenLayout {
     if screen.mode != LayoutMode::Normal {
-        return screen;
-    }
-    if outer_vpad(height) == 0 {
         return screen;
     }
     if screen.header.height == 0 || screen.transcript.height <= 1 {
@@ -1403,11 +1397,13 @@ mod tests {
             wide.header.bottom().saturating_add(1),
             "Grok leaves one row between the status/header bar and scrollback"
         );
-        let short = allocate_screen(req(20, 6));
+        let short = allocate_screen(req(20, 12));
+        assert_eq!(short.header.height, 1);
+        assert!(short.transcript.height >= 1);
         assert_eq!(
             short.transcript.y,
-            short.header.bottom(),
-            "short terminals keep header flush with transcript"
+            short.header.bottom().saturating_add(1),
+            "short terminals still leave a row so the selection box misses branch/cwd"
         );
     }
 
@@ -1718,7 +1714,6 @@ mod tests {
                                             continue;
                                         }
                                         if after_header
-                                            && vpad > 0
                                             && screen.header.height > 0
                                             && part.y == y.saturating_add(1)
                                         {

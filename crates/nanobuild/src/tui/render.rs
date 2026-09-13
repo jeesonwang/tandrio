@@ -98,6 +98,7 @@ pub(crate) struct HeaderPresentation {
     pub expanded: bool,
     pub group: bool,
     pub status_diamond: bool,
+    pub keep_expanded_bright: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +333,7 @@ pub(crate) fn render_activity_group(
         expanded,
         group: true,
         status_diamond: false,
+        keep_expanded_bright: false,
     });
     header_line.anchor = AnchorPoint::Header;
     header_line.anchor_entry_id = Some(group_id);
@@ -554,12 +556,14 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             expanded: !*collapsed,
             group: false,
             status_diamond: name == "bash",
+            keep_expanded_bright: name == "load_skill",
         }),
         TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
             readonly: false,
             expanded: !*collapsed,
             group: false,
             status_diamond: false,
+            keep_expanded_bright: false,
         }),
         _ => None,
     };

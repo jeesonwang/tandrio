@@ -86,12 +86,12 @@ session replace 仍清 selection；条目消失走现有 `resolved_selection`。
 
 画在 transcript `Paragraph` **之后**，写 `buffer[(x, y)]`，`fg = theme::DIM`，`modifier` 空（不加粗、不用 `Modifier::DIM`）。`y` 用**本帧** `screen.transcript.y + row`（`self.transcript_area` 在 `draw` 返回后才写回，不能用来算本帧坐标）。`x` 为 `0` 和 `self.width - 1`。
 
-**哪些行算「这条消息」：** viewport 里 `line_hit.target == selection` 的每一行，**包括** `interactive_header`（skill 标题）。User 的 `›` 正文、Assistant 的 markdown / 空行、skill 标题都进框。空隙行 `line_hit` 为 `None`，画角用，不画 `│`。
+**哪些行算「这条消息」：** viewport 里 `line_hit.target == selection` 的每一行。User 的 `›` 正文、Assistant 的 markdown / 空行进框。Skill 卡是独立 Tool，不进 User 框。空隙行 `line_hit` 为 `None`，画角用，不画 `│`；点击这些角行仍选中该 User / Assistant。
 
 **角：**
 
 - 对齐 Grok `SelectionBox`：正文行只画 `│`，`┌┐` 在第一条可见正文的上一屏幕行，`└┘` 在最后一条可见正文的下一屏幕行。
-- 高屏（`outer_vpad > 0`）时 header 和 transcript 之间空 1 行（Grok `status_gap`）。上角画在这行 gutter，**不**把分支 / cwd 框进去。
+- header 和 transcript 之间空 1 行（Grok `status_gap`），只要 header 在且 transcript 还剩超过 1 行。上角画在这行 gutter，**不**把分支 / cwd 框进去。矮屏同样留空，避免 `┌` 落在顶栏。
 - `x` 仍是 `0` 和 `width-1`（outer inset）。输入框正文从 `pad` 开始，下角落在左右 gutter，不覆盖 `╭`。
 - 第一条可见正文的屏幕 `y == 0` 时没地方画上角（与 Grok `y_top > 0` 相同），正文仍是 `│`。
 - 下一行超出 buffer 则 `buf.area().contains` 丢掉下角。

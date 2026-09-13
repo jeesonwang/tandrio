@@ -31,11 +31,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
-    allocate_screen, layout_card, layout_permission_card, outer_hpad, overlay_inner_width,
-    paint_overlay_scrollbar, permission_digit_index, permission_option_line, permission_title,
-    plain_selection_row, plain_selection_row_with_detail, render_card, render_permission_card,
-    scrollbar_thumb, selection_row, slash_row, wrap_card_lines, CardLayout, LayoutMode,
-    LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
+    allocate_screen, layout_card, layout_permission_card, outer_hpad, outer_vpad,
+    overlay_inner_width, paint_overlay_scrollbar, permission_digit_index, permission_option_line,
+    permission_title, plain_selection_row, plain_selection_row_with_detail, render_card,
+    render_permission_card, scrollbar_thumb, selection_row, slash_row, wrap_card_lines, CardLayout,
+    LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
     PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
@@ -3296,6 +3296,106 @@ impl TuiView {
                 self.body_hits.push((hit.target, rect));
             }
         }
+        self.push_message_box_corner_hits(offset, height);
+    }
+
+    fn push_message_box_corner_hits(&mut self, offset: usize, height: usize) {
+        let mut ordered = Vec::new();
+        if let Some(target) = self.selection {
+            if self.is_boxed_message(target) {
+                ordered.push(target);
+            }
+        }
+        for row in 0..height {
+            let Some(hit) = self.scrollback.line_hit(offset.saturating_add(row)) else {
+                continue;
+            };
+            if !hit.interactive || !self.is_boxed_message(hit.target) {
+                continue;
+            }
+            if !ordered.contains(&hit.target) {
+                ordered.push(hit.target);
+            }
+        }
+        for target in ordered {
+            self.push_corners_for_target(target, offset, height);
+        }
+    }
+
+    fn is_boxed_message(&self, target: InteractionTarget) -> bool {
+        let InteractionTarget::Member(id) = target else {
+            return false;
+        };
+        matches!(
+            self.transcript.entry(id),
+            Some(TranscriptEntry::User { .. } | TranscriptEntry::Assistant { .. })
+        )
+    }
+
+    fn push_corners_for_target(&mut self, target: InteractionTarget, offset: usize, height: usize) {
+        let rows: Vec<usize> = (0..height)
+            .filter(|&row| {
+                self.scrollback
+                    .line_hit(offset.saturating_add(row))
+                    .is_some_and(|hit| hit.target == target)
+            })
+            .collect();
+        let Some((first, last)) = rows.first().copied().zip(rows.last().copied()) else {
+            return;
+        };
+        let area = self.transcript_area;
+        if first > 0 {
+            let above = first - 1;
+            if self
+                .scrollback
+                .line_hit(offset.saturating_add(above))
+                .is_none()
+            {
+                self.push_body_hit_row(area.y.saturating_add(above as u16), target);
+            }
+        } else if area.y > 0 {
+            self.push_body_hit_row(area.y - 1, target);
+        }
+        if last + 1 < height {
+            let below = last + 1;
+            if self
+                .scrollback
+                .line_hit(offset.saturating_add(below))
+                .is_none()
+            {
+                self.push_body_hit_row(area.y.saturating_add(below as u16), target);
+            }
+        }
+    }
+
+    fn push_body_hit_row(&mut self, y: u16, target: InteractionTarget) {
+        if self.hit_row_blocked(y) {
+            return;
+        }
+        self.body_hits.push((
+            target,
+            Rect {
+                x: 0,
+                y,
+                width: self.width.max(1),
+                height: 1,
+            },
+        ));
+    }
+
+    fn hit_row_blocked(&self, y: u16) -> bool {
+        let pos = Position::new(0, y);
+        if self.input_area.height > 0 && self.input_area.contains(pos) {
+            return true;
+        }
+        if self.cue_area.height > 0 && self.cue_area.contains(pos) {
+            return true;
+        }
+        if self.confirmation_area.height > 0 && self.confirmation_area.contains(pos) {
+            return true;
+        }
+        let header_row = outer_vpad(self.height);
+        y == header_row && self.transcript_area.y > header_row
     }
 
     fn handle_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {
@@ -5277,7 +5377,9 @@ fn compose_header_style(
         }
         return style;
     }
-    let bright = selected || (header.expanded && (header.group || header.status_diamond));
+    let bright = selected
+        || (header.expanded
+            && (header.group || header.status_diamond || header.keep_expanded_bright));
     if !bright {
         return Style::default().fg(rgb(DIM));
     }
@@ -10829,6 +10931,7 @@ mod tests {
             expanded: false,
             group: false,
             status_diamond: false,
+            keep_expanded_bright: false,
         });
         let path = SpanStyle {
             role: SpanRole::ToolPath,
@@ -10882,12 +10985,59 @@ mod tests {
     }
 
     #[test]
+    fn skill_expanded_header_stays_bright_when_unselected() {
+        let header = Some(HeaderPresentation {
+            readonly: false,
+            expanded: true,
+            group: false,
+            status_diamond: false,
+            keep_expanded_bright: true,
+        });
+        let name = SpanStyle {
+            role: SpanRole::ToolPath,
+            ..SpanStyle::default()
+        };
+        let verb = SpanStyle {
+            role: SpanRole::Plain,
+            bold: true,
+            ..SpanStyle::default()
+        };
+        assert_eq!(
+            compose_style(LineStyle::ToolHeader(ToolStatus::Ok), &name, header, false).fg,
+            Some(rgb(TOOL_PATH)),
+            "expanded skill name stays path-colored when unselected"
+        );
+        let verb_style = compose_style(LineStyle::ToolHeader(ToolStatus::Ok), &verb, header, false);
+        assert_eq!(verb_style.fg, Some(rgb(FG)));
+        assert!(verb_style.add_modifier.contains(Modifier::BOLD));
+        let collapsed = Some(HeaderPresentation {
+            readonly: false,
+            expanded: false,
+            group: false,
+            status_diamond: false,
+            keep_expanded_bright: true,
+        });
+        assert_eq!(
+            compose_style(
+                LineStyle::ToolHeader(ToolStatus::Ok),
+                &name,
+                collapsed,
+                false
+            )
+            .fg,
+            Some(rgb(DIM)),
+            "collapsed unselected skill stays dim"
+        );
+    }
+
+    #[test]
     fn activity_expanded_group_header_stays_bright_when_unselected() {
         let header = Some(HeaderPresentation {
             readonly: true,
             expanded: true,
             group: true,
             status_diamond: false,
+            keep_expanded_bright: false,
         });
         let label = SpanStyle {
             role: SpanRole::Plain,
@@ -10919,6 +11069,7 @@ mod tests {
             expanded: false,
             group: true,
             status_diamond: false,
+            keep_expanded_bright: false,
         });
         let running = SpanStyle {
             role: SpanRole::ToolRunning,
@@ -10958,6 +11109,7 @@ mod tests {
             expanded,
             group: false,
             status_diamond: true,
+            keep_expanded_bright: false,
         }
     }
 
@@ -11064,6 +11216,7 @@ mod tests {
             expanded: false,
             group: false,
             status_diamond: false,
+            keep_expanded_bright: false,
         });
         let indicator = SpanStyle {
             role: SpanRole::ToolIndicator,
@@ -13388,6 +13541,26 @@ Untracked files:
     }
 
     #[test]
+    fn short_selected_user_does_not_box_header() {
+        let mut v = TuiView::headless_for_test(20, 12);
+        v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+        v.echo_user("short-user");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("draw");
+        let user_y = find_row(&v, "short-user").expect("user");
+        let header = header_y(&v);
+        assert!(
+            user_y > header + 1,
+            "short terminals still gap header from the first query\n{}",
+            v.test_backend()
+        );
+        assert_ne!(cell_symbol(&v, 0, header), "┌");
+        assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+        assert_eq!(cell_symbol(&v, 0, user_y), "│");
+        assert!(buffer_row(&v, header).contains("nanobuild-mvp"));
+    }
+
+    #[test]
     fn input_focus_hides_message_box() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_user("hello-gutter");
@@ -13641,6 +13814,28 @@ Untracked files:
 
         v.handle_crossterm(mouse_down(1, user_y));
         assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+
+        v.handle_crossterm(mouse_down(0, user_y.saturating_sub(1)));
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(user)),
+            "clicking the top corner selects the user"
+        );
+        v.handle_crossterm(mouse_down(right, user_y + 1));
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(user)),
+            "clicking the bottom corner selects the user"
+        );
+
+        v.handle_crossterm(mouse_down(right, asst_y));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+        v.handle_crossterm(mouse_down(0, user_y.saturating_sub(1)));
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(user)),
+            "clicking the first-user top corner selects it even from another message"
+        );
     }
 
     #[test]
@@ -13727,6 +13922,44 @@ Untracked files:
         assert_eq!(cell_symbol(&v, right, body_y - 1), "┐");
         assert_ne!(cell_symbol(&v, 0, header_y), "│");
         assert_ne!(cell_symbol(&v, right, header_y), "│");
+    }
+
+    #[test]
+    fn expanded_skill_title_stays_bright_when_user_is_selected() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
+        v.apply_event(&SessionEvent::SkillInvocationUpdated {
+            prompt_id: "p1".into(),
+            phase: None,
+            outcome: Some(InvocationOutcome::Succeeded),
+            display: Some(protocol::SkillInvocationDisplay {
+                version: 1,
+                name: "demo-skill".into(),
+                source: "project".into(),
+                base_directory: "/repo".into(),
+                original_input: "unique-skill-prompt".into(),
+                args_preview: String::new(),
+                body_preview: "# Demo\nbody".into(),
+                body_truncated: false,
+            }),
+            error: None,
+        });
+        let skill = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "load_skill"),
+        );
+        v.transcript.set_collapsed(skill, false);
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.draw().expect("draw");
+        let user = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-skill-prompt"),
+        );
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+        let title_y = find_row(&v, "demo-skill").expect("skill title");
+        assert_eq!(fg_of_text(&v, title_y, "demo-skill"), rgb(TOOL_PATH));
+        assert_eq!(fg_of_text(&v, title_y, "Skill"), rgb(FG));
     }
 
     #[test]
