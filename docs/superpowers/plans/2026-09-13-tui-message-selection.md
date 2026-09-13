@@ -87,6 +87,21 @@ fn user_and_assistant_are_interactive_system_and_worked_are_not() {
         tick(),
     );
 
+    assert!(
+        model
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::System { text, .. } if text == "sys-note")),
+        "fixture must actually contain System"
+    );
+    assert!(
+        model
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Worked { .. })),
+        "fixture must actually contain Worked"
+    );
+
     let mut cache = ScrollbackCache::new();
     cache.sync(&model, 80);
     let kinds: Vec<&str> = cache
@@ -178,7 +193,7 @@ fn scrollback_keys_navigate_fold_and_users() {
     v.handle_crossterm(key_code(KeyCode::Enter));
     assert!(matches!(
         v.transcript.entry(user_one),
-        Some(TranscriptEntry::User { .. })
+        Some(TranscriptEntry::User { skill: None, .. })
     ));
 
     v.handle_crossterm(key_code(KeyCode::Down));
@@ -247,12 +262,50 @@ fn tab_into_scrollback_selects_bottom_assistant() {
     assert_eq!(v.focus, Focus::Scrollback);
     assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
 }
+
+#[test]
+fn enter_toggles_skill_user_not_plain_user() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("plain-user");
+    v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
+    let _ = v.draw();
+    let plain = entry_id_of(&v, |e| {
+        matches!(e, TranscriptEntry::User { text, skill: None, .. } if text == "plain-user")
+    });
+    let skill = entry_id_of(&v, |e| {
+        matches!(e, TranscriptEntry::User { skill: Some(_), .. })
+    });
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(skill)));
+    assert!(matches!(
+        v.transcript.entry(skill),
+        Some(TranscriptEntry::User {
+            skill: Some(s),
+            ..
+        }) if s.collapsed
+    ));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(matches!(
+        v.transcript.entry(skill),
+        Some(TranscriptEntry::User {
+            skill: Some(s),
+            ..
+        }) if !s.collapsed
+    ));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(plain)));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(matches!(
+        v.transcript.entry(plain),
+        Some(TranscriptEntry::User { skill: None, .. })
+    ));
+}
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib -- user_and_assistant_are_interactive_system_and_worked_are_not scrollback_keys_navigate_fold_and_users tab_into_scrollback_selects_bottom_assistant --nocapture
+cargo test -p nanobuild --lib -- user_and_assistant_are_interactive_system_and_worked_are_not scrollback_keys_navigate_fold_and_users tab_into_scrollback_selects_bottom_assistant enter_toggles_skill_user_not_plain_user --nocapture
 ```
 
 Expected: FAIL。membership 测试拿不到 user/assistant；导航测试 Tab 仍落在 tool 而不是 `user-two`。
@@ -435,10 +488,15 @@ fn narrow_selected_user_bracket_sits_in_one_col_gutter() {
 
 #[test]
 fn zero_pad_omits_message_bracket() {
-    let mut v = TuiView::headless_for_test(7, 16);
+    let mut v = TuiView::headless_for_test(7, 24);
     v.echo_user("hi");
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
+    assert!(
+        v.transcript_area.height > 0,
+        "7x24 must keep a transcript row\n{}",
+        v.test_backend()
+    );
     let user_y = find_row(&v, "hi").expect("user");
     assert_ne!(cell_symbol(&v, 0, user_y), "[");
 }
@@ -458,6 +516,42 @@ fn wrapped_user_bracket_only_on_first_visible_body_line() {
         v.test_backend()
     );
     assert_eq!(cell_symbol(&v, 0, second), " ");
+}
+
+#[test]
+fn selected_assistant_draws_bracket_without_select_bg() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("prompt-one");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "unique-assistant-reply".into(),
+    });
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    let y = find_row(&v, "unique-assistant-reply").expect("assistant");
+    assert_eq!(cell_symbol(&v, 0, y), "[");
+    let buf = v.test_backend().buffer();
+    assert!(
+        (0..buf.area().width).all(|x| buf[(x, y)].bg != rgb(SELECT_BG)),
+        "assistant must not use SELECT_BG\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn selected_user_bracket_follows_first_visible_body_line() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    v.echo_user(&format!("unique-user-head {}", "word ".repeat(200)));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    assert!(
+        find_row(&v, "unique-user-head").is_none(),
+        "head must be scrolled off under follow\n{}",
+        v.test_backend()
+    );
+    let y = (v.transcript_area.y..v.transcript_area.bottom())
+        .find(|&row| buffer_row(&v, row).contains("word"))
+        .expect("visible wrap line");
+    assert_eq!(cell_symbol(&v, 0, y), "[");
 }
 
 #[test]
@@ -502,7 +596,7 @@ fn skill_user_bracket_stays_on_prompt_not_skill_header() {
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib -- selected_user_draws_bracket_in_left_inset input_focus_hides_message_bracket narrow_selected_user_bracket_sits_in_one_col_gutter zero_pad_omits_message_bracket wrapped_user_bracket_only_on_first_visible_body_line selected_tool_has_no_message_bracket skill_user_bracket_stays_on_prompt_not_skill_header --nocapture
+cargo test -p nanobuild --lib -- selected_user_draws_bracket_in_left_inset input_focus_hides_message_bracket narrow_selected_user_bracket_sits_in_one_col_gutter zero_pad_omits_message_bracket wrapped_user_bracket_only_on_first_visible_body_line selected_assistant_draws_bracket_without_select_bg selected_user_bracket_follows_first_visible_body_line selected_tool_has_no_message_bracket skill_user_bracket_stays_on_prompt_not_skill_header --nocapture
 ```
 
 Expected: FAIL（第 0 列仍是空格，没有 `[`）。
@@ -514,7 +608,7 @@ Expected: FAIL（第 0 列仍是空格，没有 `[`）。
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib -- selected_user_draws_bracket_in_left_inset input_focus_hides_message_bracket narrow_selected_user_bracket_sits_in_one_col_gutter zero_pad_omits_message_bracket wrapped_user_bracket_only_on_first_visible_body_line selected_tool_has_no_message_bracket skill_user_bracket_stays_on_prompt_not_skill_header wide_layout_leaves_gutter_and_rounded_input tui::
+cargo test -p nanobuild --lib -- selected_user_draws_bracket_in_left_inset input_focus_hides_message_bracket narrow_selected_user_bracket_sits_in_one_col_gutter zero_pad_omits_message_bracket wrapped_user_bracket_only_on_first_visible_body_line selected_assistant_draws_bracket_without_select_bg selected_user_bracket_follows_first_visible_body_line selected_tool_has_no_message_bracket skill_user_bracket_stays_on_prompt_not_skill_header wide_layout_leaves_gutter_and_rounded_input tui::
 ```
 
 Expected: PASS。默认 Input 焦点的 gutter 测试仍要求第 0 列空格。
@@ -608,7 +702,7 @@ fn jump_user_selects_the_landed_user() {
 }
 ```
 
-空列表：已有路径，不必新测。`scrollback_keys_navigate_fold_and_users` 底部的 `[`/`]` 滚动断言应继续过。
+空列表：已有路径，不必新测。`scrollback_keys_navigate_fold_and_users` 底部的 `[`/`]` 滚动断言应继续过。跳转仍按 **scroll 偏移**，不按当前 `selection`（Home 之后 `]` 才从顶部往下找）。
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -641,20 +735,23 @@ git commit -m "feat(tui): select the user entry after turn jump"
 
 | Spec | Task |
 | --- | --- |
-| User + Assistant 可选；System / Worked 不可选 | 1 |
+| User + Assistant 可选；System / Worked 不可选（entries 里先有这两条） | 1 |
 | ↑↓ 顺序；Tab 选 viewport 底部可交互块 | 1 |
-| 点击 User 正文选中、不折叠；Enter 对普通 User 空操作 | 1 |
-| `[` 在终端第 0 列；pad=2 / 1 / 0 | 2 |
-| 只画消息正文可见首行；续行空白 | 2 |
+| 点击 User 正文选中；Enter 对普通 User 保持 `skill: None`；skill User 仍折叠 | 1 |
+| `[` 在终端第 0 列；pad=2 / 1 / 0（7×24） | 2 |
+| User 与 Assistant 选中都画 `[`，无 `SELECT_BG` | 2 |
+| 只画消息正文可见首行；续行空白；首行滚出后跟可见行 | 2 |
 | Input 焦点不画 `[` | 2 |
 | 工具无 `[`、保留 `SELECT_BG` | 2 |
 | skill User：`[` 在正文，标题 `SELECT_BG` | 2 |
 | `[` 颜色 `DIM` | 2 |
-| `[`/`]` 跳完后选中该 User | 3 |
+| `[`/`]` 按 scroll 跳完后选中该 User（不调用 `select_target`） | 3 |
 | 不改 wrap / README / 复制 / 折叠 Assistant | 全程不碰 |
 
 ## Notes for the implementer
 
 - `draw_at` 的 `self.transcript_area` 在 `terminal.draw` **之后**才赋值。括号 y 必须用 `screen.transcript.y`。
-- `select_target` 不适合 `jump_user` 收尾，见 Task 3。
+- `select_target` 不适合 `jump_user` 收尾，见 Task 3。Spec 已改为写 `selection` + 条件 `reveal`。
+- `[`/`]` 按 viewport `scroll` 跳，不按当前选中条。
 - `wide_layout_leaves_gutter_and_rounded_input` 默认 Input 焦点，选中后的括号测试不要改它。
+- `selected_user_bracket_follows_first_visible_body_line` 若 80×12 仍能看见 `unique-user-head`，加大 `"word "` 重复次数或再降低高度。

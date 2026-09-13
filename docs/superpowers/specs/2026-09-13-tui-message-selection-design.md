@@ -36,7 +36,7 @@
 | 颜色 | `theme::DIM`（`#6A6A6A`），不加粗 | 截图是中性灰，不跟 `›`（DIM+BOLD）和正文抢 |
 | 工具选中 | 保持标题 `SELECT_BG` | 本次只补 message |
 | skill User | `[` 在用户正文；skill 标题仍 `SELECT_BG` | 正文是 message，标题是可折叠头 |
-| 跳回合 | `[`/`]` 滚完后 `select_target` | 否则跳到 User 时括号还停在工具上 |
+| 跳回合 | `[`/`]` 按 **scroll 偏移** 找下一条 User，滚完后写 `selection`；`follow == false` 时再 `reveal`。不调用完整 `select_target` | `select_target` 总会 `leave_follow`，会把最后一条 User 的 `return_to_bottom` 撤掉 |
 | 复制 / 折叠 | 不做 | 用户只要能选中；字母键仍回输入框 |
 
 ## 3. 选中模型
@@ -73,7 +73,7 @@ session replace 仍清 selection；条目消失走现有 `resolved_selection`。
 | 8–39 | 1 | `[` 紧贴内容（`[› …`） |
 | < 8 | 0 | 不画括号，选中状态仍在 |
 
-画在 transcript `Paragraph` **之后**，写 `buffer[(0, y)]`，`fg = theme::DIM`，`y = transcript_area.y + row`。`row` 是该条 **消息正文** 在当前 viewport 里的第一行（User 的 `›` 正文、Assistant 的 markdown 行）。skill 标题不算正文：正文滚出后只留 skill 的 `SELECT_BG`，不在 skill 行画 `[`。该条正文完全在屏外或 `pad == 0` 则不写。续行第 0 列保持 inset 空格。inset 底仍是 `Color::Reset`，`[` 不铺 `USER_BG`。
+画在 transcript `Paragraph` **之后**，写 `buffer[(0, y)]`，`fg = theme::DIM`。`y` 用**本帧** `screen.transcript.y + row`（`self.transcript_area` 在 `draw` 返回后才写回，不能用来算本帧坐标）。`row` 是该条 **消息正文** 在当前 viewport 里的第一行（User 的 `›` 正文、Assistant 的 markdown 行）。skill 标题不算正文：正文滚出后只留 skill 的 `SELECT_BG`，不在 skill 行画 `[`。首行滚出、后半截还在时，`[` 画在仍可见的那一行正文上。该条正文完全在屏外或 `pad == 0` 则不写。续行第 0 列保持 inset 空格。inset 底仍是 `Color::Reset`，`[` 不铺 `USER_BG`。
 
 不改 `render.rs` wrap，不往 User/Assistant 行里插前缀 span。
 
@@ -99,7 +99,7 @@ session replace 仍清 selection；条目消失走现有 `resolved_selection`。
 
 字母键仍跳回输入框。不增加 `y` 复制。
 
-**`[` / `]`**：仍按 `user_line_starts` 跳回合，跳完后 `select_target(Member(id))`。空列表空操作。只在 scrollback 焦点下有效。
+**`[` / `]`**：仍按 `user_line_starts` 相对 **当前 `scroll` 偏移** 跳回合，不按当前 `selection`。follow 在底部时 `[` 可能落到「`start < scroll` 的最后一条 User」，也就是自己——这是现有跳转语义，本次不改。滚完后 `selection = Member(id)`；若当时 `follow == false` 再 `reveal`。**不要**调用完整 `select_target`（它总是 `leave_follow_for_selection`，会把最后一条 User 的 `return_to_bottom` 撤掉）。空列表空操作。只在 scrollback 焦点下有效。
 
 PageUp / PageDown / Home / End 仍只滚 viewport，不改 selection。
 
@@ -111,7 +111,7 @@ PageUp / PageDown / Home / End 仍只滚 viewport，不改 selection。
 | --- | --- |
 | `crates/nanobuild/src/tui/scrollback.rs` | `interactive_targets` / `line_hit.interactive` |
 | `crates/nanobuild/src/tui/transcript.rs` | `interactive_ids()` 同一过滤 |
-| `crates/nanobuild/src/tui/app.rs` | 画 `[`；`jump_user` 之后 `select_target` |
+| `crates/nanobuild/src/tui/app.rs` | 画 `[`；`jump_user` 写 `selection`，`follow == false` 时 `reveal` |
 
 hits 随 `interactive == true` 自动进 `body_hits`，不必新 hit 类型。Enter / ←→ 对普通 message 已是空操作。
 
@@ -119,16 +119,18 @@ hits 随 `interactive == true` 自动进 `body_hits`，不必新 hit 类型。En
 
 先红后绿。
 
-- 一条 User + 一条 Assistant + 一条 Tool：`interactive_targets` 三个都在，顺序与 transcript 一致；夹一条 System 和一条 Worked 时后两者不在。
+- 一条 User + 一条 Assistant + 一条 Tool + System + Worked：先断言 `entries()` 里有 System 和 Worked，再断言 `interactive_targets` 只有前三个、顺序与 transcript 一致。
 - 80×24、scrollback 选中 User：`(0, user_y) == '['`，`(1, user_y) == ' '`，`(2, user_y) == '›'`，正文 `h` 仍在第 4 列；`USER_BG` 从内容区起。
+- 选中 Assistant：第 0 列 `'['`，该行没有 `SELECT_BG`。
 - 输入焦点：即使 `selection` 还在，第 0 列仍是空格。现有 `wide_layout_leaves_gutter_and_rounded_input` 在默认 Input 焦点下继续成立。
 - 20 列：`'['` 在第 0 列；User 的 `›` 在第 1 列（pad=1，内容区从第 1 列起）。
-- 宽 7：不画 `'['`。
+- 宽 7、高 24：transcript 仍有行；不画 `'['`。
 - 两行 User：括号只在该条可见的最上一行；续行第 0 列空格。
+- 长 User 首行滚出、后半截仍在：`'['` 画在仍可见的那一行正文上，不是消失。
 - 选中 Tool：工具行第 0 列空格，标题仍有 `SELECT_BG`。
 - Tab 进 scrollback：viewport 底部是 Assistant 时选中它。
-- 点击 User 正文：焦点 scrollback 且选中该条；Enter 不折叠。
-- `[` / `]`：滚到目标 User **并且** `selection` 是它。
+- 点击 User 正文：焦点 scrollback 且选中该条。Enter 对普通 User 保持 `skill: None`；对带 skill 的 User 仍折叠。
+- `[` / `]`：按 scroll 偏移跳到目标 User **并且** `selection` 是它。
 
 现有把 `interactive_ids()[0]` 当成「第一条工具」的测试，若 fixture 先 `echo_user`，下标会变成 User。按类型找，或先选中工具。
 
