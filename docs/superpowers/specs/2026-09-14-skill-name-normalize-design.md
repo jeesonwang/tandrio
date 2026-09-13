@@ -1,7 +1,7 @@
 # Skill 名加载时规范化
 
 日期：2026-09-14  
-状态：待审核  
+状态：已批准，实施中  
 范围：Skill 发现/解析/查找时的 `name` 处理；`[skills].disabled`、slash、`load_skill` 的按名匹配。  
 参考：Grok Build `normalize_skill_name`（`crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs`）。Codex 运行时不 slugify、原样保留 Title Case；本变更不对齐 Codex 标识符。  
 修订：`2026-09-08-mcp-skills-design.md` 的 S2 名字规则，以及 README / README.zh-CN 的 `name` 行。叠层规格 `2026-09-11-tui-mcps-skills-overlay-design.md` §4.2 用 `Presentations` 当 `InvalidName` 的示例作废。

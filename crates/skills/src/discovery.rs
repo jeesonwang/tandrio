@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::SkillCatalog;
 use crate::config::SkillsConfig;
-use crate::parse::{hash_bytes, parse_skill_with_diagnostics};
+use crate::parse::{hash_bytes, normalize_skill_name, parse_skill_with_diagnostics};
 use crate::types::{
     SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_SKILLS, MAX_SKILL_DEPTH,
     MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES,
@@ -420,10 +420,14 @@ fn resolve_catalog(
         )));
     }
 
-    let disabled: HashSet<&str> = disabled.iter().map(String::as_str).collect();
+    let disabled: HashSet<String> = disabled
+        .iter()
+        .map(|name| normalize_skill_name(name))
+        .filter(|name| !name.is_empty())
+        .collect();
     let mut skills = BTreeMap::new();
     for (name, mut candidate) in winners {
-        if disabled.contains(name.as_str()) {
+        if disabled.contains(&name) {
             candidate.info.enabled = false;
         }
         skills.insert(name, candidate.info);

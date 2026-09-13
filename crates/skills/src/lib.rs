@@ -10,7 +10,7 @@ pub use catalog::SkillCatalog;
 pub use config::SkillsConfig;
 pub use discovery::{discover, DiscoveryRoots};
 pub use load::{load_prepared, load_skill, prepare_skill_call, PreparedSkillCall};
-pub use parse::parse_skill;
+pub use parse::{normalize_skill_name, parse_skill};
 pub use template::expand_template;
 pub use types::{
     InvocationSource, LoadedSkill, SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo,

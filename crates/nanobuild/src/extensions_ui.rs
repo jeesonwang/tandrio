@@ -268,9 +268,9 @@ mod tests {
             argument_hint: None,
         };
         let diag = SkillDiagnostic {
-            path: PathBuf::from("/Users/me/.agents/skills/presentations/SKILL.md"),
+            path: PathBuf::from("/Users/me/.agents/skills/日本語/SKILL.md"),
             kind: SkillDiagnosticKind::InvalidName,
-            message: "invalid skill name 'Presentations'".into(),
+            message: "invalid skill name '日本語'".into(),
         };
         let cwd = PathBuf::from("/repo");
         let home = PathBuf::from("/Users/me");

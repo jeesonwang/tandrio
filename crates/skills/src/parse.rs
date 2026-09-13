@@ -47,7 +47,7 @@ pub(crate) fn parse_skill_with_diagnostics(
     let normalized = normalize_text(text);
     let (frontmatter, body) = split_frontmatter(&normalized)?;
     let mut diagnostics = Vec::new();
-    let mut name = None;
+    let mut raw_name = None;
     let mut description = None;
     let mut user_invocable = true;
     let mut disable_model_invocation = false;
@@ -58,11 +58,9 @@ pub(crate) fn parse_skill_with_diagnostics(
         diagnostics.extend(field_diagnostics(path, &mapping));
         if mapping_get(&mapping, "name").is_some() {
             let value = optional_string(&mapping, "name")?.unwrap_or_default();
-            if value.is_empty() {
-                return Err(SkillError::InvalidName("empty skill name".into()));
+            if !value.is_empty() {
+                raw_name = Some(value);
             }
-            validate_name(&value)?;
-            name = Some(value);
         }
         match optional_string(&mapping, "description")? {
             None => {}
@@ -85,10 +83,7 @@ pub(crate) fn parse_skill_with_diagnostics(
             .filter(|value| !value.is_empty());
     }
 
-    let name = match name {
-        Some(name) => name,
-        None => fallback_name(path)?,
-    };
+    let name = select_skill_name(raw_name.as_deref(), path)?;
     let description = match description {
         Some(description) => description,
         None => {
@@ -223,14 +218,43 @@ fn optional_bool(mapping: &Mapping, key: &str) -> Result<Option<bool>, SkillErro
     }
 }
 
-fn validate_name(name: &str) -> Result<(), SkillError> {
-    if is_valid_skill_name(name) {
-        Ok(())
-    } else {
-        Err(SkillError::InvalidName(format!(
-            "invalid skill name '{name}'"
-        )))
+pub fn normalize_skill_name(name: &str) -> String {
+    let mut result = String::with_capacity(name.len());
+    for c in name.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && result.ends_with('-') {
+            continue;
+        }
+        result.push(c);
     }
+    result.trim_matches('-').to_string()
+}
+
+fn select_skill_name(frontmatter: Option<&str>, path: &Path) -> Result<String, SkillError> {
+    let dir_raw = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    for raw in [frontmatter, dir_raw].into_iter().flatten() {
+        let normalized = normalize_skill_name(raw);
+        if is_valid_skill_name(&normalized) {
+            return Ok(normalized);
+        }
+    }
+    if frontmatter.is_none() && dir_raw.is_none() {
+        return Err(SkillError::InvalidName(
+            "skill name is missing and path has no directory".into(),
+        ));
+    }
+    let raw = frontmatter.or(dir_raw).unwrap_or("");
+    Err(SkillError::InvalidName(format!(
+        "invalid skill name '{raw}'"
+    )))
 }
 
 fn is_valid_skill_name(name: &str) -> bool {
@@ -241,18 +265,6 @@ fn is_valid_skill_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn fallback_name(path: &Path) -> Result<String, SkillError> {
-    let name = path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            SkillError::InvalidName("skill name is missing and path has no directory".into())
-        })?;
-    validate_name(name)?;
-    Ok(name.to_string())
 }
 
 fn first_paragraph(body: &str) -> String {

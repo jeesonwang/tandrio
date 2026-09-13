@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::parse::normalize_skill_name;
 use crate::types::{
     SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_MODEL_LISTING_BYTES,
 };
@@ -29,15 +30,23 @@ impl SkillCatalog {
     }
 
     pub fn resolve(&self, name: &str) -> Result<&SkillInfo, SkillError> {
-        match self.skills.get(name) {
+        let key = normalize_skill_name(name);
+        if key.is_empty() {
+            return Err(SkillError::NotFound(name.to_string()));
+        }
+        match self.skills.get(&key) {
             Some(skill) if skill.enabled => Ok(skill),
-            Some(_) => Err(SkillError::Disabled(name.to_string())),
-            None => Err(SkillError::NotFound(name.to_string())),
+            Some(_) => Err(SkillError::Disabled(key)),
+            None => Err(SkillError::NotFound(key)),
         }
     }
 
     pub fn get(&self, name: &str) -> Option<&SkillInfo> {
-        self.skills.get(name)
+        let key = normalize_skill_name(name);
+        if key.is_empty() {
+            return None;
+        }
+        self.skills.get(&key)
     }
 
     pub fn skills(&self) -> impl Iterator<Item = &SkillInfo> {
@@ -73,7 +82,11 @@ impl SkillCatalog {
 
     pub fn with_skill_enabled(&self, name: &str, enabled: bool) -> Self {
         let mut next = self.clone();
-        if let Some(skill) = next.skills.get_mut(name) {
+        let key = normalize_skill_name(name);
+        if key.is_empty() {
+            return next;
+        }
+        if let Some(skill) = next.skills.get_mut(&key) {
             skill.enabled = enabled;
         }
         next
@@ -196,5 +209,40 @@ mod tests {
         assert!(cat.get("on").unwrap().enabled); // 原 catalog 不变
         assert!(next.user_invocable("on").is_none());
         assert!(!next.has_model_invocable());
+    }
+
+    #[test]
+    fn lookup_normalizes_query() {
+        let mut catalog = SkillCatalog::default();
+        catalog.skills.insert(
+            "presentations".into(),
+            info("presentations", "slides", true, false),
+        );
+        assert_eq!(
+            catalog.get("Presentations").map(|s| s.name.as_str()),
+            Some("presentations")
+        );
+        assert!(catalog.resolve("Presentations").is_ok());
+        assert!(catalog.user_invocable("Presentations").is_some());
+        let off = catalog.with_skill_enabled("Presentations", false);
+        assert!(!off.get("presentations").unwrap().enabled);
+        assert!(matches!(
+            catalog.resolve("!!!"),
+            Err(SkillError::NotFound(name)) if name == "!!!"
+        ));
+        assert!(catalog.get("!!!").is_none());
+    }
+
+    #[test]
+    fn resolve_disabled_uses_canonical_name() {
+        let mut catalog = SkillCatalog::default();
+        catalog.skills.insert(
+            "presentations".into(),
+            info("presentations", "slides", false, false),
+        );
+        assert!(matches!(
+            catalog.resolve("Presentations"),
+            Err(SkillError::Disabled(name)) if name == "presentations"
+        ));
     }
 }
