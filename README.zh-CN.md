@@ -303,7 +303,7 @@ disable-model-invocation: false
 
 | Frontmatter | 默认 | 含义 |
 | --- | --- | --- |
-| `name` | 父目录名 | `1..=64` 个 `[a-z0-9-]`，首尾不能是 `-`。 |
+| `name` | 父目录名 | 先规范化再校验：`1..=64` 个 `[a-z0-9-]`，首尾不能是 `-`。ASCII 转小写；空格/下划线/其它非 `[a-z0-9]` 变成连字符。缺省或规范化后非法时用父目录名（同样规范化）。 |
 | `description` | 正文第一个非标题段落 | 实际必填；空正文/空描述无效。最多 512 个 Unicode 字符。 |
 | `user-invocable` | `true` | `/skills <name>` 和 `/<name>` 是否可用。 |
 | `disable-model-invocation` | `false` | `true` 时不进模型目录，也不走 `load_skill`。 |

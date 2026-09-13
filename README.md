@@ -303,7 +303,7 @@ Use ${SKILL_DIR}/references/checklist.md if it exists.
 
 | Frontmatter | Default | Meaning |
 | --- | --- | --- |
-| `name` | parent directory | `1..=64` chars of `[a-z0-9-]`, not starting or ending with `-`. |
+| `name` | parent directory | Slugified then checked: `1..=64` chars of `[a-z0-9-]`, not starting or ending with `-`. ASCII is lowercased; spaces/underscores/other non `[a-z0-9]` become hyphens. Missing or invalid `name` uses the parent directory (also slugified). |
 | `description` | first non-heading paragraph | Required in practice; empty body/description is invalid. Truncated to 512 Unicode characters. |
 | `user-invocable` | `true` | Whether `/skills <name>` and `/<name>` work. |
 | `disable-model-invocation` | `false` | `true` hides it from the model catalog and from `load_skill`. |
