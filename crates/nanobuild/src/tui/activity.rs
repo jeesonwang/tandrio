@@ -183,11 +183,6 @@ fn body_expanded(entries: &[TranscriptEntry], id: EntryId) -> bool {
             collapsed,
             ..
         } if *entry_id == id => !*collapsed,
-        TranscriptEntry::User {
-            id: entry_id,
-            skill: Some(skill),
-            ..
-        } if *entry_id == id => !skill.collapsed,
         _ => false,
     })
 }
@@ -221,8 +216,8 @@ mod tests {
     use std::time::Instant;
 
     use chrono::Local;
-    use shell::{SessionEvent, TurnOutcome};
     use protocol::InvocationOutcome;
+    use shell::{SessionEvent, TurnOutcome};
 
     use super::super::transcript::{EntryId, TranscriptEntry, TranscriptModel};
     use super::*;
@@ -335,9 +330,6 @@ mod tests {
                 | TranscriptEntry::Tool {
                     collapsed: flag, ..
                 } => *flag = collapsed,
-                TranscriptEntry::User {
-                    skill: Some(skill), ..
-                } => skill.collapsed = collapsed,
                 _ => {}
             }
         }

@@ -1015,22 +1015,43 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     }
     trans = trans.saturating_add(extra);
 
-    stack_screen(
-        LayoutMode::Normal,
-        w,
+    with_header_transcript_gap(
+        stack_screen(
+            LayoutMode::Normal,
+            w,
+            h,
+            [
+                header,
+                trans,
+                card,
+                confirmation,
+                cue,
+                toast,
+                status,
+                input,
+                footer,
+            ],
+        ),
         h,
-        [
-            header,
-            trans,
-            card,
-            confirmation,
-            cue,
-            toast,
-            status,
-            input,
-            footer,
-        ],
     )
+}
+
+fn with_header_transcript_gap(mut screen: ScreenLayout, height: u16) -> ScreenLayout {
+    if screen.mode != LayoutMode::Normal {
+        return screen;
+    }
+    if outer_vpad(height) == 0 {
+        return screen;
+    }
+    if screen.header.height == 0 || screen.transcript.height <= 1 {
+        return screen;
+    }
+    if screen.transcript.y != screen.header.bottom() {
+        return screen;
+    }
+    screen.transcript.y = screen.transcript.y.saturating_add(1);
+    screen.transcript.height = screen.transcript.height.saturating_sub(1);
+    screen
 }
 
 fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) -> ScreenLayout {
@@ -1373,6 +1394,24 @@ mod tests {
     }
 
     #[test]
+    fn allocate_screen_gaps_header_from_transcript_when_tall() {
+        let wide = allocate_screen(req(80, 24));
+        assert_eq!(wide.header.height, 1);
+        assert!(wide.transcript.height > 1);
+        assert_eq!(
+            wide.transcript.y,
+            wide.header.bottom().saturating_add(1),
+            "Grok leaves one row between the status/header bar and scrollback"
+        );
+        let short = allocate_screen(req(20, 6));
+        assert_eq!(
+            short.transcript.y,
+            short.header.bottom(),
+            "short terminals keep header flush with transcript"
+        );
+    }
+
+    #[test]
     fn allocate_screen_adds_vertical_pad_when_tall() {
         let wide = allocate_screen(req(80, 24));
         assert_eq!(wide.header.y, 1);
@@ -1673,16 +1712,28 @@ mod tests {
                                         0
                                     };
                                     let mut y = vpad;
+                                    let mut after_header = false;
                                     for part in parts {
                                         if part.height == 0 {
                                             continue;
                                         }
+                                        if after_header
+                                            && vpad > 0
+                                            && screen.header.height > 0
+                                            && part.y == y.saturating_add(1)
+                                        {
+                                            y = y.saturating_add(1);
+                                        }
+                                        after_header = false;
                                         assert_eq!(
                                             part.y, y,
                                             "stack gap/overlap at y={y} vs {}",
                                             part.y
                                         );
                                         y = y.saturating_add(part.height);
+                                        if part.y == screen.header.y && screen.header.height > 0 {
+                                            after_header = true;
+                                        }
                                     }
                                 }
                             }

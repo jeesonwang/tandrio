@@ -86,6 +86,7 @@ pub fn load_prepared(prepared: &PreparedSkillCall) -> Result<LoadedSkill, SkillE
         source,
         base_directory,
         content,
+        raw_markdown: text.to_string(),
     })
 }
 

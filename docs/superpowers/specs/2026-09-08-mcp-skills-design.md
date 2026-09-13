@@ -262,15 +262,15 @@ clear 清历史并重建扩展；resume 重新发现与连接；rewind 沿现有
 
 | 入口 | 默认展示 | 展开详情 | 身份 |
 | --- | --- | --- | --- |
-| 模型 load_skill | `Skill · review · 已加载`，失败显示实际终态 | 来源、base_directory、参数与正文预览 | 模型 call_id |
-| 用户 `/skill review` 或 `/review` | 原始命令和 Skill 加载摘要；正文默认折叠 | 同上，作为用户记录的可折叠详情 | prompt_id，不能伪造 tool call |
+| 模型 load_skill | `Skill {name}`（失败才带终态词） | SKILL.md 文件视图：行号 + 语法高亮，含 YAML | 模型 call_id |
+| 用户 `/skills <name>` 或 `/<name>` | 独立 User 行（原始命令）+ 独立 Skill 工具卡 | 同上；TUI 拆成两条，历史仍是一条 UserItem | TUI Tool `skill:{prompt_id}`，不伪造 ToolResult |
 | MCP 工具 | `MCP · docs / search · 状态`，默认折叠 | 参数、文本/JSON 结果、错误、截断与远端结果未知说明 | 模型 call_id，server/tool 来自宿主 origin |
 
-Skill 的“已加载”只表示正文已进入上下文，不能代表其要求的任务执行完成。后续 MCP/bash/read 等仍是独立工具调用，不按时间邻接虚构父子关系。MCP 和 Skill 记录均打断本地 Read/List/Search 活动组；后续真实本地读取可以形成新的活动组。远端只读 hint 不改变这一规则。
+成功标题不再写「已加载」。加载只表示正文已进入模型上下文，不能代表任务完成。后续 MCP/bash/read 等仍是独立工具调用，不按时间邻接虚构父子关系。MCP 和 Skill 记录均打断本地 Read/List/Search 活动组；后续真实本地读取可以形成新的活动组。远端只读 hint 不改变这一规则。
 
 模型加载沿 ToolResult.display 保存 SkillDisplay；MCP 沿同字段保存 McpDisplay。UserItem 增加可选 skill_invocation，content 保留完整模型正文，元数据保存原始 slash、来源和预览。所有展示快照带版本、总计最多 16 KiB，并有截断标记；不重复保存全部正文。types 层定义 User 展示类型，不能依赖 tools 形成依赖环。UI 元数据不发送给任何 provider，不参与权限判断。
 
-用户提交立即回显原始命令，再按 prompt_id 更新加载状态，不追加第二条用户消息。未知名/加载失败/排队取消不产生伪造的成功 UserItem、不发模型请求；当前 UI 显示关联命令的失败通知，首期这些未入历史的通知不跨 resume 保留。成功项从保存的展示快照恢复，不解析正文分隔符、不访问当前 Skill 文件。旧 UserItem 没有元数据时维持原样展示。
+用户提交立即回显原始命令，并插入一张独立 Skill 工具卡（TUI `load_skill`，`call_id = skill:{prompt_id}`）；按 prompt_id 更新该卡。历史仍是一条带 `skill_invocation` 的 UserItem，不伪造 ToolResult。未知名/加载失败/排队取消不产生伪造的成功 UserItem、不发模型请求；当前 UI 显示关联命令的失败通知，首期这些未入历史的通知不跨 resume 保留。成功项从保存的展示快照恢复，不解析正文分隔符、不访问当前 Skill 文件。展示快照是原始 SKILL.md（含 YAML，最多 16 KiB）；模型正文仍是去 frontmatter 并展开模板后的 content。旧 UserItem 没有元数据时维持原样展示。
 
 ### U2 所有调用路径有可见终态
 

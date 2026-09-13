@@ -15,7 +15,7 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     }
 }
 
-fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
+pub(crate) fn render_display(display: &ReadDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
     let rows = content_rows(display);
     let highlighted_rows = highlight_file_lines(Path::new(&display.path), &rows);

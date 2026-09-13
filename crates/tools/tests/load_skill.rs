@@ -9,13 +9,13 @@ use skills::{
     discover, load_prepared, prepare_skill_call, DiscoveryRoots, InvocationSource, SkillsConfig,
     MAX_SKILL_ARGS_BYTES,
 };
+use tokio_util::sync::CancellationToken;
 use tools::{
     is_auto_allow, AtomicPermission, LoadSkillTool, PermissionDecision, PermissionGrant,
     PermissionHandle, PermissionPolicy, PermissionRule, PrepareError, PreparedInvocation,
     ReadGuardPhase, ReadPathGuard, RegistrationAccess, RuleAction, RuleTool, SessionPolicy,
     ToolAccess, ToolBridge, ToolContext, ToolDisplayData, ToolOrigin, ToolRunResult,
 };
-use tokio_util::sync::CancellationToken;
 
 struct CountingPermission {
     inner: AtomicPermission,
@@ -166,22 +166,13 @@ async fn invoke_through_permission(
             permission.requests.load(Ordering::SeqCst),
         );
     }
-    let forced_ask = matches!(
-        evaluated.verdict,
-        Some(tools::PolicyVerdict::Ask(_))
-    ) && !permission.bypass();
+    let forced_ask =
+        matches!(evaluated.verdict, Some(tools::PolicyVerdict::Ask(_))) && !permission.bypass();
     let auto = !forced_ask
         && (is_auto_allow("load_skill")
             || permission.bypass()
-            || matches!(
-                evaluated.verdict,
-                Some(tools::PolicyVerdict::Allow)
-            ));
-    let decision = if matches!(
-        evaluated.verdict,
-        Some(tools::PolicyVerdict::Allow)
-    ) || auto
-    {
+            || matches!(evaluated.verdict, Some(tools::PolicyVerdict::Allow)));
+    let decision = if matches!(evaluated.verdict, Some(tools::PolicyVerdict::Allow)) || auto {
         PermissionDecision::Allow
     } else {
         permission.request("load_skill", "review", None).await
@@ -196,13 +187,11 @@ async fn invoke_through_permission(
         panic!("expected PreparedInvocation::Skill");
     };
     let ctx = test_ctx(cwd)
-        .with_read_phase(ReadGuardPhase::Execute(
-            tools::ApprovedAccessSet::for_call(
-                "c1",
-                "load_skill",
-                &evaluated.ask_matches,
-            ),
-        ))
+        .with_read_phase(ReadGuardPhase::Execute(tools::ApprovedAccessSet::for_call(
+            "c1",
+            "load_skill",
+            &evaluated.ask_matches,
+        )))
         .with_guards(
             Some(ReadPathGuard::from_policy(&policy, cwd.to_path_buf())),
             None,
@@ -225,7 +214,7 @@ async fn bridge_loads_skill_body_and_base_directory() {
         )
         .await;
     assert!(out.ok, "{}", out.prompt_text);
-    assert_eq!(out.summary, "Skill · review · 已加载");
+    assert_eq!(out.summary, "Skill review");
     assert!(out.prompt_text.contains("Review the diff."));
     assert!(out.prompt_text.contains("HEAD~1"));
     assert!(out.prompt_text.contains("Base directory:"));

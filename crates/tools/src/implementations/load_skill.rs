@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use skills::{
     load_prepared, prepare_skill_call, InvocationSource, LoadedSkill, PreparedSkillCall,
     SkillCatalog, SkillError,
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
 
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 use crate::{
-    bounded_display_text, sanitize_display_text, SkillDisplay, ToolDisplayData,
-    TOOL_DISPLAY_VERSION,
+    bounded_display_text, sanitize_display_text, skill_header_summary, SkillDisplay,
+    ToolDisplayData, TOOL_DISPLAY_VERSION,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -83,8 +83,8 @@ impl Tool for LoadSkillTool {
 
 fn loaded_result(loaded: LoadedSkill, args: &str) -> ToolRunResult {
     let (args_preview, _) = bounded_display_text(args);
-    let (body_preview, body_truncated) = bounded_display_text(&loaded.content);
-    let summary = format!("Skill · {} · 已加载", loaded.name);
+    let (body_preview, body_truncated) = bounded_display_text(&loaded.raw_markdown);
+    let summary = skill_header_summary(&loaded.name, "");
     let prompt_text = format!(
         "Skill: {}\nSource: {}\nBase directory: {}\n\n{}",
         loaded.name,

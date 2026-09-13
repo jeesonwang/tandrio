@@ -1,23 +1,21 @@
 use std::sync::{Arc, Mutex};
 
 use chat::{rewind::CheckpointTaint, ChatError};
-use sampler::{
-    estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent,
-};
-use skills::{
-    load_prepared, prepare_skill_call, InvocationSource, LoadedSkill, PreparedSkillCall, SkillError,
-};
-use tools::{
-    bounded_display_text, sanitize_display_text, PermissionDecision, PolicyVerdict, ToolAccess,
-    TOOL_DISPLAY_VERSION,
-};
 use protocol::{
     validate_provider_state_limits, ConversationItem, ConversationResponse, InvocationOutcome,
     InvocationPhase, SkillInvocationDisplay, UserItem,
 };
+use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
+use skills::{
+    load_prepared, prepare_skill_call, InvocationSource, LoadedSkill, PreparedSkillCall, SkillError,
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
+use tools::{
+    bounded_display_text, sanitize_display_text, PermissionDecision, PolicyVerdict, ToolAccess,
+    TOOL_DISPLAY_VERSION,
+};
 
 use super::mentions::{attach_mentions, AttachSkip};
 use super::stationarity::{
@@ -158,7 +156,7 @@ fn skill_invocation_display(
     original_input: &str,
 ) -> SkillInvocationDisplay {
     let (args_preview, _) = bounded_display_text(args);
-    let (body_preview, body_truncated) = bounded_display_text(&loaded.content);
+    let (body_preview, body_truncated) = bounded_display_text(&loaded.raw_markdown);
     SkillInvocationDisplay {
         version: TOOL_DISPLAY_VERSION,
         name: sanitize_display_text(&loaded.name),
@@ -866,17 +864,15 @@ mod tests {
 
     use agent::AgentDefinition;
     use chat::ChatStateHandle;
-    use sampler::{
-        scripted_handle, scripted_handle_with_limits, SamplingEvent, ScriptedResponse,
-    };
-    use tools::AtomicPermission;
     use protocol::{
         ApiBackend, AssistantItem, BackendToolCallItem, ConversationItem, ConversationResponse,
         ProviderRawItem, ProviderScope, ReasoningItem, TokenUsage, UsageCompleteness,
         MAX_PROVIDER_ITEM_BYTES,
     };
+    use sampler::{scripted_handle, scripted_handle_with_limits, SamplingEvent, ScriptedResponse};
     use tokio::sync::oneshot;
     use tokio::time::timeout;
+    use tools::AtomicPermission;
 
     use crate::{AgentHost, SessionCommand, SessionEvent, SessionWiring, TurnOutcome};
 

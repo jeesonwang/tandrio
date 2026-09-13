@@ -4,15 +4,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Local;
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
+use chrono::Local;
 use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
-use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SessionEvent, SessionWiring};
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
+use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SessionEvent, SessionWiring};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
@@ -271,20 +271,24 @@ fn identities(model: &TranscriptModel) -> Vec<String> {
         .entries()
         .iter()
         .filter_map(|entry| match entry {
-            TranscriptEntry::User { text, skill, .. } => Some(format!(
-                "user:{text}:{}",
-                skill.as_ref().map(|s| s.name.as_str()).unwrap_or("")
-            )),
+            TranscriptEntry::User { text, .. } => Some(format!("user:{text}")),
             TranscriptEntry::Tool {
                 call_id,
                 name,
                 summary,
                 status,
+                display,
                 ..
             } => {
                 let call_id = call_id.clone().unwrap_or_default();
                 if call_id.is_empty() {
                     None
+                } else if name == "load_skill" && call_id.starts_with("skill:") {
+                    let skill_name = match display {
+                        Some(tools::ToolDisplayData::Skill(skill)) => skill.name.as_str(),
+                        _ => "",
+                    };
+                    Some(format!("tool:user-skill:{skill_name}:{summary}:{status:?}"))
                 } else {
                     Some(format!("tool:{call_id}:{name}:{summary}:{status:?}"))
                 }
@@ -453,7 +457,8 @@ async fn model_load_skill_then_mcp_allow_matches_replay() {
             .iter()
             .any(|line| line.contains("assistant:allowed-answer")));
         let text = rendered(&guard, 80);
-        assert!(text.contains("Skill · review · 已加载"), "{text}");
+        assert!(text.contains("Skill review"), "{text}");
+        assert!(!text.contains("已加载"), "{text}");
         assert!(text.contains("MCP · docs"), "{text}");
         identities(&guard)
     };
@@ -473,10 +478,7 @@ async fn model_load_skill_then_mcp_allow_matches_replay() {
     replay.replace_items(&items);
     assert_eq!(live, identities(&replay));
     let replay_text = rendered(&replay, 80);
-    assert!(
-        replay_text.contains("Skill · review · 已加载"),
-        "{replay_text}"
-    );
+    assert!(replay_text.contains("Skill review"), "{replay_text}");
     assert!(replay_text.contains("MCP · docs"), "{replay_text}");
     assert!(serde_json::to_string(&items)
         .unwrap()
@@ -546,7 +548,12 @@ async fn user_slash_skill_matches_replay() {
         let ids = identities(&guard);
         assert!(
             ids.iter()
-                .any(|line| line.starts_with("user:/skills review src:review")),
+                .any(|line| line.starts_with("user:/skills review src")),
+            "{ids:?}"
+        );
+        assert!(
+            ids.iter()
+                .any(|line| line.starts_with("tool:user-skill:review:")),
             "{ids:?}"
         );
         let text = rendered(&guard, 80);

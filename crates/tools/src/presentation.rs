@@ -8,7 +8,6 @@ pub const TOOL_DISPLAY_VERSION: u32 = 1;
 pub const MCP_STATUS_RUNNING: &str = "执行中";
 pub const MCP_UNKNOWN_RESULT: &str = "远端结果未知：远程工具可能已执行，并未被撤销";
 pub const MCP_REWIND_NOTE: &str = "外部操作无法由 /rewind 撤销";
-pub const SKILL_STATUS_LOADED: &str = "已加载";
 pub const SKILL_STATUS_LOADING: &str = "加载中";
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
@@ -91,13 +90,18 @@ pub fn mcp_header_summary(server: &str, tool: &str, status: &str) -> String {
 
 pub fn skill_status_label(outcome: InvocationOutcome) -> &'static str {
     match outcome {
-        InvocationOutcome::Succeeded => SKILL_STATUS_LOADED,
+        InvocationOutcome::Succeeded => "",
         other => mcp_status_label(other),
     }
 }
 
 pub fn skill_header_summary(name: &str, status: &str) -> String {
-    format!("Skill · {} · {status}", sanitize_display_text(name))
+    let name = sanitize_display_text(name);
+    if status.is_empty() {
+        format!("Skill {name}")
+    } else {
+        format!("Skill {name}  {status}")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -706,14 +710,12 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        assert_eq!(skill_header_summary("review", ""), "Skill review");
         assert_eq!(
-            skill_header_summary("review", SKILL_STATUS_LOADED),
-            "Skill · review · 已加载"
+            skill_header_summary("review", SKILL_STATUS_LOADING),
+            "Skill review  加载中"
         );
-        assert_eq!(
-            skill_status_label(InvocationOutcome::Succeeded),
-            SKILL_STATUS_LOADED
-        );
+        assert_eq!(skill_status_label(InvocationOutcome::Succeeded), "");
 
         let dirty = SkillDisplay {
             version: 1,

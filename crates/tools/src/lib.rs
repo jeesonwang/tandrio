@@ -28,9 +28,6 @@ pub use bridge::{BashRegistry, ToolBridge};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
 pub use implementations::load_skill::LoadSkillTool;
-pub use skills::{
-    InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError,
-};
 pub use paths::{
     canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
 };
@@ -46,7 +43,7 @@ pub use presentation::{
     ListDisplay, ListRow, McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay, SearchGroup,
     SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
     ToolDisplayStatus, MAX_DISPLAY_BYTES, MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT,
-    SKILL_STATUS_LOADED, SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
+    SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
     history_summary, permission_preview, permission_preview_for, plain_text_preview,
@@ -64,6 +61,7 @@ pub use rules::{
 };
 pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, ShellState};
+pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use tasks::{BackgroundTask, KillOutcome, TaskRegistry, TaskSnapshot, TaskStatus};
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, MutationIntent, SnapshotObserver, Tool,

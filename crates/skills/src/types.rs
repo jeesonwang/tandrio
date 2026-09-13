@@ -20,7 +20,10 @@ pub struct LoadedSkill {
     pub name: String,
     pub source: String,
     pub base_directory: PathBuf,
+    /// Frontmatter-stripped, template-expanded body for the model.
     pub content: String,
+    /// Raw SKILL.md (including YAML) for TUI file view.
+    pub raw_markdown: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

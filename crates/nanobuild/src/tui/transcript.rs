@@ -11,8 +11,8 @@ use shell::{SessionEvent, TurnOutcome};
 use tools::{
     history_summary, mcp_header_summary, mcp_status_label, sanitize_display_text,
     sanitize_restored_display, sanitize_skill_display, skill_header_summary, skill_status_label,
-    ListRow, SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES, SKILL_STATUS_LOADED,
-    SKILL_STATUS_LOADING,
+    ListRow, SkillDisplay, ToolDisplayData, MAX_DISPLAY_BYTES, SKILL_STATUS_LOADING,
+    TOOL_DISPLAY_VERSION,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -44,23 +44,12 @@ pub enum SystemKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UserSkillState {
-    pub name: String,
-    pub collapsed: bool,
-    pub phase: Option<InvocationPhase>,
-    pub outcome: Option<InvocationOutcome>,
-    pub display: Option<SkillInvocationDisplay>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranscriptEntry {
     User {
         id: EntryId,
         text: String,
         time: Option<String>,
         prompt_id: Option<String>,
-        skill: Option<UserSkillState>,
     },
     Assistant {
         id: EntryId,
@@ -112,10 +101,7 @@ impl TranscriptEntry {
     pub(crate) fn is_interactive(&self) -> bool {
         matches!(
             self,
-            Self::User { .. }
-                | Self::Assistant { .. }
-                | Self::Thought { .. }
-                | Self::Tool { .. }
+            Self::User { .. } | Self::Assistant { .. } | Self::Thought { .. } | Self::Tool { .. }
         )
     }
 }
@@ -201,12 +187,6 @@ impl TranscriptModel {
                 *flag = collapsed;
                 true
             }
-            Some(TranscriptEntry::User {
-                skill: Some(skill), ..
-            }) if skill.collapsed != collapsed => {
-                skill.collapsed = collapsed;
-                true
-            }
             _ => false,
         };
         if changed {
@@ -219,12 +199,6 @@ impl TranscriptModel {
             Some(TranscriptEntry::Thought { collapsed, .. })
             | Some(TranscriptEntry::Tool { collapsed, .. }) => {
                 *collapsed = !*collapsed;
-                true
-            }
-            Some(TranscriptEntry::User {
-                skill: Some(skill), ..
-            }) => {
-                skill.collapsed = !skill.collapsed;
                 true
             }
             _ => false,
@@ -242,7 +216,6 @@ impl TranscriptModel {
             text: text.to_string(),
             time: Some(format_timestamp(now)),
             prompt_id: None,
-            skill: None,
         });
     }
 
@@ -254,22 +227,10 @@ impl TranscriptModel {
         now: DateTime<Local>,
     ) {
         if self.user_skill_index(prompt_id).is_some() {
-            if let Some(TranscriptEntry::User { text, skill, .. }) = self.user_skill_mut(prompt_id)
-            {
+            if let Some(TranscriptEntry::User { text, .. }) = self.user_skill_mut(prompt_id) {
                 *text = original_input.to_string();
-                if let Some(skill) = skill.as_mut() {
-                    skill.name = name.to_string();
-                } else {
-                    *skill = Some(UserSkillState {
-                        name: name.to_string(),
-                        collapsed: true,
-                        phase: Some(InvocationPhase::Preparing),
-                        outcome: None,
-                        display: None,
-                        error: None,
-                    });
-                }
             }
+            self.upsert_user_skill_tool(prompt_id, name, None, None, None);
             self.bump_revision();
             return;
         }
@@ -279,15 +240,8 @@ impl TranscriptModel {
             text: original_input.to_string(),
             time: Some(format_timestamp(now)),
             prompt_id: Some(prompt_id.to_string()),
-            skill: Some(UserSkillState {
-                name: name.to_string(),
-                collapsed: true,
-                phase: Some(InvocationPhase::Preparing),
-                outcome: None,
-                display: None,
-                error: None,
-            }),
         });
+        self.upsert_user_skill_tool(prompt_id, name, None, None, None);
     }
 
     pub fn apply_event(&mut self, event: &SessionEvent, now: DateTime<Local>, tick: Instant) {
@@ -431,20 +385,18 @@ impl TranscriptModel {
     ) {
         if call_id.is_none() && name == "load_skill" {
             if let Some(prompt_id) = self.running_prompt_id.clone() {
-                let pending_id = match self.user_skill_mut(&prompt_id) {
-                    Some(TranscriptEntry::User {
-                        id,
-                        skill: Some(skill),
-                        ..
-                    }) if skill.outcome.is_none() => {
-                        skill.phase = Some(InvocationPhase::AwaitingPermission);
-                        Some(*id)
+                let skill_id = user_skill_call_id(&prompt_id);
+                if let Some(index) = self.tool_index_by_call_id(&skill_id) {
+                    if matches!(
+                        self.entries.get(index),
+                        Some(TranscriptEntry::Tool {
+                            status: ToolStatus::Running,
+                            ..
+                        })
+                    ) {
+                        self.pending_permission = Some(self.entries[index].id());
+                        self.bump_revision();
                     }
-                    _ => None,
-                };
-                if let Some(id) = pending_id {
-                    self.pending_permission = Some(id);
-                    self.bump_revision();
                 }
             }
             return;
@@ -502,17 +454,6 @@ impl TranscriptModel {
             None => self.last_running_mut(),
         };
         match entry {
-            Some(TranscriptEntry::User {
-                skill: Some(skill), ..
-            }) => {
-                if skill.outcome.is_some() {
-                    return;
-                }
-                skill.phase = None;
-                skill.outcome = Some(InvocationOutcome::Denied);
-                skill.error = Some("permission denied".into());
-                failed = true;
-            }
             Some(TranscriptEntry::Tool {
                 name,
                 summary,
@@ -566,7 +507,7 @@ impl TranscriptModel {
                 | ConversationItem::SessionMeta(_) => {}
                 ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
-                    entries.push(user_entry_from_item(self.alloc_id(), user, now_local));
+                    push_user_item(&mut entries, || self.alloc_id(), user, now_local);
                 }
                 ConversationItem::Reasoning(item) => {
                     let text = match item.text.as_deref() {
@@ -635,7 +576,7 @@ impl TranscriptModel {
                             let label = match results.get(call.id.as_str()) {
                                 Some(result) => result.outcome.map(skill_status_label).unwrap_or(
                                     if result.ok == Some(true) {
-                                        SKILL_STATUS_LOADED
+                                        ""
                                     } else {
                                         "失败"
                                     },
@@ -910,48 +851,129 @@ impl TranscriptModel {
     fn apply_skill_invocation_updated(
         &mut self,
         prompt_id: &str,
-        phase: Option<InvocationPhase>,
+        _phase: Option<InvocationPhase>,
         outcome: Option<InvocationOutcome>,
         display: Option<SkillInvocationDisplay>,
         error: Option<String>,
     ) {
-        let Some(index) = self.user_skill_index(prompt_id) else {
+        if self.user_skill_index(prompt_id).is_none() {
             return;
-        };
-        let changed = match self.entries.get_mut(index) {
-            Some(TranscriptEntry::User { skill, text, .. }) => {
-                let Some(skill) = skill.as_mut() else {
-                    return;
-                };
-                if skill.outcome == Some(InvocationOutcome::Succeeded)
-                    && outcome.is_some()
-                    && outcome != Some(InvocationOutcome::Succeeded)
-                {
-                    return;
-                }
-                if let Some(display) = display {
-                    if !display.original_input.is_empty() {
-                        *text = display.original_input.clone();
-                    }
-                    if !display.name.is_empty() {
-                        skill.name = display.name.clone();
-                    }
-                    skill.display = Some(restore_skill_invocation(display));
-                }
-                if outcome.is_some() {
-                    skill.phase = None;
-                    skill.outcome = outcome;
-                } else {
-                    skill.phase = phase;
-                }
-                skill.error = error;
-                true
-            }
-            _ => false,
-        };
-        if changed {
-            self.bump_revision();
         }
+        if let Some(display) = display.as_ref() {
+            if !display.original_input.is_empty() {
+                if let Some(TranscriptEntry::User { text, .. }) = self.user_skill_mut(prompt_id) {
+                    *text = display.original_input.clone();
+                }
+            }
+        }
+        let name = display
+            .as_ref()
+            .map(|d| d.name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| match self.user_skill_tool(prompt_id) {
+                Some(TranscriptEntry::Tool {
+                    display: Some(ToolDisplayData::Skill(skill)),
+                    ..
+                }) => Some(skill.name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "skill".into());
+        self.upsert_user_skill_tool(prompt_id, &name, display, outcome, error);
+        self.bump_revision();
+    }
+
+    fn user_skill_tool(&self, prompt_id: &str) -> Option<&TranscriptEntry> {
+        let call_id = user_skill_call_id(prompt_id);
+        let index = self.tool_index_by_call_id(&call_id)?;
+        self.entries.get(index)
+    }
+
+    fn upsert_user_skill_tool(
+        &mut self,
+        prompt_id: &str,
+        name: &str,
+        display: Option<SkillInvocationDisplay>,
+        outcome: Option<InvocationOutcome>,
+        error: Option<String>,
+    ) {
+        let call_id = user_skill_call_id(prompt_id);
+        if let Some(index) = self.tool_index_by_call_id(&call_id) {
+            let Some(TranscriptEntry::Tool {
+                summary,
+                status,
+                display: stored_display,
+                output,
+                ..
+            }) = self.entries.get_mut(index)
+            else {
+                return;
+            };
+            if *status == ToolStatus::Ok
+                && outcome.is_some()
+                && outcome != Some(InvocationOutcome::Succeeded)
+            {
+                return;
+            }
+            if let Some(display) = display {
+                *stored_display = Some(ToolDisplayData::Skill(skill_display_from_invocation(
+                    &restore_skill_invocation(display),
+                )));
+            } else if stored_display.is_none() {
+                *stored_display = Some(empty_skill_display(name));
+            }
+            let skill_name = match stored_display {
+                Some(ToolDisplayData::Skill(skill)) => skill.name.clone(),
+                _ => name.to_string(),
+            };
+            if let Some(outcome) = outcome {
+                *status = tool_status_from_outcome(outcome);
+                *summary = skill_header_summary(&skill_name, skill_status_label(outcome));
+            } else {
+                *status = ToolStatus::Running;
+                *summary = skill_header_summary(&skill_name, SKILL_STATUS_LOADING);
+            }
+            *output = error.unwrap_or_default();
+            return;
+        }
+        let insert_at = self
+            .user_skill_index(prompt_id)
+            .map(|index| index + 1)
+            .unwrap_or(self.entries.len());
+        let id = self.alloc_id();
+        let status = match outcome {
+            None => ToolStatus::Running,
+            Some(InvocationOutcome::Succeeded) => ToolStatus::Ok,
+            Some(_) => ToolStatus::Failed,
+        };
+        let caption = match outcome {
+            None => SKILL_STATUS_LOADING,
+            Some(outcome) => skill_status_label(outcome),
+        };
+        let tool_display = match display {
+            Some(display) => ToolDisplayData::Skill(skill_display_from_invocation(
+                &restore_skill_invocation(display),
+            )),
+            None => empty_skill_display(name),
+        };
+        let skill_name = match &tool_display {
+            ToolDisplayData::Skill(skill) => skill.name.clone(),
+            _ => name.to_string(),
+        };
+        self.entries.insert(
+            insert_at,
+            TranscriptEntry::Tool {
+                id,
+                call_id: Some(call_id),
+                name: "load_skill".into(),
+                summary: skill_header_summary(&skill_name, caption),
+                output: error.unwrap_or_default(),
+                output_base_offset: 0,
+                output_truncated: false,
+                collapsed: true,
+                status,
+                display: Some(tool_display),
+            },
+        );
     }
 
     fn upsert_tool_mut(&mut self, call_id: &str, name: &str) -> Option<&mut TranscriptEntry> {
@@ -1274,11 +1296,12 @@ fn keep_started_display(stored: &Option<ToolDisplayData>) -> bool {
     )
 }
 
-fn user_entry_from_item(
-    id: EntryId,
+fn push_user_item(
+    entries: &mut Vec<TranscriptEntry>,
+    mut alloc_id: impl FnMut() -> EntryId,
     user: &protocol::UserItem,
     now_local: DateTime<Local>,
-) -> TranscriptEntry {
+) {
     let time = user
         .created_at
         .as_deref()
@@ -1286,29 +1309,65 @@ fn user_entry_from_item(
     match user.skill_invocation.as_ref() {
         Some(invocation) => {
             let restored = restore_skill_invocation(invocation.clone());
-            TranscriptEntry::User {
-                id,
-                text: restored.original_input.clone(),
+            let text = if restored.original_input.is_empty() {
+                user.content.clone()
+            } else {
+                restored.original_input.clone()
+            };
+            entries.push(TranscriptEntry::User {
+                id: alloc_id(),
+                text,
                 time,
                 prompt_id: None,
-                skill: Some(UserSkillState {
-                    name: restored.name.clone(),
-                    collapsed: true,
-                    phase: None,
-                    outcome: Some(InvocationOutcome::Succeeded),
-                    display: Some(restored),
-                    error: None,
-                }),
-            }
+            });
+            let call_id = restored_skill_call_id(user, entries.len() as u64);
+            entries.push(TranscriptEntry::Tool {
+                id: alloc_id(),
+                call_id: Some(call_id),
+                name: "load_skill".into(),
+                summary: skill_header_summary(&restored.name, ""),
+                output: String::new(),
+                output_base_offset: 0,
+                output_truncated: false,
+                collapsed: true,
+                status: ToolStatus::Ok,
+                display: Some(ToolDisplayData::Skill(skill_display_from_invocation(
+                    &restored,
+                ))),
+            });
         }
-        None => TranscriptEntry::User {
-            id,
-            text: user.content.clone(),
-            time,
-            prompt_id: None,
-            skill: None,
-        },
+        None => {
+            entries.push(TranscriptEntry::User {
+                id: alloc_id(),
+                text: user.content.clone(),
+                time,
+                prompt_id: None,
+            });
+        }
     }
+}
+
+fn user_skill_call_id(prompt_id: &str) -> String {
+    format!("skill:{prompt_id}")
+}
+
+fn restored_skill_call_id(user: &protocol::UserItem, fallback: u64) -> String {
+    match user.prompt_index {
+        Some(index) => format!("skill:restored:{index}"),
+        None => format!("skill:restored:{fallback}"),
+    }
+}
+
+fn empty_skill_display(name: &str) -> ToolDisplayData {
+    ToolDisplayData::Skill(SkillDisplay {
+        version: TOOL_DISPLAY_VERSION,
+        name: sanitize_display_text(name),
+        source: String::new(),
+        base_directory: String::new(),
+        args_preview: String::new(),
+        body_preview: String::new(),
+        body_truncated: false,
+    })
 }
 
 fn restore_skill_invocation(invocation: SkillInvocationDisplay) -> SkillInvocationDisplay {
@@ -1330,22 +1389,6 @@ fn restore_skill_invocation(invocation: SkillInvocationDisplay) -> SkillInvocati
         args_preview: skill.args_preview,
         body_preview: skill.body_preview,
         body_truncated: skill.body_truncated,
-    }
-}
-
-pub(crate) fn user_skill_summary(skill: &UserSkillState) -> String {
-    let status = match skill.outcome {
-        Some(outcome) => skill_status_label(outcome),
-        None => SKILL_STATUS_LOADING,
-    };
-    skill_header_summary(&skill.name, status)
-}
-
-pub(crate) fn user_skill_tool_status(skill: &UserSkillState) -> ToolStatus {
-    match skill.outcome {
-        Some(InvocationOutcome::Succeeded) => ToolStatus::Ok,
-        Some(_) => ToolStatus::Failed,
-        None => ToolStatus::Running,
     }
 }
 
@@ -4609,25 +4652,39 @@ mod tests {
             now(),
             tick(),
         );
-        let live = render_entry(&first.entries()[0], 80).join("\n");
-        assert!(live.contains("/review src"), "{live}");
-        assert!(live.contains("Skill · review · 已加载"), "{live}");
-        assert!(!live.contains(&body), "200 KiB body leaked on first show");
-        assert!(!live.contains(&preview), "collapsed showed body preview");
-        assert_eq!(first.entries().len(), 1);
+        assert_eq!(first.entries().len(), 2);
+        let live_user = render_entry(&first.entries()[0], 80).join("\n");
+        let live_skill = render_entry(&first.entries()[1], 80).join("\n");
+        assert!(live_user.contains("/review src"), "{live_user}");
+        assert!(!live_user.contains("Skill review"), "{live_user}");
+        assert!(live_skill.contains("Skill review"), "{live_skill}");
+        assert!(!live_skill.contains("已加载"), "{live_skill}");
+        assert!(
+            !live_skill.contains(&body),
+            "200 KiB body leaked on first show"
+        );
+        assert!(
+            !live_skill.contains(&preview),
+            "collapsed showed body preview"
+        );
 
         let mut replay = TranscriptModel::default();
         replay.replace_items(&[item]);
-        let restored = render_entry(&replay.entries()[0], 80).join("\n");
-        assert!(restored.contains("/review src"), "{restored}");
-        assert!(restored.contains("Skill · review · 已加载"), "{restored}");
+        assert_eq!(replay.entries().len(), 2);
+        let restored_user = render_entry(&replay.entries()[0], 80).join("\n");
+        let restored_skill = render_entry(&replay.entries()[1], 80).join("\n");
+        assert!(restored_user.contains("/review src"), "{restored_user}");
+        assert!(restored_skill.contains("Skill review"), "{restored_skill}");
         assert!(
-            !restored.contains(&body),
+            !restored_skill.contains(&body),
             "200 KiB body leaked after replace_items"
         );
-        assert!(!restored.contains(&preview), "collapsed replay showed body");
-        replay.set_collapsed(replay.entries()[0].id(), false);
-        let expanded = render_entry(&replay.entries()[0], 80).join("\n");
+        assert!(
+            !restored_skill.contains(&preview),
+            "collapsed replay showed body"
+        );
+        replay.set_collapsed(replay.entries()[1].id(), false);
+        let expanded = render_entry(&replay.entries()[1], 80).join("\n");
         assert!(expanded.contains("… truncated"), "{expanded}");
         let preview_chars = expanded.matches('P').count();
         assert!(
@@ -4642,14 +4699,12 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.replace_items(&[ConversationItem::user("plain user text")]);
         match &t.entries()[0] {
-            TranscriptEntry::User {
-                text, skill: None, ..
-            } => assert_eq!(text, "plain user text"),
+            TranscriptEntry::User { text, .. } => assert_eq!(text, "plain user text"),
             other => panic!("{other:?}"),
         }
         let rendered = render_entry(&t.entries()[0], 80).join("\n");
         assert!(rendered.contains("plain user text"), "{rendered}");
-        assert!(!rendered.contains("Skill ·"), "{rendered}");
+        assert!(!rendered.contains("Skill "), "{rendered}");
     }
 
     #[test]
@@ -4674,7 +4729,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "load_skill".into(),
-                summary: "Skill · review · 加载中".into(),
+                summary: "Skill review  加载中".into(),
                 display: Some(skill_tool_display("src", "", false)),
             },
             now(),
@@ -4686,7 +4741,7 @@ mod tests {
                 summary,
                 status: ToolStatus::Running,
                 ..
-            } => assert_eq!(summary, "Skill · review · 加载中"),
+            } => assert_eq!(summary, "Skill review  加载中"),
             other => panic!("{other:?}"),
         }
         let id = t.entries()[0].id();
@@ -4714,7 +4769,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*finished_id, id);
-                assert_eq!(summary, "Skill · review · 已加载");
+                assert_eq!(summary, "Skill review");
             }
             other => panic!("{other:?}"),
         }
@@ -4739,7 +4794,7 @@ mod tests {
             TranscriptEntry::Tool {
                 summary, status, ..
             } => {
-                assert_eq!(summary, "Skill · review · 已加载");
+                assert_eq!(summary, "Skill review");
                 assert_eq!(*status, ToolStatus::Ok);
             }
             other => panic!("{other:?}"),
@@ -4747,7 +4802,7 @@ mod tests {
         assert_eq!(t.entries().len(), 3);
         let rendered = render_entry(&t.entries()[0], 80).join("\n");
         assert!(rendered.contains("Check the diff."), "{rendered}");
-        assert!(rendered.contains("project"), "{rendered}");
+        assert!(!rendered.contains("来源"), "{rendered}");
         assert!(!rendered.contains("model failed later"), "{rendered}");
     }
 
@@ -4759,7 +4814,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "load_skill".into(),
-                summary: "Skill · review · 加载中".into(),
+                summary: "Skill review  加载中".into(),
                 display: Some(display.clone()),
             },
             now(),
@@ -4814,7 +4869,7 @@ mod tests {
                 },
             ) => {
                 assert_eq!(live_summary, replay_summary);
-                assert_eq!(live_summary, "Skill · review · 已加载");
+                assert_eq!(live_summary, "Skill review");
                 assert_eq!(live_display, replay_display);
                 assert!(*live_collapsed && *replay_collapsed);
             }
@@ -4844,8 +4899,8 @@ mod tests {
             now(),
             tick(),
         );
-        assert_eq!(t.entries().len(), 1);
-        let rendered = render_entry(&t.entries()[0], 80).join("\n");
+        assert_eq!(t.entries().len(), 2);
+        let rendered = render_entry(&t.entries()[1], 80).join("\n");
         assert!(rendered.contains("加载中"), "{rendered}");
         t.apply_event(
             &SessionEvent::SkillInvocationUpdated {
@@ -4858,8 +4913,8 @@ mod tests {
             now(),
             tick(),
         );
-        assert_eq!(t.entries().len(), 1);
-        let cancelled = render_entry(&t.entries()[0], 80).join("\n");
+        assert_eq!(t.entries().len(), 2);
+        let cancelled = render_entry(&t.entries()[1], 80).join("\n");
         assert!(cancelled.contains("取消"), "{cancelled}");
         assert!(!cancelled.contains("加载中"), "{cancelled}");
         t.apply_event(
@@ -4869,10 +4924,12 @@ mod tests {
             now(),
             tick(),
         );
-        match &t.entries()[0] {
-            TranscriptEntry::User {
-                skill: Some(skill), ..
-            } => assert_eq!(skill.outcome, Some(InvocationOutcome::Cancelled)),
+        match &t.entries()[1] {
+            TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                summary,
+                ..
+            } => assert!(summary.contains("取消"), "{summary}"),
             other => panic!("{other:?}"),
         }
     }
@@ -4885,18 +4942,16 @@ mod tests {
         invocation.body_preview = "body\u{001b}[0m".into();
         let mut t = TranscriptModel::default();
         t.replace_items(&[user_skill_item("STORED_BODY\u{0001}".into(), invocation)]);
-        match &t.entries()[0] {
-            TranscriptEntry::User { text, skill, .. } => {
+        match t.entries() {
+            [TranscriptEntry::User { text, .. }, TranscriptEntry::Tool { display, .. }] => {
                 assert_eq!(text, "/review src\u{0007}");
-                assert_eq!(skill.as_ref().unwrap().name, "review");
-                assert!(!skill
-                    .as_ref()
-                    .unwrap()
-                    .display
-                    .as_ref()
-                    .unwrap()
-                    .body_preview
-                    .contains('\u{1b}'));
+                match display {
+                    Some(ToolDisplayData::Skill(skill)) => {
+                        assert_eq!(skill.name, "review");
+                        assert!(!skill.body_preview.contains('\u{1b}'));
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
             other => panic!("{other:?}"),
         }
@@ -4919,37 +4974,40 @@ mod tests {
             tick(),
         );
         t.echo_skill_user("pB", "beta", "/skill beta", now());
-        assert_eq!(t.entries().len(), 2);
+        assert_eq!(t.entries().len(), 4);
 
         t.set_permission_ask("load_skill", "Read skill alpha");
         assert_eq!(
             t.entries().len(),
-            2,
-            "Ask must update the running skill row, not push a Tool card"
+            4,
+            "Ask must bind the running skill card, not push another Tool"
         );
         match t.entries() {
             [TranscriptEntry::User {
                 prompt_id: Some(a_id),
                 text: a_text,
-                skill: Some(skill_a),
+                ..
+            }, TranscriptEntry::Tool {
+                status: status_a,
+                call_id: Some(call_a),
                 ..
             }, TranscriptEntry::User {
                 prompt_id: Some(b_id),
-                skill: Some(skill_b),
                 ..
+            }, TranscriptEntry::Tool {
+                status: status_b, ..
             }] => {
                 assert_eq!(a_id, "pA");
                 assert_eq!(b_id, "pB");
                 assert_eq!(a_text, "/skill alpha");
-                assert_eq!(skill_a.phase, Some(InvocationPhase::AwaitingPermission));
-                assert_eq!(skill_a.outcome, None);
-                assert_ne!(skill_b.phase, Some(InvocationPhase::AwaitingPermission));
-                assert_eq!(skill_b.outcome, None);
+                assert_eq!(call_a, "skill:pA");
+                assert_eq!(*status_a, ToolStatus::Running);
+                assert_eq!(*status_b, ToolStatus::Running);
             }
             other => panic!("{other:?}"),
         }
         let rendered_a = render_entry(&t.entries()[0], 80).join("\n");
-        let rendered_b = render_entry(&t.entries()[1], 80).join("\n");
+        let rendered_b = render_entry(&t.entries()[2], 80).join("\n");
         assert!(rendered_a.contains("/skill alpha"), "{rendered_a}");
         assert_eq!(
             rendered_a.matches("/skill alpha").count(),
@@ -4964,23 +5022,28 @@ mod tests {
         t.permission_resolved(false);
         assert_eq!(
             t.entries().len(),
-            2,
-            "deny must keep the two User rows and not add a Tool card"
+            4,
+            "deny must keep the user+skill pairs and not add another Tool"
         );
         match t.entries() {
             [TranscriptEntry::User {
                 prompt_id: Some(a_id),
-                skill: Some(skill_a),
+                ..
+            }, TranscriptEntry::Tool {
+                status: status_a,
+                summary: summary_a,
                 ..
             }, TranscriptEntry::User {
                 prompt_id: Some(b_id),
-                skill: Some(skill_b),
                 ..
+            }, TranscriptEntry::Tool {
+                status: status_b, ..
             }] => {
                 assert_eq!(a_id, "pA");
                 assert_eq!(b_id, "pB");
-                assert_eq!(skill_a.outcome, Some(InvocationOutcome::Denied));
-                assert_eq!(skill_b.outcome, None);
+                assert_eq!(*status_a, ToolStatus::Failed);
+                assert!(summary_a.contains("拒绝"), "{summary_a}");
+                assert_eq!(*status_b, ToolStatus::Running);
             }
             other => panic!("{other:?}"),
         }
@@ -4996,23 +5059,29 @@ mod tests {
             tick(),
         );
         only.set_permission_ask("load_skill", "Read skill alpha");
-        assert_eq!(only.entries().len(), 1);
+        assert_eq!(only.entries().len(), 2);
         only.permission_resolved(false);
         assert_eq!(
             only.entries().len(),
-            1,
-            "deny/cancel must not push a fake load_skill Tool card"
+            2,
+            "deny/cancel must not push an extra load_skill Tool card"
         );
-        match &only.entries()[0] {
-            TranscriptEntry::User {
-                skill: Some(skill), ..
-            } => assert_eq!(skill.outcome, Some(InvocationOutcome::Denied)),
+        match &only.entries()[1] {
+            TranscriptEntry::Tool {
+                status: ToolStatus::Failed,
+                summary,
+                ..
+            } => assert!(summary.contains("拒绝"), "{summary}"),
             other => panic!("{other:?}"),
         }
-        let denied = render_entry(&only.entries()[0], 80).join("\n");
-        assert!(denied.contains("/skill alpha"), "{denied}");
-        assert_eq!(denied.matches("/skill alpha").count(), 1, "{denied}");
-        assert!(!denied.contains("load_skill"), "{denied}");
+        let denied_user = render_entry(&only.entries()[0], 80).join("\n");
+        assert!(denied_user.contains("/skill alpha"), "{denied_user}");
+        assert_eq!(
+            denied_user.matches("/skill alpha").count(),
+            1,
+            "{denied_user}"
+        );
+        assert!(!denied_user.contains("load_skill"), "{denied_user}");
 
         let mut empty = TranscriptModel::default();
         empty.set_permission_ask("load_skill", "Read skill missing");

@@ -15,9 +15,6 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use mcp::McpServerStatus;
-use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
-use shell::SessionEvent;
-use skills::{SkillDiagnostic, SkillInfo};
 use protocol::ConversationItem;
 use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
@@ -27,6 +24,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
+use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
+use shell::SessionEvent;
+use skills::{SkillDiagnostic, SkillInfo};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
@@ -2914,11 +2914,7 @@ impl TuiView {
         } else {
             None
         };
-        let box_cells = self.message_selection_box_cells(
-            offset,
-            page as usize,
-            screen.transcript,
-        );
+        let box_cells = self.message_selection_box_cells(offset, page as usize, screen.transcript);
 
         self.terminal.draw(move |f| {
             let area = f.area();
@@ -3177,7 +3173,6 @@ impl TuiView {
         transcript: Rect,
     ) -> Vec<(u16, u16, &'static str)> {
         const V: &str = "│";
-        const DASH: &str = "┆";
         const TL: &str = "┌";
         const TR: &str = "┐";
         const BL: &str = "└";
@@ -3210,13 +3205,13 @@ impl TuiView {
             return Vec::new();
         };
 
-        let top_clipped = first == 0
+        let continues_above = first == 0
             && offset > 0
             && self
                 .scrollback
                 .line_hit(offset - 1)
                 .is_some_and(|hit| hit.target == selection);
-        let bottom_clipped = last + 1 == height
+        let continues_below = last + 1 == height
             && self
                 .scrollback
                 .line_hit(offset.saturating_add(height))
@@ -3227,37 +3222,20 @@ impl TuiView {
         let mut cells = Vec::new();
         for row in first..=last {
             let y = transcript.y.saturating_add(row as u16);
-            let ch = if (row == first && top_clipped) || (row == last && bottom_clipped) {
-                DASH
-            } else {
-                V
-            };
-            cells.push((left_x, y, ch));
-            cells.push((right_x, y, ch));
+            cells.push((left_x, y, V));
+            cells.push((right_x, y, V));
         }
-        if !top_clipped && first > 0 {
-            let above = first - 1;
-            if self
-                .scrollback
-                .line_hit(offset.saturating_add(above))
-                .is_none()
-            {
-                let y = transcript.y.saturating_add(above as u16);
-                cells.push((left_x, y, TL));
-                cells.push((right_x, y, TR));
-            }
+        let first_y = transcript.y.saturating_add(first as u16);
+        let last_y = transcript.y.saturating_add(last as u16);
+        if !continues_above && first_y > 0 {
+            let y = first_y - 1;
+            cells.push((left_x, y, TL));
+            cells.push((right_x, y, TR));
         }
-        if !bottom_clipped && last + 1 < height {
-            let below = last + 1;
-            if self
-                .scrollback
-                .line_hit(offset.saturating_add(below))
-                .is_none()
-            {
-                let y = transcript.y.saturating_add(below as u16);
-                cells.push((left_x, y, BL));
-                cells.push((right_x, y, BR));
-            }
+        if !continues_below {
+            let y = last_y.saturating_add(1);
+            cells.push((left_x, y, BL));
+            cells.push((right_x, y, BR));
         }
         cells
     }
@@ -3307,9 +3285,9 @@ impl TuiView {
                 continue;
             }
             let rect = Rect {
-                x: area.x,
+                x: 0,
                 y: area.y.saturating_add(row as u16),
-                width: area.width,
+                width: self.width.max(1),
                 height: 1,
             };
             if hit.interactive_header {
@@ -3781,9 +3759,6 @@ impl TuiView {
         match self.transcript.entry(id) {
             Some(TranscriptEntry::Thought { collapsed, .. })
             | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
-            Some(TranscriptEntry::User {
-                skill: Some(skill), ..
-            }) => Some(skill.collapsed),
             _ => None,
         }
     }
@@ -4119,12 +4094,8 @@ impl SessionView for TuiView {
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
         state.command = match &preview.display {
-            Some(tools::ToolDisplayData::Execute(display)) => {
-                Some(display.command.clone())
-            }
-            Some(tools::ToolDisplayData::Mcp(mcp))
-                if !mcp.arguments_preview.is_empty() =>
-            {
+            Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
+            Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
                 Some(mcp.arguments_preview.clone())
             }
             _ => None,
@@ -5900,17 +5871,15 @@ mod tests {
             output_truncated: false,
             collapsed: true,
             status: ToolStatus::Ok,
-            display: Some(tools::ToolDisplayData::Edit(
-                tools::EditDisplay {
-                    path: "/workspace/progress.md".into(),
-                    kind: tools::EditKind::Update,
-                    hunks: vec![],
-                    additions: 6,
-                    deletions: 1,
-                    line_count: None,
-                    preview: None,
-                },
-            )),
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "/workspace/progress.md".into(),
+                kind: tools::EditKind::Update,
+                hunks: vec![],
+                additions: 6,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+            })),
         };
         let rows = crate::tui::render::render_entry_painted(&entry, 80);
         assert_eq!(rows.len(), 1);
@@ -7442,33 +7411,31 @@ mod tests {
         let mut preview = tools::PermissionPreview {
             call_id: "edit-ui".into(),
             summary: "src/main.rs".into(),
-            display: Some(tools::ToolDisplayData::Edit(
-                tools::EditDisplay {
-                    path: "src/main.rs".into(),
-                    kind: tools::EditKind::Update,
-                    additions: 1,
-                    deletions: 1,
-                    line_count: None,
-                    preview: None,
-                    hunks: vec![tools::DiffHunk {
-                        header: "@@ -1 +1 @@".into(),
-                        lines: vec![
-                            tools::DiffLine {
-                                old_line: Some(1),
-                                new_line: None,
-                                kind: tools::DiffLineKind::Delete,
-                                text: "old_value".into(),
-                            },
-                            tools::DiffLine {
-                                old_line: None,
-                                new_line: Some(1),
-                                kind: tools::DiffLineKind::Insert,
-                                text: "new_value".into(),
-                            },
-                        ],
-                    }],
-                },
-            )),
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "src/main.rs".into(),
+                kind: tools::EditKind::Update,
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+                hunks: vec![tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![
+                        tools::DiffLine {
+                            old_line: Some(1),
+                            new_line: None,
+                            kind: tools::DiffLineKind::Delete,
+                            text: "old_value".into(),
+                        },
+                        tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: tools::DiffLineKind::Insert,
+                            text: "new_value".into(),
+                        },
+                    ],
+                }],
+            })),
         };
         v.set_permission_preview("search_replace", &preview);
         v.draw().unwrap();
@@ -7483,14 +7450,12 @@ mod tests {
         v.update_text_selection(x + 8, preview_y);
         assert!(v.text_selection.is_some_and(|s| s.dragging));
         if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
-            edit.hunks[0]
-                .lines
-                .extend((2..60).map(|i| tools::DiffLine {
-                    old_line: None,
-                    new_line: Some(i),
-                    kind: tools::DiffLineKind::Insert,
-                    text: format!("long_diff_{i}"),
-                }));
+            edit.hunks[0].lines.extend((2..60).map(|i| tools::DiffLine {
+                old_line: None,
+                new_line: Some(i),
+                kind: tools::DiffLineKind::Insert,
+                text: format!("long_diff_{i}"),
+            }));
         }
         let mut v = TuiView::headless_for_test(100, 30);
         v.set_permission_preview("search_replace", &preview);
@@ -7520,33 +7485,31 @@ mod tests {
         tools::PermissionPreview {
             call_id: "edit-cancel".into(),
             summary: path.into(),
-            display: Some(tools::ToolDisplayData::Edit(
-                tools::EditDisplay {
-                    path: path.into(),
-                    kind: tools::EditKind::Update,
-                    additions: 1,
-                    deletions: 1,
-                    line_count: None,
-                    preview: None,
-                    hunks: vec![tools::DiffHunk {
-                        header: "@@ -1 +1 @@".into(),
-                        lines: vec![
-                            tools::DiffLine {
-                                old_line: Some(1),
-                                new_line: None,
-                                kind: tools::DiffLineKind::Delete,
-                                text: "old_value".into(),
-                            },
-                            tools::DiffLine {
-                                old_line: None,
-                                new_line: Some(1),
-                                kind: tools::DiffLineKind::Insert,
-                                text: "new_value".into(),
-                            },
-                        ],
-                    }],
-                },
-            )),
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: path.into(),
+                kind: tools::EditKind::Update,
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+                hunks: vec![tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![
+                        tools::DiffLine {
+                            old_line: Some(1),
+                            new_line: None,
+                            kind: tools::DiffLineKind::Delete,
+                            text: "old_value".into(),
+                        },
+                        tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: tools::DiffLineKind::Insert,
+                            text: "new_value".into(),
+                        },
+                    ],
+                }],
+            })),
         }
     }
 
@@ -7655,25 +7618,23 @@ mod tests {
         let preview = tools::PermissionPreview {
             call_id: "edit-ui".into(),
             summary: "src/main.rs".into(),
-            display: Some(tools::ToolDisplayData::Edit(
-                tools::EditDisplay {
-                    path: "src/main.rs".into(),
-                    kind: tools::EditKind::Update,
-                    additions: 1,
-                    deletions: 1,
-                    line_count: None,
-                    preview: None,
-                    hunks: vec![tools::DiffHunk {
-                        header: "@@ -1 +1 @@".into(),
-                        lines: vec![tools::DiffLine {
-                            old_line: None,
-                            new_line: Some(1),
-                            kind: tools::DiffLineKind::Insert,
-                            text: "new_value".into(),
-                        }],
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "src/main.rs".into(),
+                kind: tools::EditKind::Update,
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+                hunks: vec![tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![tools::DiffLine {
+                        old_line: None,
+                        new_line: Some(1),
+                        kind: tools::DiffLineKind::Insert,
+                        text: "new_value".into(),
                     }],
-                },
-            )),
+                }],
+            })),
         };
         let mut edit = TuiView::headless_for_test(100, 30);
         edit.set_permission_preview("search_replace", &preview);
@@ -7697,12 +7658,10 @@ mod tests {
                     .map(|i| format!("desc-line-{i}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                display: Some(tools::ToolDisplayData::Execute(
-                    tools::ExecuteDisplay {
-                        command: "unique-approved-command".into(),
-                        task_id: None,
-                    },
-                )),
+                display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                    command: "unique-approved-command".into(),
+                    task_id: None,
+                })),
             },
         );
         v.draw().unwrap();
@@ -7723,43 +7682,39 @@ mod tests {
         let mut preview = tools::PermissionPreview {
             call_id: "edit-ui".into(),
             summary: "src/main.rs".into(),
-            display: Some(tools::ToolDisplayData::Edit(
-                tools::EditDisplay {
-                    path: "src/main.rs".into(),
-                    kind: tools::EditKind::Update,
-                    additions: 1,
-                    deletions: 1,
-                    line_count: None,
-                    preview: None,
-                    hunks: vec![tools::DiffHunk {
-                        header: "@@ -1 +1 @@".into(),
-                        lines: vec![
-                            tools::DiffLine {
-                                old_line: Some(1),
-                                new_line: None,
-                                kind: tools::DiffLineKind::Delete,
-                                text: "old_value".into(),
-                            },
-                            tools::DiffLine {
-                                old_line: None,
-                                new_line: Some(1),
-                                kind: tools::DiffLineKind::Insert,
-                                text: "new_value".into(),
-                            },
-                        ],
-                    }],
-                },
-            )),
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "src/main.rs".into(),
+                kind: tools::EditKind::Update,
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+                hunks: vec![tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![
+                        tools::DiffLine {
+                            old_line: Some(1),
+                            new_line: None,
+                            kind: tools::DiffLineKind::Delete,
+                            text: "old_value".into(),
+                        },
+                        tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: tools::DiffLineKind::Insert,
+                            text: "new_value".into(),
+                        },
+                    ],
+                }],
+            })),
         };
         if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
-            edit.hunks[0]
-                .lines
-                .extend((2..60).map(|i| tools::DiffLine {
-                    old_line: None,
-                    new_line: Some(i),
-                    kind: tools::DiffLineKind::Insert,
-                    text: format!("long_diff_{i}"),
-                }));
+            edit.hunks[0].lines.extend((2..60).map(|i| tools::DiffLine {
+                old_line: None,
+                new_line: Some(i),
+                kind: tools::DiffLineKind::Insert,
+                text: format!("long_diff_{i}"),
+            }));
         }
         let mut v = TuiView::headless_for_test(100, 30);
         v.set_permission_preview("search_replace", &preview);
@@ -9925,7 +9880,7 @@ mod tests {
     }
 
     fn header_y(v: &TuiView) -> u16 {
-        v.transcript_area.y.saturating_sub(1)
+        super::super::card::outer_vpad(v.height)
     }
 
     fn row_above_input(v: &TuiView) -> (u16, String) {
@@ -12407,12 +12362,10 @@ Untracked files:
     fn wheel_down_through_bash_blocks_reaches_bottom_without_bouncing() {
         let mut v = TuiView::headless_for_test(150, 16);
         for i in 0..12 {
-            let display = Some(tools::ToolDisplayData::Execute(
-                tools::ExecuteDisplay {
-                    command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
-                    task_id: None,
-                },
-            ));
+            let display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
+                task_id: None,
+            }));
             v.apply_event(&SessionEvent::ToolStarted {
                 call_id: format!("wheel-{i}"),
                 name: "bash".into(),
@@ -13339,6 +13292,21 @@ Untracked files:
         v.test_backend().buffer().area().width.saturating_sub(1)
     }
 
+    fn assert_no_dashed_box(v: &TuiView) {
+        let buf = v.test_backend().buffer();
+        let right = box_right_x(v);
+        for y in 0..buf.area().height {
+            for x in [0, right] {
+                assert_ne!(
+                    buf[(x, y)].symbol(),
+                    "┆",
+                    "selection box must stay solid, dashed at ({x},{y})\n{}",
+                    v.test_backend()
+                );
+            }
+        }
+    }
+
     #[test]
     fn wide_layout_leaves_gutter_and_rounded_input() {
         let mut v = TuiView::headless_for_test(80, 24);
@@ -13371,6 +13339,7 @@ Untracked files:
     #[test]
     fn selected_user_draws_box_in_insets() {
         let mut v = TuiView::headless_for_test(80, 24);
+        v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
         v.echo_user("hello-gutter");
         v.draw().expect("draw");
         let user_y = find_row(&v, "hello-gutter").expect("user");
@@ -13390,14 +13359,32 @@ Untracked files:
         assert_eq!(buf[(2, user_y)].bg, rgb(USER_BG));
         assert_ne!(buf[(0, user_y)].bg, rgb(USER_BG));
         assert_ne!(buf[(right, user_y)].bg, rgb(USER_BG));
-        if user_y > 0 {
-            assert_ne!(
-                cell_symbol(&v, 0, user_y - 1),
-                "┌",
-                "first transcript user has no gap above; do not paint on header\n{}",
-                v.test_backend()
-            );
-        }
+        assert!(
+            user_y > 0,
+            "first user must have a row above for Grok corners"
+        );
+        assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+        assert_eq!(cell_symbol(&v, right, user_y - 1), "┐");
+        assert!(
+            buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"),
+            "header stays on its own row\n{}",
+            v.test_backend()
+        );
+        assert_ne!(
+            cell_symbol(&v, 0, header_y(&v)),
+            "┌",
+            "selection box must not wrap the branch/cwd header\n{}",
+            v.test_backend()
+        );
+        assert!(
+            user_y > header_y(&v) + 1,
+            "one blank row between header and first query\n{}",
+            v.test_backend()
+        );
+        let below = user_y + 1;
+        assert_eq!(cell_symbol(&v, 0, below), "└");
+        assert_eq!(cell_symbol(&v, right, below), "┘");
+        assert_no_dashed_box(&v);
     }
 
     #[test]
@@ -13427,6 +13414,9 @@ Untracked files:
         assert_eq!(cell_symbol(&v, 0, user_y), "│");
         assert_eq!(cell_symbol(&v, 19, user_y), "│");
         assert_eq!(cell_symbol(&v, 1, user_y), "›");
+        assert!(user_y > 0);
+        assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+        assert_eq!(cell_symbol(&v, 19, user_y - 1), "┐");
     }
 
     #[test]
@@ -13459,6 +13449,9 @@ Untracked files:
         let right = box_right_x(&v);
         assert_eq!(cell_symbol(&v, 0, first), "│");
         assert_eq!(cell_symbol(&v, right, first), "│");
+        assert!(first > 0);
+        assert_eq!(cell_symbol(&v, 0, first - 1), "┌");
+        assert_eq!(cell_symbol(&v, right, first - 1), "┐");
         let second = first + 1;
         assert!(
             buffer_row(&v, second).contains("word"),
@@ -13467,6 +13460,7 @@ Untracked files:
         );
         assert_eq!(cell_symbol(&v, 0, second), "│");
         assert_eq!(cell_symbol(&v, right, second), "│");
+        assert_no_dashed_box(&v);
     }
 
     #[test]
@@ -13495,10 +13489,11 @@ Untracked files:
             "assistant must not use SELECT_BG\n{}",
             v.test_backend()
         );
+        assert_no_dashed_box(&v);
     }
 
     #[test]
-    fn selected_user_box_uses_dashed_when_head_scrolled_off() {
+    fn selected_user_box_stays_solid_when_head_scrolled_off() {
         let mut v = TuiView::headless_for_test(80, 12);
         v.echo_user(&format!("unique-user-head {}", "word ".repeat(200)));
         v.handle_crossterm(key_code(KeyCode::Tab));
@@ -13514,9 +13509,168 @@ Untracked files:
             .find(|&row| buffer_row(&v, row).contains("word"))
             .expect("visible wrap line");
         let right = box_right_x(&v);
-        assert_eq!(cell_symbol(&v, 0, y), "┆");
-        assert_eq!(cell_symbol(&v, right, y), "┆");
+        assert_eq!(cell_symbol(&v, 0, y), "│");
+        assert_eq!(cell_symbol(&v, right, y), "│");
         assert_ne!(cell_symbol(&v, 0, y), "┌");
+        assert_no_dashed_box(&v);
+    }
+
+    #[test]
+    fn selected_last_user_flush_with_viewport_bottom_closes_box() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        for i in 0..20 {
+            v.echo_user(&format!("pad-user-{i}"));
+        }
+        v.echo_user("unique-last-user");
+        v.draw().expect("layout");
+        let last = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-last-user"),
+        );
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("selected");
+        let page = v.transcript_area.height as usize;
+        let (start, len) = v.scrollback.entry_span(last).expect("last user span");
+        let last_body = start + len - 1;
+        v.follow = false;
+        v.scroll = last_body.saturating_add(1).saturating_sub(page);
+        v.draw().expect("flush");
+        let y = find_row(&v, "unique-last-user").expect("last user visible");
+        assert_eq!(
+            y,
+            v.transcript_area.bottom() - 1,
+            "last body must sit on the last transcript row\n{}",
+            v.test_backend()
+        );
+        let right = box_right_x(&v);
+        assert_eq!(cell_symbol(&v, 0, y), "│");
+        assert_eq!(cell_symbol(&v, right, y), "│");
+        assert_eq!(cell_symbol(&v, 0, y + 1), "└");
+        assert_eq!(cell_symbol(&v, right, y + 1), "┘");
+        assert_no_dashed_box(&v);
+    }
+
+    #[test]
+    fn selected_assistant_after_skill_draws_complete_solid_box() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("请加载 skill");
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "s1".into(),
+            name: "load_skill".into(),
+            summary: "Skill codebase-memory".into(),
+            display: Some(skill_display("")),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "s1".into(),
+            name: "load_skill".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "Skill codebase-memory".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: Some(skill_display("")),
+        });
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "unique-asst-head\n- unique-bullet-one\n- unique-bullet-two".into(),
+        });
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("draw");
+        let y = find_row(&v, "unique-bullet-two").expect("last bullet");
+        let first = find_row(&v, "unique-asst-head").expect("assistant head");
+        let right = box_right_x(&v);
+        assert_eq!(cell_symbol(&v, 0, first), "│");
+        assert_eq!(cell_symbol(&v, 0, first - 1), "┌");
+        assert_eq!(cell_symbol(&v, right, first - 1), "┐");
+        assert_eq!(cell_symbol(&v, 0, y), "│");
+        assert_eq!(cell_symbol(&v, 0, y + 1), "└");
+        assert_eq!(cell_symbol(&v, right, y + 1), "┘");
+        assert_no_dashed_box(&v);
+        let skill_y = find_row(&v, "Skill").expect("skill tool");
+        assert_eq!(cell_symbol(&v, 0, skill_y), " ");
+    }
+
+    #[test]
+    fn tab_keeps_last_assistant_visible_when_cue_appears() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for i in 0..20 {
+            v.echo_user(&format!("pad-user-{i}"));
+        }
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "unique-bottom-assistant".into(),
+        });
+        v.draw().expect("layout");
+        let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.draw().expect("draw");
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+        let y = find_row(&v, "unique-bottom-assistant")
+            .expect("Tab must keep the last assistant in view after the cue appears");
+        let ch = cell_symbol(&v, 0, y);
+        assert!(
+            ch == "│" || ch == "┌" || ch == "└",
+            "last assistant must be boxed, got {ch:?}\n{}",
+            v.test_backend()
+        );
+        assert_no_dashed_box(&v);
+    }
+
+    #[test]
+    fn clicking_message_box_gutter_selects_the_message() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("unique-click-user");
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "unique-click-assistant".into(),
+        });
+        v.draw().expect("draw");
+        let user = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-click-user"),
+        );
+        let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+        let user_y = find_row(&v, "unique-click-user").expect("user");
+        let asst_y = find_row(&v, "unique-click-assistant").expect("assistant");
+        let right = box_right_x(&v);
+
+        v.handle_crossterm(mouse_down(0, user_y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+
+        v.handle_crossterm(mouse_down(right, asst_y));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+
+        v.handle_crossterm(mouse_down(1, user_y));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    }
+
+    #[test]
+    fn clicking_narrow_gutter_selects_the_user() {
+        let mut v = TuiView::headless_for_test(20, 16);
+        v.echo_user("narrow-hit");
+        v.draw().expect("draw");
+        let user = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "narrow-hit"),
+        );
+        let y = find_row(&v, "narrow-hit").expect("user");
+        v.handle_crossterm(mouse_down(0, y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+        v.handle_crossterm(mouse_down(19, y));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    }
+
+    #[test]
+    fn clicking_tool_header_gutter_selects_the_tool() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("prompt-one");
+        finish_view_tool(&mut v, "c1", "bash", "ls");
+        v.draw().expect("draw");
+        let tool = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Tool { .. }));
+        let y = find_row(&v, "Run").expect("tool");
+        v.handle_crossterm(mouse_down(0, y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
     }
 
     #[test]
@@ -13540,7 +13694,7 @@ Untracked files:
     }
 
     #[test]
-    fn skill_user_box_covers_header_and_prompt() {
+    fn skill_user_box_does_not_cover_skill_card() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
         v.handle_crossterm(key_code(KeyCode::Tab));
@@ -13549,16 +13703,30 @@ Untracked files:
         let header_y = find_row(&v, "demo-skill").expect("skill header");
         let right = box_right_x(&v);
         assert_ne!(header_y, body_y);
-        assert_eq!(cell_symbol(&v, 0, body_y), "│");
-        assert_eq!(cell_symbol(&v, 0, header_y), "│");
-        assert_eq!(cell_symbol(&v, right, body_y), "│");
-        assert_eq!(cell_symbol(&v, right, header_y), "│");
+        assert!(
+            body_y < header_y,
+            "skill prompt is painted before the skill header\n{}",
+            v.test_backend()
+        );
         let buf = v.test_backend().buffer();
         assert!(
             (0..buf.area().width).any(|x| buf[(x, header_y)].bg == rgb(SELECT_BG)),
-            "skill header keeps SELECT_BG\n{}",
+            "selected skill card uses SELECT_BG\n{}",
             v.test_backend()
         );
+        assert_eq!(cell_symbol(&v, 0, header_y), " ");
+        assert_ne!(cell_symbol(&v, 0, header_y), "│");
+        assert_ne!(cell_symbol(&v, right, header_y), "│");
+
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.draw().expect("draw");
+        assert_eq!(cell_symbol(&v, 0, body_y), "│");
+        assert_eq!(cell_symbol(&v, right, body_y), "│");
+        assert!(body_y > 0);
+        assert_eq!(cell_symbol(&v, 0, body_y - 1), "┌");
+        assert_eq!(cell_symbol(&v, right, body_y - 1), "┐");
+        assert_ne!(cell_symbol(&v, 0, header_y), "│");
+        assert_ne!(cell_symbol(&v, right, header_y), "│");
     }
 
     #[test]
@@ -13878,9 +14046,10 @@ Untracked files:
         v.echo_user("next prompt");
         assert!(v.follow);
         assert_eq!(v.scroll, stale, "echo_user must leave scroll unsynced");
-        let next_prompt = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { text, .. } if text == "next prompt")
-        });
+        let next_prompt = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "next prompt"),
+        );
 
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
@@ -14175,15 +14344,17 @@ Untracked files:
         v.echo_user("user-two");
         let _ = v.draw();
 
-        let user_one = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { text, .. } if text == "user-one")
-        });
+        let user_one = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-one"),
+        );
         let assistant = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
         let thought = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Thought { .. }));
         let tool = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Tool { .. }));
-        let user_two = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { text, .. } if text == "user-two")
-        });
+        let user_two = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-two"),
+        );
 
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
@@ -14205,7 +14376,7 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(matches!(
             v.transcript.entry(user_one),
-            Some(TranscriptEntry::User { skill: None, .. })
+            Some(TranscriptEntry::User { .. })
         ));
 
         v.handle_crossterm(key_code(KeyCode::Down));
@@ -14261,12 +14432,14 @@ Untracked files:
         finish_view_tool(&mut v, "c1", "bash", "ls");
         v.echo_user("user-two");
         let _ = v.draw();
-        let user_one = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { text, .. } if text == "user-one")
-        });
-        let user_two = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { text, .. } if text == "user-two")
-        });
+        let user_one = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-one"),
+        );
+        let user_two = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-two"),
+        );
 
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
@@ -14279,6 +14452,9 @@ Untracked files:
         let y = find_row(&v, "user-one").expect("user-one visible");
         assert_eq!(cell_symbol(&v, 0, y), "│");
         assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
+        assert!(y > 0);
+        assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
+        assert_eq!(cell_symbol(&v, box_right_x(&v), y - 1), "┐");
     }
 
     #[test]
@@ -14302,35 +14478,48 @@ Untracked files:
         v.echo_user("plain-user");
         v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
         let _ = v.draw();
-        let plain = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { text, skill: None, .. } if text == "plain-user")
-        });
-        let skill = entry_id_of(&v, |e| {
-            matches!(e, TranscriptEntry::User { skill: Some(_), .. })
-        });
+        let plain = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "plain-user"),
+        );
+        let skill_user = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-skill-prompt"),
+        );
+        let skill = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "load_skill"),
+        );
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.selection, Some(InteractionTarget::Member(skill)));
         assert!(matches!(
             v.transcript.entry(skill),
-            Some(TranscriptEntry::User {
-                skill: Some(s),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
                 ..
-            }) if s.collapsed
+            })
         ));
         v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(matches!(
             v.transcript.entry(skill),
-            Some(TranscriptEntry::User {
-                skill: Some(s),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
                 ..
-            }) if !s.collapsed
+            })
+        ));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(skill_user)));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(matches!(
+            v.transcript.entry(skill_user),
+            Some(TranscriptEntry::User { .. })
         ));
         v.handle_crossterm(key_code(KeyCode::Up));
         assert_eq!(v.selection, Some(InteractionTarget::Member(plain)));
         v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(matches!(
             v.transcript.entry(plain),
-            Some(TranscriptEntry::User { skill: None, .. })
+            Some(TranscriptEntry::User { .. })
         ));
     }
 
@@ -15435,11 +15624,7 @@ Untracked files:
         assert_eq!(v.input.buffer(), "hi");
     }
 
-    fn mcp_display(
-        result: &str,
-        truncated: bool,
-        unknown: bool,
-    ) -> tools::ToolDisplayData {
+    fn mcp_display(result: &str, truncated: bool, unknown: bool) -> tools::ToolDisplayData {
         tools::ToolDisplayData::Mcp(tools::McpDisplay {
             version: 1,
             server: "docs".into(),
@@ -15567,7 +15752,7 @@ Untracked files:
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
             name: "load_skill".into(),
-            summary: "Skill · review · 加载中".into(),
+            summary: "Skill review  加载中".into(),
             display: Some(skill_display("")),
         });
         let id = tool_id(&v, "c1");
@@ -15594,7 +15779,7 @@ Untracked files:
                 ..
             } => {
                 assert_eq!(*card_id, id);
-                assert_eq!(summary, "Skill · review · 已加载");
+                assert_eq!(summary, "Skill review");
             }
             other => panic!("{other:?}"),
         }
@@ -15612,7 +15797,7 @@ Untracked files:
             v.apply_event(&SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "load_skill".into(),
-                summary: "Skill · review · 已加载".into(),
+                summary: "Skill review".into(),
                 display: Some(skill_display("preview")),
             });
             v.apply_event(&SessionEvent::ToolFinished {
@@ -15659,15 +15844,17 @@ Untracked files:
             }),
             error: None,
         });
-        let id = v.transcript.interactive_ids()[0];
+        let ids = v.transcript.interactive_ids();
+        assert_eq!(ids.len(), 2);
+        let skill_id = ids[1];
         v.focus = Focus::Scrollback;
-        v.selection = Some(InteractionTarget::Member(id));
+        v.selection = Some(InteractionTarget::Member(skill_id));
         v.sync_scrollback();
         v.handle_crossterm(key_code(KeyCode::Right));
-        match v.transcript.entry(id) {
-            Some(TranscriptEntry::User {
-                skill: Some(skill), ..
-            }) => assert!(!skill.collapsed),
+        match v.transcript.entry(skill_id) {
+            Some(TranscriptEntry::Tool {
+                collapsed: false, ..
+            }) => {}
             other => panic!("{other:?}"),
         }
         v.replace_items(&[ConversationItem::User(protocol::UserItem {
@@ -15688,9 +15875,13 @@ Untracked files:
         })]);
         assert!(v.selection.is_none(), "rewind/replace must clear focus");
         assert!(v.anchor.is_none());
-        let rendered = crate::tui::render::render_entry(&v.transcript.entries()[0], 80).join("\n");
-        assert!(rendered.contains("/review src"), "{rendered}");
-        assert!(rendered.contains("已加载"), "{rendered}");
-        assert!(!rendered.contains("body"), "{rendered}");
+        assert_eq!(v.transcript.entries().len(), 2);
+        let user = crate::tui::render::render_entry(&v.transcript.entries()[0], 80).join("\n");
+        let skill = crate::tui::render::render_entry(&v.transcript.entries()[1], 80).join("\n");
+        assert!(user.contains("/review src"), "{user}");
+        assert!(skill.contains("Skill"), "{skill}");
+        assert!(skill.contains("review"), "{skill}");
+        assert!(!skill.contains("已加载"), "{skill}");
+        assert!(!user.contains("body"), "{user}");
     }
 }
