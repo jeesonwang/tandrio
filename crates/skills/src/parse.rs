@@ -223,6 +223,23 @@ fn optional_bool(mapping: &Mapping, key: &str) -> Result<Option<bool>, SkillErro
     }
 }
 
+pub fn normalize_skill_name(name: &str) -> String {
+    let mut result = String::with_capacity(name.len());
+    for c in name.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && result.ends_with('-') {
+            continue;
+        }
+        result.push(c);
+    }
+    result.trim_matches('-').to_string()
+}
+
 fn validate_name(name: &str) -> Result<(), SkillError> {
     if is_valid_skill_name(name) {
         Ok(())

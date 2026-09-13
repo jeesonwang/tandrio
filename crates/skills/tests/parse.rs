@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use skills::{parse_skill, SkillError, MAX_SKILL_DESCRIPTION_CHARS};
+use skills::{normalize_skill_name, parse_skill, SkillError, MAX_SKILL_DESCRIPTION_CHARS};
 
 #[test]
 fn parses_multiline_frontmatter_and_flags() {
@@ -128,4 +128,25 @@ fn description_is_capped_at_512_unicode_chars() {
         parsed.description.chars().count(),
         MAX_SKILL_DESCRIPTION_CHARS
     );
+}
+
+#[test]
+fn normalize_skill_name_matches_grok() {
+    assert_eq!(normalize_skill_name("Presentations"), "presentations");
+    assert_eq!(normalize_skill_name("my cool skill"), "my-cool-skill");
+    assert_eq!(normalize_skill_name("My  Cool  Skill"), "my-cool-skill");
+    assert_eq!(normalize_skill_name("re_view"), "re-view");
+    assert_eq!(normalize_skill_name("narrate_crash_video"), "narrate-crash-video");
+    assert_eq!(normalize_skill_name("no__double"), "no-double");
+    assert_eq!(normalize_skill_name("_leading"), "leading");
+    assert_eq!(normalize_skill_name("trailing_"), "trailing");
+    assert_eq!(normalize_skill_name("tool-v1.2"), "tool-v1-2");
+    assert_eq!(normalize_skill_name(" -my-skill- "), "my-skill");
+    assert_eq!(normalize_skill_name("-review-"), "review");
+    assert_eq!(normalize_skill_name("日本語"), "");
+    assert_eq!(normalize_skill_name("***"), "");
+    assert_eq!(normalize_skill_name("---"), "");
+    assert_eq!(normalize_skill_name(""), "");
+    assert_eq!(normalize_skill_name("review"), "review");
+    assert_eq!(normalize_skill_name(&"A".repeat(65)).len(), 65);
 }
