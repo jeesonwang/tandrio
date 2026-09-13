@@ -3886,9 +3886,10 @@ impl TuiView {
                 .find(|(_, start)| *start > current)
                 .or_else(|| users.last())
         };
-        let Some((_, start)) = target else {
+        let Some((id, start)) = target else {
             return;
         };
+        let id = *id;
         let max = self
             .scrollback
             .total_lines()
@@ -3897,6 +3898,10 @@ impl TuiView {
             self.return_to_bottom();
         } else {
             self.leave_bottom_at(*start);
+        }
+        self.selection = Some(InteractionTarget::Member(id));
+        if !self.follow {
+            self.reveal(InteractionTarget::Member(id));
         }
     }
 
@@ -14135,6 +14140,32 @@ Untracked files:
         v.handle_crossterm(key('['));
         v.handle_crossterm(key_code(KeyCode::End));
         assert!(v.follow);
+    }
+
+    #[test]
+    fn jump_user_selects_the_landed_user() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("user-one");
+        finish_view_tool(&mut v, "c1", "bash", "ls");
+        v.echo_user("user-two");
+        let _ = v.draw();
+        let user_one = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { text, .. } if text == "user-one")
+        });
+        let user_two = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { text, .. } if text == "user-two")
+        });
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
+        v.handle_crossterm(key_code(KeyCode::Home));
+        v.handle_crossterm(key(']'));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
+        v.handle_crossterm(key('['));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
+        v.draw().expect("bracket");
+        let y = find_row(&v, "user-one").expect("user-one visible");
+        assert_eq!(cell_symbol(&v, 0, y), "[");
     }
 
     #[test]
