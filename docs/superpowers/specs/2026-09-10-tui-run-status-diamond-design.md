@@ -65,9 +65,11 @@ Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`
 
 | 状态 | 菱形 | 标题其余部分 |
 | --- | --- | --- |
-| `Ok` | 静态 `OK`（`#7EE787`） | 未选中 `DIM`；选中动词 `FG` + bold，摘要按现有标题规则 |
+| `Ok` | 基色 `ACCENT_SUCCESS`（Grok Oscura `#50B48C`）。**展开**（bash 默认）或选中：满色。**折叠且未选中**：按 Grok `dim_accent=0.5` 与 `#030304` 混合（`#2A5C48`） | **展开**或选中：动词 `FG` + bold，摘要 `FG`。**折叠且未选中**：`DIM` |
 | `Running` | 蓝色亮度波纹（`RUNNING` `#79C0FF`，现有 `running_wave_color`） | 同上；无 ` running` |
-| `Failed` | 静态 `FAILED`（`#F85149`） | 同上；无 ` failed` |
+| `Failed` | 基色 `ACCENT_ERROR`（Grok Oscura `#DC5A64`）。**展开**或选中：满色。**折叠且未选中**：50% 混向 `#030304`（`#702F34`） | 同上；无 ` failed` |
+
+bash **默认展开**，不改成 Grok / Codex 的折叠默认。展开正文（`$` 行之外的命令输出）用次要色 `TOOL_OUTPUT`（`#8A8A8A`），对齐 Codex 把 stdout 画成 DIM；标题保持主色。运行蓝菱形未选中不减半（走波纹）。Edit / Search 的 ` failed` 后缀、系统错误和状态行仍用 `FAILED`（`#F85149`）。
 
 权限等待中的 transcript bash 仍是 `Running`，蓝波纹。拒绝、取消、非零退出都是 `Failed`，红菱形。
 
@@ -108,8 +110,8 @@ bash 单卡保持 `◆`，选中也不换成 `›` / `⌄`。
 
 `compose_header_style` 在把未选中标题打成 `DIM`、把选中 `ToolIndicator` 打成 `FG` 之前，若 `status_diamond && role == ToolIndicator`，按该行 `LineStyle::ToolHeader(status)` 上色：
 
-- `Ok` → `OK`
-- `Failed` → `FAILED`
+- `Ok` → 展开或选中 `ACCENT_SUCCESS`（`#50B48C`）；折叠未选中 50% 混向 `#030304`
+- `Failed` → 展开或选中 `ACCENT_ERROR`（`#DC5A64`）；折叠未选中 50% 混向 `#030304`
 - `Running` → 占位 `RUNNING`；真正波纹在 `paint_entry_line` 用 `running_wave_color(animation_tick)` 覆盖
 
 `paint_entry_line` 的波纹条件改为：
@@ -146,8 +148,8 @@ bash 标题组装（`painted_tool_status_header` / `status_suffix_span` 的 bash
 动态场景按事件顺序构建。至少覆盖：
 
 1. 运行 / 成功 / 失败 bash 标题含 `Run`，不含 `Bash`，不含 `running` / `failed` / `ok`。
-2. 未选中成功菱形为 `OK`；未选中失败菱形为 `FAILED`；未选中运行菱形随 tick 在波纹范围内变化（与现有 `running_wave_color` 一致），不固定 `DIM`。
-3. 选中上述三态时菱形仍是状态色，不是 `FG`。
+2. **展开**未选中成功菱形为满色 `#50B48C`、失败菱形为满色 `#DC5A64`；**折叠**未选中成功菱形为 `#2A5C48`、失败菱形为 `#702F34`，都不是 `DIM`。未选中运行菱形随 tick 在波纹范围内变化（与现有 `running_wave_color` 一致），不固定 `DIM`，也不减半。展开未选中标题为 `FG`，折叠未选中标题为 `DIM`。命令输出 Plain 为 `TOOL_OUTPUT`。
+3. 选中成功菱形为满色 `#50B48C`；选中失败为满色 `#DC5A64`；选中运行仍是状态色，不是 `FG`。
 4. 展开 bash / Edit 等带轨卡片的 `│` 为 `DIM`；运行和失败也不把轨画成蓝波纹或红。折叠 bash 无轨。
 5. 单条 Read 无轨；活动组无轨。
 6. Edit / Search 成功无状态词、失败仍以 `failed` 结尾、运行仍以 `running` 结尾；其未选中菱形仍为 `DIM`。
