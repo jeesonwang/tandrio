@@ -79,24 +79,97 @@ fn missing_description_and_empty_body_is_invalid() {
     assert!(matches!(err, SkillError::InvalidMetadata(_)));
 }
 
+fn parse_named(path: &str, name: &str) -> Result<skills::SkillInfo, SkillError> {
+    parse_skill(
+        Path::new(path),
+        &format!("---\nname: \"{name}\"\ndescription: ok\n---\nBody.\n"),
+    )
+}
+
 #[test]
-fn invalid_name_is_rejected() {
+fn title_case_and_underscores_become_slugs() {
+    assert_eq!(
+        parse_named("/skills/presentations/SKILL.md", "Presentations")
+            .unwrap()
+            .name,
+        "presentations"
+    );
+    assert_eq!(
+        parse_named("/skills/review/SKILL.md", "Review").unwrap().name,
+        "review"
+    );
+    assert_eq!(
+        parse_named("/skills/review/SKILL.md", "re_view").unwrap().name,
+        "re-view"
+    );
+    assert_eq!(
+        parse_named("/skills/review/SKILL.md", "my cool skill")
+            .unwrap()
+            .name,
+        "my-cool-skill"
+    );
+    assert_eq!(
+        parse_named("/skills/review/SKILL.md", "tool-v1.2")
+            .unwrap()
+            .name,
+        "tool-v1-2"
+    );
+    assert_eq!(
+        parse_named("/skills/review/SKILL.md", "-review-")
+            .unwrap()
+            .name,
+        "review"
+    );
+    assert_eq!(
+        parse_named("/skills/review/SKILL.md", "").unwrap().name,
+        "review"
+    );
+}
+
+#[test]
+fn invalid_frontmatter_name_falls_back_to_directory() {
+    assert_eq!(
+        parse_named("/skills/validdir/SKILL.md", "日本語")
+            .unwrap()
+            .name,
+        "validdir"
+    );
+    assert_eq!(
+        parse_named("/skills/validdir/SKILL.md", &"a".repeat(65))
+            .unwrap()
+            .name,
+        "validdir"
+    );
+}
+
+#[test]
+fn missing_name_normalizes_directory() {
+    let parsed = parse_skill(
+        Path::new("/skills/My_Skill/SKILL.md"),
+        "---\ndescription: Review code.\n---\nBody.\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.name, "my-skill");
+}
+
+#[test]
+fn both_candidates_invalid_keeps_raw_in_error() {
+    let err = parse_named("/skills/スライド/SKILL.md", "日本語").unwrap_err();
+    let message = err.to_string();
+    assert!(
+        matches!(err, SkillError::InvalidName(_)),
+        "{err:?}"
+    );
+    assert!(message.contains("日本語"), "{message}");
+    assert!(!message.contains("invalid skill name ''"), "{message}");
+}
+
+#[test]
+fn too_long_name_and_invalid_directory_is_rejected() {
     let too_long = "a".repeat(65);
-    for name in [
-        "-review",
-        "review-",
-        "Review",
-        "re_view",
-        "",
-        too_long.as_str(),
-    ] {
-        let text = format!("---\nname: \"{name}\"\ndescription: ok\n---\nBody.\n");
-        let err = parse_skill(Path::new("/skills/review/SKILL.md"), &text).unwrap_err();
-        assert!(
-            matches!(err, SkillError::InvalidName(_)),
-            "expected InvalidName for {name:?}, got {err:?}"
-        );
-    }
+    let err = parse_named("/skills/スライド/SKILL.md", &too_long).unwrap_err();
+    assert!(matches!(err, SkillError::InvalidName(_)), "{err:?}");
+    assert!(err.to_string().contains(&too_long), "{err}");
 }
 
 #[test]

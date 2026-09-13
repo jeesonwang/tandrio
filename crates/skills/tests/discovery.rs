@@ -522,7 +522,7 @@ fn empty_description_and_illegal_name_are_diagnostics() {
     let empty = skills.join("empty").join("SKILL.md");
     fs::create_dir_all(empty.parent().unwrap()).unwrap();
     fs::write(&empty, "---\nname: empty\n---\n# heading only\n").unwrap();
-    let illegal = skills.join("Illegal").join("SKILL.md");
+    let illegal = skills.join("日本語").join("SKILL.md");
     fs::create_dir_all(illegal.parent().unwrap()).unwrap();
     fs::write(&illegal, "Just a body with no name.\n").unwrap();
     let catalog = discover(
