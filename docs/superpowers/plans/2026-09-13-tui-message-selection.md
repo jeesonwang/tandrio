@@ -2,19 +2,22 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Scrollback 焦点下可选中 User 和 Assistant；选中时在左 inset 第 0 列画 `[`，不挪 User 的 `›` / 底色。
+**Goal:** Scrollback 焦点下可选中 User 和 Assistant；选中时在左右 inset 画 Grok 式整段框（`┌┐│└┘`，滚出 `┆`），不挪 User 的 `›` / 底色。
 
-**Architecture:** 把 `TranscriptEntry::is_interactive()` 扩成 User + Assistant + Thought + Tool。导航 / 点击走现有 `interactive_targets` 和 `body_hits`。`[` 不进 wrap：transcript `Paragraph` 画完后写 `buffer[(0, y)]`。`[`/`]` 跳回合后写入 `selection`，但不走完整 `select_target`（避免把最后一条 User 的 `return_to_bottom` 撤掉）。
+**Architecture:** 把 `TranscriptEntry::is_interactive()` 扩成 User + Assistant + Thought + Tool。导航 / 点击走现有 `interactive_targets` 和 `body_hits`。选中框不进 wrap：transcript `Paragraph` 画完后往第 0 列和第 `width-1` 列写框字符；角画在相邻空隙行。`[`/`]` 跳回合后写入 `selection`，但不走完整 `select_target`（避免把最后一条 User 的 `return_to_bottom` 撤掉）。
 
 **Tech Stack:** 现有 ratatui TUI、`ScrollbackCache`、`InteractionTarget`、`outer_hpad`。
+
+**Status:** Task 1 和 Task 3 已落地（`a268ed3`、`b48ef67`）。Task 2 曾画单行 `[`（`54de5a7`）；按修订后的 spec §4 整框重做 Task 2，并把 `jump_user_selects_the_landed_user` 里对 `'['` 的断言改成 `'│'`。不要重做 Task 1 / 3 的选中逻辑。
 
 ## Global Constraints
 
 - Spec: `docs/superpowers/specs/2026-09-13-tui-message-selection-design.md`
-- System、Worked 不可选。工具 / Thought / 活动组不加 `[`，标题仍用 `SELECT_BG`。
+- System、Worked 不可选。工具 / Thought / 活动组不加框，标题仍用 `SELECT_BG`。
 - 不改 wrap、`paint_user_line`、`outer_hpad`、clipboard、活动组、README、`/help`、footer。
 - 不做块复制、折叠长 Assistant、全屏查看、vim `j`/`k`。
-- `[` 用 `theme::DIM`（`#6A6A6A`），不加粗、不用 `Modifier::DIM`。
+- 不画上下的 `─`。框用 `theme::DIM`（`#6A6A6A`），不加粗、不用 `Modifier::DIM`。
+- 角只写在 `screen.transcript` 的 y 范围内；不写到 header / cue / 输入框。
 - 测试先红后绿。`interactive_ids()` 必须与导航同一过滤，不要为了保绿把 User 剔掉。
 
 ## File map
@@ -23,7 +26,7 @@
 | --- | --- |
 | `crates/nanobuild/src/tui/transcript.rs` | `TranscriptEntry::is_interactive()`；`interactive_ids()` 用它 |
 | `crates/nanobuild/src/tui/scrollback.rs` | `line_hit.interactive`、`interactive_targets` 用 `is_interactive()` |
-| `crates/nanobuild/src/tui/app.rs` | 画 `[`；`jump_user` 写入 selection；改被序列变化打到的测试 |
+| `crates/nanobuild/src/tui/app.rs` | 画整段选中框；`jump_user` 写入 selection；改被序列变化打到的测试 |
 
 不新增文件。`render.rs` 不改。
 
@@ -384,63 +387,178 @@ git commit -m "feat(tui): select user and assistant messages in scrollback"
 
 ---
 
-### Task 2: 左 inset 画 `[`
+### Task 2: 左右 inset 画整段选中框
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`draw_at` 的 transcript `Paragraph` 之后；`visible_transcript_lines` 旁加 helper）
+- Modify: `crates/nanobuild/src/tui/app.rs`（替换 `message_selection_bracket_row` 和 `draw_at` 里画 `'['` 的那段；改现有 `'['` 测试）
 - Test: `crates/nanobuild/src/tui/app.rs`
 
 **Interfaces:**
-- Consumes: Task 1 的 `is_interactive`、`Focus::Scrollback`、`InteractionTarget`、`outer_hpad`、`line_hit`
+- Consumes: Task 1 的 `is_interactive`、`Focus::Scrollback`、`InteractionTarget`、`outer_hpad`、`line_hit`（空隙行 `line_hit` 为 `None`）
 - Produces:
 
 ```rust
-fn message_selection_bracket_row(
+fn message_selection_box_cells(
     &self,
     offset: usize,
     height: usize,
-    transcript_y: u16,
-) -> Option<u16>
+    transcript: Rect,
+) -> Vec<(u16, u16, &'static str)>
 ```
 
 规则（与 spec §4 逐字对齐）：
 
-- `focus != Scrollback` → `None`
-- `outer_hpad(self.width) == 0` → `None`
-- `selection` 不是 `Member` 指向的 User / Assistant → `None`
-- 从 viewport 第 0 行扫到 `height`：`line_hit(offset+row).target == selection` 且 **`!interactive_header`**（skill 标题不算正文）
-- 命中则 `Some(transcript_y.saturating_add(row as u16))`
+- `focus != Scrollback` → 空
+- `outer_hpad(self.width) == 0` → 空
+- `selection` 不是 `Member` 指向的 User / Assistant → 空
+- 收集 viewport 里 `line_hit(offset+row).target == selection` 的每一行，**包括** `interactive_header`
+- 左 `x = 0`，右 `x = self.width - 1`
+- 顶被裁：`first == 0 && offset > 0` 且上一行 scroll 仍属于该条 → 第一条可见行用 `┆`，不画 `┌┐`
+- 底被裁：`last + 1 == height` 且下一行 scroll 仍属于该条 → 最后一条可见行用 `┆`，不画 `└┘`
+- 其余可见行左右 `│`
+- `!top_clipped && first > 0` 且上一行 `line_hit` 为 `None` → 该行画 `┌┐`
+- `!bottom_clipped && last + 1 < height` 且下一行 `line_hit` 为 `None` → 该行画 `└┘`
+- 角和竖边的 y 必须落在 `transcript` 的 y 范围内，不要写到 header / 输入框
 
 在 `draw_at` 里，`offset` / `page` / `screen.transcript` 已算完之后、`terminal.draw` 之前：
 
 ```rust
-let bracket_y =
-    self.message_selection_bracket_row(offset, page as usize, screen.transcript.y);
+let box_cells = self.message_selection_box_cells(
+    offset,
+    page as usize,
+    screen.transcript,
+);
 ```
 
-闭包里 transcript `Paragraph`（以及 `render_text_selection`）之后：
+闭包里 transcript `Paragraph`（以及 `render_text_selection`）之后，删掉单行 `'['`，改为：
 
 ```rust
-if let Some(y) = bracket_y {
+if !box_cells.is_empty() {
     let buf = f.buffer_mut();
-    if buf.area().contains(Position::new(0, y)) {
-        let cell = &mut buf[(0, y)];
-        cell.set_symbol("[");
-        cell.set_fg(rgb(DIM));
-        cell.set_modifier(Modifier::empty());
+    for (x, y, ch) in &box_cells {
+        if buf.area().contains(Position::new(*x, *y)) {
+            let cell = &mut buf[(*x, *y)];
+            cell.set_symbol(*ch);
+            cell.set_fg(rgb(DIM));
+            cell.modifier = Modifier::empty();
+        }
     }
 }
 ```
 
-不要改 `paint_user_line`，不要给 User/Assistant 打 `SELECT_BG`（它们没有 `interactive_header`，现有条件已排除正文）。
+`message_selection_box_cells` 实现：
+
+```rust
+fn message_selection_box_cells(
+    &self,
+    offset: usize,
+    height: usize,
+    transcript: Rect,
+) -> Vec<(u16, u16, &'static str)> {
+    const V: &str = "│";
+    const DASH: &str = "┆";
+    const TL: &str = "┌";
+    const TR: &str = "┐";
+    const BL: &str = "└";
+    const BR: &str = "┘";
+
+    if self.focus != Focus::Scrollback {
+        return Vec::new();
+    }
+    if outer_hpad(self.width) == 0 {
+        return Vec::new();
+    }
+    let Some(InteractionTarget::Member(id)) = self.selection else {
+        return Vec::new();
+    };
+    if !matches!(
+        self.transcript.entry(id),
+        Some(TranscriptEntry::User { .. } | TranscriptEntry::Assistant { .. })
+    ) {
+        return Vec::new();
+    }
+    let selection = InteractionTarget::Member(id);
+    let rows: Vec<usize> = (0..height)
+        .filter(|&row| {
+            self.scrollback
+                .line_hit(offset.saturating_add(row))
+                .is_some_and(|hit| hit.target == selection)
+        })
+        .collect();
+    let Some((first, last)) = rows.first().copied().zip(rows.last().copied()) else {
+        return Vec::new();
+    };
+
+    let top_clipped = first == 0
+        && offset > 0
+        && self
+            .scrollback
+            .line_hit(offset - 1)
+            .is_some_and(|hit| hit.target == selection);
+    let bottom_clipped = last + 1 == height
+        && self
+            .scrollback
+            .line_hit(offset.saturating_add(height))
+            .is_some_and(|hit| hit.target == selection);
+
+    let left_x = 0u16;
+    let right_x = self.width.saturating_sub(1);
+    let mut cells = Vec::new();
+    for row in first..=last {
+        let y = transcript.y.saturating_add(row as u16);
+        let ch = if (row == first && top_clipped) || (row == last && bottom_clipped) {
+            DASH
+        } else {
+            V
+        };
+        cells.push((left_x, y, ch));
+        cells.push((right_x, y, ch));
+    }
+    if !top_clipped && first > 0 {
+        let above = first - 1;
+        if self
+            .scrollback
+            .line_hit(offset.saturating_add(above))
+            .is_none()
+        {
+            let y = transcript.y.saturating_add(above as u16);
+            cells.push((left_x, y, TL));
+            cells.push((right_x, y, TR));
+        }
+    }
+    if !bottom_clipped && last + 1 < height {
+        let below = last + 1;
+        if self
+            .scrollback
+            .line_hit(offset.saturating_add(below))
+            .is_none()
+        {
+            let y = transcript.y.saturating_add(below as u16);
+            cells.push((left_x, y, BL));
+            cells.push((right_x, y, BR));
+        }
+    }
+    cells
+}
+```
+
+删掉 `message_selection_bracket_row`。不要改 `paint_user_line`，不要给 User/Assistant 打 `SELECT_BG`。
 
 - [ ] **Step 1: Write the failing tests**
 
-放在 `wide_layout_leaves_gutter_and_rounded_input` 附近，复用 `cell_symbol` / `find_row` / `key_code`：
+改现有 `'['` 测试，并补角 / 右边 / 裁切。`entry_id_of` 已是 `app.rs` tests 模块级 helper。在测试模块加：
+
+```rust
+fn box_right_x(v: &TuiView) -> u16 {
+    v.test_backend().buffer().area().width.saturating_sub(1)
+}
+```
+
+把 `selected_user_draws_bracket_in_left_inset` 改成：
 
 ```rust
 #[test]
-fn selected_user_draws_bracket_in_left_inset() {
+fn selected_user_draws_box_in_insets() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user("hello-gutter");
     v.draw().expect("draw");
@@ -450,7 +568,9 @@ fn selected_user_draws_bracket_in_left_inset() {
     v.draw().expect("selected");
     assert_eq!(v.focus, Focus::Scrollback);
     let user_y = find_row(&v, "hello-gutter").expect("user");
-    assert_eq!(cell_symbol(&v, 0, user_y), "[");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, user_y), "│");
+    assert_eq!(cell_symbol(&v, right, user_y), "│");
     assert_eq!(cell_symbol(&v, 1, user_y), " ");
     assert_eq!(cell_symbol(&v, 2, user_y), "›");
     assert_eq!(cell_symbol(&v, 4, user_y), "h");
@@ -458,10 +578,23 @@ fn selected_user_draws_bracket_in_left_inset() {
     assert_eq!(buf[(0, user_y)].fg, rgb(DIM));
     assert_eq!(buf[(2, user_y)].bg, rgb(USER_BG));
     assert_ne!(buf[(0, user_y)].bg, rgb(USER_BG));
+    assert_ne!(buf[(right, user_y)].bg, rgb(USER_BG));
+    if user_y > 0 {
+        assert_ne!(
+            cell_symbol(&v, 0, user_y - 1),
+            "┌",
+            "first transcript user has no gap above; do not paint on header\n{}",
+            v.test_backend()
+        );
+    }
 }
+```
 
+其余测试（替换同名旧测试，或改名后删掉旧的）：
+
+```rust
 #[test]
-fn input_focus_hides_message_bracket() {
+fn input_focus_hides_message_box() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user("hello-gutter");
     v.handle_crossterm(key_code(KeyCode::Tab));
@@ -471,23 +604,26 @@ fn input_focus_hides_message_bracket() {
     assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
     v.draw().expect("input focus");
     let user_y = find_row(&v, "hello-gutter").expect("user");
+    let right = box_right_x(&v);
     assert_eq!(cell_symbol(&v, 0, user_y), " ");
+    assert_eq!(cell_symbol(&v, right, user_y), " ");
     assert_eq!(cell_symbol(&v, 2, user_y), "›");
 }
 
 #[test]
-fn narrow_selected_user_bracket_sits_in_one_col_gutter() {
+fn narrow_selected_user_box_sits_in_one_col_gutter() {
     let mut v = TuiView::headless_for_test(20, 16);
     v.echo_user("hello-gutter");
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
     let user_y = find_row(&v, "hello-gutter").expect("user");
-    assert_eq!(cell_symbol(&v, 0, user_y), "[");
+    assert_eq!(cell_symbol(&v, 0, user_y), "│");
+    assert_eq!(cell_symbol(&v, 19, user_y), "│");
     assert_eq!(cell_symbol(&v, 1, user_y), "›");
 }
 
 #[test]
-fn zero_pad_omits_message_bracket() {
+fn zero_pad_omits_message_box() {
     let mut v = TuiView::headless_for_test(7, 24);
     v.echo_user("hi");
     v.handle_crossterm(key_code(KeyCode::Tab));
@@ -498,28 +634,36 @@ fn zero_pad_omits_message_bracket() {
         v.test_backend()
     );
     let user_y = find_row(&v, "hi").expect("user");
-    assert_ne!(cell_symbol(&v, 0, user_y), "[");
+    let ch = cell_symbol(&v, 0, user_y);
+    assert!(
+        ch != "│" && ch != "┌" && ch != "┆" && ch != "[",
+        "pad=0 must omit the box, got {ch:?}\n{}",
+        v.test_backend()
+    );
 }
 
 #[test]
-fn wrapped_user_bracket_only_on_first_visible_body_line() {
+fn wrapped_user_box_covers_every_visible_body_line() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user(&format!("unique-user-head {}", "word ".repeat(40)));
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
     let first = find_row(&v, "unique-user-head").expect("first");
-    assert_eq!(cell_symbol(&v, 0, first), "[");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, first), "│");
+    assert_eq!(cell_symbol(&v, right, first), "│");
     let second = first + 1;
     assert!(
         buffer_row(&v, second).contains("word"),
         "expected wrap\n{}",
         v.test_backend()
     );
-    assert_eq!(cell_symbol(&v, 0, second), " ");
+    assert_eq!(cell_symbol(&v, 0, second), "│");
+    assert_eq!(cell_symbol(&v, right, second), "│");
 }
 
 #[test]
-fn selected_assistant_draws_bracket_without_select_bg() {
+fn selected_assistant_draws_box_with_gap_corners() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user("prompt-one");
     v.apply_event(&SessionEvent::TextDelta {
@@ -528,7 +672,16 @@ fn selected_assistant_draws_bracket_without_select_bg() {
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
     let y = find_row(&v, "unique-assistant-reply").expect("assistant");
-    assert_eq!(cell_symbol(&v, 0, y), "[");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, right, y), "│");
+    assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
+    assert_eq!(cell_symbol(&v, right, y - 1), "┐");
+    let below = y + 1;
+    if below < v.transcript_area.bottom() {
+        assert_eq!(cell_symbol(&v, 0, below), "└");
+        assert_eq!(cell_symbol(&v, right, below), "┘");
+    }
     let buf = v.test_backend().buffer();
     assert!(
         (0..buf.area().width).all(|x| buf[(x, y)].bg != rgb(SELECT_BG)),
@@ -538,10 +691,12 @@ fn selected_assistant_draws_bracket_without_select_bg() {
 }
 
 #[test]
-fn selected_user_bracket_follows_first_visible_body_line() {
+fn selected_user_box_uses_dashed_when_head_scrolled_off() {
     let mut v = TuiView::headless_for_test(80, 12);
     v.echo_user(&format!("unique-user-head {}", "word ".repeat(200)));
     v.handle_crossterm(key_code(KeyCode::Tab));
+    // Tab 的 reveal 会把长 User 的首行拉回视口；再 End 才能测到顶裁切。
+    v.handle_crossterm(key_code(KeyCode::End));
     v.draw().expect("draw");
     assert!(
         find_row(&v, "unique-user-head").is_none(),
@@ -551,18 +706,24 @@ fn selected_user_bracket_follows_first_visible_body_line() {
     let y = (v.transcript_area.y..v.transcript_area.bottom())
         .find(|&row| buffer_row(&v, row).contains("word"))
         .expect("visible wrap line");
-    assert_eq!(cell_symbol(&v, 0, y), "[");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, y), "┆");
+    assert_eq!(cell_symbol(&v, right, y), "┆");
+    assert_ne!(cell_symbol(&v, 0, y), "┌");
 }
 
 #[test]
-fn selected_tool_has_no_message_bracket() {
+fn selected_tool_has_no_message_box() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user("prompt-one");
     finish_view_tool(&mut v, "c1", "bash", "ls");
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
     let tool_y = find_row(&v, "Run").expect("tool");
+    let right = box_right_x(&v);
     assert_eq!(cell_symbol(&v, 0, tool_y), " ");
+    assert_ne!(cell_symbol(&v, 0, tool_y), "│");
+    assert_ne!(cell_symbol(&v, right, tool_y), "│");
     let buf = v.test_backend().buffer();
     assert!(
         (0..buf.area().width).any(|x| buf[(x, tool_y)].bg == rgb(SELECT_BG)),
@@ -572,16 +733,19 @@ fn selected_tool_has_no_message_bracket() {
 }
 
 #[test]
-fn skill_user_bracket_stays_on_prompt_not_skill_header() {
+fn skill_user_box_covers_header_and_prompt() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
     let body_y = find_row(&v, "unique-skill-prompt").expect("prompt");
-    assert_eq!(cell_symbol(&v, 0, body_y), "[");
     let header_y = find_row(&v, "demo-skill").expect("skill header");
+    let right = box_right_x(&v);
     assert_ne!(header_y, body_y);
-    assert_eq!(cell_symbol(&v, 0, header_y), " ");
+    assert_eq!(cell_symbol(&v, 0, body_y), "│");
+    assert_eq!(cell_symbol(&v, 0, header_y), "│");
+    assert_eq!(cell_symbol(&v, right, body_y), "│");
+    assert_eq!(cell_symbol(&v, right, header_y), "│");
     let buf = v.test_backend().buffer();
     assert!(
         (0..buf.area().width).any(|x| buf[(x, header_y)].bg == rgb(SELECT_BG)),
@@ -591,24 +755,31 @@ fn skill_user_bracket_stays_on_prompt_not_skill_header() {
 }
 ```
 
-`entry_id_of` 若只在 Task 1 测试里定义，把它提成 `app.rs` tests 模块级 helper，Task 2 共用。
+把 `jump_user_selects_the_landed_user` 末尾的 `assert_eq!(cell_symbol(&v, 0, y), "[");` 改成：
+
+```rust
+assert_eq!(cell_symbol(&v, 0, y), "│");
+assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
+```
+
+删掉旧名测试（`selected_user_draws_bracket_in_left_inset` 等），避免两套断言并存。
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib -- selected_user_draws_bracket_in_left_inset input_focus_hides_message_bracket narrow_selected_user_bracket_sits_in_one_col_gutter zero_pad_omits_message_bracket wrapped_user_bracket_only_on_first_visible_body_line selected_assistant_draws_bracket_without_select_bg selected_user_bracket_follows_first_visible_body_line selected_tool_has_no_message_bracket skill_user_bracket_stays_on_prompt_not_skill_header --nocapture
+cargo test -p nanobuild --lib -- selected_user_draws_box_in_insets input_focus_hides_message_box narrow_selected_user_box_sits_in_one_col_gutter zero_pad_omits_message_box wrapped_user_box_covers_every_visible_body_line selected_assistant_draws_box_with_gap_corners selected_user_box_uses_dashed_when_head_scrolled_off selected_tool_has_no_message_box skill_user_box_covers_header_and_prompt jump_user_selects_the_landed_user --nocapture
 ```
 
-Expected: FAIL（第 0 列仍是空格，没有 `[`）。
+Expected: FAIL（现有实现仍在第 0 列画 `'['`，没有右边、没有角、折行续行空白）。
 
-- [ ] **Step 3: Implement the gutter paint**
+- [ ] **Step 3: Implement the box paint**
 
-加上 `message_selection_bracket_row`，在 `draw_at` 按上面接口画 `[`。用 `screen.transcript.y`，不要用 `self.transcript_area.y`（后者在 `draw` 返回之后才更新）。
+按上面接口替换 `message_selection_bracket_row`。用 `screen.transcript` 的 y，不要用 `self.transcript_area.y`。
 
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib -- selected_user_draws_bracket_in_left_inset input_focus_hides_message_bracket narrow_selected_user_bracket_sits_in_one_col_gutter zero_pad_omits_message_bracket wrapped_user_bracket_only_on_first_visible_body_line selected_assistant_draws_bracket_without_select_bg selected_user_bracket_follows_first_visible_body_line selected_tool_has_no_message_bracket skill_user_bracket_stays_on_prompt_not_skill_header wide_layout_leaves_gutter_and_rounded_input tui::
+cargo test -p nanobuild --lib -- selected_user_draws_box_in_insets input_focus_hides_message_box narrow_selected_user_box_sits_in_one_col_gutter zero_pad_omits_message_box wrapped_user_box_covers_every_visible_body_line selected_assistant_draws_box_with_gap_corners selected_user_box_uses_dashed_when_head_scrolled_off selected_tool_has_no_message_box skill_user_box_covers_header_and_prompt jump_user_selects_the_landed_user wide_layout_leaves_gutter_and_rounded_input tui::
 ```
 
 Expected: PASS。默认 Input 焦点的 gutter 测试仍要求第 0 列空格。
@@ -617,7 +788,7 @@ Expected: PASS。默认 Input 焦点的 gutter 测试仍要求第 0 列空格。
 
 ```bash
 git add crates/nanobuild/src/tui/app.rs
-git commit -m "feat(tui): draw selection bracket in the left inset"
+git commit -m "feat(tui): draw grok-style selection box around messages"
 ```
 
 ---
@@ -696,9 +867,10 @@ fn jump_user_selects_the_landed_user() {
     assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
     v.handle_crossterm(key('['));
     assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
-    v.draw().expect("bracket");
+    v.draw().expect("box");
     let y = find_row(&v, "user-one").expect("user-one visible");
-    assert_eq!(cell_symbol(&v, 0, y), "[");
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
 }
 ```
 
@@ -735,23 +907,25 @@ git commit -m "feat(tui): select the user entry after turn jump"
 
 | Spec | Task |
 | --- | --- |
-| User + Assistant 可选；System / Worked 不可选（entries 里先有这两条） | 1 |
-| ↑↓ 顺序；Tab 选 viewport 底部可交互块 | 1 |
-| 点击 User 正文选中；Enter 对普通 User 保持 `skill: None`；skill User 仍折叠 | 1 |
-| `[` 在终端第 0 列；pad=2 / 1 / 0（7×24） | 2 |
-| User 与 Assistant 选中都画 `[`，无 `SELECT_BG` | 2 |
-| 只画消息正文可见首行；续行空白；首行滚出后跟可见行 | 2 |
-| Input 焦点不画 `[` | 2 |
-| 工具无 `[`、保留 `SELECT_BG` | 2 |
-| skill User：`[` 在正文，标题 `SELECT_BG` | 2 |
-| `[` 颜色 `DIM` | 2 |
-| `[`/`]` 按 scroll 跳完后选中该 User（不调用 `select_target`） | 3 |
+| User + Assistant 可选；System / Worked 不可选（entries 里先有这两条） | 1（已落地） |
+| ↑↓ 顺序；Tab 选 viewport 底部可交互块 | 1（已落地） |
+| 点击 User 正文选中；Enter 对普通 User 保持 `skill: None`；skill User 仍折叠 | 1（已落地） |
+| 左右竖边在第 0 列和第 `width-1` 列；pad=2 / 1 / 0（7×24） | 2 |
+| User / Assistant 可见每一行都画 `│`，无 `SELECT_BG`；无 `─` | 2 |
+| 角画在相邻空隙行；第一条 User 上面没有空隙时不画到 header | 2 |
+| 顶被裁用 `┆`，不画 `┌`；Tab 后再 End | 2 |
+| Input 焦点不画框 | 2 |
+| 工具无框、保留 `SELECT_BG` | 2 |
+| skill User：标题和正文都进框，标题仍 `SELECT_BG` | 2 |
+| 框颜色 `DIM` | 2 |
+| `[`/`]` 按 scroll 跳完后选中该 User（不调用 `select_target`）；落地后是 `│` 不是 `'['` | 3（跳转已落地；chrome 断言在 Task 2 改） |
 | 不改 wrap / README / 复制 / 折叠 Assistant | 全程不碰 |
 
 ## Notes for the implementer
 
-- `draw_at` 的 `self.transcript_area` 在 `terminal.draw` **之后**才赋值。括号 y 必须用 `screen.transcript.y`。
+- `draw_at` 的 `self.transcript_area` 在 `terminal.draw` **之后**才赋值。框的 y 必须用 `screen.transcript.y`。
 - `select_target` 不适合 `jump_user` 收尾，见 Task 3。Spec 已改为写 `selection` + 条件 `reveal`。
-- `[`/`]` 按 viewport `scroll` 跳，不按当前选中条。
-- `wide_layout_leaves_gutter_and_rounded_input` 默认 Input 焦点，选中后的括号测试不要改它。
-- `selected_user_bracket_follows_first_visible_body_line` 若 80×12 仍能看见 `unique-user-head`，加大 `"word "` 重复次数或再降低高度。
+- `[`/`]` 按 viewport `scroll` 跳，不按当前选中条。键名仍是方括号，框字符是 `┌│└` / `┆`。
+- `wide_layout_leaves_gutter_and_rounded_input` 默认 Input 焦点，选中后的框测试不要改它。
+- `selected_user_box_uses_dashed_when_head_scrolled_off` 必须 Tab 后再 End：Tab 的 `reveal` 会把长 User 的首行拉回视口。
+- 现有 `message_selection_bracket_row` 只返回一行 `'['`，整框时删掉它，不要并存两套绘制。
