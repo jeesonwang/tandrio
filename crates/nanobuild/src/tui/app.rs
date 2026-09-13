@@ -5981,6 +5981,18 @@ mod tests {
             .expect("thought")
     }
 
+    fn entry_id_of<F>(v: &TuiView, pred: F) -> EntryId
+    where
+        F: Fn(&TranscriptEntry) -> bool,
+    {
+        v.transcript
+            .entries()
+            .iter()
+            .find(|e| pred(e))
+            .map(TranscriptEntry::id)
+            .expect("entry")
+    }
+
     fn copy_painted_needle(v: &TuiView, needle: &str) -> String {
         let painted = v.scrollback.visible_painted(0, v.scrollback.total_lines());
         let index = painted
@@ -6544,6 +6556,17 @@ mod tests {
                 .echo_user(&format!("e2e-tail {i}"), Local::now());
         }
         v.dirty = true;
+        let tail_users: Vec<_> = v
+            .transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { id, text, .. } if text.starts_with("e2e-tail ") => {
+                    Some(InteractionTarget::Member(*id))
+                }
+                _ => None,
+            })
+            .collect();
         v.selection = Some(InteractionTarget::GroupHeader(read_id));
         pin_viewport_to(&mut v, InteractionTarget::GroupHeader(read_id));
         v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6551,10 +6574,9 @@ mod tests {
         assert!(!v.activity_state.expanded(read_id));
         assert!(!painted_has(&v, "fn e2e_read_body() {}"));
         assert!(!painted_has(&v, "e2e-thought-plan"));
-        assert_eq!(
-            v.scrollback.interactive_targets(),
-            vec![InteractionTarget::GroupHeader(read_id)]
-        );
+        let mut collapsed_targets = vec![InteractionTarget::GroupHeader(read_id)];
+        collapsed_targets.extend(tail_users.iter().copied());
+        assert_eq!(v.scrollback.interactive_targets(), collapsed_targets);
         assert!(matches!(
             v.transcript.entry(read_id),
             Some(TranscriptEntry::Tool {
@@ -6587,10 +6609,7 @@ mod tests {
             "output updates must not reopen a user-collapsed group"
         );
         assert_eq!(v.activity_state.revision(), revision_collapsed);
-        assert_eq!(
-            v.scrollback.interactive_targets(),
-            vec![InteractionTarget::GroupHeader(read_id)]
-        );
+        assert_eq!(v.scrollback.interactive_targets(), collapsed_targets);
         assert!(!v.follow, "output updates must keep the manual viewport");
         assert_eq!(
             v.anchor.as_ref().map(|a| a.target),
@@ -6604,17 +6623,16 @@ mod tests {
         assert!(painted_has(&v, "fn e2e_read_body() {}"));
         assert!(painted_has(&v, "e2e-thought-plan"));
         assert!(!painted_has(&v, "e2e-search-hit"));
-        assert_eq!(
-            v.scrollback.interactive_targets(),
-            vec![
-                InteractionTarget::GroupHeader(read_id),
-                InteractionTarget::Member(read_id),
-                InteractionTarget::Member(search_id),
-                InteractionTarget::Member(thought),
-                InteractionTarget::Member(fill_id),
-                InteractionTarget::Member(list_id),
-            ]
-        );
+        let mut expanded_targets = vec![
+            InteractionTarget::GroupHeader(read_id),
+            InteractionTarget::Member(read_id),
+            InteractionTarget::Member(search_id),
+            InteractionTarget::Member(thought),
+            InteractionTarget::Member(fill_id),
+            InteractionTarget::Member(list_id),
+        ];
+        expanded_targets.extend(tail_users.iter().copied());
+        assert_eq!(v.scrollback.interactive_targets(), expanded_targets);
         assert!(
             !v.follow,
             "re-expanding the group must keep a manual viewport"
@@ -13534,10 +13552,8 @@ Untracked files:
             text: "bottom thought".into(),
         });
         let _ = v.draw();
-        let ids = v.transcript.interactive_ids();
-        assert_eq!(ids.len(), 2);
-        let top_tool = ids[0];
-        let bottom_thought = ids[1];
+        let top_tool = tool_id(&v, "top");
+        let bottom_thought = thought_id(&v);
 
         v.handle_crossterm(key_code(KeyCode::PageUp));
         assert!(!v.follow);
@@ -13552,15 +13568,19 @@ Untracked files:
         v.echo_user("next prompt");
         assert!(v.follow);
         assert_eq!(v.scroll, stale, "echo_user must leave scroll unsynced");
+        let next_prompt = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { text, .. } if text == "next prompt")
+        });
 
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(
             v.selection,
-            Some(InteractionTarget::Member(bottom_thought)),
-            "follow viewport should select the bottom thought, not the stale window"
+            Some(InteractionTarget::Member(next_prompt)),
+            "follow viewport should select the bottom user, not the stale window"
         );
         assert_ne!(v.selection, Some(InteractionTarget::Member(top_tool)));
+        assert_ne!(v.selection, Some(InteractionTarget::Member(bottom_thought)));
     }
 
     #[test]
@@ -13844,27 +13864,44 @@ Untracked files:
         });
         v.echo_user("user-two");
         let _ = v.draw();
-        let ids = v.transcript.interactive_ids();
-        let thought = ids[0];
-        let tool = ids[1];
-        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
-            e,
-            TranscriptEntry::Thought {
-                collapsed: true,
-                ..
-            }
-        )));
+
+        let user_one = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { text, .. } if text == "user-one")
+        });
+        let assistant = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+        let thought = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Thought { .. }));
+        let tool = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Tool { .. }));
+        let user_two = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { text, .. } if text == "user-two")
+        });
 
         v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
+        v.handle_crossterm(key_code(KeyCode::Up));
         assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
         v.handle_crossterm(key_code(KeyCode::Up));
         assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
-        v.handle_crossterm(key_code(KeyCode::Down));
-        assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
         v.handle_crossterm(key_code(KeyCode::Up));
-        assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(assistant)));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(
+            v.selection,
+            Some(InteractionTarget::Member(user_one)),
+            "clamp at first message"
+        );
 
         v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(matches!(
+            v.transcript.entry(user_one),
+            Some(TranscriptEntry::User { skill: None, .. })
+        ));
+
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
+        v.handle_crossterm(key_code(KeyCode::Enter));
         assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
             e,
             TranscriptEntry::Thought {
@@ -13873,21 +13910,7 @@ Untracked files:
             }
         )));
         v.handle_crossterm(key_code(KeyCode::Enter));
-        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
-            e,
-            TranscriptEntry::Thought {
-                collapsed: true,
-                ..
-            }
-        )));
         v.handle_crossterm(key_code(KeyCode::Right));
-        assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
-            e,
-            TranscriptEntry::Thought {
-                collapsed: false,
-                ..
-            }
-        )));
         v.handle_crossterm(key_code(KeyCode::Left));
         assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
             e,
@@ -13896,6 +13919,11 @@ Untracked files:
                 ..
             }
         )));
+
+        let user_y = find_row(&v, "user-one").expect("user row");
+        v.handle_crossterm(mouse_down(content_x(&v).saturating_add(2), user_y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
 
         fill_users(&mut v, 30);
         let _ = v.draw();
@@ -13906,21 +13934,6 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Home));
         assert!(!v.follow);
         assert_eq!(v.scroll, 0);
-
-        let users = v
-            .transcript
-            .entries()
-            .iter()
-            .filter_map(|e| match e {
-                TranscriptEntry::User { id, text, .. }
-                    if text == "user-one" || text == "user-two" =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(users.len(), 2);
         v.handle_crossterm(key(']'));
         let after_first = v.scroll;
         assert!(after_first > 0);
@@ -13929,6 +13942,59 @@ Untracked files:
         v.handle_crossterm(key('['));
         v.handle_crossterm(key_code(KeyCode::End));
         assert!(v.follow);
+    }
+
+    #[test]
+    fn tab_into_scrollback_selects_bottom_assistant() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("prompt-one");
+        finish_view_tool(&mut v, "c1", "bash", "mid-cmd");
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "unique-assistant-reply".into(),
+        });
+        let _ = v.draw();
+        let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+    }
+
+    #[test]
+    fn enter_toggles_skill_user_not_plain_user() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("plain-user");
+        v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
+        let _ = v.draw();
+        let plain = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { text, skill: None, .. } if text == "plain-user")
+        });
+        let skill = entry_id_of(&v, |e| {
+            matches!(e, TranscriptEntry::User { skill: Some(_), .. })
+        });
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(skill)));
+        assert!(matches!(
+            v.transcript.entry(skill),
+            Some(TranscriptEntry::User {
+                skill: Some(s),
+                ..
+            }) if s.collapsed
+        ));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(matches!(
+            v.transcript.entry(skill),
+            Some(TranscriptEntry::User {
+                skill: Some(s),
+                ..
+            }) if !s.collapsed
+        ));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(plain)));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        assert!(matches!(
+            v.transcript.entry(plain),
+            Some(TranscriptEntry::User { skill: None, .. })
+        ));
     }
 
     #[test]
@@ -14768,12 +14834,7 @@ Untracked files:
             display: None,
         });
         let _ = v.draw_at(compact_at);
-        let tool = v
-            .transcript
-            .interactive_ids()
-            .into_iter()
-            .find(|id| *id != thought)
-            .expect("tool id");
+        let tool = tool_id(&v, "c1");
         v.transcript.set_collapsed(tool, true);
         v.apply_event(&SessionEvent::ToolFinished {
             call_id: "c1".into(),

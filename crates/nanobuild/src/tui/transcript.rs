@@ -108,6 +108,16 @@ impl TranscriptEntry {
             | Self::System { id, .. } => *id,
         }
     }
+
+    pub(crate) fn is_interactive(&self) -> bool {
+        matches!(
+            self,
+            Self::User { .. }
+                | Self::Assistant { .. }
+                | Self::Thought { .. }
+                | Self::Tool { .. }
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -175,13 +185,8 @@ impl TranscriptModel {
     pub fn interactive_ids(&self) -> Vec<EntryId> {
         self.entries
             .iter()
-            .filter_map(|entry| match entry {
-                TranscriptEntry::Thought { id, .. } | TranscriptEntry::Tool { id, .. } => Some(*id),
-                TranscriptEntry::User {
-                    id, skill: Some(_), ..
-                } => Some(*id),
-                _ => None,
-            })
+            .filter(|entry| entry.is_interactive())
+            .map(TranscriptEntry::id)
             .collect()
     }
 
@@ -3958,7 +3963,14 @@ mod tests {
             ),
             ConversationItem::tool_result("c1", "1|fn main() {}"),
         ]);
-        let id = t.interactive_ids()[0];
+        let id = t
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("tool");
         t.set_collapsed(id, false);
 
         let mut cache = crate::tui::scrollback::ScrollbackCache::new();

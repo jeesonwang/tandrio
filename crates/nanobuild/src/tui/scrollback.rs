@@ -401,12 +401,7 @@ impl ScrollbackCache {
             .unwrap_or(InteractionTarget::Member(entry.id));
         Some(LineHit {
             target,
-            interactive: matches!(
-                entry.snapshot,
-                TranscriptEntry::Thought { .. }
-                    | TranscriptEntry::Tool { .. }
-                    | TranscriptEntry::User { skill: Some(_), .. }
-            ),
+            interactive: entry.snapshot.is_interactive(),
             interactive_header: line.interactive_header,
         })
     }
@@ -427,12 +422,7 @@ impl ScrollbackCache {
                     );
                 }
                 None => {
-                    if matches!(
-                        entry.snapshot,
-                        TranscriptEntry::Thought { .. }
-                            | TranscriptEntry::Tool { .. }
-                            | TranscriptEntry::User { skill: Some(_), .. }
-                    ) {
+                    if entry.snapshot.is_interactive() {
                         out.push(InteractionTarget::Member(entry.id));
                     }
                 }
@@ -991,7 +981,7 @@ mod tests {
     use protocol::InvocationOutcome;
 
     use super::*;
-    use crate::tui::TranscriptModel;
+    use crate::tui::{SystemKind, TranscriptModel};
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::Local::now()
@@ -999,6 +989,65 @@ mod tests {
 
     fn tick() -> Instant {
         Instant::now()
+    }
+
+    #[test]
+    fn user_and_assistant_are_interactive_system_and_worked_are_not() {
+        let mut model = TranscriptModel::default();
+        model.echo_user("hello-user", now());
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "hello-asst".into(),
+            },
+            now(),
+            tick(),
+        );
+        finish_tool(&mut model, "c1", "bash", "ls");
+        model.system("sys-note", SystemKind::Info);
+        model.begin_turn(tick());
+        model.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: String::new(),
+                },
+            },
+            now(),
+            tick(),
+        );
+
+        assert!(
+            model
+                .entries()
+                .iter()
+                .any(|e| matches!(e, TranscriptEntry::System { text, .. } if text == "sys-note")),
+            "fixture must actually contain System"
+        );
+        assert!(
+            model
+                .entries()
+                .iter()
+                .any(|e| matches!(e, TranscriptEntry::Worked { .. })),
+            "fixture must actually contain Worked"
+        );
+
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&model, 80);
+        let kinds: Vec<&str> = cache
+            .interactive_targets()
+            .into_iter()
+            .map(|target| match model.entry(target.entry_id()) {
+                Some(TranscriptEntry::User { .. }) => "user",
+                Some(TranscriptEntry::Assistant { .. }) => "assistant",
+                Some(TranscriptEntry::Tool { .. }) => "tool",
+                Some(TranscriptEntry::Thought { .. }) => "thought",
+                Some(TranscriptEntry::System { .. }) => "system",
+                Some(TranscriptEntry::Worked { .. }) => "worked",
+                None => "missing",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "assistant", "tool"]);
+        assert_eq!(model.interactive_ids().len(), 3);
     }
 
     fn sample_model() -> TranscriptModel {
@@ -1020,7 +1069,14 @@ mod tests {
             now,
             tick,
         );
-        let thought = model.interactive_ids()[0];
+        let thought = model
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Thought { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("thought");
         model.set_collapsed(thought, false);
         model.apply_event(
             &SessionEvent::ToolStarted {
