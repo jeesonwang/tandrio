@@ -2914,8 +2914,11 @@ impl TuiView {
         } else {
             None
         };
-        let bracket_y =
-            self.message_selection_bracket_row(offset, page as usize, screen.transcript.y);
+        let box_cells = self.message_selection_box_cells(
+            offset,
+            page as usize,
+            screen.transcript,
+        );
 
         self.terminal.draw(move |f| {
             let area = f.area();
@@ -2939,13 +2942,15 @@ impl TuiView {
                 f.render_widget(Paragraph::new(transcript_lines), trans_a);
                 render_text_selection(f, trans_a, &selection_highlights);
             }
-            if let Some(y) = bracket_y {
+            if !box_cells.is_empty() {
                 let buf = f.buffer_mut();
-                if buf.area().contains(Position::new(0, y)) {
-                    let cell = &mut buf[(0, y)];
-                    cell.set_symbol("[");
-                    cell.set_fg(rgb(DIM));
-                    cell.modifier = Modifier::empty();
+                for (x, y, ch) in &box_cells {
+                    if buf.area().contains(Position::new(*x, *y)) {
+                        let cell = &mut buf[(*x, *y)];
+                        cell.set_symbol(*ch);
+                        cell.set_fg(rgb(DIM));
+                        cell.modifier = Modifier::empty();
+                    }
                 }
             }
             if overlay_a.height > 0 && !overlay.is_empty() {
@@ -3165,34 +3170,96 @@ impl TuiView {
             .collect()
     }
 
-    fn message_selection_bracket_row(
+    fn message_selection_box_cells(
         &self,
         offset: usize,
         height: usize,
-        transcript_y: u16,
-    ) -> Option<u16> {
+        transcript: Rect,
+    ) -> Vec<(u16, u16, &'static str)> {
+        const V: &str = "│";
+        const DASH: &str = "┆";
+        const TL: &str = "┌";
+        const TR: &str = "┐";
+        const BL: &str = "└";
+        const BR: &str = "┘";
+
         if self.focus != Focus::Scrollback {
-            return None;
+            return Vec::new();
         }
         if outer_hpad(self.width) == 0 {
-            return None;
+            return Vec::new();
         }
         let Some(InteractionTarget::Member(id)) = self.selection else {
-            return None;
+            return Vec::new();
         };
-        let entry = self.transcript.entry(id)?;
         if !matches!(
-            entry,
-            TranscriptEntry::User { .. } | TranscriptEntry::Assistant { .. }
+            self.transcript.entry(id),
+            Some(TranscriptEntry::User { .. } | TranscriptEntry::Assistant { .. })
         ) {
-            return None;
+            return Vec::new();
         }
         let selection = InteractionTarget::Member(id);
-        (0..height).find_map(|row| {
-            let hit = self.scrollback.line_hit(offset.saturating_add(row))?;
-            (hit.target == selection && !hit.interactive_header)
-                .then(|| transcript_y.saturating_add(row as u16))
-        })
+        let rows: Vec<usize> = (0..height)
+            .filter(|&row| {
+                self.scrollback
+                    .line_hit(offset.saturating_add(row))
+                    .is_some_and(|hit| hit.target == selection)
+            })
+            .collect();
+        let Some((first, last)) = rows.first().copied().zip(rows.last().copied()) else {
+            return Vec::new();
+        };
+
+        let top_clipped = first == 0
+            && offset > 0
+            && self
+                .scrollback
+                .line_hit(offset - 1)
+                .is_some_and(|hit| hit.target == selection);
+        let bottom_clipped = last + 1 == height
+            && self
+                .scrollback
+                .line_hit(offset.saturating_add(height))
+                .is_some_and(|hit| hit.target == selection);
+
+        let left_x = 0u16;
+        let right_x = self.width.saturating_sub(1);
+        let mut cells = Vec::new();
+        for row in first..=last {
+            let y = transcript.y.saturating_add(row as u16);
+            let ch = if (row == first && top_clipped) || (row == last && bottom_clipped) {
+                DASH
+            } else {
+                V
+            };
+            cells.push((left_x, y, ch));
+            cells.push((right_x, y, ch));
+        }
+        if !top_clipped && first > 0 {
+            let above = first - 1;
+            if self
+                .scrollback
+                .line_hit(offset.saturating_add(above))
+                .is_none()
+            {
+                let y = transcript.y.saturating_add(above as u16);
+                cells.push((left_x, y, TL));
+                cells.push((right_x, y, TR));
+            }
+        }
+        if !bottom_clipped && last + 1 < height {
+            let below = last + 1;
+            if self
+                .scrollback
+                .line_hit(offset.saturating_add(below))
+                .is_none()
+            {
+                let y = transcript.y.saturating_add(below as u16);
+                cells.push((left_x, y, BL));
+                cells.push((right_x, y, BR));
+            }
+        }
+        cells
     }
 
     fn selection_highlights(
@@ -13268,6 +13335,10 @@ Untracked files:
         v.test_backend().buffer()[(x, y)].symbol().to_string()
     }
 
+    fn box_right_x(v: &TuiView) -> u16 {
+        v.test_backend().buffer().area().width.saturating_sub(1)
+    }
+
     #[test]
     fn wide_layout_leaves_gutter_and_rounded_input() {
         let mut v = TuiView::headless_for_test(80, 24);
@@ -13298,7 +13369,7 @@ Untracked files:
     }
 
     #[test]
-    fn selected_user_draws_bracket_in_left_inset() {
+    fn selected_user_draws_box_in_insets() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_user("hello-gutter");
         v.draw().expect("draw");
@@ -13308,7 +13379,9 @@ Untracked files:
         v.draw().expect("selected");
         assert_eq!(v.focus, Focus::Scrollback);
         let user_y = find_row(&v, "hello-gutter").expect("user");
-        assert_eq!(cell_symbol(&v, 0, user_y), "[");
+        let right = box_right_x(&v);
+        assert_eq!(cell_symbol(&v, 0, user_y), "│");
+        assert_eq!(cell_symbol(&v, right, user_y), "│");
         assert_eq!(cell_symbol(&v, 1, user_y), " ");
         assert_eq!(cell_symbol(&v, 2, user_y), "›");
         assert_eq!(cell_symbol(&v, 4, user_y), "h");
@@ -13316,10 +13389,19 @@ Untracked files:
         assert_eq!(buf[(0, user_y)].fg, rgb(DIM));
         assert_eq!(buf[(2, user_y)].bg, rgb(USER_BG));
         assert_ne!(buf[(0, user_y)].bg, rgb(USER_BG));
+        assert_ne!(buf[(right, user_y)].bg, rgb(USER_BG));
+        if user_y > 0 {
+            assert_ne!(
+                cell_symbol(&v, 0, user_y - 1),
+                "┌",
+                "first transcript user has no gap above; do not paint on header\n{}",
+                v.test_backend()
+            );
+        }
     }
 
     #[test]
-    fn input_focus_hides_message_bracket() {
+    fn input_focus_hides_message_box() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_user("hello-gutter");
         v.handle_crossterm(key_code(KeyCode::Tab));
@@ -13329,23 +13411,26 @@ Untracked files:
         assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
         v.draw().expect("input focus");
         let user_y = find_row(&v, "hello-gutter").expect("user");
+        let right = box_right_x(&v);
         assert_eq!(cell_symbol(&v, 0, user_y), " ");
+        assert_eq!(cell_symbol(&v, right, user_y), " ");
         assert_eq!(cell_symbol(&v, 2, user_y), "›");
     }
 
     #[test]
-    fn narrow_selected_user_bracket_sits_in_one_col_gutter() {
+    fn narrow_selected_user_box_sits_in_one_col_gutter() {
         let mut v = TuiView::headless_for_test(20, 16);
         v.echo_user("hello-gutter");
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("draw");
         let user_y = find_row(&v, "hello-gutter").expect("user");
-        assert_eq!(cell_symbol(&v, 0, user_y), "[");
+        assert_eq!(cell_symbol(&v, 0, user_y), "│");
+        assert_eq!(cell_symbol(&v, 19, user_y), "│");
         assert_eq!(cell_symbol(&v, 1, user_y), "›");
     }
 
     #[test]
-    fn zero_pad_omits_message_bracket() {
+    fn zero_pad_omits_message_box() {
         let mut v = TuiView::headless_for_test(7, 24);
         v.echo_user("hi");
         v.handle_crossterm(key_code(KeyCode::Tab));
@@ -13356,28 +13441,36 @@ Untracked files:
             v.test_backend()
         );
         let user_y = find_row(&v, "hi").expect("user");
-        assert_ne!(cell_symbol(&v, 0, user_y), "[");
+        let ch = cell_symbol(&v, 0, user_y);
+        assert!(
+            ch != "│" && ch != "┌" && ch != "┆" && ch != "[",
+            "pad=0 must omit the box, got {ch:?}\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]
-    fn wrapped_user_bracket_only_on_first_visible_body_line() {
+    fn wrapped_user_box_covers_every_visible_body_line() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_user(&format!("unique-user-head {}", "word ".repeat(40)));
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("draw");
         let first = find_row(&v, "unique-user-head").expect("first");
-        assert_eq!(cell_symbol(&v, 0, first), "[");
+        let right = box_right_x(&v);
+        assert_eq!(cell_symbol(&v, 0, first), "│");
+        assert_eq!(cell_symbol(&v, right, first), "│");
         let second = first + 1;
         assert!(
             buffer_row(&v, second).contains("word"),
             "expected wrap\n{}",
             v.test_backend()
         );
-        assert_eq!(cell_symbol(&v, 0, second), " ");
+        assert_eq!(cell_symbol(&v, 0, second), "│");
+        assert_eq!(cell_symbol(&v, right, second), "│");
     }
 
     #[test]
-    fn selected_assistant_draws_bracket_without_select_bg() {
+    fn selected_assistant_draws_box_with_gap_corners() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_user("prompt-one");
         v.apply_event(&SessionEvent::TextDelta {
@@ -13386,7 +13479,16 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("draw");
         let y = find_row(&v, "unique-assistant-reply").expect("assistant");
-        assert_eq!(cell_symbol(&v, 0, y), "[");
+        let right = box_right_x(&v);
+        assert_eq!(cell_symbol(&v, 0, y), "│");
+        assert_eq!(cell_symbol(&v, right, y), "│");
+        assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
+        assert_eq!(cell_symbol(&v, right, y - 1), "┐");
+        let below = y + 1;
+        if below < v.transcript_area.bottom() {
+            assert_eq!(cell_symbol(&v, 0, below), "└");
+            assert_eq!(cell_symbol(&v, right, below), "┘");
+        }
         let buf = v.test_backend().buffer();
         assert!(
             (0..buf.area().width).all(|x| buf[(x, y)].bg != rgb(SELECT_BG)),
@@ -13396,10 +13498,11 @@ Untracked files:
     }
 
     #[test]
-    fn selected_user_bracket_follows_first_visible_body_line() {
+    fn selected_user_box_uses_dashed_when_head_scrolled_off() {
         let mut v = TuiView::headless_for_test(80, 12);
         v.echo_user(&format!("unique-user-head {}", "word ".repeat(200)));
         v.handle_crossterm(key_code(KeyCode::Tab));
+        // Tab 的 reveal 会把长 User 的首行拉回视口；再 End 才能测到顶裁切。
         v.handle_crossterm(key_code(KeyCode::End));
         v.draw().expect("draw");
         assert!(
@@ -13410,18 +13513,24 @@ Untracked files:
         let y = (v.transcript_area.y..v.transcript_area.bottom())
             .find(|&row| buffer_row(&v, row).contains("word"))
             .expect("visible wrap line");
-        assert_eq!(cell_symbol(&v, 0, y), "[");
+        let right = box_right_x(&v);
+        assert_eq!(cell_symbol(&v, 0, y), "┆");
+        assert_eq!(cell_symbol(&v, right, y), "┆");
+        assert_ne!(cell_symbol(&v, 0, y), "┌");
     }
 
     #[test]
-    fn selected_tool_has_no_message_bracket() {
+    fn selected_tool_has_no_message_box() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_user("prompt-one");
         finish_view_tool(&mut v, "c1", "bash", "ls");
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("draw");
         let tool_y = find_row(&v, "Run").expect("tool");
+        let right = box_right_x(&v);
         assert_eq!(cell_symbol(&v, 0, tool_y), " ");
+        assert_ne!(cell_symbol(&v, 0, tool_y), "│");
+        assert_ne!(cell_symbol(&v, right, tool_y), "│");
         let buf = v.test_backend().buffer();
         assert!(
             (0..buf.area().width).any(|x| buf[(x, tool_y)].bg == rgb(SELECT_BG)),
@@ -13431,16 +13540,19 @@ Untracked files:
     }
 
     #[test]
-    fn skill_user_bracket_stays_on_prompt_not_skill_header() {
+    fn skill_user_box_covers_header_and_prompt() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
         v.handle_crossterm(key_code(KeyCode::Tab));
         v.draw().expect("draw");
         let body_y = find_row(&v, "unique-skill-prompt").expect("prompt");
-        assert_eq!(cell_symbol(&v, 0, body_y), "[");
         let header_y = find_row(&v, "demo-skill").expect("skill header");
+        let right = box_right_x(&v);
         assert_ne!(header_y, body_y);
-        assert_eq!(cell_symbol(&v, 0, header_y), " ");
+        assert_eq!(cell_symbol(&v, 0, body_y), "│");
+        assert_eq!(cell_symbol(&v, 0, header_y), "│");
+        assert_eq!(cell_symbol(&v, right, body_y), "│");
+        assert_eq!(cell_symbol(&v, right, header_y), "│");
         let buf = v.test_backend().buffer();
         assert!(
             (0..buf.area().width).any(|x| buf[(x, header_y)].bg == rgb(SELECT_BG)),
@@ -14165,7 +14277,8 @@ Untracked files:
         assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
         v.draw().expect("bracket");
         let y = find_row(&v, "user-one").expect("user-one visible");
-        assert_eq!(cell_symbol(&v, 0, y), "[");
+        assert_eq!(cell_symbol(&v, 0, y), "│");
+        assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
     }
 
     #[test]
