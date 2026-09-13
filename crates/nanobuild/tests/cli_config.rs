@@ -264,6 +264,12 @@ fn write_skills_disabled_normalizes_and_matches_title_case() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("\"presentations\""), "{text}");
     assert!(!text.contains("\"Presentations\""), "{text}");
+
+    std::fs::write(&path, "[skills]\ndisabled = [\"Presentations\"]\n").unwrap();
+    write_skills_disabled(&path, "presentations", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"presentations\""), "{text}");
+    assert!(!text.contains("\"Presentations\""), "{text}");
 }
 
 #[test]

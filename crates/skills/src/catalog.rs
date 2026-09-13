@@ -236,11 +236,10 @@ mod tests {
     #[test]
     fn resolve_disabled_uses_canonical_name() {
         let mut catalog = SkillCatalog::default();
-        let mut skill = info("presentations", "slides", false, false);
-        skill.enabled = false;
-        catalog
-            .skills
-            .insert("presentations".into(), skill);
+        catalog.skills.insert(
+            "presentations".into(),
+            info("presentations", "slides", false, false),
+        );
         assert!(matches!(
             catalog.resolve("Presentations"),
             Err(SkillError::Disabled(name)) if name == "presentations"

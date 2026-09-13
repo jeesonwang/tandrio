@@ -30,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use chat::ChatStateHandle;
 use mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use sampler::{SamplerHandle, SamplingEvent};
-use skills::{discover, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
+use skills::{discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use protocol::ProviderScope;
 use tokio::sync::{oneshot, Notify};
@@ -454,10 +454,22 @@ impl ExtensionOps {
     pub fn set_skill_enabled(&self, name: &str, enabled: bool) {
         {
             let mut config = self.inner.skills_config.lock().expect("skills_config");
+            let key = {
+                let normalized = normalize_skill_name(name);
+                if normalized.is_empty() {
+                    name.to_string()
+                } else {
+                    normalized
+                }
+            };
             if enabled {
-                config.disabled.retain(|n| n != name);
-            } else if !config.disabled.iter().any(|n| n == name) {
-                config.disabled.push(name.to_string());
+                config.disabled.retain(|n| normalize_skill_name(n) != key);
+            } else if !config
+                .disabled
+                .iter()
+                .any(|n| normalize_skill_name(n) == key)
+            {
+                config.disabled.push(key);
             }
         }
         self.replace_skills(Arc::new(self.skills().with_skill_enabled(name, enabled)));
@@ -751,5 +763,47 @@ impl ExtensionOps {
                 _ = notified => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_skill_enabled_removes_title_case_disabled_entry() {
+        let ops = ExtensionOps::disabled();
+        let mut config = SkillsConfig::default();
+        config.disabled.push("Presentations".into());
+        ops.configure_skills(
+            config,
+            DiscoveryRoots::default(),
+            Arc::new(SkillCatalog::default()),
+        );
+        assert_eq!(
+            ops.inner
+                .skills_config
+                .lock()
+                .expect("skills_config")
+                .disabled,
+            ["Presentations"]
+        );
+
+        ops.set_skill_enabled("presentations", true);
+
+        let disabled = ops
+            .inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .disabled
+            .clone();
+        assert!(
+            !disabled
+                .iter()
+                .any(|n| normalize_skill_name(n) == "presentations"),
+            "{disabled:?}"
+        );
+        assert!(disabled.is_empty(), "{disabled:?}");
     }
 }
