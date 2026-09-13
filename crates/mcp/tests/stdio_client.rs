@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use mcp::{
     config_fingerprint, render_result, McpClient, McpError, McpServerConfig, ResolvedSecrets,
 };
-use tools::{RegistrationAccess, ToolContext, ToolOrigin};
 use tokio_util::sync::CancellationToken;
+use tools::{RegistrationAccess, ToolContext, ToolOrigin};
 
 static REAP_MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 

@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tools::ToolDisplayData;
 use protocol::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
+use tools::ToolDisplayData;
 
 use super::commands::{ExtensionOperationKind, TurnPreparation};
 use super::TurnOutcome;

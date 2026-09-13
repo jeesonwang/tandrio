@@ -1,8 +1,6 @@
 use std::path::{Component, Path};
 
-use tools::{
-    resolve_path, workspace_display_path, ReadGuardPhase, ReadPathGuard, SessionPolicy,
-};
+use tools::{resolve_path, workspace_display_path, ReadGuardPhase, ReadPathGuard, SessionPolicy};
 
 const MAX_ATTACH_BYTES: usize = 256 * 1024;
 const NUL_SCAN_BYTES: usize = 8 * 1024;

@@ -29,13 +29,13 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use chat::ChatStateHandle;
 use mcp::{redact_status_error, McpRuntime, McpServerStatus};
+use protocol::ProviderScope;
 use sampler::{SamplerHandle, SamplingEvent};
 use skills::{discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
-use tools::{PermissionHandle, SessionPolicy, ToolBridge};
-use protocol::ProviderScope;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 
 pub type SharedSamplerEvents =
     Arc<tokio::sync::Mutex<tokio::sync::broadcast::Receiver<SamplingEvent>>>;
@@ -88,8 +88,7 @@ impl TurnCtx {
             return;
         };
         let context = crate::skill_extension_context(&self.extensions.skills());
-        let estimate =
-            chat::estimate_items_tokens_with_extension_context(&items, &context);
+        let estimate = chat::estimate_items_tokens_with_extension_context(&items, &context);
         let used = ledger.effective_input_tokens(estimate);
         let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
     }

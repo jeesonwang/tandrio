@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use protocol::{InvocationOutcome, ToolSpec};
 use tools::{
     mcp_display, mcp_header_summary, mcp_status_label, ErasedTool, McpResultPreview, ToolContext,
     ToolRunResult,
 };
-use protocol::{InvocationOutcome, ToolSpec};
 
 use crate::client::McpClient;
 use crate::config::McpError;

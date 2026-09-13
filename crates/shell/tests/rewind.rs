@@ -7,17 +7,15 @@ use chat::rewind::{
     load_points, rewind_points_path, FileSnapshot, RewindPoint, MAX_SNAPSHOT_BYTES,
 };
 use chat::{list_session_paths, ChatStateHandle};
+use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
 use shell::{
     AgentHost, RewindReport, SessionCommand, SessionEvent, SessionOperation, SessionWiring,
     TurnOutcome,
 };
-use tools::AtomicPermission;
-use protocol::{
-    ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
-};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use tools::AtomicPermission;
 use uuid::Uuid;
 
 fn test_wiring() -> SessionWiring {
@@ -96,10 +94,7 @@ fn session_path(cwd: &std::path::Path) -> PathBuf {
     cwd.join("session.jsonl")
 }
 
-async fn rewind_and_wait(
-    handle: &shell::SessionHandle,
-    target: Option<u64>,
-) -> RewindReport {
+async fn rewind_and_wait(handle: &shell::SessionHandle, target: Option<u64>) -> RewindReport {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Rewind {
         target,

@@ -6,7 +6,6 @@ pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSna
 pub use host::{AgentHost, HostError, SessionWiring};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
-pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use session::{
     session_event_channel, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
     ExtensionSnapshot, QueuedKind, QueuedPromptView, RewindReport, RewindState, RunningTurn,
@@ -14,3 +13,4 @@ pub use session::{
     SessionOperation, SharedSamplerEvents, SubmittedOperation, SubmittedSkill, SubscribeError,
     TurnCtx, TurnOutcome, TurnPreparation, TurnRequest, SUMMARY_BUDGET_RESERVE_TOKENS,
 };
+pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};

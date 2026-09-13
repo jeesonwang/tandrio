@@ -34,8 +34,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use shell::SessionEvent;
 use protocol::ConversationItem;
+use shell::SessionEvent;
 
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,

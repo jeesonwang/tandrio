@@ -607,13 +607,12 @@ mod tests {
             }],
         ))
         .unwrap();
-        let meta = serde_json::to_string(&ConversationItem::SessionMeta(
-            protocol::SessionMetaItem {
+        let meta =
+            serde_json::to_string(&ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Busy rename".into()),
                 manual: true,
-            },
-        ))
-        .unwrap();
+            }))
+            .unwrap();
         let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
         let original = format!("{system}\n{assistant}\n{meta}\n{result}\n");
         std::fs::write(&path, &original).unwrap();

@@ -6,9 +6,7 @@ use futures::StreamExt;
 use protocol::conversation::chat_completions::encode_chat_completions_with_options;
 use protocol::conversation::messages::encode_messages_with_options;
 use protocol::conversation::responses::encode_responses_with_options;
-use protocol::{
-    ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, StopReason,
-};
+use protocol::{ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, StopReason};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 

@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use agent::Agent;
-use skills::SkillCatalog;
 use protocol::InvocationOutcome;
+use skills::SkillCatalog;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

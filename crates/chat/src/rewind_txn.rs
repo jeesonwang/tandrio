@@ -1,12 +1,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use tools::{
     canonicalize_nearest_existing, copy_nofollow, filesystem_available_bytes,
     open_snapshot_nofollow, relative_to_root, rename_nofollow, write_nofollow, SnapshotOpen,
     WritePathGuard,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::persist;
 use crate::rewind::{

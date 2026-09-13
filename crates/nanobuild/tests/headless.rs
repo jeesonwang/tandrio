@@ -4,17 +4,17 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
 use clap::Parser;
 use nanobuild::{
     merge_stdin_prompt, run, run_headless, ApiBackend, AuthScheme, Cli, EnvSnapshot,
     HeadlessPermission,
 };
-use agent::AgentDefinition;
-use chat::ChatStateHandle;
+use protocol::{ConversationResponse, ProviderScope, ToolCall};
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SamplerConfig, SessionWiring};
-use protocol::{ConversationResponse, ProviderScope, ToolCall};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

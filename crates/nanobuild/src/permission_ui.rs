@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 use tokio::sync::{mpsc, oneshot};
+use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 
 pub struct PermissionAsk {
     pub name: String,

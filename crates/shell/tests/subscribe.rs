@@ -7,6 +7,7 @@ use tokio::time::timeout;
 
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
+use protocol::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
@@ -14,7 +15,6 @@ use shell::{
     SessionWiring, SubscribeError, TurnOutcome,
 };
 use tools::AtomicPermission;
-use protocol::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

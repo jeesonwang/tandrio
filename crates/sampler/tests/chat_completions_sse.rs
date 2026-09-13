@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
-use sampler::{
-    derive_provider_scope, ChatCompletionsAccumulator, SamplerConfig, SamplerHandle, SamplingError,
-    SamplingEvent,
-};
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
     UsageCompleteness,
+};
+use sampler::{
+    derive_provider_scope, ChatCompletionsAccumulator, SamplerConfig, SamplerHandle, SamplingError,
+    SamplingEvent,
 };
 use tokio::time::timeout;
 use wiremock::matchers::{header, method, path, query_param};

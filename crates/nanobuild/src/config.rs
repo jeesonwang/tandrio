@@ -5,17 +5,17 @@ use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
 };
+use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 use sampler::{
     validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
+use serde::Deserialize;
 use skills::SkillsConfig;
 use tools::{
     canonicalize_nearest_existing, default_sensitive_rules, BashEnforcement, PermissionPolicy,
     PermissionRule, SessionPolicy,
 };
-use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
-use serde::Deserialize;
 
 use crate::cli::Cli;
 

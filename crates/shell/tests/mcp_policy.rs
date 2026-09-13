@@ -18,19 +18,19 @@ async fn run_tool_calls(
     execute_tool_calls(calls, ctx, cancel, &tools).await
 }
 
+use protocol::{
+    ApiBackend, ConversationItem, InvocationOutcome, ProviderScope, ToolCall, ToolSpec,
+};
 use shell::{session_event_channel, SessionEventReceiver, TurnCtx, TurnOutcome};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tools::{
     AtomicPermission, ErasedTool, PermissionDecision, PermissionGrant, PermissionHandle,
     PermissionPolicy, PermissionRule, PreparedAccess, PreparedInvocation, RegisteredTool,
     RegistrationAccess, RuleAction, RuleTool, SessionPolicy, ToolAccess, ToolBridge, ToolContext,
     ToolOrigin, ToolRunResult,
 };
-use protocol::{
-    ApiBackend, ConversationItem, InvocationOutcome, ProviderScope, ToolCall, ToolSpec,
-};
-use tokio::sync::Notify;
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
 struct CountingEcho {
     id: String,
@@ -215,8 +215,7 @@ async fn turn_ctx(
         .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
     let (events, rx) = session_event_channel();
-    *bridge.shell_state().lock().expect("shell cwd") =
-        tools::ShellState::new(cwd.clone());
+    *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let ctx = TurnCtx {
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
         sampler,

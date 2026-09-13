@@ -3,11 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcp::{
-    fixture_fault_bin, fixture_server_bin, McpRuntime, McpServerConfig, McpServerStatus,
-};
-use tools::{ToolBridge, ToolContext};
+use mcp::{fixture_fault_bin, fixture_server_bin, McpRuntime, McpServerConfig, McpServerStatus};
 use tokio_util::sync::CancellationToken;
+use tools::{ToolBridge, ToolContext};
 
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -272,10 +270,7 @@ async fn refresh_dirty_increases_generation_and_failed_refresh_drops_that_server
 
     let equal = bridge.replace_mcp_tools(before.generation, before.registrations.clone());
     assert!(
-        matches!(
-            equal,
-            Err(tools::RegistrationError::StaleGeneration { .. })
-        ),
+        matches!(equal, Err(tools::RegistrationError::StaleGeneration { .. })),
         "{equal:?}"
     );
     bridge

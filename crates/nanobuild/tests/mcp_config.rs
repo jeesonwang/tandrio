@@ -2,20 +2,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
 use clap::Parser;
+use mcp::{fixture_server_bin, McpServerStatus};
 use nanobuild::{
     handle_clear, load_config, load_config_with_dir, run_session_ui_with_input_options,
     session_wiring_from_app_config, write_config_atomic, ApiBackend, AuthScheme, Cli, EnvSnapshot,
     HeadlessPermission, InputEvent, InteractivePermission, SessionUiOptions,
 };
-use agent::AgentDefinition;
-use chat::ChatStateHandle;
-use mcp::{fixture_server_bin, McpServerStatus};
-use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{
-    AgentHost, SamplerConfig, SessionCommand, SessionHandle, SessionWiring, TurnOutcome,
-};
 use protocol::{ConversationResponse, ProviderScope, ToolCall};
+use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SamplerConfig, SessionCommand, SessionHandle, SessionWiring, TurnOutcome};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 

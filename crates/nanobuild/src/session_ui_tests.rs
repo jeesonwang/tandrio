@@ -16,6 +16,10 @@ use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use mcp::{McpServerInfo, McpServerStatus};
+use protocol::{
+    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
+    ToolCall,
+};
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
@@ -25,10 +29,6 @@ use shell::{
 };
 use skills::{discover, DiscoveryRoots, SkillsConfig};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
-use protocol::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
-    ToolCall,
-};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

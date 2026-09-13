@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tools::{RegisteredTool, RegistrationAccess, ToolOrigin};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CancelledNotification, CancelledNotificationParam,
     ClientInfo, ClientRequest, Implementation, ServerResult,
@@ -15,6 +14,7 @@ use rmcp::service::{NotificationContext, PeerRequestOptions, RoleClient, Running
 use rmcp::{ClientHandler, ServiceExt};
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
+use tools::{RegisteredTool, RegistrationAccess, ToolOrigin};
 
 use crate::adapter::McpToolAdapter;
 use crate::catalog::{list_server_tools, map_service_error, CatalogEntry, IngestedTools};

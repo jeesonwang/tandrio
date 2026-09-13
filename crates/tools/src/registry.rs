@@ -3,8 +3,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use skills::{prepare_skill_call, InvocationSource, PreparedSkillCall, SkillCatalog};
 use protocol::ToolSpec;
+use skills::{prepare_skill_call, InvocationSource, PreparedSkillCall, SkillCatalog};
 
 use crate::dispatch::ErasedTool;
 use crate::rules::{accesses_for, ToolAccess};

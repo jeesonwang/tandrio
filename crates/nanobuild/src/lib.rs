@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent::{AgentDefinition, PermissionMode};
+use protocol::ProviderScope;
 use sampler::{derive_provider_scope, SamplerConfig};
 use shell::{AgentHost, SessionWiring};
-use tools::PermissionHandle;
-use protocol::ProviderScope;
 use tokio_util::sync::CancellationToken;
+use tools::PermissionHandle;
 
 pub use cli::{
     launch_plan, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
@@ -35,15 +35,15 @@ pub use config::{
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
-pub use skills::SkillsConfig;
-pub use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
+pub use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use session_ui::{
     handle_clear, handle_exit, run_session_loop, run_session_ui, run_session_ui_with_input,
     run_session_ui_with_input_options, run_session_ui_with_options, InputEvent, PromptQueueView,
     QueuedKind, QueuedPromptView, SessionPickerEntry, SessionUiOptions,
 };
+pub use skills::SkillsConfig;
 
 pub fn session_wiring_from_app_config(
     cfg: &AppConfig,

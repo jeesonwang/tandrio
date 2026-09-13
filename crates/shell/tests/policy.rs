@@ -4,20 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use agent::AgentDefinition;
+use async_trait::async_trait;
 use chat::ChatStateHandle;
+use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SessionCommand, SessionHandle, SessionWiring, TurnOutcome};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
     PermissionRule, RuleAction, RuleTool, SessionPolicy, ToolAccess,
 };
-use protocol::{
-    ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
-};
-use tokio::sync::oneshot;
-use tokio::time::timeout;
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

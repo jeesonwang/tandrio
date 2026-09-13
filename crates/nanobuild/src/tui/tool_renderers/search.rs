@@ -161,9 +161,7 @@ fn plain(text: &str) -> MdSpan {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
-    use tools::{
-        SearchDisplay, SearchGroup, SearchLine, SearchLineKind, ToolDisplayData,
-    };
+    use tools::{SearchDisplay, SearchGroup, SearchLine, SearchLineKind, ToolDisplayData};
 
     use super::super::render;
     use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};

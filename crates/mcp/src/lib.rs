@@ -39,10 +39,7 @@ pub const MAX_TOOLS_PER_SESSION: usize = 512;
 pub const MAX_SESSION_SCHEMA_BYTES: usize = 512 * 1024;
 
 pub fn fixture_server_bin() -> PathBuf {
-    fixture_bin(
-        "MCP_FIXTURE_SERVER",
-        "mcp_fixture_server",
-    )
+    fixture_bin("MCP_FIXTURE_SERVER", "mcp_fixture_server")
 }
 
 pub fn fixture_fault_bin() -> PathBuf {

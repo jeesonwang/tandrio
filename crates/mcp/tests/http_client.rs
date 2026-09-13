@@ -3,9 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mcp::{
-    resolve_http_config, McpClient, McpError, McpServerConfig, MAX_RPC_MESSAGE_BYTES,
-};
+use mcp::{resolve_http_config, McpClient, McpError, McpServerConfig, MAX_RPC_MESSAGE_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;

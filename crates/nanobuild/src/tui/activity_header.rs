@@ -263,8 +263,8 @@ mod tests {
     use std::time::Instant;
 
     use chrono::Local;
-    use shell::SessionEvent;
     use protocol::InvocationOutcome;
+    use shell::SessionEvent;
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 

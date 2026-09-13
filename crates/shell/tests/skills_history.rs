@@ -6,12 +6,6 @@ use std::time::Duration;
 
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
-use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{
-    session_event_channel, AgentHost, SessionCommand, SessionWiring, TurnCtx, TurnOutcome,
-};
-use skills::{discover, DiscoveryRoots, SkillCatalog, SkillsConfig};
-use tools::{AtomicPermission, ToolBridge, ToolContext};
 use protocol::conversation::chat_completions::encode_chat_completions;
 use protocol::conversation::messages::encode_messages;
 use protocol::conversation::responses::encode_responses;
@@ -19,9 +13,15 @@ use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ConversationResponse,
     InvocationOutcome, ProviderScope, SkillInvocationDisplay, ToolCall, ToolResultItem, UserItem,
 };
+use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{
+    session_event_channel, AgentHost, SessionCommand, SessionWiring, TurnCtx, TurnOutcome,
+};
+use skills::{discover, DiscoveryRoots, SkillCatalog, SkillsConfig};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tools::{AtomicPermission, ToolBridge, ToolContext};
 
 fn test_scope() -> ProviderScope {
     ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4")
@@ -99,8 +99,7 @@ async fn loader_ctx(
     let mut bridge = ToolBridge::mvp();
     bridge.register_skill_loader(catalog);
     let bridge = Arc::new(bridge);
-    *bridge.shell_state().lock().expect("shell cwd") =
-        tools::ShellState::new(cwd.clone());
+    *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let session_path = cwd.join("session.jsonl");
     let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
         .await

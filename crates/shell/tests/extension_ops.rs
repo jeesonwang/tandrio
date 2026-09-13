@@ -6,17 +6,15 @@ use std::time::{Duration, Instant};
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
-use sampler::{
-    scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse,
-};
+use protocol::{ApiBackend, ConversationResponse, ProviderScope};
+use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
     AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, SessionCommand,
     SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
-use tools::AtomicPermission;
-use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
+use tools::AtomicPermission;
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

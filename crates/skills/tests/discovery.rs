@@ -2,11 +2,11 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use skills::{
     discover, DiscoveryRoots, SkillDiagnosticKind, SkillError, SkillsConfig, MAX_SKILLS,
     MAX_SKILL_DEPTH, MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES,
 };
-use sha2::{Digest, Sha256};
 
 fn write_skill(dir: &Path, name: &str, description: &str) -> PathBuf {
     let skill_dir = dir.join(name);

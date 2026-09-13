@@ -6,21 +6,17 @@ use std::time::{Duration, Instant};
 
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
-use mcp::{
-    fixture_server_bin, McpServerConfig, McpServerStatus, SESSION_STARTUP_DEADLINE_SECS,
-};
-use sampler::{
-    scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse,
-};
+use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus, SESSION_STARTUP_DEADLINE_SECS};
+use protocol::{ApiBackend, ConversationResponse, ProviderScope};
+use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
     AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, SessionCommand,
     SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
-use tools::{AtomicPermission, ToolBridge};
-use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tools::{AtomicPermission, ToolBridge};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
@@ -525,10 +521,7 @@ async fn completed_refresh_applies_when_turn_cancels_at_the_same_moment() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::mem::forget(dir);
-    let runtime = Arc::new(mcp::McpRuntime::new(
-        servers([stdio("docs")]),
-        cwd,
-    ));
+    let runtime = Arc::new(mcp::McpRuntime::new(servers([stdio("docs")]), cwd));
     runtime
         .initialize(CancellationToken::new())
         .await

@@ -14,11 +14,11 @@ pub use compact::{
     CONTINUATION_PREFIX,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
-pub use protocol::UsageCompleteness;
 pub use persist::{
     ensure_private_session_dir, remove_session_artifacts, session_artifact_paths,
     validate_jsonl_items,
 };
+pub use protocol::UsageCompleteness;
 pub use session_id::{
     create_session_file, cwd_hash, format_time_ago, latest_session_path, list_session_paths,
     sessions_dir,

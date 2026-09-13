@@ -21,11 +21,7 @@ impl tools::ErasedTool for Echo {
             parameters: serde_json::json!({"type":"object"}),
         }
     }
-    async fn call(
-        &self,
-        _: tools::ToolContext,
-        args: serde_json::Value,
-    ) -> tools::ToolRunResult {
+    async fn call(&self, _: tools::ToolContext, args: serde_json::Value) -> tools::ToolRunResult {
         tools::ToolRunResult::new(true, args.to_string(), "echo")
     }
 }

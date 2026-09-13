@@ -3,15 +3,15 @@ use std::time::Duration;
 
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
+use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
     AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionOperation,
     SessionWiring, TurnOutcome,
 };
-use tools::AtomicPermission;
-use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
+use tools::AtomicPermission;
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(

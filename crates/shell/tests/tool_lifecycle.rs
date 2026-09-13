@@ -18,22 +18,20 @@ async fn run_tool_calls(
     execute_tool_calls(calls, ctx, cancel, &tools).await
 }
 
-use shell::{
-    session_event_channel, SessionEvent, SessionEventReceiver, TurnCtx, TurnOutcome,
-};
-use tools::{
-    AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
-    PermissionRule, RuleAction, RuleTool, SessionPolicy, Tool, ToolBridge, ToolContext,
-    ToolOutputDelta, ToolRunResult,
-};
 use protocol::{
     ApiBackend, ConversationItem, InvocationOutcome, InvocationPhase, ProviderScope, ToolCall,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use shell::{session_event_channel, SessionEvent, SessionEventReceiver, TurnCtx, TurnOutcome};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tools::{
+    AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
+    PermissionRule, RuleAction, RuleTool, SessionPolicy, Tool, ToolBridge, ToolContext,
+    ToolOutputDelta, ToolRunResult,
+};
 
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     ToolCall {
@@ -253,8 +251,7 @@ async fn turn_ctx(
         .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
     let (events, rx) = session_event_channel();
-    *bridge.shell_state().lock().expect("shell cwd") =
-        tools::ShellState::new(cwd.clone());
+    *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let ctx = TurnCtx {
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
         sampler,

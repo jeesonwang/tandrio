@@ -8,9 +8,7 @@ use agent::{
     render_skill_catalog, render_system_prompt, AgentBuilder, AgentDefinition, SKILL_CATALOG_BEGIN,
     SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
 };
-use skills::{
-    discover, DiscoveryRoots, SkillError, SkillsConfig, MAX_SKILL_DESCRIPTION_CHARS,
-};
+use skills::{discover, DiscoveryRoots, SkillError, SkillsConfig, MAX_SKILL_DESCRIPTION_CHARS};
 
 fn write_skill(dir: &Path, name: &str, frontmatter: &str, body: &str) {
     let skill_dir = dir.join(".nanobuild").join("skills").join(name);

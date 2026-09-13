@@ -51,9 +51,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
     let cwd = std::env::temp_dir();
     let tool = BashTool {
         registry: Arc::new(BashRegistry::new()),
-        state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(
-            cwd.clone(),
-        ))),
+        state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd.clone()))),
         tasks: Arc::new(TaskRegistry::new()),
     };
     tool.run(

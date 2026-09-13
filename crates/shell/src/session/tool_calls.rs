@@ -1,3 +1,7 @@
+use protocol::{ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tools::{
     format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
@@ -8,12 +12,6 @@ use tools::{
     ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
     WritePathGuard, MCP_STATUS_RUNNING,
 };
-use protocol::{
-    ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
-};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use super::turn::persistence_outcome;
 use super::{SessionEvent, TurnCtx, TurnOutcome};
@@ -984,13 +982,13 @@ mod tests {
     use sampler::scripted_handle;
     use std::time::{Duration, Instant};
 
+    use protocol::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
     use tools::{
         AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
         PermissionRule, RuleAction, RuleTool, SessionPolicy, ToolBridge,
     };
-    use protocol::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
-    use tokio::time::timeout;
-    use tokio_util::sync::CancellationToken;
 
     use super::{execute_tool_calls, tool_result_preview, ToolBatch, TOOL_RESULT_PREVIEW_BYTES};
     use crate::session::{session_event_channel, TurnCtx, TurnOutcome};
@@ -1166,8 +1164,7 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![]);
         let (events, _rx) = session_event_channel();
         let bridge = Arc::new(ToolBridge::mvp());
-        *bridge.shell_state().lock().expect("shell cwd") =
-            tools::ShellState::new(cwd.clone());
+        *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
         let ctx = TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,

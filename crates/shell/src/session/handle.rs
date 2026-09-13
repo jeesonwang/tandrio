@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chat::ChatStateHandle;
-use skills::SkillInfo;
-use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 use protocol::{ConversationItem, ToolSpec};
+use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
+use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 
 use super::{
     ExtensionOps, ExtensionSnapshot, SessionCommand, SessionEventReceiver, SubscribeError,

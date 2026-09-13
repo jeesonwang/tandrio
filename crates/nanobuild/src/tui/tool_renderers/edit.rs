@@ -278,9 +278,7 @@ fn rgb(color: (u8, u8, u8)) -> TerminalColor {
 
 #[cfg(test)]
 mod tests {
-    use tools::{
-        DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
-    };
+    use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData};
 
     #[test]
     fn context_highlight_keeps_multiline_comment_state() {

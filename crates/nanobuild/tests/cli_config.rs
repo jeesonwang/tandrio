@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
 use clap::Parser;
 use nanobuild::{
     handle_clear, launch_plan, load_config, load_model_catalog, lookup_resume_path,
@@ -8,14 +10,12 @@ use nanobuild::{
     write_skills_disabled, ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot,
     ModelCatalogEntry, ResumeError, SkillsDisabledError,
 };
-use agent::AgentDefinition;
-use chat::ChatStateHandle;
+use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
-use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
-use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
+use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
 
 fn empty_cli() -> Cli {
     Cli::try_parse_from(["nanobuild"]).unwrap()

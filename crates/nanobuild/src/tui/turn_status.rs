@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use shell::{SessionEvent, SessionOperation};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{fmt_tokens, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};

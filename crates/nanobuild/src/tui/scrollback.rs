@@ -973,12 +973,12 @@ fn nearest_surviving(entries: &[TranscriptEntry], lost_index: usize) -> Option<E
 mod tests {
     use std::time::Instant;
 
+    use protocol::InvocationOutcome;
     use shell::{SessionEvent, TurnOutcome};
     use tools::{
         ListDisplay, ListRow, ReadDisplay, TaskDisplay, TaskItem, ToolDisplayData,
         ToolDisplayStatus,
     };
-    use protocol::InvocationOutcome;
 
     use super::*;
     use crate::tui::{SystemKind, TranscriptModel};

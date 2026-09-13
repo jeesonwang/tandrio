@@ -11,15 +11,13 @@ use tokio::time::timeout;
 
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
-use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{
-    AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome,
-};
-use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 use protocol::{
     encode_chat_completions, ApiBackend, ConversationItem, ConversationRequest,
     ConversationResponse, ProviderScope, ToolCall,
 };
+use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome};
+use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
 fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
