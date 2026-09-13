@@ -321,10 +321,25 @@ pub fn write_skills_disabled(
     let arr = disabled
         .as_array_mut()
         .ok_or(SkillsDisabledError::DisabledNotArray)?;
+    let key = {
+        let normalized = skills::normalize_skill_name(name);
+        if normalized.is_empty() {
+            name.to_string()
+        } else {
+            normalized
+        }
+    };
     if enabled {
-        arr.retain(|v| v.as_str() != Some(name));
-    } else if !arr.iter().any(|v| v.as_str() == Some(name)) {
-        arr.push(name);
+        arr.retain(|v| {
+            v.as_str()
+                .map(|entry| skills::normalize_skill_name(entry) != key)
+                .unwrap_or(true)
+        });
+    } else if !arr.iter().any(|v| {
+        v.as_str()
+            .is_some_and(|entry| skills::normalize_skill_name(entry) == key)
+    }) {
+        arr.push(key.as_str());
     }
     let has_key =
         original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();

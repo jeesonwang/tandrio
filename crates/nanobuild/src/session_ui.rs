@@ -2138,6 +2138,24 @@ fn submit_skill_turn(
     view.set_queue(queue);
 }
 
+fn cached_skill<'a>(skills: &'a [SkillInfo], query: &str) -> Option<&'a SkillInfo> {
+    let key = skills::normalize_skill_name(query);
+    if key.is_empty() {
+        None
+    } else {
+        skills.iter().find(|skill| skill.name == key)
+    }
+}
+
+fn cached_skill_mut<'a>(skills: &'a mut [SkillInfo], query: &str) -> Option<&'a mut SkillInfo> {
+    let key = skills::normalize_skill_name(query);
+    if key.is_empty() {
+        None
+    } else {
+        skills.iter_mut().find(|skill| skill.name == key)
+    }
+}
+
 fn unknown_skill_parts(raw: &str) -> Option<(String, String)> {
     let rest = raw.strip_prefix('/')?;
     if rest.is_empty() {
@@ -2153,7 +2171,7 @@ fn unknown_skill_parts(raw: &str) -> Option<(String, String)> {
 }
 
 fn preview_skill_invoke(skills: &[SkillInfo], name: &str) -> Result<(), &'static str> {
-    match skills.iter().find(|s| s.name == name) {
+    match cached_skill(skills, name) {
         Some(s) if s.enabled && s.user_invocable => Ok(()),
         Some(s) if !s.enabled => Err("skill is disabled"),
         Some(_) => Err("skill is not user-invocable"),
@@ -2469,7 +2487,13 @@ fn try_invoke_skill(
     match preview_skill_invoke(skills_cache, &name) {
         Ok(()) => {
             overlays.close(view);
-            submit_skill_turn(handle, queue, view, name, args, original_input);
+            let canonical = skills::normalize_skill_name(&name);
+            let invoke_name = if canonical.is_empty() {
+                name
+            } else {
+                canonical
+            };
+            submit_skill_turn(handle, queue, view, invoke_name, args, original_input);
         }
         Err(err) => report_skill_preview_error(view, overlays.skills_open, &name, err),
     }
@@ -2504,12 +2528,18 @@ fn toggle_skill_enabled(
         );
         return;
     };
-    let enabled = skills_cache
-        .iter()
-        .find(|skill| skill.name == name)
+    let canonical = {
+        let key = skills::normalize_skill_name(&name);
+        if key.is_empty() {
+            name.clone()
+        } else {
+            key
+        }
+    };
+    let enabled = cached_skill(skills_cache, &canonical)
         .map(|skill| skill.enabled)
         .unwrap_or(true);
-    if let Err(err) = write_skills_disabled(path, &name, !enabled) {
+    if let Err(err) = write_skills_disabled(path, &canonical, !enabled) {
         notify_user(
             view,
             overlays.skills_open,
@@ -2518,14 +2548,14 @@ fn toggle_skill_enabled(
         );
         return;
     }
-    if let Some(skill) = skills_cache.iter_mut().find(|skill| skill.name == name) {
+    if let Some(skill) = cached_skill_mut(skills_cache, &canonical) {
         skill.enabled = !enabled;
     }
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
     if overlays.skills_open {
         refresh_skills_overlay(view, skills_cache, &handle.skills_diagnostics(), overlays);
     }
-    let submitted = handle.submit_set_skill_enabled(name, !enabled);
+    let submitted = handle.submit_set_skill_enabled(canonical.clone(), !enabled);
     *skill_toggle_rx = Some(submitted.completion);
 }
 
@@ -3165,7 +3195,7 @@ async fn handle_line(
                 return None;
             }
             if let Some((name, args)) = unknown_skill_parts(&cmd) {
-                if skills_cache.iter().any(|skill| skill.name == name) {
+                if cached_skill(skills_cache, &name).is_some() {
                     try_invoke_skill(
                         handle,
                         queue,
@@ -3416,6 +3446,22 @@ mod tests {
             disable_model_invocation: false,
             argument_hint: None,
         }
+    }
+
+    #[test]
+    fn preview_and_unknown_slash_normalize_skill_query() {
+        let mut skill = sample_skill();
+        skill.name = "presentations".into();
+        let skills = vec![skill];
+        assert_eq!(preview_skill_invoke(&skills, "Presentations"), Ok(()));
+        let (name, args) = unknown_skill_parts("/Presentations extra").unwrap();
+        assert_eq!(name, "Presentations");
+        assert_eq!(args, "extra");
+        assert!(
+            cached_skill(&skills, &name).is_some(),
+            "/Presentations must hit presentations in the cache"
+        );
+        assert!(cached_skill(&skills, "!!!").is_none());
     }
 
     #[test]

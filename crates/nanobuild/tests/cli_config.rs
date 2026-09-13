@@ -253,6 +253,20 @@ fn write_skills_disabled_creates_file() {
 }
 
 #[test]
+fn write_skills_disabled_normalizes_and_matches_title_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[skills]\ndisabled = [\"Presentations\"]\n").unwrap();
+    write_skills_disabled(&path, "presentations", true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("Presentations"), "{text}");
+    write_skills_disabled(&path, "Presentations", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"presentations\""), "{text}");
+    assert!(!text.contains("\"Presentations\""), "{text}");
+}
+
+#[test]
 fn auth_scheme_none_allows_missing_api_key() {
     let file = r#"
 auth_scheme = "none"
