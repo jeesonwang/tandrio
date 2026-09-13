@@ -670,3 +670,32 @@ fn overridden_skill_is_diagnosed() {
         .iter()
         .any(|d| d.kind == SkillDiagnosticKind::Overridden));
 }
+
+#[test]
+fn title_case_name_is_cataloged_as_slug() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_named_skill(
+        &repo.join(".nanobuild").join("skills"),
+        "presentations",
+        "Presentations",
+        "slides",
+    );
+    let catalog = discover(
+        &roots_for(&repo, Some(&repo), None, None),
+        &SkillsConfig {
+            disabled: vec!["Presentations".into()],
+            ..SkillsConfig::default()
+        },
+    )
+    .unwrap();
+    let skill = catalog.get("presentations").expect("slug in catalog");
+    assert_eq!(skill.name, "presentations");
+    assert!(!skill.enabled);
+    assert!(matches!(
+        catalog.resolve("Presentations"),
+        Err(SkillError::Disabled(_))
+    ));
+    assert!(catalog.diagnostics().is_empty(), "{:?}", catalog.diagnostics());
+}
