@@ -1,0 +1,371 @@
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Default)]
+pub struct ModalListState {
+    pub query: String,
+    pub collapsed: BTreeSet<String>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub fresh: bool,
+}
+
+impl ModalListState {
+    pub fn new() -> Self {
+        Self {
+            fresh: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModalLeaf<'a> {
+    pub id: &'a str,
+    pub search_text: &'a str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModalGroup<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub items: Vec<ModalLeaf<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisibleRow {
+    Header {
+        group_id: String,
+        collapsed: bool,
+        count: usize,
+    },
+    Leaf {
+        group_id: String,
+        item_id: String,
+    },
+}
+
+impl VisibleRow {
+    pub fn identity(&self) -> String {
+        match self {
+            Self::Header { group_id, .. } => format!("h:{group_id}"),
+            Self::Leaf { item_id, .. } => format!("i:{item_id}"),
+        }
+    }
+
+    pub fn is_header(&self) -> bool {
+        matches!(self, Self::Header { .. })
+    }
+
+    pub fn group_id(&self) -> &str {
+        match self {
+            Self::Header { group_id, .. } | Self::Leaf { group_id, .. } => group_id,
+        }
+    }
+}
+
+pub fn query_hits(query: &str, text: &str) -> bool {
+    query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
+}
+
+pub fn visible_rows(groups: &[ModalGroup<'_>], state: &ModalListState) -> Vec<VisibleRow> {
+    let searching = !state.query.is_empty();
+    let mut out = Vec::new();
+    for group in groups {
+        let group_hit = query_hits(&state.query, group.label);
+        let leaves: Vec<&ModalLeaf<'_>> = group
+            .items
+            .iter()
+            .filter(|leaf| group_hit || query_hits(&state.query, leaf.search_text))
+            .collect();
+        if leaves.is_empty() {
+            continue;
+        }
+        let collapsed = !searching && state.collapsed.contains(group.id);
+        out.push(VisibleRow::Header {
+            group_id: group.id.to_string(),
+            collapsed,
+            count: leaves.len(),
+        });
+        if collapsed {
+            continue;
+        }
+        for leaf in leaves {
+            out.push(VisibleRow::Leaf {
+                group_id: group.id.to_string(),
+                item_id: leaf.id.to_string(),
+            });
+        }
+    }
+    out
+}
+
+pub fn first_leaf_index(rows: &[VisibleRow]) -> usize {
+    rows.iter()
+        .position(|row| matches!(row, VisibleRow::Leaf { .. }))
+        .unwrap_or(0)
+}
+
+pub fn sync_selection(state: &mut ModalListState, rows: &[VisibleRow]) {
+    if rows.is_empty() {
+        state.selected = 0;
+        state.fresh = false;
+        return;
+    }
+    if state.fresh {
+        state.selected = first_leaf_index(rows);
+        state.fresh = false;
+        return;
+    }
+    state.selected = state.selected.min(rows.len() - 1);
+}
+
+pub fn retain_selection(state: &mut ModalListState, old: &[VisibleRow], new: &[VisibleRow]) {
+    state.fresh = false;
+    if new.is_empty() {
+        state.selected = 0;
+        state.scroll = 0;
+        return;
+    }
+    if let Some(old_row) = old.get(state.selected) {
+        let id = old_row.identity();
+        if let Some(index) = new.iter().position(|row| row.identity() == id) {
+            state.selected = index;
+            return;
+        }
+        let gid = old_row.group_id();
+        if let Some(index) = new.iter().position(|row| {
+            matches!(row, VisibleRow::Header { group_id, .. } if group_id == gid)
+        }) {
+            state.selected = index;
+            return;
+        }
+    }
+    state.selected = first_leaf_index(new).min(new.len() - 1);
+}
+
+pub fn ensure_visible(state: &mut ModalListState, n_rows: usize, view_rows: usize) {
+    if view_rows == 0 || n_rows == 0 {
+        state.scroll = 0;
+        return;
+    }
+    if state.selected < state.scroll {
+        state.scroll = state.selected;
+    } else if state.selected >= state.scroll.saturating_add(view_rows) {
+        state.scroll = state.selected.saturating_add(1).saturating_sub(view_rows);
+    }
+    let max_scroll = n_rows.saturating_sub(view_rows);
+    state.scroll = state.scroll.min(max_scroll);
+}
+
+pub fn move_selection(state: &mut ModalListState, rows: &[VisibleRow], delta: i32) {
+    if rows.is_empty() {
+        state.selected = 0;
+        return;
+    }
+    let last = rows.len().saturating_sub(1) as i32;
+    state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
+}
+
+pub fn selected_row<'a>(rows: &'a [VisibleRow], state: &ModalListState) -> Option<&'a VisibleRow> {
+    rows.get(state.selected)
+}
+
+pub fn push_query_char(state: &mut ModalListState, ch: char) {
+    if ch.is_control() {
+        return;
+    }
+    state.query.push(ch);
+}
+
+pub fn backspace_query(state: &mut ModalListState) {
+    let mut chars: Vec<char> = state.query.chars().collect();
+    if chars.pop().is_some() {
+        state.query = chars.into_iter().collect();
+    }
+}
+
+pub fn clear_query(state: &mut ModalListState) {
+    state.query.clear();
+}
+
+pub fn toggle_fold(state: &mut ModalListState, group_id: &str) {
+    if !state.collapsed.remove(group_id) {
+        state.collapsed.insert(group_id.to_string());
+    }
+}
+
+pub fn set_fold(state: &mut ModalListState, group_id: &str, collapsed: bool) {
+    if collapsed {
+        state.collapsed.insert(group_id.to_string());
+    } else {
+        state.collapsed.remove(group_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_groups() -> Vec<ModalGroup<'static>> {
+        vec![
+            ModalGroup {
+                id: "project",
+                label: "Project",
+                items: vec![
+                    ModalLeaf {
+                        id: "review",
+                        search_text: "review the diff",
+                    },
+                    ModalLeaf {
+                        id: "lint",
+                        search_text: "lint sources",
+                    },
+                ],
+            },
+            ModalGroup {
+                id: "user",
+                label: "User",
+                items: vec![ModalLeaf {
+                    id: "presentations",
+                    search_text: "presentations slides",
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn fresh_selection_skips_header() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        let rows = visible_rows(&groups, &state);
+        assert!(matches!(
+            rows.first(),
+            Some(VisibleRow::Header { group_id, .. }) if group_id == "project"
+        ));
+        sync_selection(&mut state, &rows);
+        assert!(matches!(
+            selected_row(&rows, &state),
+            Some(VisibleRow::Leaf { item_id, .. }) if item_id == "review"
+        ));
+    }
+
+    #[test]
+    fn query_filters_and_group_label_reveals_all() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        state.fresh = false;
+        push_query_char(&mut state, 'r');
+        push_query_char(&mut state, 'e');
+        let rows = visible_rows(&groups, &state);
+        let ids: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                VisibleRow::Leaf { item_id, .. } => Some(item_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["review", "presentations"]);
+
+        state.query = "project".into();
+        let rows = visible_rows(&groups, &state);
+        let ids: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                VisibleRow::Leaf { item_id, .. } => Some(item_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["review", "lint"]);
+    }
+
+    #[test]
+    fn collapse_hides_leaves_until_searching() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        set_fold(&mut state, "project", true);
+        let rows = visible_rows(&groups, &state);
+        assert!(matches!(
+            &rows[0],
+            VisibleRow::Header {
+                collapsed: true,
+                count: 2,
+                ..
+            }
+        ));
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            VisibleRow::Leaf { item_id, .. } if item_id == "review"
+        )));
+        state.query = "review".into();
+        let rows = visible_rows(&groups, &state);
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            VisibleRow::Leaf { item_id, .. } if item_id == "review"
+        )));
+        assert!(matches!(
+            &rows[0],
+            VisibleRow::Header {
+                collapsed: false,
+                ..
+            }
+        ));
+        assert!(state.collapsed.contains("project"));
+    }
+
+    #[test]
+    fn retain_selection_by_identity_and_backspace_unicode() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        let old = visible_rows(&groups, &state);
+        sync_selection(&mut state, &old);
+        move_selection(&mut state, &old, 1);
+        assert!(matches!(
+            selected_row(&old, &state),
+            Some(VisibleRow::Leaf { item_id, .. }) if item_id == "lint"
+        ));
+        let new = visible_rows(&groups, &state);
+        retain_selection(&mut state, &old, &new);
+        assert!(matches!(
+            selected_row(&new, &state),
+            Some(VisibleRow::Leaf { item_id, .. }) if item_id == "lint"
+        ));
+        state.query = "a中b".into();
+        backspace_query(&mut state);
+        assert_eq!(state.query, "a中");
+        backspace_query(&mut state);
+        assert_eq!(state.query, "a");
+    }
+
+    #[test]
+    fn clear_query_after_search_selects_collapsed_group_header() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        set_fold(&mut state, "project", true);
+        state.query = "review".into();
+        let old = visible_rows(&groups, &state);
+        state.selected = old
+            .iter()
+            .position(|row| matches!(row, VisibleRow::Leaf { item_id, .. } if item_id == "review"))
+            .unwrap();
+        state.fresh = false;
+        clear_query(&mut state);
+        let new = visible_rows(&groups, &state);
+        retain_selection(&mut state, &old, &new);
+        assert!(matches!(
+            selected_row(&new, &state),
+            Some(VisibleRow::Header { group_id, collapsed: true, .. }) if group_id == "project"
+        ));
+    }
+
+    #[test]
+    fn ensure_visible_keeps_selected_in_window() {
+        let mut state = ModalListState::new();
+        state.fresh = false;
+        state.selected = 12;
+        ensure_visible(&mut state, 20, 5);
+        assert_eq!(state.scroll, 8);
+        state.selected = 2;
+        ensure_visible(&mut state, 20, 5);
+        assert_eq!(state.scroll, 2);
+    }
+}
