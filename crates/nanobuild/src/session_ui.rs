@@ -21,7 +21,10 @@ use tools::PermissionDecision;
 use crate::config::{
     load_model_catalog, write_skills_disabled, ModelCatalogEntry, ModelCatalogLoad,
 };
-use crate::extensions_ui::{format_mcp_status, format_skills_status, mcp_tools_by_server};
+use crate::extensions_ui::{
+    classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
+    SkillModalGroup,
+};
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{
@@ -130,7 +133,10 @@ pub struct McpsOverlay {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillsOverlayItem {
-    Skill(SkillInfo),
+    Skill {
+        skill: SkillInfo,
+        group: SkillModalGroup,
+    },
     Diagnostic(SkillDiagnostic),
 }
 
@@ -1039,6 +1045,8 @@ pub async fn run_session_ui_with_input_options(
             branch,
             factory,
             config_path,
+            wiring.skill_user_dir,
+            wiring.skill_home,
             &mut view,
         )
         .await
@@ -1067,6 +1075,8 @@ pub async fn run_session_ui_with_input_options(
             branch,
             factory,
             config_path,
+            wiring.skill_user_dir,
+            wiring.skill_home,
             &mut view,
         )
         .await
@@ -1122,7 +1132,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     first_prompt: Option<String>,
     _definition: AgentDefinition,
     sampler: SamplerConfig,
-    _wiring: SessionWiring,
+    wiring: SessionWiring,
     factory: SessionFactory,
     view: &mut V,
 ) -> i32 {
@@ -1139,6 +1149,8 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         branch,
         factory,
         None,
+        wiring.skill_user_dir,
+        wiring.skill_home,
         view,
     )
     .await
@@ -1175,6 +1187,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     branch: Option<String>,
     factory: SessionFactory,
     config_path: Option<PathBuf>,
+    skill_user_dir: Option<PathBuf>,
+    skill_home: Option<PathBuf>,
     view: &mut V,
 ) -> i32 {
     let mut queue = PromptQueueView::default();
@@ -1394,6 +1408,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                     &handle.skills_diagnostics(),
                     &handle.cwd(),
                     dirs::home_dir().as_deref(),
+                    skill_user_dir.as_deref(),
+                    skill_home.as_deref(),
                     &mut overlays,
                     result,
                 );
@@ -1414,6 +1430,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                                 view,
                                 &skills_cache,
                                 &handle.skills_diagnostics(),
+                                skill_user_dir.as_deref(),
+                                skill_home.as_deref(),
                                 &mut overlays,
                             );
                         }
@@ -1566,6 +1584,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                         &factory,
                         &mut status_snapshot,
                         &mut model_catalog,
+                        skill_user_dir.as_deref(),
+                        skill_home.as_deref(),
                         view,
                     )
                     .await
@@ -1616,6 +1636,8 @@ async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
                             &factory,
                             &mut status_snapshot,
                             &mut model_catalog,
+                            skill_user_dir.as_deref(),
+                            skill_home.as_deref(),
                             view,
                         )
                         .await
@@ -2261,7 +2283,7 @@ fn build_mcps_overlay(
 
 fn skills_item_key(item: &SkillsOverlayItem) -> String {
     match item {
-        SkillsOverlayItem::Skill(skill) => format!("s:{}", skill.name),
+        SkillsOverlayItem::Skill { skill, .. } => format!("s:{}", skill.name),
         SkillsOverlayItem::Diagnostic(diagnostic) => {
             format!("d:{}", diagnostic.path.display())
         }
@@ -2272,11 +2294,16 @@ fn build_skills_overlay(
     skills: &[SkillInfo],
     diagnostics: &[SkillDiagnostic],
     selected_key: Option<&str>,
+    user_dir: Option<&Path>,
+    home: Option<&Path>,
 ) -> SkillsOverlay {
     let items: Vec<SkillsOverlayItem> = skills
         .iter()
         .cloned()
-        .map(SkillsOverlayItem::Skill)
+        .map(|skill| {
+            let group = classify_skill_source(Path::new(&skill.source), user_dir, home);
+            SkillsOverlayItem::Skill { skill, group }
+        })
         .chain(
             diagnostics
                 .iter()
@@ -2351,9 +2378,11 @@ fn open_skills_overlay(
     diagnostics: &[SkillDiagnostic],
     cwd: &Path,
     home: Option<&Path>,
+    user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
     overlays: &mut McpsSkillsUi,
 ) {
-    let overlay = build_skills_overlay(skills, diagnostics, None);
+    let overlay = build_skills_overlay(skills, diagnostics, None, user_dir, skill_home);
     let hosted = view.set_skills_overlay(Some(overlay.clone()));
     let _ = view.set_mcps_overlay(None);
     overlays.mcps = None;
@@ -2374,6 +2403,8 @@ fn refresh_skills_overlay(
     view: &mut dyn SessionView,
     skills: &[SkillInfo],
     diagnostics: &[SkillDiagnostic],
+    user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
     overlays: &mut McpsSkillsUi,
 ) {
     overlays.sync_from_view(view);
@@ -2384,7 +2415,13 @@ fn refresh_skills_overlay(
         .skills
         .as_ref()
         .and_then(|overlay| overlay.items.get(overlay.selected).map(skills_item_key));
-    let overlay = build_skills_overlay(skills, diagnostics, selected_key.as_deref());
+    let overlay = build_skills_overlay(
+        skills,
+        diagnostics,
+        selected_key.as_deref(),
+        user_dir,
+        skill_home,
+    );
     let hosted = view.set_skills_overlay(Some(overlay.clone()));
     overlays.skills_open = hosted;
     overlays.skills = hosted.then_some(overlay);
@@ -2423,6 +2460,8 @@ fn finish_skills_reload(
     diagnostics: &[SkillDiagnostic],
     cwd: &Path,
     home: Option<&Path>,
+    user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
     overlays: &mut McpsSkillsUi,
     result: Result<(), String>,
 ) {
@@ -2431,7 +2470,7 @@ fn finish_skills_reload(
         Ok(()) => {
             if overlays.skills_open {
                 notify_user(view, true, "skills reloaded", SystemKind::Info);
-                refresh_skills_overlay(view, skills, diagnostics, overlays);
+                refresh_skills_overlay(view, skills, diagnostics, user_dir, skill_home, overlays);
             } else {
                 notify_user(view, false, "skills reloaded", SystemKind::Info);
                 if !view.hosts_extension_overlays() {
@@ -2511,6 +2550,8 @@ fn toggle_skill_enabled(
     skills_cache: &mut [SkillInfo],
     overlays: &mut McpsSkillsUi,
     config_path: Option<&Path>,
+    user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
     view: &mut dyn SessionView,
     name: String,
 ) {
@@ -2555,7 +2596,14 @@ fn toggle_skill_enabled(
     }
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
     if overlays.skills_open {
-        refresh_skills_overlay(view, skills_cache, &handle.skills_diagnostics(), overlays);
+        refresh_skills_overlay(
+            view,
+            skills_cache,
+            &handle.skills_diagnostics(),
+            user_dir,
+            skill_home,
+            overlays,
+        );
     }
     let submitted = handle.submit_set_skill_enabled(canonical.clone(), !enabled);
     *skill_toggle_rx = Some(submitted.completion);
@@ -2609,6 +2657,8 @@ async fn dispatch_input(
     factory: &SessionFactory,
     status: &mut StatusSnapshot,
     catalog: &mut ModelCatalogLoad,
+    skill_user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     match input {
@@ -2640,6 +2690,8 @@ async fn dispatch_input(
                 factory,
                 status,
                 catalog,
+                skill_user_dir,
+                skill_home,
                 view,
             )
             .await
@@ -2762,6 +2814,8 @@ async fn dispatch_input(
                 skills_cache,
                 overlays,
                 config_path,
+                skill_user_dir,
+                skill_home,
                 view,
                 name,
             );
@@ -2915,6 +2969,8 @@ async fn handle_line(
     factory: &SessionFactory,
     status: &mut StatusSnapshot,
     catalog: &mut ModelCatalogLoad,
+    skill_user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     if let Some(PendingRewind { target }) = *pending_rewind {
@@ -3137,6 +3193,8 @@ async fn handle_line(
                 &handle.skills_diagnostics(),
                 &handle.cwd(),
                 dirs::home_dir().as_deref(),
+                skill_user_dir,
+                skill_home,
                 overlays,
             );
         }
@@ -3451,6 +3509,25 @@ mod tests {
     }
 
     #[test]
+    fn build_skills_overlay_tags_user_dir_as_user_group() {
+        let mut skill = sample_skill();
+        skill.source = "/Users/me/.nanobuild/skills".into();
+        let overlay = build_skills_overlay(
+            &[skill],
+            &[],
+            None,
+            Some(Path::new("/Users/me/.nanobuild")),
+            Some(Path::new("/Users/me")),
+        );
+        match &overlay.items[0] {
+            SkillsOverlayItem::Skill { group, .. } => {
+                assert_eq!(*group, SkillModalGroup::User)
+            }
+            _ => panic!("expected skill"),
+        }
+    }
+
+    #[test]
     fn preview_and_unknown_slash_normalize_skill_query() {
         let mut skill = sample_skill();
         skill.name = "presentations".into();
@@ -3503,6 +3580,8 @@ mod tests {
             &[],
             Path::new("/repo"),
             None,
+            None,
+            None,
             &mut overlays,
         );
         assert!(overlays.skills_open);
@@ -3510,7 +3589,7 @@ mod tests {
 
         assert!(view.handle_crossterm(overlay_esc()).is_none());
         assert!(!view.skills_overlay_is_open());
-        refresh_skills_overlay(&mut view, &skills, &[], &mut overlays);
+        refresh_skills_overlay(&mut view, &skills, &[], None, None, &mut overlays);
         assert!(!view.skills_overlay_is_open());
         assert!(!overlays.skills_open);
         assert!(overlays.skills.is_none());
@@ -3527,6 +3606,8 @@ mod tests {
             &[disabled.clone()],
             &[],
             Path::new("/repo"),
+            None,
+            None,
             None,
             &mut overlays,
         );
@@ -3558,6 +3639,8 @@ mod tests {
             &[ready.clone()],
             &[],
             Path::new("/repo"),
+            None,
+            None,
             None,
             &mut overlays,
         );
@@ -3591,6 +3674,8 @@ mod tests {
             &[],
             Path::new("/repo"),
             None,
+            None,
+            None,
             &mut overlays,
             Ok(()),
         );
@@ -3614,6 +3699,8 @@ mod tests {
             &[],
             Path::new("/repo"),
             None,
+            None,
+            None,
             &mut overlays,
         );
         assert!(view.handle_crossterm(overlay_esc()).is_none());
@@ -3626,6 +3713,8 @@ mod tests {
             &skills,
             &[],
             Path::new("/repo"),
+            None,
+            None,
             None,
             &mut overlays,
             Ok(()),
@@ -3648,6 +3737,8 @@ mod tests {
             &[],
             Path::new("/repo"),
             None,
+            None,
+            None,
             &mut overlays,
         );
         finish_skills_reload(
@@ -3655,6 +3746,8 @@ mod tests {
             &skills,
             &[],
             Path::new("/repo"),
+            None,
+            None,
             None,
             &mut overlays,
             Ok(()),
@@ -3673,6 +3766,8 @@ mod tests {
             &skills,
             &[],
             Path::new("/repo"),
+            None,
+            None,
             None,
             &mut overlays,
         );
@@ -3695,6 +3790,8 @@ mod tests {
             &mut skills,
             &mut overlays,
             Some(config_path.as_path()),
+            None,
+            None,
             &mut view,
             "review".into(),
         );
@@ -3709,7 +3806,7 @@ mod tests {
             .as_ref()
             .and_then(|overlay| overlay.items.first())
         {
-            Some(SkillsOverlayItem::Skill(skill)) => assert!(
+            Some(SkillsOverlayItem::Skill { skill, .. }) => assert!(
                 !skill.enabled,
                 "open overlay must show the new badge before the actor returns"
             ),
@@ -3745,6 +3842,8 @@ mod tests {
             &[],
             Path::new("/repo"),
             None,
+            None,
+            None,
             &mut overlays,
         );
         let (handle, _cmd_rx) = dummy_session_handle();
@@ -3767,6 +3866,8 @@ mod tests {
             &mut skills,
             &mut overlays,
             Some(config_path.as_path()),
+            None,
+            None,
             &mut view,
             "review".into(),
         );

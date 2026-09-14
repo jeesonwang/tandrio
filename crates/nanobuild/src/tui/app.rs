@@ -67,7 +67,10 @@ use super::{
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
-use crate::extensions_ui::{compact_source, diagnostic_kind_label, skill_badge, truncate_ellipsis};
+use crate::extensions_ui::{
+    compact_source, diagnostic_kind_label, skill_badge, skill_group_header, truncate_ellipsis,
+    SkillModalGroup,
+};
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
     PromptQueueView, QueuePane, QueuedKind, QueuedPromptView, RenameOverlay, RewindOverlay,
@@ -81,6 +84,14 @@ const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
 const ESC_CLEAR_HINT: &str = "press again to clear";
 const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ fold", "Esc close"];
+const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
+    "↑/↓ nav",
+    "Enter run",
+    "space toggle",
+    "r reload",
+    "←/→ fold",
+    "Esc close",
+];
 type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
@@ -548,6 +559,10 @@ impl TuiView {
                 self.push_help_query_chars(text.chars());
                 None
             }
+            Event::Paste(text) if self.skills.is_some() => {
+                self.push_skills_query_chars(text.chars());
+                None
+            }
             Event::Paste(text) if self.rename.is_some() => {
                 self.cancel_esc_arm();
                 if let Some(overlay) = self.rename.as_mut() {
@@ -561,7 +576,6 @@ impl TuiView {
                     || self.rewind.is_some()
                     || self.session_picker.is_some()
                     || self.mcps.is_some()
-                    || self.skills.is_some()
                     || self.copy.is_some()
                     || self.status.is_some()
                     || self.model_overlay.is_some()
@@ -1421,6 +1435,40 @@ impl TuiView {
         content_h.saturating_sub(2).max(1) as usize
     }
 
+    fn skills_list_view_rows(&self) -> usize {
+        const SHORTCUTS: &[&str] = SKILLS_MODAL_SHORTCUTS;
+        let sizing = ModalSizing::large();
+        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
+        let (mw, mh) = compute_modal_dims(area, &sizing);
+        if mw < 20 || mh < 6 {
+            return 1;
+        }
+        let inner_h = mh.saturating_sub(2);
+        let inner_w = mw.saturating_sub(2);
+        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
+        let footer_lines = sizing
+            .footer_lines
+            .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
+        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
+        content_h.saturating_sub(1).max(1) as usize
+    }
+
+    fn push_skills_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
+        let Some(overlay) = self.skills.clone() else {
+            return;
+        };
+        let prep = prepare_skills_modal(&overlay);
+        let groups = skills_modal_groups(&prep);
+        let old = visible_rows(&groups, &self.modal_list);
+        for ch in chars {
+            push_query_char(&mut self.modal_list, ch);
+        }
+        let new = visible_rows(&groups, &self.modal_list);
+        retain_selection(&mut self.modal_list, &old, &new);
+        let list_view_rows = self.skills_list_view_rows();
+        ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+    }
+
     fn dismiss_peer_modals(&mut self, keep: ModalKind) {
         if keep != ModalKind::Help {
             self.help = None;
@@ -1482,32 +1530,105 @@ impl TuiView {
         if overlay_blocks_modified_char(&key) {
             return None;
         }
-        match key.code {
+        let Some(overlay) = self.skills.clone() else {
+            return None;
+        };
+        let prep = prepare_skills_modal(&overlay);
+        let groups = skills_modal_groups(&prep);
+        let old = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &old);
+        let list_view_rows = self.skills_list_view_rows();
+        let mut query_changed = false;
+        let mut fold_changed = false;
+        let event = match key.code {
             KeyCode::Up => {
-                self.move_skills_selection(-1);
+                move_selection(&mut self.modal_list, &old, -1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::Down => {
-                self.move_skills_selection(1);
+                move_selection(&mut self.modal_list, &old, 1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
-            KeyCode::Esc => {
-                self.skills = None;
-                None
-            }
-            KeyCode::Enter => self.skills_invoke_selected(),
-            KeyCode::Char(' ') => self.skills_toggle_selected(),
-            KeyCode::Char('r' | 'R') => Some(InputEvent::SkillsReload),
             KeyCode::PageUp => {
-                self.move_skills_selection(-self.overlay_page_step());
+                move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::PageDown => {
-                self.move_skills_selection(self.overlay_page_step());
+                move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                None
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                }
+                None
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                }
+                None
+            }
+            KeyCode::Enter => match selected_row(&old, &self.modal_list) {
+                Some(VisibleRow::Header { group_id, .. }) => {
+                    let id = group_id.clone();
+                    toggle_fold(&mut self.modal_list, &id);
+                    fold_changed = true;
+                    None
+                }
+                Some(VisibleRow::Leaf { .. }) => self.skills_invoke_selected(),
+                None => None,
+            },
+            KeyCode::Char(' ') => self.skills_toggle_selected(),
+            KeyCode::Char('r' | 'R') => Some(InputEvent::SkillsReload),
+            KeyCode::Backspace => {
+                backspace_query(&mut self.modal_list);
+                query_changed = true;
+                None
+            }
+            KeyCode::Esc => {
+                if !self.modal_list.query.is_empty() {
+                    clear_query(&mut self.modal_list);
+                    query_changed = true;
+                    None
+                } else {
+                    let _ = self.set_skills_overlay(None);
+                    return None;
+                }
+            }
+            KeyCode::Char(ch) => {
+                push_query_char(&mut self.modal_list, ch);
+                query_changed = true;
                 None
             }
             _ => None,
+        };
+        if query_changed || fold_changed {
+            let new = visible_rows(&groups, &self.modal_list);
+            retain_selection(&mut self.modal_list, &old, &new);
+            ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
         }
+        event
     }
 
     fn handle_copy_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
@@ -1801,9 +1922,16 @@ impl TuiView {
     }
 
     fn move_skills_selection(&mut self, delta: i32) {
-        if let Some(overlay) = self.skills.as_mut() {
-            move_list_selection(&mut overlay.selected, overlay.items.len(), delta);
-        }
+        let Some(overlay) = self.skills.clone() else {
+            return;
+        };
+        let prep = prepare_skills_modal(&overlay);
+        let groups = skills_modal_groups(&prep);
+        let rows = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &rows);
+        move_selection(&mut self.modal_list, &rows, delta);
+        let list_view_rows = self.skills_list_view_rows();
+        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
     }
 
     fn toggle_mcps_expanded(&mut self) {
@@ -1833,21 +1961,29 @@ impl TuiView {
     }
 
     fn skills_invoke_selected(&mut self) -> Option<InputEvent> {
-        let overlay = self.skills.as_ref()?;
-        let SkillsOverlayItem::Skill(skill) = overlay.items.get(overlay.selected)? else {
-            return None;
-        };
-        Some(InputEvent::Line(format!("/skills {}", skill.name)))
+        self.skills_selected_skill()
+            .map(|name| InputEvent::Line(format!("/skills {name}")))
     }
 
     fn skills_toggle_selected(&self) -> Option<InputEvent> {
+        self.skills_selected_skill()
+            .map(|name| InputEvent::SkillsToggle { name })
+    }
+
+    fn skills_selected_skill(&self) -> Option<String> {
         let overlay = self.skills.as_ref()?;
-        match overlay.items.get(overlay.selected) {
-            Some(SkillsOverlayItem::Skill(skill)) => Some(InputEvent::SkillsToggle {
-                name: skill.name.clone(),
-            }),
+        let prep = prepare_skills_modal(overlay);
+        let groups = skills_modal_groups(&prep);
+        let rows = visible_rows(&groups, &self.modal_list);
+        let VisibleRow::Leaf { item_id, .. } = selected_row(&rows, &self.modal_list)? else {
+            return None;
+        };
+        overlay.items.iter().find_map(|item| match item {
+            SkillsOverlayItem::Skill { skill, .. } if skill.name == *item_id => {
+                Some(skill.name.clone())
+            }
             _ => None,
-        }
+        })
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
@@ -2425,11 +2561,6 @@ impl TuiView {
             .map(|state| state.entries.len())
             .unwrap_or(0);
         let mcps_rows = self.mcps.as_ref().map(mcps_overlay_row_count).unwrap_or(0);
-        let skills_rows = self
-            .skills
-            .as_ref()
-            .map(skills_overlay_row_count)
-            .unwrap_or(0);
         let copy_rows = self
             .copy
             .as_ref()
@@ -2492,7 +2623,6 @@ impl TuiView {
                 .max(rewind_rows)
                 .max(delete_rows)
                 .max(mcps_rows)
-                .max(skills_rows)
                 .max(copy_rows)
                 .max(status_rows)
                 .max(model_rows)
@@ -2728,31 +2858,6 @@ impl TuiView {
             let content_w = overlay_inner_width(inner_w, n);
             let (body, selected_line) = mcps_overlay_lines(overlay, content_w);
             card_title = mcps_overlay_title(overlay);
-            card_body_lines = body;
-            card_scrollbar = scrollbar_thumb(selected_line.unwrap_or(0), n, MAX_BODY_ROWS);
-            let selected = selected_line.unwrap_or(0);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
-            } else {
-                0
-            };
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = selected_line;
-        } else if let Some(overlay) = self.skills.as_ref().filter(|_| screen.card.height > 0) {
-            let home = dirs::home_dir();
-            let n = skills_overlay_row_count(overlay);
-            let content_w = overlay_inner_width(inner_w, n);
-            let (body, selected_line) =
-                skills_overlay_lines(overlay, content_w, &self.cwd, home.as_deref());
-            card_title = skills_overlay_title(overlay);
             card_body_lines = body;
             card_scrollbar = scrollbar_thumb(selected_line.unwrap_or(0), n, MAX_BODY_ROWS);
             let selected = selected_line.unwrap_or(0);
@@ -3021,6 +3126,10 @@ impl TuiView {
         let mut modal_list = std::mem::take(&mut self.modal_list);
         let help_session = self.help.as_ref().map(|state| state.session_id.clone());
         let draw_help = help_session.is_some() && self.permission.is_none();
+        let skills_overlay = self.skills.clone();
+        let draw_skills = skills_overlay.is_some() && self.permission.is_none();
+        let skills_cwd = self.cwd.clone();
+        let skills_home = dirs::home_dir();
 
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -3157,6 +3266,18 @@ impl TuiView {
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {
                         render_help_modal(f, chrome, modal_list, session_id);
+                    }
+                }
+                if draw_skills {
+                    if let Some(overlay) = skills_overlay.as_ref() {
+                        render_skills_modal(
+                            f,
+                            chrome,
+                            modal_list,
+                            overlay,
+                            &skills_cwd,
+                            skills_home.as_deref(),
+                        );
                     }
                 }
             }
@@ -3561,15 +3682,6 @@ impl TuiView {
                     {
                         if let Some(server) = mcps_server_index_at_line(overlay, idx) {
                             overlay.selected = server;
-                            self.dirty = true;
-                        }
-                    }
-                } else if let Some(overlay) = self.skills.as_mut() {
-                    if let Some(&(idx, _)) =
-                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
-                    {
-                        if !overlay.items.is_empty() && idx < overlay.items.len() {
-                            overlay.selected = idx;
                             self.dirty = true;
                         }
                     }
@@ -4568,26 +4680,42 @@ impl SessionView for TuiView {
 
     fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
         self.cancel_esc_arm();
-        self.skills = match overlay {
-            None => None,
-            Some(mut overlay) => {
-                let old_name = self
-                    .skills
-                    .as_ref()
-                    .and_then(|old| old.items.get(old.selected).map(skills_overlay_item_key));
-                let incoming_name = overlay
-                    .items
-                    .get(overlay.selected)
-                    .map(skills_overlay_item_key);
-                let retain_name = old_name.or(incoming_name);
-                overlay.selected = retain_overlay_selection(
-                    retain_name.as_deref(),
-                    overlay.items.iter().map(skills_overlay_item_key),
-                );
-                self.dismiss_peer_modals(ModalKind::Skills);
-                Some(overlay)
-            }
-        };
+        let opening = overlay.is_some() && self.skills.is_none();
+        if overlay.is_some() {
+            self.dismiss_peer_modals(ModalKind::Skills);
+        }
+        if opening || overlay.is_none() {
+            self.modal_list = ModalListState::new();
+            self.modal_chrome = ModalWindowState::new();
+            self.skills = overlay;
+        } else if let Some(new_overlay) = overlay {
+            let old_prep = self
+                .skills
+                .as_ref()
+                .map(prepare_skills_modal)
+                .unwrap_or_else(|| SkillsModalPrep {
+                    groups: Vec::new(),
+                    ids: Vec::new(),
+                    search: Vec::new(),
+                });
+            let old_groups = skills_modal_groups(&old_prep);
+            let old_rows = visible_rows(&old_groups, &self.modal_list);
+            self.skills = Some(new_overlay);
+            let new_prep = self
+                .skills
+                .as_ref()
+                .map(prepare_skills_modal)
+                .unwrap_or_else(|| SkillsModalPrep {
+                    groups: Vec::new(),
+                    ids: Vec::new(),
+                    search: Vec::new(),
+                });
+            let new_groups = skills_modal_groups(&new_prep);
+            let new_rows = visible_rows(&new_groups, &self.modal_list);
+            retain_selection(&mut self.modal_list, &old_rows, &new_rows);
+            let list_view_rows = self.skills_list_view_rows();
+            ensure_visible(&mut self.modal_list, new_rows.len(), list_view_rows);
+        }
         self.dirty = true;
         true
     }
@@ -5055,6 +5183,252 @@ fn render_help_modal(
     }
 }
 
+const SKILL_GROUP_ORDER: [SkillModalGroup; 4] = [
+    SkillModalGroup::Project,
+    SkillModalGroup::User,
+    SkillModalGroup::Config,
+    SkillModalGroup::Diagnostics,
+];
+
+struct SkillsModalPrep {
+    groups: Vec<SkillModalGroup>,
+    ids: Vec<Vec<String>>,
+    search: Vec<Vec<String>>,
+}
+
+fn skill_group_id(group: SkillModalGroup) -> &'static str {
+    match group {
+        SkillModalGroup::Project => "project",
+        SkillModalGroup::User => "user",
+        SkillModalGroup::Config => "config",
+        SkillModalGroup::Diagnostics => "diagnostics",
+    }
+}
+
+fn skill_group_label(group: SkillModalGroup) -> &'static str {
+    match group {
+        SkillModalGroup::Project => "Project",
+        SkillModalGroup::User => "User",
+        SkillModalGroup::Config => "Config",
+        SkillModalGroup::Diagnostics => "Diagnostics",
+    }
+}
+
+fn skills_item_search_text(item: &SkillsOverlayItem) -> String {
+    match item {
+        SkillsOverlayItem::Skill { skill, .. } => {
+            format!("{} {}", skill.name, skill.description)
+        }
+        SkillsOverlayItem::Diagnostic(diagnostic) => {
+            let kind = diagnostic_kind_label(diagnostic.kind);
+            let parent = diagnostic
+                .path
+                .parent()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default();
+            format!("{kind} {} {parent}", diagnostic.message)
+        }
+    }
+}
+
+fn prepare_skills_modal(overlay: &SkillsOverlay) -> SkillsModalPrep {
+    let mut buckets: [Vec<&SkillsOverlayItem>; 4] = Default::default();
+    for item in &overlay.items {
+        let group = match item {
+            SkillsOverlayItem::Skill { group, .. } => *group,
+            SkillsOverlayItem::Diagnostic(_) => SkillModalGroup::Diagnostics,
+        };
+        let idx = SKILL_GROUP_ORDER
+            .iter()
+            .position(|candidate| *candidate == group)
+            .unwrap_or(0);
+        buckets[idx].push(item);
+    }
+    let mut groups = Vec::new();
+    let mut ids = Vec::new();
+    let mut search = Vec::new();
+    for (idx, items) in buckets.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        groups.push(SKILL_GROUP_ORDER[idx]);
+        ids.push(
+            items
+                .iter()
+                .map(|item| skills_overlay_item_key(item))
+                .collect(),
+        );
+        search.push(
+            items
+                .iter()
+                .map(|item| skills_item_search_text(item))
+                .collect(),
+        );
+    }
+    SkillsModalPrep {
+        groups,
+        ids,
+        search,
+    }
+}
+
+fn skills_modal_groups(prep: &SkillsModalPrep) -> Vec<ModalGroup<'_>> {
+    prep.groups
+        .iter()
+        .zip(prep.ids.iter())
+        .zip(prep.search.iter())
+        .map(|((group, ids), search)| ModalGroup {
+            id: skill_group_id(*group),
+            label: skill_group_label(*group),
+            items: ids
+                .iter()
+                .zip(search)
+                .map(|(id, search_text)| ModalLeaf {
+                    id: id.as_str(),
+                    search_text: search_text.as_str(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn render_skills_modal(
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    list: &mut ModalListState,
+    overlay: &SkillsOverlay,
+    cwd: &Path,
+    home: Option<&Path>,
+) {
+    let cfg = ModalWindowConfig {
+        title: "Skills",
+        shortcuts: SKILLS_MODAL_SHORTCUTS,
+        sizing: ModalSizing::large(),
+    };
+    let area = frame.area();
+    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+        return;
+    };
+    let content = areas.content;
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let search = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: content.height.min(1),
+    };
+    render_search_bar(frame, search, &list.query);
+    if content.height < 2 {
+        return;
+    }
+    let list_area = Rect {
+        x: content.x,
+        y: content.y.saturating_add(1),
+        width: content.width,
+        height: content.height.saturating_sub(1),
+    };
+    if list_area.height == 0 {
+        return;
+    }
+    if overlay.items.is_empty() {
+        let lines = [
+            "No skills found",
+            "Place SKILL.md under .nanobuild/skills, .agents/skills, or ~/.nanobuild/skills",
+        ];
+        for (offset, text) in lines.iter().enumerate() {
+            if offset as u16 >= list_area.height {
+                break;
+            }
+            let row_rect = Rect {
+                x: list_area.x,
+                y: list_area.y.saturating_add(offset as u16),
+                width: list_area.width,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(*text, Style::default().fg(rgb(DIM)))),
+                row_rect,
+            );
+        }
+        return;
+    }
+    let prep = prepare_skills_modal(overlay);
+    let groups = skills_modal_groups(&prep);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
+    let view_rows = list_area.height as usize;
+    ensure_visible(list, rows.len(), view_rows);
+    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    let inner_w = if thumb.is_some() {
+        list_area.width.saturating_sub(1) as usize
+    } else {
+        list_area.width as usize
+    };
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            list_area,
+        );
+        return;
+    }
+    let start = list.scroll.min(rows.len().saturating_sub(1));
+    let end = start.saturating_add(view_rows).min(rows.len());
+    for (offset, row) in rows[start..end].iter().enumerate() {
+        let selected = start + offset == list.selected;
+        let line = match row {
+            VisibleRow::Header {
+                group_id, count, ..
+            } => {
+                let group = match group_id.as_str() {
+                    "user" => SkillModalGroup::User,
+                    "config" => SkillModalGroup::Config,
+                    "diagnostics" => SkillModalGroup::Diagnostics,
+                    _ => SkillModalGroup::Project,
+                };
+                let header = skill_group_header(group, *count);
+                let marker = if selected { "› " } else { "  " };
+                Line::from(Span::styled(
+                    format!("{marker}{header}"),
+                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
+                ))
+            }
+            VisibleRow::Leaf { item_id, .. } => {
+                let line = overlay
+                    .items
+                    .iter()
+                    .find(|item| skills_overlay_item_key(item) == *item_id)
+                    .map(|item| match item {
+                        SkillsOverlayItem::Skill { skill, .. } => {
+                            skills_skill_line(skill, inner_w, cwd, home)
+                        }
+                        SkillsOverlayItem::Diagnostic(diagnostic) => {
+                            skills_diagnostic_line(diagnostic, inner_w, cwd, home)
+                        }
+                    })
+                    .unwrap_or_default();
+                if selected {
+                    highlight_selected_line(line, inner_w)
+                } else {
+                    line
+                }
+            }
+        };
+        let row_rect = Rect {
+            x: list_area.x,
+            y: list_area.y.saturating_add(offset as u16),
+            width: list_area.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(line), row_rect);
+    }
+    if let Some(thumb) = thumb {
+        paint_overlay_scrollbar(frame, list_area, thumb);
+    }
+}
+
 fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char(_))
         && key.modifiers.intersects(
@@ -5164,7 +5538,7 @@ fn status_overlay_row(label: &str, value: &str, inner_width: usize) -> Line<'sta
 
 fn skills_overlay_item_key(item: &SkillsOverlayItem) -> String {
     match item {
-        SkillsOverlayItem::Skill(skill) => skill.name.clone(),
+        SkillsOverlayItem::Skill { skill, .. } => skill.name.clone(),
         SkillsOverlayItem::Diagnostic(diagnostic) => {
             format!("d:{}", diagnostic.path.display())
         }
@@ -5189,42 +5563,12 @@ fn mcps_overlay_row_count(overlay: &McpsOverlay) -> usize {
     }
 }
 
-fn skills_overlay_row_count(overlay: &SkillsOverlay) -> usize {
-    if overlay.items.is_empty() {
-        2
-    } else {
-        overlay.items.len()
-    }
-}
-
 fn mcps_overlay_title(overlay: &McpsOverlay) -> String {
     if overlay.servers.is_empty() {
         "MCP servers · ↑/↓ · Enter tools · r reconnect · Esc".into()
     } else {
         format!("MCP servers · {} configured", overlay.servers.len())
     }
-}
-
-fn skills_overlay_title(overlay: &SkillsOverlay) -> String {
-    if overlay.items.is_empty() {
-        return "Skills · ↑/↓ · Enter run · Space toggle · r reload · Esc".into();
-    }
-    let ready = overlay
-        .items
-        .iter()
-        .filter(|item| matches!(item, SkillsOverlayItem::Skill(skill) if skill.enabled))
-        .count();
-    let diagnostics = overlay
-        .items
-        .iter()
-        .filter(|item| matches!(item, SkillsOverlayItem::Diagnostic(_)))
-        .count();
-    let mut title = format!("Skills · {ready} ready");
-    if diagnostics > 0 {
-        title.push_str(&format!(" · {diagnostics} diagnostic"));
-    }
-    title.push_str(" · ↑/↓ · Enter run · Space toggle · r reload · Esc");
-    title
 }
 
 fn mcp_status_label(status: McpServerStatus) -> &'static str {
@@ -5409,38 +5753,6 @@ fn skills_diagnostic_line(
     let label = parts.join("  ");
     let detail = compact_source(&diagnostic.path, cwd, home);
     plain_selection_row_with_detail(&label, &detail, inner_width, inner_width >= 40)
-}
-
-fn skills_overlay_lines(
-    overlay: &SkillsOverlay,
-    inner_width: usize,
-    cwd: &Path,
-    home: Option<&Path>,
-) -> (Vec<Line<'static>>, Option<usize>) {
-    if overlay.items.is_empty() {
-        return (
-            vec![
-                dim_overlay_line("No skills found", inner_width),
-                dim_overlay_line(
-                    "Place SKILL.md under .nanobuild/skills, .agents/skills, or ~/.nanobuild/skills",
-                    inner_width,
-                ),
-            ],
-            None,
-        );
-    }
-    let lines = overlay
-        .items
-        .iter()
-        .map(|item| match item {
-            SkillsOverlayItem::Skill(skill) => skills_skill_line(skill, inner_width, cwd, home),
-            SkillsOverlayItem::Diagnostic(diagnostic) => {
-                skills_diagnostic_line(diagnostic, inner_width, cwd, home)
-            }
-        })
-        .collect();
-    let selected = overlay.selected.min(overlay.items.len().saturating_sub(1));
-    (lines, Some(selected))
 }
 
 fn rewind_confirm_title(preview: &str, width: usize) -> String {
@@ -13310,11 +13622,48 @@ Untracked files:
         }
     }
 
+    fn overlay_item(skill: SkillInfo, group: SkillModalGroup) -> SkillsOverlayItem {
+        SkillsOverlayItem::Skill { skill, group }
+    }
+
+    #[test]
+    fn skills_modal_groups_search_and_space_not_in_query() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let mut user = overlay_skill(true, true);
+        user.name = "presentations".into();
+        user.source = "/Users/me/.agents/skills".into();
+        user.description = "slides".into();
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![
+                overlay_item(overlay_skill(true, true), SkillModalGroup::Project),
+                overlay_item(user, SkillModalGroup::User),
+            ],
+            selected: 0,
+        })));
+        let _ = v.draw();
+        assert!(v.card_layout.is_none());
+        assert!(buffer_has(&v, "Project"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "User"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key('z')).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "search: z"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "No matches"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.skills_overlay_is_open());
+        assert!(v.handle_crossterm(key(' ')).is_some());
+        assert!(v.skills.as_ref().is_some());
+        assert!(v.modal_list.query.is_empty());
+    }
+
     #[test]
     fn skills_overlay_enter_invokes_and_space_toggles() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.set_skills_overlay(Some(SkillsOverlay {
-            items: vec![SkillsOverlayItem::Skill(overlay_skill(true, true))],
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }],
             selected: 0,
         })));
         assert!(matches!(
@@ -13336,7 +13685,10 @@ Untracked files:
     fn skills_overlay_enter_on_disabled_skill_keeps_overlay_open() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.set_skills_overlay(Some(SkillsOverlay {
-            items: vec![SkillsOverlayItem::Skill(overlay_skill(false, true))],
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(false, true),
+                group: SkillModalGroup::Project,
+            }],
             selected: 0,
         })));
         assert!(matches!(
