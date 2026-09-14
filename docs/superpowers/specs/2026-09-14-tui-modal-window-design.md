@@ -1,7 +1,7 @@
 # TUI Skills / MCP / Resume / Help 独立浮窗
 
 日期：2026-09-14  
-状态：待审核  
+状态：已批准，待实施  
 范围：把 `/skills`、`/mcps`、`/resume`、`/help` 从 transcript 底部 8 行卡片，改成 Grok Build 式居中独立浮窗（搜索栏 + 可折叠分组 + 底栏快捷键）。  
 参考：Grok Build `crates/codegen/xai-grok-pager/src/views/modal_window.rs`（`ModalWindow` chrome）、`picker.rs`（` / to search`）、`extensions_modal.rs`（按来源分组）。不移植 Tab、vim、click-outside 关闭、embedded 无边框模式。  
 修订：
