@@ -41,13 +41,14 @@ use super::card::{
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{filter_mention_files, list_mention_files};
 use super::modal_list::{
-    backspace_query, clear_query, ensure_visible, move_selection, push_query_char,
+    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
     retain_selection, selected_row, set_fold, sync_selection, toggle_fold, visible_rows,
     ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use super::modal_window::{
-    compute_modal_dims, render_modal_window, shortcuts_rows_needed, ModalSizing, ModalWindowConfig,
-    ModalWindowState,
+    compute_modal_dims, modal_list_row_line, paint_search_bar, render_modal_window,
+    shortcuts_rows_needed, ModalListRowKind, ModalSizing, ModalWindowConfig, ModalWindowState,
+    MODAL_CHEVRON,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -270,7 +271,7 @@ pub struct TuiView {
     card_layout: Option<CardLayout>,
     modal_list: ModalListState,
     modal_chrome: ModalWindowState,
-    modal_row_hits: Vec<(usize, Rect)>,
+    modal_row_hits: Vec<(usize, Rect, Option<String>)>,
     last_permission_click: Option<(Instant, usize)>,
     permission_press: Option<usize>,
     toast: Option<Toast>,
@@ -655,20 +656,12 @@ impl TuiView {
             Some("↑/↓ · Enter · Esc")
         } else if matches!(self.rewind, Some(RewindOverlay::Confirm { .. })) {
             Some("y rewind · n/Esc cancel")
-        } else if self
-            .session_picker
-            .as_ref()
-            .is_some_and(|state| state.pending_delete)
+        } else if self.session_picker.is_some()
+            || self.help.is_some()
+            || self.mcps.is_some()
+            || self.skills.is_some()
         {
-            Some("y delete · n cancel")
-        } else if self.session_picker.is_some() {
-            Some("type to filter · d delete · Enter · Esc")
-        } else if self.help.is_some() {
-            Some("↑/↓ · Esc close")
-        } else if self.mcps.is_some() {
-            Some("↑/↓ · Enter tools · r reconnect · Esc")
-        } else if self.skills.is_some() {
-            Some("↑/↓ · Enter run · Space toggle · r reload · Esc")
+            None
         } else if self.copy.is_some() {
             Some("↑/↓ · Enter · Esc")
         } else if self.status.is_some() {
@@ -1178,9 +1171,8 @@ impl TuiView {
                 if pending {
                     self.disarm_resume_delete();
                     None
-                } else if !self.modal_list.query.is_empty() {
-                    clear_query(&mut self.modal_list);
-                    query_changed = true;
+                } else if let Some(changed) = dismiss_search(&mut self.modal_list) {
+                    query_changed = changed;
                     None
                 } else {
                     self.set_session_picker(None);
@@ -1366,9 +1358,8 @@ impl TuiView {
                 query_changed = true;
             }
             KeyCode::Esc => {
-                if !self.modal_list.query.is_empty() {
-                    clear_query(&mut self.modal_list);
-                    query_changed = true;
+                if let Some(changed) = dismiss_search(&mut self.modal_list) {
+                    query_changed = changed;
                 } else {
                     let _ = self.set_help_overlay(None);
                     return None;
@@ -1691,9 +1682,8 @@ impl TuiView {
                 None
             }
             KeyCode::Esc => {
-                if !self.modal_list.query.is_empty() {
-                    clear_query(&mut self.modal_list);
-                    query_changed = true;
+                if let Some(changed) = dismiss_search(&mut self.modal_list) {
+                    query_changed = changed;
                     None
                 } else {
                     let _ = self.set_mcps_overlay(None);
@@ -1796,9 +1786,8 @@ impl TuiView {
                 None
             }
             KeyCode::Esc => {
-                if !self.modal_list.query.is_empty() {
-                    clear_query(&mut self.modal_list);
-                    query_changed = true;
+                if let Some(changed) = dismiss_search(&mut self.modal_list) {
+                    query_changed = changed;
                     None
                 } else {
                     let _ = self.set_skills_overlay(None);
@@ -2287,13 +2276,18 @@ impl TuiView {
             .popup_area
             .is_some_and(|rect| rect.contains(pos))
         {
-            if let Some(&(idx, _)) = self
+            if let Some((idx, _, group_id)) = self
                 .modal_row_hits
                 .iter()
-                .find(|(_, rect)| rect.contains(pos))
+                .find(|(_, rect, _)| rect.contains(pos))
+                .cloned()
             {
                 self.disarm_resume_delete();
                 self.modal_list.selected = idx;
+                self.modal_list.fresh = false;
+                if let Some(group_id) = group_id {
+                    toggle_fold(&mut self.modal_list, &group_id);
+                }
                 self.dirty = true;
             }
             return None;
@@ -4512,6 +4506,14 @@ impl TuiView {
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
     }
+
+    #[cfg(test)]
+    fn test_backend_mut(&mut self) -> &mut TestBackend {
+        match &mut self.terminal {
+            TuiTerminal::Test(t) => t.backend_mut(),
+            TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
+        }
+    }
 }
 
 impl SessionView for TuiView {
@@ -5295,26 +5297,48 @@ fn help_modal_groups<'a>(
     ]
 }
 
-fn render_search_bar(frame: &mut Frame<'_>, area: Rect, query: &str) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let text = if query.is_empty() {
-        " / to search".to_string()
-    } else {
-        format!(" search: {query}")
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(rgb(DIM)))),
-        area,
-    );
+fn paint_modal_header(label: &str, collapsed: bool, selected: bool, width: usize) -> Line<'static> {
+    modal_list_row_line(
+        label,
+        "",
+        width,
+        selected,
+        ModalListRowKind::Header { collapsed },
+    )
+}
+
+fn paint_modal_leaf(
+    label: &str,
+    right: &str,
+    selected: bool,
+    width: usize,
+    collapsed: Option<bool>,
+) -> Line<'static> {
+    modal_list_row_line(
+        label,
+        right,
+        width,
+        selected,
+        ModalListRowKind::Leaf { collapsed },
+    )
+}
+
+fn modal_hit(index: usize, rect: Rect, row: &VisibleRow) -> (usize, Rect, Option<String>) {
+    (
+        index,
+        rect,
+        match row {
+            VisibleRow::Header { group_id, .. } => Some(group_id.clone()),
+            VisibleRow::Leaf { .. } => None,
+        },
+    )
 }
 
 fn render_help_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
-    hits: &mut Vec<(usize, Rect)>,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
     session_id: &str,
 ) {
     let cfg = ModalWindowConfig {
@@ -5356,7 +5380,7 @@ fn render_help_modal(
         width: content.width,
         height: 1,
     };
-    render_search_bar(frame, search, &list.query);
+    paint_search_bar(frame, search, &list.query, list.search_active);
     let list_area = Rect {
         x: content.x,
         y: content.y.saturating_add(2),
@@ -5387,18 +5411,16 @@ fn render_help_modal(
         let selected = start + offset == list.selected;
         let line = match row {
             VisibleRow::Header {
-                group_id, count, ..
+                group_id,
+                count,
+                collapsed,
             } => {
                 let label = if group_id == "keyboard" {
                     "Keyboard"
                 } else {
                     "Commands"
                 };
-                let marker = if selected { "› " } else { "  " };
-                Line::from(Span::styled(
-                    format!("{marker}{label} ({count})"),
-                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
-                ))
+                paint_modal_header(&format!("{label} ({count})"), *collapsed, selected, inner_w)
             }
             VisibleRow::Leaf { item_id, group_id } => {
                 let src = if group_id == "commands" {
@@ -5411,7 +5433,7 @@ fn render_help_modal(
                     .find(|item| item.label == *item_id)
                     .map(|item| (item.label.as_str(), item.detail.as_str()))
                     .unwrap_or((item_id.as_str(), ""));
-                slash_row(label, detail, selected, inner_w, true)
+                paint_modal_leaf(label, detail, selected, inner_w, None)
             }
         };
         let row_rect = Rect {
@@ -5420,7 +5442,7 @@ fn render_help_modal(
             width: list_area.width,
             height: 1,
         };
-        hits.push((start + offset, row_rect));
+        hits.push(modal_hit(start + offset, row_rect, row));
         frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
@@ -5542,7 +5564,7 @@ fn render_skills_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
-    hits: &mut Vec<(usize, Rect)>,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
     overlay: &SkillsOverlay,
     cwd: &Path,
     home: Option<&Path>,
@@ -5566,7 +5588,7 @@ fn render_skills_modal(
         width: content.width,
         height: content.height.min(1),
     };
-    render_search_bar(frame, search, &list.query);
+    paint_search_bar(frame, search, &list.query, list.search_active);
     if content.height < 2 {
         return;
     }
@@ -5626,7 +5648,9 @@ fn render_skills_modal(
         let selected = start + offset == list.selected;
         let line = match row {
             VisibleRow::Header {
-                group_id, count, ..
+                group_id,
+                count,
+                collapsed,
             } => {
                 let group = match group_id.as_str() {
                     "user" => SkillModalGroup::User,
@@ -5634,33 +5658,28 @@ fn render_skills_modal(
                     "diagnostics" => SkillModalGroup::Diagnostics,
                     _ => SkillModalGroup::Project,
                 };
-                let header = skill_group_header(group, *count);
-                let marker = if selected { "› " } else { "  " };
-                Line::from(Span::styled(
-                    format!("{marker}{header}"),
-                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
-                ))
+                paint_modal_header(
+                    &skill_group_header(group, *count),
+                    *collapsed,
+                    selected,
+                    inner_w,
+                )
             }
-            VisibleRow::Leaf { item_id, .. } => {
-                let line = overlay
-                    .items
-                    .iter()
-                    .find(|item| skills_overlay_item_key(item) == *item_id)
-                    .map(|item| match item {
-                        SkillsOverlayItem::Skill { skill, .. } => {
-                            skills_skill_line(skill, inner_w, cwd, home)
-                        }
-                        SkillsOverlayItem::Diagnostic(diagnostic) => {
-                            skills_diagnostic_line(diagnostic, inner_w, cwd, home)
-                        }
-                    })
-                    .unwrap_or_default();
-                if selected {
-                    highlight_selected_line(line, inner_w)
-                } else {
-                    line
-                }
-            }
+            VisibleRow::Leaf { item_id, .. } => overlay
+                .items
+                .iter()
+                .find(|item| skills_overlay_item_key(item) == *item_id)
+                .map(|item| match item {
+                    SkillsOverlayItem::Skill { skill, .. } => {
+                        let (label, right) = skills_skill_columns(skill, cwd, home);
+                        paint_modal_leaf(&label, &right, selected, inner_w, None)
+                    }
+                    SkillsOverlayItem::Diagnostic(diagnostic) => {
+                        let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home);
+                        paint_modal_leaf(&label, &right, selected, inner_w, None)
+                    }
+                })
+                .unwrap_or_else(|| paint_modal_leaf(item_id, "", selected, inner_w, None)),
         };
         let row_rect = Rect {
             x: list_area.x,
@@ -5668,7 +5687,7 @@ fn render_skills_modal(
             width: list_area.width,
             height: 1,
         };
-        hits.push((start + offset, row_rect));
+        hits.push(modal_hit(start + offset, row_rect, row));
         frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
@@ -5839,7 +5858,7 @@ fn render_mcps_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
-    hits: &mut Vec<(usize, Rect)>,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
     overlay: &McpsOverlay,
 ) {
     let cfg = ModalWindowConfig {
@@ -5861,7 +5880,7 @@ fn render_mcps_modal(
         width: content.width,
         height: content.height.min(1),
     };
-    render_search_bar(frame, search, &list.query);
+    paint_search_bar(frame, search, &list.query, list.search_active);
     if content.height < 2 {
         return;
     }
@@ -5925,28 +5944,30 @@ fn render_mcps_modal(
         let selected = idx == list.selected;
         let line = match row {
             VisibleRow::Header {
-                group_id, count, ..
-            } => {
-                let header = mcp_group_header(mcp_group_from_id(group_id), *count);
-                let marker = if selected { "› " } else { "  " };
-                Line::from(Span::styled(
-                    format!("{marker}{header}"),
-                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
-                ))
-            }
-            VisibleRow::Leaf { item_id, .. } => {
-                let line = overlay
-                    .servers
-                    .iter()
-                    .find(|server| server.name == *item_id)
-                    .map(|server| mcps_server_line(server, inner_w))
-                    .unwrap_or_default();
-                if selected {
-                    highlight_selected_line(line, inner_w)
-                } else {
-                    line
-                }
-            }
+                group_id,
+                count,
+                collapsed,
+            } => paint_modal_header(
+                &mcp_group_header(mcp_group_from_id(group_id), *count),
+                *collapsed,
+                selected,
+                inner_w,
+            ),
+            VisibleRow::Leaf { item_id, .. } => overlay
+                .servers
+                .iter()
+                .find(|server| server.name == *item_id)
+                .map(|server| {
+                    let (label, right) = mcps_server_columns(server);
+                    paint_modal_leaf(
+                        &label,
+                        &right,
+                        selected,
+                        inner_w,
+                        Some(!overlay.expanded.contains(item_id)),
+                    )
+                })
+                .unwrap_or_else(|| paint_modal_leaf(item_id, "", selected, inner_w, None)),
         };
         let row_rect = Rect {
             x: list_area.x,
@@ -5954,7 +5975,7 @@ fn render_mcps_modal(
             width: list_area.width,
             height: 1,
         };
-        hits.push((idx, row_rect));
+        hits.push(modal_hit(idx, row_rect, row));
         frame.render_widget(Paragraph::new(line), row_rect);
         visual = visual.saturating_add(1);
         if let VisibleRow::Leaf { item_id, .. } = row {
@@ -5965,12 +5986,12 @@ fn render_mcps_modal(
                     .find(|server| server.name == *item_id)
                 {
                     let extras: Vec<String> = if server.tools.is_empty() {
-                        vec!["  no tools".into()]
+                        vec!["      no tools".into()]
                     } else {
                         server
                             .tools
                             .iter()
-                            .map(|tool| format!("  {tool}"))
+                            .map(|tool| format!("      {tool}"))
                             .collect()
                     };
                     for text in extras {
@@ -6103,7 +6124,7 @@ fn render_resume_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
-    hits: &mut Vec<(usize, Rect)>,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
     state: &SessionPickerState,
 ) {
     let (title, shortcuts) = if state.pending_delete {
@@ -6130,7 +6151,7 @@ fn render_resume_modal(
         width: content.width,
         height: content.height.min(1),
     };
-    render_search_bar(frame, search, &list.query);
+    paint_search_bar(frame, search, &list.query, list.search_active);
     if content.height < 2 {
         return;
     }
@@ -6168,30 +6189,21 @@ fn render_resume_modal(
         let selected = start + offset == list.selected;
         let line = match row {
             VisibleRow::Header {
-                group_id, count, ..
-            } => {
-                let header = resume_group_header(resume_group_from_id(group_id), *count);
-                let marker = if selected { "› " } else { "  " };
-                Line::from(Span::styled(
-                    format!("{marker}{header}"),
-                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
-                ))
-            }
-            VisibleRow::Leaf { item_id, .. } => {
-                let line = state
-                    .entries
-                    .iter()
-                    .find(|entry| entry.path.to_string_lossy() == *item_id)
-                    .map(|entry| {
-                        plain_selection_row_with_detail(&entry.title, &entry.detail, inner_w, true)
-                    })
-                    .unwrap_or_default();
-                if selected {
-                    highlight_selected_line(line, inner_w)
-                } else {
-                    line
-                }
-            }
+                group_id,
+                count,
+                collapsed,
+            } => paint_modal_header(
+                &resume_group_header(resume_group_from_id(group_id), *count),
+                *collapsed,
+                selected,
+                inner_w,
+            ),
+            VisibleRow::Leaf { item_id, .. } => state
+                .entries
+                .iter()
+                .find(|entry| entry.path.to_string_lossy() == *item_id)
+                .map(|entry| paint_modal_leaf(&entry.title, &entry.detail, selected, inner_w, None))
+                .unwrap_or_else(|| paint_modal_leaf(item_id, "", selected, inner_w, None)),
         };
         let row_rect = Rect {
             x: list_area.x,
@@ -6199,7 +6211,7 @@ fn render_resume_modal(
             width: list_area.width,
             height: 1,
         };
-        hits.push((start + offset, row_rect));
+        hits.push(modal_hit(start + offset, row_rect, row));
         frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
@@ -6313,16 +6325,6 @@ fn mcp_status_label(status: McpServerStatus) -> &'static str {
     }
 }
 
-fn mcp_status_color(status: McpServerStatus) -> (u8, u8, u8) {
-    match status {
-        McpServerStatus::Ready => OK,
-        McpServerStatus::Connecting => RUNNING,
-        McpServerStatus::AuthRequired => WRITING,
-        McpServerStatus::Failed => FAILED,
-        McpServerStatus::Disabled | McpServerStatus::Stopped => DIM,
-    }
-}
-
 fn dim_overlay_line(text: &str, inner_width: usize) -> Line<'static> {
     Line::from(Span::styled(
         truncate_ellipsis(text, inner_width),
@@ -6330,87 +6332,39 @@ fn dim_overlay_line(text: &str, inner_width: usize) -> Line<'static> {
     ))
 }
 
-fn push_overlay_span(
-    spans: &mut Vec<Span<'static>>,
-    used: &mut usize,
-    inner_width: usize,
-    text: &str,
-    color: (u8, u8, u8),
-) {
-    if used.saturating_add(1) >= inner_width {
-        return;
-    }
-    let budget = inner_width.saturating_sub(used.saturating_add(1));
-    let text = truncate_ellipsis(text, budget);
-    if text.is_empty() {
-        return;
-    }
-    *used = used
-        .saturating_add(1)
-        .saturating_add(UnicodeWidthStr::width(text.as_str()));
-    spans.push(Span::styled(
-        format!(" {text}"),
-        Style::default().fg(rgb(color)),
-    ));
-}
-
-fn mcps_server_line(row: &McpsOverlayRow, inner_width: usize) -> Line<'static> {
-    if inner_width == 0 {
-        return Line::default();
-    }
-    let name = truncate_ellipsis(&row.name, inner_width);
-    let mut spans = vec![Span::styled(name.clone(), Style::default().fg(rgb(BRANCH)))];
-    let mut used = UnicodeWidthStr::width(name.as_str());
-    push_overlay_span(
-        &mut spans,
-        &mut used,
-        inner_width,
+fn mcps_server_columns(row: &McpsOverlayRow) -> (String, String) {
+    let mut right = format!(
+        "{} · {} tools",
         mcp_status_label(row.status),
-        mcp_status_color(row.status),
-    );
-    push_overlay_span(
-        &mut spans,
-        &mut used,
-        inner_width,
-        &format!("{} tools", row.tool_count),
-        DIM,
+        row.tool_count
     );
     if let Some(error) = &row.last_error {
-        push_overlay_span(&mut spans, &mut used, inner_width, error, DIM);
+        if !error.is_empty() {
+            right = format!("{right}  {error}");
+        }
     }
-    Line::from(spans)
+    (row.name.clone(), right)
 }
 
-fn skills_skill_line(
-    skill: &SkillInfo,
-    inner_width: usize,
-    cwd: &Path,
-    home: Option<&Path>,
-) -> Line<'static> {
+fn skills_skill_columns(skill: &SkillInfo, cwd: &Path, home: Option<&Path>) -> (String, String) {
     let label = format!("{}  {}", skill.name, skill_badge(skill));
-    if inner_width < 40 {
-        return plain_selection_row_with_detail(&label, "", inner_width, false);
-    }
     let source = compact_source(Path::new(&skill.source), cwd, home);
-    let used = UnicodeWidthStr::width(label.as_str())
-        .saturating_add(1)
-        .saturating_add(UnicodeWidthStr::width(source.as_str()));
-    let desc_budget = inner_width.saturating_sub(used.saturating_add(1)).min(60);
-    let desc = truncate_ellipsis(&skill.description, desc_budget);
-    let detail = if desc.is_empty() {
+    let desc = skill.description.trim();
+    let right = if desc.is_empty() {
         source
+    } else if source.is_empty() {
+        desc.to_string()
     } else {
         format!("{source}  {desc}")
     };
-    plain_selection_row_with_detail(&label, &detail, inner_width, true)
+    (label, right)
 }
 
-fn skills_diagnostic_line(
+fn skills_diagnostic_columns(
     diagnostic: &SkillDiagnostic,
-    inner_width: usize,
     cwd: &Path,
     home: Option<&Path>,
-) -> Line<'static> {
+) -> (String, String) {
     let kind = diagnostic_kind_label(diagnostic.kind);
     let mut parts = Vec::new();
     if let Some(parent) = diagnostic
@@ -6428,9 +6382,10 @@ fn skills_diagnostic_line(
     if !message.is_empty() && !message.eq_ignore_ascii_case(kind) {
         parts.push(message.to_string());
     }
-    let label = parts.join("  ");
-    let detail = compact_source(&diagnostic.path, cwd, home);
-    plain_selection_row_with_detail(&label, &detail, inner_width, inner_width >= 40)
+    (
+        parts.join("  "),
+        compact_source(&diagnostic.path, cwd, home),
+    )
 }
 
 fn rewind_confirm_title(preview: &str, width: usize) -> String {
@@ -7224,6 +7179,7 @@ mod tests {
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use protocol::InvocationOutcome;
+    use ratatui::style::Modifier;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -13526,6 +13482,35 @@ Untracked files:
         (0..v.test_backend().buffer().area().height).any(|y| buffer_row(v, y).contains(needle))
     }
 
+    fn popup_has(v: &TuiView, needle: &str) -> bool {
+        let Some(popup) = v.modal_chrome.popup_area else {
+            return false;
+        };
+        let buf = v.test_backend().buffer();
+        (popup.y..popup.bottom()).any(|y| {
+            let mut row = String::new();
+            for x in popup.x..popup.right() {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            row.contains(needle)
+        })
+    }
+
+    fn popup_col_of(v: &TuiView, y: u16, needle: &str) -> u16 {
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        let buf = v.test_backend().buffer();
+        for x in popup.x..popup.right() {
+            let mut s = String::new();
+            for col in x..popup.right() {
+                s.push_str(buf[(col, y)].symbol());
+            }
+            if s.starts_with(needle) {
+                return x;
+            }
+        }
+        panic!("needle {needle:?} not found as a cell-prefix on y={y}");
+    }
+
     fn buffer_text(v: &TuiView) -> String {
         (0..v.test_backend().buffer().area().height)
             .map(|y| buffer_row(v, y))
@@ -14320,6 +14305,30 @@ Untracked files:
     }
 
     #[test]
+    fn resume_picker_slash_then_title_filters_without_literal_slash() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[
+            picker_entry("/tmp/alpha.jsonl", "Alpha one", "just now"),
+            picker_entry("/tmp/current.jsonl", "当前代码", "1m ago"),
+        ]));
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(v.modal_list.query.is_empty());
+        for ch in "当前代码".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        assert_eq!(v.modal_list.query, "当前代码");
+        let _ = v.draw();
+        assert!(buffer_has(&v, "search:"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "1m ago"),
+            "matching session should stay visible\n{}",
+            v.test_backend()
+        );
+        assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "No matches"), "{}", v.test_backend());
+    }
+
+    #[test]
     fn resume_picker_esc_clears_query_then_closes() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
@@ -14446,15 +14455,15 @@ Untracked files:
         let leaf_hits: Vec<_> = v
             .modal_row_hits
             .iter()
-            .copied()
-            .filter(|(idx, _)| *idx > 0)
+            .filter(|(_, _, group)| group.is_none())
+            .cloned()
             .collect();
         assert!(
             leaf_hits.len() >= 2,
             "need two leaf hits\n{}",
             v.test_backend()
         );
-        let (idx, rect) = leaf_hits[1];
+        let (idx, rect, _) = leaf_hits[1];
         assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
         assert_eq!(v.modal_list.selected, idx);
         assert!(
@@ -14493,6 +14502,208 @@ Untracked files:
         assert!(buffer_has(&v, "Today A"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Older C"), "{}", v.test_backend());
         assert!(!buffer_has(&v, "This week"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn resume_modal_uses_caret_column_leaves() {
+        let now = std::time::SystemTime::now();
+        let mut today = picker_entry("/tmp/t.jsonl", "Today A", "just now");
+        today.modified = now;
+        let mut older = picker_entry("/tmp/o.jsonl", "Older C", "8d ago");
+        older.modified = now - Duration::from_secs(8 * 86400);
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[today, older]));
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "⌄"),
+            "expanded group headers use ⌄\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !popup_has(&v, "◆"),
+            "modal leaves must not use ◆\n{}",
+            v.test_backend()
+        );
+        let today_y = find_row(&v, "Today A").expect("today leaf");
+        let older_y = find_row(&v, "Older C").expect("older leaf");
+        let today_x = popup_col_of(&v, today_y, "Today A");
+        let older_x = popup_col_of(&v, older_y, "Older C");
+        assert_eq!(
+            today_x,
+            older_x,
+            "titles must share a column\n{}\n{}",
+            buffer_row(&v, today_y),
+            buffer_row(&v, older_y)
+        );
+        assert_eq!(
+            v.test_backend().buffer()[(today_x.saturating_sub(2), today_y)].symbol(),
+            MODAL_CHEVRON,
+            "selected leaf caret two cols left of title\n{}",
+            buffer_row(&v, today_y)
+        );
+        let row = buffer_row(&v, today_y);
+        let title = row.find("Today A").expect("title col");
+        let time = row.find("just now").expect("time col");
+        assert!(
+            time > title + "Today A".len(),
+            "time must be right-aligned\n{row:?}"
+        );
+        assert!(
+            !buffer_has(&v, "type to filter"),
+            "old card footer must not repeat under the modal\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_modal_click_header_toggles_fold() {
+        let now = std::time::SystemTime::now();
+        let mut today = picker_entry("/tmp/t.jsonl", "Today A", "just now");
+        today.modified = now;
+        let mut older = picker_entry("/tmp/o.jsonl", "Older C", "8d ago");
+        older.modified = now - Duration::from_secs(8 * 86400);
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[today, older]));
+        let _ = v.draw();
+        let (_, rect, _) = v
+            .modal_row_hits
+            .iter()
+            .find(|(_, _, group)| group.as_deref() == Some("older"))
+            .cloned()
+            .expect("older header hit");
+        assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
+        assert!(v.modal_list.collapsed.contains("older"));
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "›"),
+            "collapsed header uses ›\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "Today A"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Older C"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn resume_modal_search_paints_cursor_and_ellipsis() {
+        let mut long = picker_entry(
+            "/tmp/long.jsonl",
+            "You must call the list_dir tool exactly once with path before answering after receiving",
+            "1m ago",
+        );
+        long.modified = std::time::SystemTime::now();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[long]));
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "\u{2026}"),
+            "long titles truncate with ellipsis\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key('a')).is_none());
+        let _ = v.draw();
+        let y = find_row(&v, "search: a").expect("search row");
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        let buf = v.test_backend().buffer();
+        assert!(
+            (popup.x..popup.right()).any(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED)),
+            "search cursor missing\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_modal_slash_moves_terminal_cursor_to_search_bar() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        let _ = v.draw();
+        assert!(v.handle_crossterm(key('/')).is_none());
+        let _ = v.draw();
+        let y = find_row(&v, "search:").expect("search row");
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        let buf = v.test_backend().buffer();
+        let cursor_x = (popup.x..popup.right())
+            .find(|&x| buf[(x, y)].modifier.contains(Modifier::REVERSED))
+            .expect("painted search caret");
+        v.test_backend_mut()
+            .assert_cursor_position(Position::new(cursor_x, y));
+    }
+
+    #[test]
+    fn help_modal_plain_leaves_use_caret_slot() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        assert!(
+            !popup_has(&v, "◆"),
+            "help leaves must not use ◆\n{}",
+            v.test_backend()
+        );
+        assert!(
+            popup_has(&v, "›"),
+            "selected help leaf uses ›\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn skills_modal_puts_source_in_right_column() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project
+            )],
+            selected: 0,
+        })));
+        let _ = v.draw();
+        assert!(
+            !popup_has(&v, "◆"),
+            "skill leaves must not use ◆\n{}",
+            v.test_backend()
+        );
+        let y = find_row(&v, "review").expect("skill");
+        let row = buffer_row(&v, y);
+        let name = row.find("review").expect("name");
+        let source = row
+            .find(".nanobuild/skills")
+            .or_else(|| row.find("/repo/"))
+            .expect(&format!("source on the right: {row:?}"));
+        assert!(source > name, "source must be a right column\n{row:?}");
+    }
+
+    #[test]
+    fn mcps_server_row_uses_chevron_until_tools_expand() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![McpsOverlayRow {
+                name: "docs".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 1,
+                last_error: None,
+                tools: vec!["echo".into()],
+            }],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "›"),
+            "collapsed tools use ›\n{}",
+            v.test_backend()
+        );
+        assert!(popup_has(&v, "ready"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "echo"), "{}", v.test_backend());
+        let y = find_row(&v, "docs").expect("server");
+        let row = buffer_row(&v, y);
+        assert!(
+            row.contains('⌄'),
+            "expanded tools use ⌄ on the server row\n{row:?}"
+        );
     }
 
     #[test]
@@ -14651,7 +14862,7 @@ Untracked files:
         assert!(
             v.modal_row_hits
                 .iter()
-                .any(|(idx, _)| *idx == v.modal_list.selected),
+                .any(|(idx, _, _)| *idx == v.modal_list.selected),
             "selected leaf must be painted\n{:?}",
             v.modal_row_hits
         );
@@ -14704,6 +14915,75 @@ Untracked files:
         assert!(v.handle_crossterm(key(' ')).is_some());
         assert!(v.skills.as_ref().is_some());
         assert!(v.modal_list.query.is_empty());
+    }
+
+    #[test]
+    fn skills_modal_slash_activates_search_without_literal_slash() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let mut skill = overlay_skill(true, true);
+        skill.name = "code-review".into();
+        skill.description = "Review the current code.".into();
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(skill, SkillModalGroup::Project)],
+            selected: 0,
+        })));
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(
+            v.modal_list.query.is_empty(),
+            "`/` advertised by the search hint must not enter the query"
+        );
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "search:"),
+            "slash must switch the hint into the search field\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "/ to search"),
+            "focused search must not keep the placeholder\n{}",
+            v.test_backend()
+        );
+        let y = find_row(&v, "search:").expect("search row");
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        let buf = v.test_backend().buffer();
+        assert!(
+            (popup.x..popup.right()).any(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED)),
+            "slash must put the cursor in the search bar\n{}",
+            v.test_backend()
+        );
+        for ch in "code".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        assert_eq!(v.modal_list.query, "code");
+        let _ = v.draw();
+        assert!(buffer_has(&v, "search: code"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "code-review"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "No matches"),
+            "substring `code` must hit code-review\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn skills_modal_esc_after_slash_unfocuses_search_without_closing() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project
+            )],
+            selected: 0,
+        })));
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.skills_overlay_is_open());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "/ to search"),
+            "esc after slash should restore the placeholder\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]

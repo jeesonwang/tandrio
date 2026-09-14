@@ -1,11 +1,15 @@
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
+use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{DIM, FG};
+use super::{BRANCH, DIM, FG, SELECT_BG};
+
+pub const MODAL_CHEVRON: &str = "\u{203A}";
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(c.0, c.1, c.2)
@@ -68,8 +72,6 @@ impl ModalWindowState {
 
 pub struct ModalContentArea {
     pub content: Rect,
-    pub footer: Rect,
-    pub inner_width: u16,
 }
 
 pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
@@ -79,7 +81,9 @@ pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
         .min(max_width)
         .max(sizing.min_width)
         .min(area.width);
-    let modal_height = area.height.saturating_sub(sizing.v_margin.saturating_mul(2));
+    let modal_height = area
+        .height
+        .saturating_sub(sizing.v_margin.saturating_mul(2));
     (modal_width, modal_height)
 }
 
@@ -148,22 +152,23 @@ pub fn render_modal_window(
     block.render(modal_area, buf);
     render_close_button(buf, modal_area, state);
 
-    let footer_width = inner.width.saturating_sub(config.sizing.h_pad.saturating_mul(2));
+    let footer_width = inner
+        .width
+        .saturating_sub(config.sizing.h_pad.saturating_mul(2));
     let footer_lines = config
         .sizing
         .footer_lines
         .max(shortcuts_rows_needed(config.shortcuts, footer_width));
     let content_top = inner.y + config.sizing.v_pad;
-    let content_height = inner.height.saturating_sub(
-        config
-            .sizing
-            .v_pad
-            .saturating_add(footer_lines),
-    );
+    let content_height = inner
+        .height
+        .saturating_sub(config.sizing.v_pad.saturating_add(footer_lines));
     let content = Rect {
         x: inner.x + config.sizing.h_pad,
         y: content_top,
-        width: inner.width.saturating_sub(config.sizing.h_pad.saturating_mul(2)),
+        width: inner
+            .width
+            .saturating_sub(config.sizing.h_pad.saturating_mul(2)),
         height: content_height,
     };
     let footer_height = footer_lines.min(inner.height);
@@ -174,11 +179,7 @@ pub fn render_modal_window(
         height: footer_height,
     };
     render_footer(buf, footer, config.shortcuts);
-    Some(ModalContentArea {
-        content,
-        footer,
-        inner_width: inner.width,
-    })
+    Some(ModalContentArea { content })
 }
 
 fn render_close_button(buf: &mut Buffer, modal_area: Rect, state: &mut ModalWindowState) {
@@ -250,11 +251,197 @@ fn render_footer(buf: &mut Buffer, area: Rect, shortcuts: &[&str]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalListRowKind {
+    Header { collapsed: bool },
+    Leaf { collapsed: Option<bool> },
+}
+
+impl ModalListRowKind {
+    fn slot(self, selected: bool) -> &'static str {
+        match self {
+            Self::Header { collapsed: true }
+            | Self::Leaf {
+                collapsed: Some(true),
+            } => "› ",
+            Self::Header { collapsed: false }
+            | Self::Leaf {
+                collapsed: Some(false),
+            } => "⌄ ",
+            Self::Leaf { collapsed: None } if selected => "› ",
+            Self::Leaf { collapsed: None } => "  ",
+        }
+    }
+
+    fn is_header(self) -> bool {
+        matches!(self, Self::Header { .. })
+    }
+}
+
+pub fn modal_list_row_line(
+    label: &str,
+    right: &str,
+    width: usize,
+    selected: bool,
+    kind: ModalListRowKind,
+) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let slot = kind.slot(selected);
+    let prefix_width = UnicodeWidthStr::width(slot);
+    let trailing_pad = 1usize;
+    let content_width = width.saturating_sub(prefix_width.saturating_add(trailing_pad));
+    let (label_shown, right_shown) = if right.is_empty() {
+        (truncate_ellipsis(label, content_width), String::new())
+    } else {
+        let usable = content_width.saturating_sub(2);
+        let max_right = (usable / 2).max(1);
+        let right_shown = truncate_ellipsis(right, max_right);
+        let max_label = usable.saturating_sub(UnicodeWidthStr::width(right_shown.as_str()));
+        (truncate_ellipsis(label, max_label), right_shown)
+    };
+
+    let (glyph_style, label_style) = if kind.is_header() {
+        (
+            Style::default().fg(rgb(DIM)),
+            if selected {
+                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD)
+            },
+        )
+    } else if selected {
+        let purple = Style::default()
+            .fg(rgb(BRANCH))
+            .add_modifier(Modifier::BOLD);
+        (purple, purple)
+    } else {
+        (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(DIM)))
+    };
+    let right_style = Style::default().fg(rgb(DIM));
+
+    let mut spans = Vec::new();
+    spans.push(Span::styled(slot.to_string(), glyph_style));
+    spans.push(Span::styled(label_shown.clone(), label_style));
+
+    let used = prefix_width.saturating_add(UnicodeWidthStr::width(label_shown.as_str()));
+    let right_w = UnicodeWidthStr::width(right_shown.as_str());
+    if right_w > 0 {
+        let right_x = width.saturating_sub(trailing_pad).saturating_sub(right_w);
+        let gap = right_x.saturating_sub(used).max(1);
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(right_shown, right_style));
+    }
+
+    let mut line = Line::from(spans);
+    if selected {
+        let used = line.width();
+        if used < width {
+            line.push_span(Span::raw(" ".repeat(width - used)));
+        }
+        line = line.patch_style(Style::default().bg(rgb(SELECT_BG)));
+    }
+    line
+}
+
+pub fn render_search_bar(
+    buf: &mut Buffer,
+    area: Rect,
+    query: &str,
+    active: bool,
+) -> Option<Position> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let dim = Style::default().fg(rgb(DIM));
+    for x in area.x..area.right() {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.set_symbol(" ");
+            cell.set_style(dim);
+        }
+    }
+    if !active && query.is_empty() {
+        buf.set_span(
+            area.x,
+            area.y,
+            &Span::styled(" / to search", dim),
+            area.width,
+        );
+        return None;
+    }
+    let label = " search: ";
+    let label_w = UnicodeWidthStr::width(label) as u16;
+    buf.set_span(area.x, area.y, &Span::styled(label, dim), area.width);
+    let input_x = area.x.saturating_add(label_w);
+    let input_w = area.width.saturating_sub(label_w);
+    if input_w == 0 {
+        return None;
+    }
+    let cursor_limit = input_w.saturating_sub(1) as usize;
+    let shown = truncate_ellipsis(query, cursor_limit);
+    buf.set_span(
+        input_x,
+        area.y,
+        &Span::styled(shown.as_str(), Style::default().fg(rgb(FG))),
+        input_w,
+    );
+    if !active {
+        return None;
+    }
+    let cursor_x = input_x.saturating_add(UnicodeWidthStr::width(shown.as_str()) as u16);
+    if cursor_x < area.right() {
+        if let Some(cell) = buf.cell_mut((cursor_x, area.y)) {
+            cell.set_symbol(" ");
+            cell.set_style(
+                Style::default()
+                    .fg(rgb(FG))
+                    .bg(rgb(DIM))
+                    .add_modifier(Modifier::REVERSED),
+            );
+        }
+        return Some(Position::new(cursor_x, area.y));
+    }
+    None
+}
+
+pub fn paint_search_bar(frame: &mut Frame<'_>, area: Rect, query: &str, active: bool) {
+    if let Some(pos) = render_search_bar(frame.buffer_mut(), area, query, active) {
+        frame.set_cursor_position(pos);
+    }
+}
+
+fn truncate_ellipsis(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max {
+        return text.to_string();
+    }
+    if max == 1 {
+        return "\u{2026}".to_string();
+    }
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for grapheme in text.graphemes(true) {
+        let width = UnicodeWidthStr::width(grapheme);
+        if cols.saturating_add(width) > budget {
+            break;
+        }
+        out.push_str(grapheme);
+        cols = cols.saturating_add(width);
+    }
+    out.push('\u{2026}');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use unicode_width::UnicodeWidthStr;
 
     fn buf_has(buf: &Buffer, needle: &str) -> bool {
         (0..buf.area().height).any(|y| {
@@ -287,8 +474,8 @@ mod tests {
                 shortcuts: &["↑/↓ nav", "Esc close"],
                 sizing: ModalSizing::large(),
             };
-            let content = render_modal_window(f.buffer_mut(), area, &mut state, &cfg)
-                .expect("draw");
+            let content =
+                render_modal_window(f.buffer_mut(), area, &mut state, &cfg).expect("draw");
             assert!(content.content.width > 0);
             assert!(buf_has(f.buffer_mut(), "Skills"));
             assert!(buf_has(f.buffer_mut(), "[X]"));
@@ -344,5 +531,252 @@ mod tests {
         })
         .unwrap();
         assert!(state.popup_area.is_none());
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn prefix_cols(line: &Line<'_>, title: &str) -> usize {
+        let text = line_text(line);
+        let i = text.find(title).expect("title");
+        UnicodeWidthStr::width(&text[..i])
+    }
+
+    #[test]
+    fn header_uses_chevron_down_when_expanded_and_chevron_when_collapsed() {
+        let expanded = modal_list_row_line(
+            "Today (1)",
+            "",
+            40,
+            false,
+            ModalListRowKind::Header { collapsed: false },
+        );
+        let collapsed = modal_list_row_line(
+            "Older (26)",
+            "",
+            40,
+            false,
+            ModalListRowKind::Header { collapsed: true },
+        );
+        assert!(
+            line_text(&expanded).starts_with("⌄ "),
+            "{}",
+            line_text(&expanded)
+        );
+        assert!(
+            line_text(&collapsed).starts_with("› "),
+            "{}",
+            line_text(&collapsed)
+        );
+        assert!(
+            !line_text(&expanded).contains('◆'),
+            "fold headers must not use the leaf diamond"
+        );
+    }
+
+    #[test]
+    fn unselected_plain_leaf_reserves_caret_column_without_diamond() {
+        let line = modal_list_row_line(
+            "当前代码更新了什么",
+            "36m ago",
+            48,
+            false,
+            ModalListRowKind::Leaf { collapsed: None },
+        );
+        let text = line_text(&line);
+        assert_eq!(prefix_cols(&line, "当前代码更新了什么"), 2, "{text:?}");
+        assert!(!text.contains('◆'), "{text:?}");
+        assert!(!text.contains(MODAL_CHEVRON), "{text:?}");
+        assert!(text.trim_end().ends_with("36m ago"), "{text:?}");
+        let title_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("当前代码"))
+            .expect("title span");
+        assert_eq!(title_span.style.fg, Some(rgb(DIM)), "{title_span:?}");
+    }
+
+    #[test]
+    fn long_label_truncates_with_ellipsis() {
+        let line = modal_list_row_line(
+            &"x".repeat(80),
+            "ago",
+            24,
+            false,
+            ModalListRowKind::Leaf { collapsed: None },
+        );
+        let text = line_text(&line);
+        assert!(text.contains('\u{2026}'), "{text:?}");
+        assert!(text.contains("ago"), "{text:?}");
+    }
+
+    #[test]
+    fn selected_plain_leaf_uses_chevron_and_branch_purple() {
+        let line = modal_list_row_line(
+            "Alpha one",
+            "just now",
+            32,
+            true,
+            ModalListRowKind::Leaf { collapsed: None },
+        );
+        let text = line_text(&line);
+        assert_eq!(prefix_cols(&line, "Alpha one"), 2, "{text:?}");
+        assert!(text.contains(MODAL_CHEVRON), "{text:?}");
+        assert_eq!(line.width(), 32);
+        assert_eq!(line.style.bg, Some(rgb(SELECT_BG)), "{line:?}");
+        let caret = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(MODAL_CHEVRON))
+            .expect("caret");
+        let title = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Alpha"))
+            .expect("title");
+        assert_eq!(caret.style.fg, Some(rgb(BRANCH)), "{caret:?}");
+        assert_eq!(title.style.fg, Some(rgb(BRANCH)), "{title:?}");
+        let meta = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("just now"))
+            .expect("meta");
+        assert_eq!(meta.style.fg, Some(rgb(DIM)), "{meta:?}");
+    }
+
+    #[test]
+    fn header_and_leaf_titles_share_column() {
+        let header = modal_list_row_line(
+            "Today (1)",
+            "",
+            40,
+            false,
+            ModalListRowKind::Header { collapsed: false },
+        );
+        let unselected = modal_list_row_line(
+            "Today A",
+            "just now",
+            40,
+            false,
+            ModalListRowKind::Leaf { collapsed: None },
+        );
+        let selected = modal_list_row_line(
+            "Today A",
+            "just now",
+            40,
+            true,
+            ModalListRowKind::Leaf { collapsed: None },
+        );
+        assert_eq!(prefix_cols(&header, "Today (1)"), 2);
+        assert_eq!(prefix_cols(&unselected, "Today A"), 2);
+        assert_eq!(prefix_cols(&selected, "Today A"), 2);
+    }
+
+    #[test]
+    fn selected_header_keeps_fold_glyph() {
+        let line = modal_list_row_line(
+            "Today (1)",
+            "",
+            40,
+            true,
+            ModalListRowKind::Header { collapsed: false },
+        );
+        assert!(line_text(&line).starts_with("⌄ "), "{}", line_text(&line));
+    }
+
+    #[test]
+    fn selected_expandable_leaf_keeps_fold_glyph_in_branch_purple() {
+        let line = modal_list_row_line(
+            "docs",
+            "ready · 2 tools",
+            40,
+            true,
+            ModalListRowKind::Leaf {
+                collapsed: Some(true),
+            },
+        );
+        assert_eq!(prefix_cols(&line, "docs"), 2);
+        assert!(
+            line_text(&line).contains(MODAL_CHEVRON),
+            "{}",
+            line_text(&line)
+        );
+        let caret = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(MODAL_CHEVRON))
+            .expect("caret");
+        let title = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("docs"))
+            .expect("title");
+        assert_eq!(caret.style.fg, Some(rgb(BRANCH)));
+        assert_eq!(title.style.fg, Some(rgb(BRANCH)));
+    }
+
+    #[test]
+    fn expandable_leaf_uses_chevron_when_collapsed() {
+        let line = modal_list_row_line(
+            "docs",
+            "ready · 2 tools",
+            40,
+            false,
+            ModalListRowKind::Leaf {
+                collapsed: Some(true),
+            },
+        );
+        assert!(line_text(&line).starts_with("› "), "{}", line_text(&line));
+        assert_eq!(prefix_cols(&line, "docs"), 2);
+        let open = modal_list_row_line(
+            "docs",
+            "ready · 2 tools",
+            40,
+            false,
+            ModalListRowKind::Leaf {
+                collapsed: Some(false),
+            },
+        );
+        assert!(line_text(&open).starts_with("⌄ "), "{}", line_text(&open));
+    }
+
+    #[test]
+    fn search_bar_paints_reversed_cursor_when_active_and_empty() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
+        let pos = render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "", true);
+        let mut row = String::new();
+        for x in 0..40 {
+            row.push_str(buf[(x, 0)].symbol());
+        }
+        assert!(row.contains("search:"), "{row:?}");
+        assert!(!row.contains("/ to search"), "{row:?}");
+        let cursor_x = " search: ".width() as u16;
+        assert_eq!(pos, Some(Position::new(cursor_x, 0)));
+        assert!(
+            buf[(cursor_x, 0)].modifier.contains(Modifier::REVERSED),
+            "cursor cell {:?}",
+            buf[(cursor_x, 0)]
+        );
+    }
+
+    #[test]
+    fn search_bar_paints_reversed_cursor_after_query() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
+        render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "code", true);
+        let mut row = String::new();
+        for x in 0..40 {
+            row.push_str(buf[(x, 0)].symbol());
+        }
+        assert!(row.contains("search: code"), "{row:?}");
+        let cursor_x = " search: code".width() as u16;
+        assert!(
+            buf[(cursor_x, 0)].modifier.contains(Modifier::REVERSED),
+            "cursor cell {:?}",
+            buf[(cursor_x, 0)]
+        );
     }
 }
