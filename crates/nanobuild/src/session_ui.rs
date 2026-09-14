@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent::AgentDefinition;
 use futures::StreamExt;
@@ -73,6 +73,7 @@ pub struct SessionPickerEntry {
     pub path: PathBuf,
     pub title: String,
     pub detail: String,
+    pub modified: SystemTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2022,6 +2023,7 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
                 path,
                 title,
                 detail: chat::format_time_ago(modified, now),
+                modified,
             })
         })
         .collect())

@@ -5959,6 +5959,15 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
     }
 
+    fn picker_entry(path: &str, title: &str, detail: &str) -> SessionPickerEntry {
+        SessionPickerEntry {
+            path: PathBuf::from(path),
+            title: title.into(),
+            detail: detail.into(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        }
+    }
+
     #[test]
     fn edit_header_preserves_count_colors_in_terminal_paint() {
         let mut model = TranscriptModel::default();
@@ -8004,11 +8013,11 @@ mod tests {
     #[test]
     fn ctrl_d_is_ignored_while_modal_overlay_is_open() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_session_picker(Some(&[SessionPickerEntry {
-            path: PathBuf::from("/tmp/first.jsonl"),
-            title: "First conversation".into(),
-            detail: "first".into(),
-        }]));
+        v.set_session_picker(Some(&[picker_entry(
+            "/tmp/first.jsonl",
+            "First conversation",
+            "first",
+        )]));
         assert!(v
             .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
             .is_none());
@@ -12709,16 +12718,8 @@ Untracked files:
         let before_page = v.page;
         let before_scroll = v.scroll;
         let entries = vec![
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/first.jsonl"),
-                title: "First conversation".into(),
-                detail: "first".into(),
-            },
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/second.jsonl"),
-                title: "Second conversation".into(),
-                detail: "second".into(),
-            },
+            picker_entry("/tmp/first.jsonl", "First conversation", "first"),
+            picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
         ];
 
         v.set_session_picker(Some(&entries));
@@ -12748,21 +12749,9 @@ Untracked files:
     fn resume_picker_selection_stops_at_ends() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&[
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/first.jsonl"),
-                title: "First conversation".into(),
-                detail: "first".into(),
-            },
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/second.jsonl"),
-                title: "Second conversation".into(),
-                detail: "second".into(),
-            },
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/third.jsonl"),
-                title: "Third conversation".into(),
-                detail: "third".into(),
-            },
+            picker_entry("/tmp/first.jsonl", "First conversation", "first"),
+            picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
+            picker_entry("/tmp/third.jsonl", "Third conversation", "third"),
         ]));
         assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
 
@@ -12786,16 +12775,8 @@ Untracked files:
     fn resume_picker_jk_moves_like_rewind_and_stops_at_ends() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&[
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/first.jsonl"),
-                title: "First conversation".into(),
-                detail: "first".into(),
-            },
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/second.jsonl"),
-                title: "Second conversation".into(),
-                detail: "second".into(),
-            },
+            picker_entry("/tmp/first.jsonl", "First conversation", "first"),
+            picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
         ]));
         assert!(v.handle_crossterm(key('k')).is_none());
         assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
@@ -12810,11 +12791,11 @@ Untracked files:
     #[test]
     fn resume_picker_ctrl_c_closes_without_resuming() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_session_picker(Some(&[SessionPickerEntry {
-            path: PathBuf::from("/tmp/first.jsonl"),
-            title: "First conversation".into(),
-            detail: "first".into(),
-        }]));
+        v.set_session_picker(Some(&[picker_entry(
+            "/tmp/first.jsonl",
+            "First conversation",
+            "first",
+        )]));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC)
@@ -12825,11 +12806,11 @@ Untracked files:
     #[test]
     fn resume_picker_escape_closes_without_submitting() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_session_picker(Some(&[SessionPickerEntry {
-            path: PathBuf::from("/tmp/first.jsonl"),
-            title: "First conversation".into(),
-            detail: "first".into(),
-        }]));
+        v.set_session_picker(Some(&[picker_entry(
+            "/tmp/first.jsonl",
+            "First conversation",
+            "first",
+        )]));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(v.session_picker.is_none());
     }
@@ -12837,11 +12818,7 @@ Untracked files:
     #[test]
     fn resume_picker_has_no_gutter_with_seven_rows() {
         let entries: Vec<SessionPickerEntry> = (0..7)
-            .map(|i| SessionPickerEntry {
-                path: PathBuf::from(format!("/tmp/s{i}.jsonl")),
-                title: format!("S{i}"),
-                detail: String::new(),
-            })
+            .map(|i| picker_entry(&format!("/tmp/s{i}.jsonl"), &format!("S{i}"), ""))
             .collect();
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&entries));
@@ -12859,21 +12836,9 @@ Untracked files:
 
     fn resume_entries() -> [SessionPickerEntry; 3] {
         [
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/alpha.jsonl"),
-                title: "Alpha one".into(),
-                detail: "just now".into(),
-            },
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/beta.jsonl"),
-                title: "Beta two".into(),
-                detail: "1m ago".into(),
-            },
-            SessionPickerEntry {
-                path: PathBuf::from("/tmp/gamma.jsonl"),
-                title: "Gamma three".into(),
-                detail: "2h ago".into(),
-            },
+            picker_entry("/tmp/alpha.jsonl", "Alpha one", "just now"),
+            picker_entry("/tmp/beta.jsonl", "Beta two", "1m ago"),
+            picker_entry("/tmp/gamma.jsonl", "Gamma three", "2h ago"),
         ]
     }
 
