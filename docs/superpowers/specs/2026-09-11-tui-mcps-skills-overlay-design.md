@@ -1,10 +1,11 @@
 # TUI MCP / Skills 叠层与斜杠命令
 
 日期：2026-09-11  
-状态：待审核  
+状态：已实现；展示形态被后续规格取代  
 范围：交互 TUI 中 `/mcps`、`/skills` 的展示与操作；斜杠命令命名；Skill 启用状态从叠层写回个人配置。  
 参考：Grok Build `/mcps` / `/skills` 扩展弹层（查看、刷新、Space 开关）；Codex `/mcp` 色标清单与 `/skills` 开关菜单。实现落在 nanobuild 已有的 `/resume` / `/rewind` 卡片叠层上，不移植 Grok pager 扩展 modal。  
-取代：`2026-09-08-mcp-skills-design.md` 中 M4 的 `/mcp` 列表展示、S4 的 `/skills` / `/skill` 斜杠表面，以及 README 里对应命令表。MCP 连接、Skill 发现/加载、busy、权限语义不改。
+取代：`2026-09-08-mcp-skills-design.md` 中 M4 的 `/mcp` 列表展示、S4 的 `/skills` / `/skill` 斜杠表面，以及 README 里对应命令表。MCP 连接、Skill 发现/加载、busy、权限语义不改。  
+修订：2026-09-14，`/mcps` `/skills` 的**展示形态**改为居中浮窗（搜索栏 + 分组折叠），见 `2026-09-14-tui-modal-window-design.md`。本文 §3 斜杠解析、§3.4 调用预检、§5 Space 写盘、busy、回退表格、InputEvent 仍然有效；§4 底卡布局、标题里塞快捷键、字母键全部吞掉，以新规格为准。
 
 ## 1. 目标与非目标
 
