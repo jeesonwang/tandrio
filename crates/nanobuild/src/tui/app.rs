@@ -3,7 +3,7 @@ use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 use crossterm::event::{
@@ -68,8 +68,9 @@ use super::{
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::{
-    compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, skill_badge,
-    skill_group_header, truncate_ellipsis, McpModalGroup, SkillModalGroup,
+    compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, resume_age_group,
+    resume_group_header, skill_badge, skill_group_header, truncate_ellipsis, McpModalGroup,
+    ResumeAgeGroup, SkillModalGroup,
 };
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
@@ -99,6 +100,14 @@ const MCPS_MODAL_SHORTCUTS: &[&str] = &[
     "←/→ fold",
     "Esc close",
 ];
+const RESUME_MODAL_SHORTCUTS: &[&str] = &[
+    "↑/↓ nav",
+    "Enter select",
+    "d delete",
+    "←/→ fold",
+    "Esc close",
+];
+const RESUME_DELETE_SHORTCUTS: &[&str] = &["y confirm", "n cancel"];
 type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
@@ -134,11 +143,11 @@ struct PendingEsc {
     until: Instant,
 }
 
+#[derive(Clone)]
 struct SessionPickerState {
     entries: Vec<SessionPickerEntry>,
-    selected: usize,
-    query: String,
     pending_delete: bool,
+    grouped_at: SystemTime,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,89 +169,9 @@ impl SessionPickerState {
     fn new(entries: &[SessionPickerEntry]) -> Option<Self> {
         (!entries.is_empty()).then(|| Self {
             entries: entries.to_vec(),
-            selected: 0,
-            query: String::new(),
             pending_delete: false,
+            grouped_at: SystemTime::now(),
         })
-    }
-
-    fn title_matches(title: &str, query: &str) -> bool {
-        query.is_empty() || title.to_lowercase().contains(&query.to_lowercase())
-    }
-
-    fn visible_indices(&self) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| Self::title_matches(&entry.title, &self.query))
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    fn visible_entries(&self) -> Vec<&SessionPickerEntry> {
-        self.visible_indices()
-            .into_iter()
-            .filter_map(|index| self.entries.get(index))
-            .collect()
-    }
-
-    fn selected_path(&self) -> Option<PathBuf> {
-        let index = *self.visible_indices().get(self.selected)?;
-        self.entries.get(index).map(|entry| entry.path.clone())
-    }
-
-    fn clamp_selected(&mut self) {
-        let n = self.visible_indices().len();
-        self.selected = if n == 0 { 0 } else { self.selected.min(n - 1) };
-    }
-
-    fn move_selection(&mut self, delta: i32) {
-        self.pending_delete = false;
-        let n = self.visible_indices().len();
-        if n == 0 {
-            self.selected = 0;
-            return;
-        }
-        let last = n.saturating_sub(1) as i32;
-        self.selected = (self.selected as i32).saturating_add(delta).clamp(0, last) as usize;
-    }
-
-    fn select_visible_index(&mut self, idx: usize) {
-        self.pending_delete = false;
-        let n = self.visible_indices().len();
-        self.selected = if n == 0 { 0 } else { idx.min(n - 1) };
-    }
-
-    fn push_query_char(&mut self, ch: char) {
-        if ch.is_control() {
-            return;
-        }
-        self.pending_delete = false;
-        self.query.push(ch);
-        self.clamp_selected();
-    }
-
-    fn push_query(&mut self, text: &str) {
-        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        if filtered.is_empty() {
-            return;
-        }
-        self.pending_delete = false;
-        self.query.push_str(&filtered);
-        self.clamp_selected();
-    }
-
-    fn backspace_query(&mut self) {
-        self.pending_delete = false;
-        if self.query.pop().is_some() {
-            self.clamp_selected();
-        }
-    }
-
-    fn clear_query(&mut self) {
-        self.pending_delete = false;
-        self.query.clear();
-        self.selected = 0;
     }
 }
 
@@ -557,9 +486,7 @@ impl TuiView {
                 None
             }
             Event::Paste(text) if self.session_picker.is_some() => {
-                if let Some(state) = self.session_picker.as_mut() {
-                    state.push_query(&text);
-                }
+                self.push_resume_query_chars(text.chars());
                 None
             }
             Event::Paste(text) if self.help.is_some() => {
@@ -1190,118 +1117,160 @@ impl TuiView {
         if overlay_blocks_modified_char(&key) {
             return None;
         }
-        match key.code {
+        let Some(state) = self.session_picker.clone() else {
+            return None;
+        };
+        let prep = prepare_resume_modal(&state);
+        let groups = resume_modal_groups(&prep);
+        let old = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &old);
+        let list_view_rows = self.resume_list_view_rows();
+        let mut query_changed = false;
+        let mut fold_changed = false;
+        let pending = state.pending_delete;
+        let event = match key.code {
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
-                if let Some(state) = self.session_picker.as_mut() {
-                    state.move_selection(-1);
-                }
+                self.disarm_resume_delete();
+                move_selection(&mut self.modal_list, &old, -1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::Down | KeyCode::Char('j' | 'J') => {
-                if let Some(state) = self.session_picker.as_mut() {
-                    state.move_selection(1);
-                }
+                self.disarm_resume_delete();
+                move_selection(&mut self.modal_list, &old, 1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                None
+            }
+            KeyCode::PageUp => {
+                self.disarm_resume_delete();
+                move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                None
+            }
+            KeyCode::PageDown => {
+                self.disarm_resume_delete();
+                move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::Esc => {
-                let state = self.session_picker.as_mut()?;
-                if state.pending_delete {
-                    state.pending_delete = false;
+                if pending {
+                    self.disarm_resume_delete();
+                    None
+                } else if !self.modal_list.query.is_empty() {
+                    clear_query(&mut self.modal_list);
+                    query_changed = true;
+                    None
+                } else {
+                    self.set_session_picker(None);
                     return None;
                 }
-                if !state.query.is_empty() {
-                    state.clear_query();
-                    return None;
-                }
-                self.session_picker = None;
-                None
             }
             KeyCode::Enter if self.replace_pending => {
                 self.toast("session operation in progress", Duration::from_secs(2));
                 None
             }
-            KeyCode::Enter => {
-                let path = self
-                    .session_picker
-                    .as_ref()
-                    .and_then(SessionPickerState::selected_path)?;
-                self.session_picker = None;
-                Some(InputEvent::ResumeSession(path))
-            }
+            KeyCode::Enter => match selected_row(&old, &self.modal_list) {
+                Some(VisibleRow::Header { group_id, .. }) => {
+                    let id = group_id.clone();
+                    toggle_fold(&mut self.modal_list, &id);
+                    fold_changed = true;
+                    None
+                }
+                Some(VisibleRow::Leaf { .. }) => {
+                    let path = self.resume_selected_path()?;
+                    self.set_session_picker(None);
+                    Some(InputEvent::ResumeSession(path))
+                }
+                None => None,
+            },
             KeyCode::Backspace => {
-                if let Some(state) = self.session_picker.as_mut() {
-                    if state.pending_delete {
-                        state.pending_delete = false;
-                    } else {
-                        state.backspace_query();
-                    }
+                if pending {
+                    self.disarm_resume_delete();
+                } else {
+                    backspace_query(&mut self.modal_list);
+                    query_changed = true;
                 }
                 None
             }
             KeyCode::Char('d' | 'D') => {
-                if let Some(state) = self.session_picker.as_mut() {
-                    if state.selected_path().is_some() {
-                        state.pending_delete = true;
+                if self.resume_selected_path().is_some() {
+                    if let Some(picker) = self.session_picker.as_mut() {
+                        picker.pending_delete = true;
                     }
                 }
                 None
             }
-            KeyCode::Char('y' | 'Y')
-                if self
-                    .session_picker
-                    .as_ref()
-                    .is_some_and(|state| state.pending_delete) =>
-            {
+            KeyCode::Char('y' | 'Y') if pending => {
+                self.disarm_resume_delete();
                 if self.replace_pending {
-                    if let Some(state) = self.session_picker.as_mut() {
-                        state.pending_delete = false;
-                    }
                     self.toast("session operation in progress", Duration::from_secs(2));
                     return None;
                 }
-                let path = self.session_picker.as_mut().and_then(|state| {
-                    state.pending_delete = false;
-                    state.selected_path()
-                });
-                path.map(InputEvent::DeleteListedSession)
+                self.resume_selected_path()
+                    .map(InputEvent::DeleteListedSession)
             }
-            KeyCode::Char('n' | 'N')
-                if self
-                    .session_picker
-                    .as_ref()
-                    .is_some_and(|state| state.pending_delete) =>
-            {
-                if let Some(state) = self.session_picker.as_mut() {
-                    state.pending_delete = false;
-                }
+            KeyCode::Char('n' | 'N') if pending => {
+                self.disarm_resume_delete();
                 None
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                if pending {
+                    self.disarm_resume_delete();
+                    None
+                } else if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                    None
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                    None
+                } else {
+                    None
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                if pending {
+                    self.disarm_resume_delete();
+                    None
+                } else if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                    None
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                    None
+                } else {
+                    None
+                }
             }
             KeyCode::Char(ch) => {
-                if let Some(state) = self.session_picker.as_mut() {
-                    if state.pending_delete {
-                        state.pending_delete = false;
-                        return None;
-                    }
-                    state.push_query_char(ch);
+                if pending {
+                    self.disarm_resume_delete();
+                    return None;
                 }
-                None
-            }
-            KeyCode::PageUp => {
-                let step = self.overlay_page_step();
-                if let Some(state) = self.session_picker.as_mut() {
-                    state.move_selection(-step);
-                }
-                None
-            }
-            KeyCode::PageDown => {
-                let step = self.overlay_page_step();
-                if let Some(state) = self.session_picker.as_mut() {
-                    state.move_selection(step);
-                }
+                push_query_char(&mut self.modal_list, ch);
+                query_changed = true;
                 None
             }
             _ => None,
+        };
+        if query_changed || fold_changed {
+            let new = visible_rows(&groups, &self.modal_list);
+            retain_selection(&mut self.modal_list, &old, &new);
+            ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
         }
+        event
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
@@ -1510,6 +1479,84 @@ impl TuiView {
         let new = visible_rows(&groups, &self.modal_list);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.mcps_list_view_rows();
+        ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+    }
+
+    fn resume_list_view_rows(&self) -> usize {
+        let shortcuts = if self
+            .session_picker
+            .as_ref()
+            .is_some_and(|state| state.pending_delete)
+        {
+            RESUME_DELETE_SHORTCUTS
+        } else {
+            RESUME_MODAL_SHORTCUTS
+        };
+        let sizing = ModalSizing::medium();
+        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
+        let (mw, mh) = compute_modal_dims(area, &sizing);
+        if mw < 20 || mh < 6 {
+            return 1;
+        }
+        let inner_h = mh.saturating_sub(2);
+        let inner_w = mw.saturating_sub(2);
+        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
+        let footer_lines = sizing
+            .footer_lines
+            .max(shortcuts_rows_needed(shortcuts, footer_width));
+        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
+        content_h.saturating_sub(1).max(1) as usize
+    }
+
+    fn disarm_resume_delete(&mut self) {
+        if let Some(state) = self.session_picker.as_mut() {
+            state.pending_delete = false;
+        }
+    }
+
+    fn resume_selected_path(&self) -> Option<PathBuf> {
+        let state = self.session_picker.as_ref()?;
+        let prep = prepare_resume_modal(state);
+        let groups = resume_modal_groups(&prep);
+        let rows = visible_rows(&groups, &self.modal_list);
+        match selected_row(&rows, &self.modal_list)? {
+            VisibleRow::Leaf { item_id, .. } => state
+                .entries
+                .iter()
+                .find(|entry| entry.path.to_string_lossy() == *item_id)
+                .map(|entry| entry.path.clone()),
+            _ => None,
+        }
+    }
+
+    fn move_resume_selection(&mut self, delta: i32) {
+        let Some(state) = self.session_picker.clone() else {
+            return;
+        };
+        self.disarm_resume_delete();
+        let prep = prepare_resume_modal(&state);
+        let groups = resume_modal_groups(&prep);
+        let rows = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &rows);
+        move_selection(&mut self.modal_list, &rows, delta);
+        let list_view_rows = self.resume_list_view_rows();
+        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+    }
+
+    fn push_resume_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
+        let Some(state) = self.session_picker.clone() else {
+            return;
+        };
+        self.disarm_resume_delete();
+        let prep = prepare_resume_modal(&state);
+        let groups = resume_modal_groups(&prep);
+        let old = visible_rows(&groups, &self.modal_list);
+        for ch in chars {
+            push_query_char(&mut self.modal_list, ch);
+        }
+        let new = visible_rows(&groups, &self.modal_list);
+        retain_selection(&mut self.modal_list, &old, &new);
+        let list_view_rows = self.resume_list_view_rows();
         ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
     }
 
@@ -2459,8 +2506,8 @@ impl TuiView {
             self.move_mention_selection(dir);
             return;
         }
-        if let Some(state) = self.session_picker.as_mut() {
-            state.move_selection(dir);
+        if self.session_picker.is_some() {
+            self.move_resume_selection(dir);
             return;
         }
         if self.help.is_some() {
@@ -2682,11 +2729,6 @@ impl TuiView {
         } else {
             0
         };
-        let picker_rows = self
-            .session_picker
-            .as_ref()
-            .map(|state| state.entries.len())
-            .unwrap_or(0);
         let copy_rows = self
             .copy
             .as_ref()
@@ -2744,8 +2786,8 @@ impl TuiView {
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
-            slash_rows: picker_rows
-                .max(slash_entries.len())
+            slash_rows: slash_entries
+                .len()
                 .max(rewind_rows)
                 .max(delete_rows)
                 .max(copy_rows)
@@ -2891,57 +2933,6 @@ impl TuiView {
             }
             card_is_permission = true;
             card_layout = Some(layout);
-        } else if let Some(state) = self
-            .session_picker
-            .as_ref()
-            .filter(|_| screen.card.height > 0)
-        {
-            let selected = state.selected;
-            let show_detail = screen.mode != LayoutMode::SlashTiny;
-            card_title = if state.pending_delete {
-                "Delete this session? · y / n".to_string()
-            } else if state.query.is_empty() {
-                "Resume session · type to filter · d delete".to_string()
-            } else {
-                format!("Resume session · “{}”", state.query)
-            };
-            let visible = state.visible_entries();
-            let n = visible.len();
-            let content_w = overlay_inner_width(inner_w, n);
-            card_body_lines = if visible.is_empty() {
-                vec![Line::from(Span::styled(
-                    "No matching sessions",
-                    Style::default().fg(rgb(DIM)),
-                ))]
-            } else {
-                visible
-                    .iter()
-                    .map(|entry| {
-                        plain_selection_row_with_detail(
-                            &entry.title,
-                            &entry.detail,
-                            content_w,
-                            show_detail,
-                        )
-                    })
-                    .collect()
-            };
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
-            } else {
-                0
-            };
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = (!visible.is_empty()).then_some(selected);
         } else if let Some(overlay) = self.delete.as_ref().filter(|_| screen.card.height > 0) {
             let selected = match overlay {
                 DeleteOverlay::Confirm { selected } => *selected,
@@ -3234,6 +3225,8 @@ impl TuiView {
         let skills_home = dirs::home_dir();
         let mcps_overlay = self.mcps.clone();
         let draw_mcps = mcps_overlay.is_some() && self.permission.is_none();
+        let resume_state = self.session_picker.clone();
+        let draw_resume = resume_state.is_some() && self.permission.is_none();
 
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -3387,6 +3380,11 @@ impl TuiView {
                 if draw_mcps {
                     if let Some(overlay) = mcps_overlay.as_ref() {
                         render_mcps_modal(f, chrome, modal_list, overlay);
+                    }
+                }
+                if draw_resume {
+                    if let Some(state) = resume_state.as_ref() {
+                        render_resume_modal(f, chrome, modal_list, state);
                     }
                 }
             }
@@ -3753,14 +3751,7 @@ impl TuiView {
                 if self.permission.is_some() {
                     return self.handle_permission_click(pos);
                 }
-                if let Some(state) = self.session_picker.as_mut() {
-                    if let Some(&(idx, _)) =
-                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
-                    {
-                        state.select_visible_index(idx);
-                        self.dirty = true;
-                    }
-                } else if let Some(overlay) = self.delete.as_mut() {
+                if let Some(overlay) = self.delete.as_mut() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
@@ -4710,10 +4701,51 @@ impl SessionView for TuiView {
 
     fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
         self.cancel_esc_arm();
+        let opening = entries.is_some() && self.session_picker.is_none();
         if entries.is_some() {
             self.dismiss_peer_modals(ModalKind::Resume);
         }
-        self.session_picker = entries.and_then(SessionPickerState::new);
+        match entries.filter(|list| !list.is_empty()) {
+            None => {
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                self.session_picker = None;
+            }
+            Some(entries) if opening => {
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                self.session_picker = SessionPickerState::new(entries);
+            }
+            Some(entries) => {
+                let grouped_at = self
+                    .session_picker
+                    .as_ref()
+                    .map(|state| state.grouped_at)
+                    .unwrap_or_else(SystemTime::now);
+                let old_prep = self
+                    .session_picker
+                    .as_ref()
+                    .map(prepare_resume_modal)
+                    .unwrap_or_else(ResumeModalPrep::empty);
+                let old_groups = resume_modal_groups(&old_prep);
+                let old_rows = visible_rows(&old_groups, &self.modal_list);
+                self.session_picker = Some(SessionPickerState {
+                    entries: entries.to_vec(),
+                    pending_delete: false,
+                    grouped_at,
+                });
+                let new_prep = self
+                    .session_picker
+                    .as_ref()
+                    .map(prepare_resume_modal)
+                    .unwrap_or_else(ResumeModalPrep::empty);
+                let new_groups = resume_modal_groups(&new_prep);
+                let new_rows = visible_rows(&new_groups, &self.modal_list);
+                retain_selection(&mut self.modal_list, &old_rows, &new_rows);
+                let list_view_rows = self.resume_list_view_rows();
+                ensure_visible(&mut self.modal_list, new_rows.len(), list_view_rows);
+            }
+        }
         self.input.clear();
         self.focus = Focus::Input;
         self.dirty = true;
@@ -5798,6 +5830,212 @@ fn render_mcps_modal(
             }
         }
         idx = idx.saturating_add(1);
+    }
+    if let Some(thumb) = thumb {
+        paint_overlay_scrollbar(frame, list_area, thumb);
+    }
+}
+
+const RESUME_GROUP_ORDER: [ResumeAgeGroup; 3] = [
+    ResumeAgeGroup::Today,
+    ResumeAgeGroup::ThisWeek,
+    ResumeAgeGroup::Older,
+];
+
+struct ResumeModalPrep {
+    groups: Vec<ResumeAgeGroup>,
+    ids: Vec<Vec<String>>,
+    search: Vec<Vec<String>>,
+}
+
+impl ResumeModalPrep {
+    fn empty() -> Self {
+        Self {
+            groups: Vec::new(),
+            ids: Vec::new(),
+            search: Vec::new(),
+        }
+    }
+}
+
+fn resume_group_id(group: ResumeAgeGroup) -> &'static str {
+    match group {
+        ResumeAgeGroup::Today => "today",
+        ResumeAgeGroup::ThisWeek => "week",
+        ResumeAgeGroup::Older => "older",
+    }
+}
+
+fn resume_group_label(group: ResumeAgeGroup) -> &'static str {
+    match group {
+        ResumeAgeGroup::Today => "Today",
+        ResumeAgeGroup::ThisWeek => "This week",
+        ResumeAgeGroup::Older => "Older",
+    }
+}
+
+fn resume_group_from_id(group_id: &str) -> ResumeAgeGroup {
+    match group_id {
+        "today" => ResumeAgeGroup::Today,
+        "week" => ResumeAgeGroup::ThisWeek,
+        _ => ResumeAgeGroup::Older,
+    }
+}
+
+fn prepare_resume_modal(state: &SessionPickerState) -> ResumeModalPrep {
+    let mut buckets: [Vec<&SessionPickerEntry>; 3] = Default::default();
+    for entry in &state.entries {
+        let group = resume_age_group(entry.modified, state.grouped_at);
+        let idx = RESUME_GROUP_ORDER
+            .iter()
+            .position(|candidate| *candidate == group)
+            .unwrap_or(2);
+        buckets[idx].push(entry);
+    }
+    let mut groups = Vec::new();
+    let mut ids = Vec::new();
+    let mut search = Vec::new();
+    for (idx, items) in buckets.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let group = RESUME_GROUP_ORDER[idx];
+        groups.push(group);
+        ids.push(
+            items
+                .iter()
+                .map(|entry| entry.path.to_string_lossy().into_owned())
+                .collect(),
+        );
+        search.push(items.iter().map(|entry| entry.title.clone()).collect());
+    }
+    ResumeModalPrep {
+        groups,
+        ids,
+        search,
+    }
+}
+
+fn resume_modal_groups(prep: &ResumeModalPrep) -> Vec<ModalGroup<'_>> {
+    prep.groups
+        .iter()
+        .zip(prep.ids.iter())
+        .zip(prep.search.iter())
+        .map(|((group, ids), search)| ModalGroup {
+            id: resume_group_id(*group),
+            label: resume_group_label(*group),
+            items: ids
+                .iter()
+                .zip(search)
+                .map(|(id, search_text)| ModalLeaf {
+                    id: id.as_str(),
+                    search_text: search_text.as_str(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn render_resume_modal(
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    list: &mut ModalListState,
+    state: &SessionPickerState,
+) {
+    let (title, shortcuts) = if state.pending_delete {
+        ("Delete this session?", RESUME_DELETE_SHORTCUTS)
+    } else {
+        ("Resume session", RESUME_MODAL_SHORTCUTS)
+    };
+    let cfg = ModalWindowConfig {
+        title,
+        shortcuts,
+        sizing: ModalSizing::medium(),
+    };
+    let area = frame.area();
+    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+        return;
+    };
+    let content = areas.content;
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let search = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: content.height.min(1),
+    };
+    render_search_bar(frame, search, &list.query);
+    if content.height < 2 {
+        return;
+    }
+    let list_area = Rect {
+        x: content.x,
+        y: content.y.saturating_add(1),
+        width: content.width,
+        height: content.height.saturating_sub(1),
+    };
+    if list_area.height == 0 {
+        return;
+    }
+    let prep = prepare_resume_modal(state);
+    let groups = resume_modal_groups(&prep);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
+    let view_rows = list_area.height as usize;
+    ensure_visible(list, rows.len(), view_rows);
+    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    let inner_w = if thumb.is_some() {
+        list_area.width.saturating_sub(1) as usize
+    } else {
+        list_area.width as usize
+    };
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            list_area,
+        );
+        return;
+    }
+    let start = list.scroll.min(rows.len().saturating_sub(1));
+    let end = start.saturating_add(view_rows).min(rows.len());
+    for (offset, row) in rows[start..end].iter().enumerate() {
+        let selected = start + offset == list.selected;
+        let line = match row {
+            VisibleRow::Header {
+                group_id, count, ..
+            } => {
+                let header = resume_group_header(resume_group_from_id(group_id), *count);
+                let marker = if selected { "› " } else { "  " };
+                Line::from(Span::styled(
+                    format!("{marker}{header}"),
+                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
+                ))
+            }
+            VisibleRow::Leaf { item_id, .. } => {
+                let line = state
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path.to_string_lossy() == *item_id)
+                    .map(|entry| {
+                        plain_selection_row_with_detail(&entry.title, &entry.detail, inner_w, true)
+                    })
+                    .unwrap_or_default();
+                if selected {
+                    highlight_selected_line(line, inner_w)
+                } else {
+                    line
+                }
+            }
+        };
+        let row_rect = Rect {
+            x: list_area.x,
+            y: list_area.y.saturating_add(offset as u16),
+            width: list_area.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
         paint_overlay_scrollbar(frame, list_area, thumb);
@@ -13551,9 +13789,6 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         fill_users(&mut v, 40);
         let _ = v.draw();
-        let before_area = v.transcript_area;
-        let before_page = v.page;
-        let before_scroll = v.scroll;
         let entries = vec![
             picker_entry("/tmp/first.jsonl", "First conversation", "first"),
             picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
@@ -13561,12 +13796,20 @@ Untracked files:
 
         v.set_session_picker(Some(&entries));
         let _ = v.draw();
-        assert_eq!(v.transcript_area, before_area);
-        assert_eq!(v.page, before_page);
-        assert_eq!(v.scroll, before_scroll);
-        assert!(buffer_has(&v, "Resume session"));
-        assert!(buffer_has(&v, "First conversation first"));
-        assert!(buffer_has(&v, "Second conversation second"));
+        assert!(
+            v.card_layout.is_none(),
+            "resume must not use the 8-row card"
+        );
+        assert!(buffer_has(&v, "Resume session"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "First conversation"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "Second conversation"),
+            "{}",
+            v.test_backend()
+        );
         assert!(
             !buffer_has(&v, "(●)") && !buffer_has(&v, "(○)"),
             "resume rows use the highlight instead of radio markers\n{}",
@@ -13590,17 +13833,25 @@ Untracked files:
             picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
             picker_entry("/tmp/third.jsonl", "Third conversation", "third"),
         ]));
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
 
         assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
+        let first = v.modal_list.selected;
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert_eq!(
+            v.modal_list.selected, first,
+            "Up stops at the first visible row"
+        );
 
+        for _ in 0..10 {
+            assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        }
+        let last = v.modal_list.selected;
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(2));
-
-        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(2));
+        assert_eq!(
+            v.modal_list.selected, last,
+            "Down stops at the last visible row"
+        );
+        assert!(last > first, "grouped list has more than one visible row");
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::ResumeSession(path))
@@ -13616,13 +13867,21 @@ Untracked files:
             picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
         ]));
         assert!(v.handle_crossterm(key('k')).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
-        assert!(v.handle_crossterm(key('j')).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(1));
-        assert!(v.handle_crossterm(key('j')).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(1));
+        let first = v.modal_list.selected;
         assert!(v.handle_crossterm(key('k')).is_none());
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(0));
+        assert_eq!(v.modal_list.selected, first);
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert!(v.handle_crossterm(key('j')).is_none());
+        let last = v.modal_list.selected;
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert_eq!(v.modal_list.selected, last);
+        assert!(last > first);
+        assert!(
+            v.modal_list.query.is_empty(),
+            "j/k must not enter the query"
+        );
+        assert!(v.handle_crossterm(key('k')).is_none());
+        assert!(v.modal_list.selected < last);
     }
 
     #[test]
@@ -13660,15 +13919,12 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&entries));
         let _ = v.draw();
-        let gutter = card_body_gutter_cells(&v);
-        assert_eq!(gutter.len(), 7);
         assert!(
-            gutter
-                .iter()
-                .all(|(sym, _)| sym.trim().is_empty() || *sym == " "),
-            "seven rows must not draw a gutter character on the last body column\n{}",
-            v.test_backend()
+            v.card_layout.is_none(),
+            "resume must not use the 8-row card"
         );
+        assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "S0"), "{}", v.test_backend());
     }
 
     fn resume_entries() -> [SessionPickerEntry; 3] {
@@ -13683,13 +13939,15 @@ Untracked files:
     fn resume_picker_type_filters_titles_and_backspace_restores() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
-        for ch in "thr".chars() {
+        for ch in "gam".chars() {
             assert!(v.handle_crossterm(key(ch)).is_none());
         }
+        assert_eq!(v.modal_list.query, "gam");
         let _ = v.draw();
         assert!(buffer_has(&v, "Gamma three"));
         assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
         assert!(!buffer_has(&v, "Beta two"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::ResumeSession(path))
@@ -13701,11 +13959,13 @@ Untracked files:
         for ch in "zzz".chars() {
             assert!(v.handle_crossterm(key(ch)).is_none());
         }
+        assert_eq!(v.modal_list.query, "zzz");
         let _ = v.draw();
         assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
         for _ in 0..3 {
             assert!(v.handle_crossterm(key_code(KeyCode::Backspace)).is_none());
         }
+        assert!(v.modal_list.query.is_empty());
         let _ = v.draw();
         assert!(buffer_has(&v, "Alpha one"));
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
@@ -13721,8 +13981,10 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
         assert!(v.handle_crossterm(key('z')).is_none());
+        assert_eq!(v.modal_list.query, "z");
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(v.session_picker.is_some());
+        assert!(v.modal_list.query.is_empty());
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert!(matches!(
             v.handle_crossterm(key_enter()),
@@ -13776,15 +14038,36 @@ Untracked files:
     }
 
     #[test]
+    fn resume_picker_d_on_header_does_not_arm_delete() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert!(v.handle_crossterm(key('d')).is_none());
+        assert!(
+            !v.session_picker
+                .as_ref()
+                .is_some_and(|state| state.pending_delete),
+            "d on a group header must not arm delete"
+        );
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Delete this session?"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
     fn resume_picker_j_moves_visible_rows_not_query() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
         assert!(v.handle_crossterm(key('o')).is_none());
+        assert_eq!(v.modal_list.query, "o");
         let _ = v.draw();
-        assert!(buffer_has(&v, "Alpha one"));
-        assert!(buffer_has(&v, "Beta two"));
-        assert!(!buffer_has(&v, "Gamma three"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Alpha one"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Beta two"), "{}", v.test_backend());
         assert!(v.handle_crossterm(key('j')).is_none());
+        assert_eq!(v.modal_list.query, "o", "j must move, not append to query");
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::ResumeSession(path))
@@ -13813,28 +14096,63 @@ Untracked files:
         assert!(v.handle_crossterm(key('d')).is_none());
         v.draw().expect("draw picker");
         assert!(buffer_has(&v, "Delete this session?"));
-        let card = v.card_layout.as_ref().expect("picker card");
-        let row = card
-            .row_hits
-            .iter()
-            .find(|(idx, _)| *idx == 1)
-            .expect("beta row")
-            .1
-            .y;
-        let col = card.body.x;
-        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v
+            .session_picker
+            .as_ref()
+            .is_some_and(|state| state.pending_delete));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         let _ = v.draw();
         assert!(
             !buffer_has(&v, "Delete this session?"),
             "{}",
             v.test_backend()
         );
-        assert_eq!(v.session_picker.as_ref().map(|s| s.selected), Some(1));
+        assert!(
+            !v.session_picker
+                .as_ref()
+                .is_some_and(|state| state.pending_delete),
+            "move_selection must disarm pending delete"
+        );
         assert!(
             v.handle_crossterm(key('y')).is_none(),
-            "click must disarm delete so y is not confirm"
+            "Down must disarm delete so y is not confirm"
         );
         assert!(v.session_picker.is_some());
+    }
+
+    #[test]
+    fn resume_picker_groups_today_and_older() {
+        let now = std::time::SystemTime::now();
+        let mut today_a = picker_entry("/tmp/t1.jsonl", "Today A", "just now");
+        today_a.modified = now;
+        let mut today_b = picker_entry("/tmp/t2.jsonl", "Today B", "just now");
+        today_b.modified = now;
+        let mut older = picker_entry("/tmp/old.jsonl", "Older C", "8d ago");
+        older.modified = now - Duration::from_secs(8 * 86400);
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[today_a, today_b, older]));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Today"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Today A"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Older C"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "This week"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn resume_picker_refresh_keeps_query() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let entries = resume_entries();
+        v.set_session_picker(Some(&entries));
+        assert!(v.handle_crossterm(key('a')).is_none());
+        assert!(v.handle_crossterm(key(' ')).is_none());
+        assert_eq!(v.modal_list.query, "a ");
+        v.set_session_picker(Some(&entries[..2]));
+        assert!(v.session_picker.is_some());
+        assert_eq!(
+            v.modal_list.query, "a ",
+            "Some → Some must keep the typed query"
+        );
     }
 
     #[test]
