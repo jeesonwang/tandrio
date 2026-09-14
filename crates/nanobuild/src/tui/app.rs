@@ -5986,12 +5986,12 @@ fn render_mcps_modal(
                     .find(|server| server.name == *item_id)
                 {
                     let extras: Vec<String> = if server.tools.is_empty() {
-                        vec!["      no tools".into()]
+                        vec!["    no tools".into()]
                     } else {
                         server
                             .tools
                             .iter()
-                            .map(|tool| format!("      {tool}"))
+                            .map(|tool| format!("    {tool}"))
                             .collect()
                     };
                     for text in extras {
@@ -14704,6 +14704,13 @@ Untracked files:
             row.contains('⌄'),
             "expanded tools use ⌄ on the server row\n{row:?}"
         );
+        let echo_y = find_row(&v, "echo").expect("tool");
+        let docs_y = find_row(&v, "docs").expect("server");
+        let echo_x = popup_col_of(&v, echo_y, "echo");
+        let docs_x = popup_col_of(&v, docs_y, "docs");
+        assert_eq!(echo_x, docs_x + 2, "tools indent two cols under the title\n{}\n{}", buffer_row(&v, docs_y), buffer_row(&v, echo_y));
+        let echo_row = buffer_row(&v, echo_y);
+        assert!(!echo_row.contains('›') && !echo_row.contains('⌄') && !echo_row.contains('◆'), "{echo_row:?}");
     }
 
     #[test]
