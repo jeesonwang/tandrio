@@ -2292,6 +2292,7 @@ impl TuiView {
             }
             return None;
         }
+        self.close_modal();
         None
     }
 
@@ -9936,22 +9937,7 @@ mod tests {
     }
 
     #[test]
-    fn help_overlay_swallows_clicks_outside_the_card() {
-        let mut baseline = TuiView::headless_for_test(80, 24);
-        seed_clickable_bash(&mut baseline);
-        let _ = baseline.draw();
-        let (col, row) = baseline
-            .header_hits
-            .first()
-            .map(|(_, rect)| (rect.x, rect.y))
-            .expect("tool header hit");
-        assert!(baseline.handle_crossterm(mouse_down(col, row)).is_none());
-        assert_eq!(
-            baseline.focus,
-            Focus::Scrollback,
-            "sanity: tool header click selects without overlay"
-        );
-
+    fn help_modal_click_outside_closes_without_selecting_scrollback() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_clickable_bash(&mut v);
         assert!(v.set_help_overlay(Some(HelpOverlay {
@@ -9960,20 +9946,64 @@ mod tests {
         })));
         let _ = v.draw();
         let popup = v.modal_chrome.popup_area.expect("popup");
-        assert!(
-            row < popup.y,
-            "click target must be above the help modal ({row} < {})",
-            popup.y
-        );
+        let (col, row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        assert!(row < popup.y, "click must be above the modal");
         assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
         assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
-        assert_eq!(
-            v.focus,
-            Focus::Input,
-            "click outside help must not enter scrollback"
-        );
+        assert!(v.help.is_none(), "click outside must close");
+        assert_eq!(v.focus, Focus::Input);
         assert!(v.selection.is_none());
-        assert!(v.help.is_some());
+    }
+
+    #[test]
+    fn resume_modal_click_inside_padding_does_not_close() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        let _ = v.draw();
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert!(v
+            .handle_crossterm(mouse_down(popup.x + 2, popup.y + 1))
+            .is_none());
+        assert!(v.session_picker.is_some());
+    }
+
+    #[test]
+    fn skills_modal_click_outside_closes_even_while_searching() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project
+            )],
+            selected: 0,
+        })));
+        assert!(v.handle_crossterm(key('/')).is_none());
+        let _ = v.draw();
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert!(
+            popup.x > 0 && popup.y > 0,
+            "need a cell outside the popup\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(mouse_down(0, 0)).is_none());
+        assert!(!v.skills_overlay_is_open());
+    }
+
+    #[test]
+    fn resume_modal_click_outside_closes_pending_delete() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('d')).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Delete this session?"));
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert!(popup.x > 0 && popup.y > 0, "{}", v.test_backend());
+        assert!(v.handle_crossterm(mouse_down(0, 0)).is_none());
+        assert!(v.session_picker.is_none());
     }
 
     #[test]
