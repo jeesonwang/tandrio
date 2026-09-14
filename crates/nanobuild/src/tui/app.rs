@@ -283,6 +283,7 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     permission_text_selection: Option<PermissionTextSelectionState>,
     pointer_dragged: bool,
+    modal_pointer_capture: bool,
     #[cfg(test)]
     draw_count: usize,
 }
@@ -403,6 +404,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
+            modal_pointer_capture: false,
             #[cfg(test)]
             draw_count: 0,
         }
@@ -2195,6 +2197,7 @@ impl TuiView {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.pointer_dragged = false;
+                self.modal_pointer_capture = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
                 if self.permission.is_some() || self.delete.is_some() || self.rewind.is_some() {
@@ -2208,10 +2211,11 @@ impl TuiView {
                 self.handle_click(mouse.column, mouse.row)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.modal_is_open()
-                    && self.permission.is_none()
-                    && self.delete.is_none()
-                    && self.rewind.is_none()
+                if self.modal_pointer_capture
+                    || (self.modal_is_open()
+                        && self.permission.is_none()
+                        && self.delete.is_none()
+                        && self.rewind.is_none())
                 {
                     return None;
                 }
@@ -2224,6 +2228,10 @@ impl TuiView {
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.modal_pointer_capture {
+                    self.modal_pointer_capture = false;
+                    return None;
+                }
                 if self.modal_is_open()
                     && self.permission.is_none()
                     && self.delete.is_none()
@@ -2261,6 +2269,7 @@ impl TuiView {
     }
 
     fn handle_modal_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {
+        self.modal_pointer_capture = true;
         let pos = Position::new(col, row);
         if self
             .modal_chrome
@@ -9897,10 +9906,29 @@ mod tests {
         })));
         let _ = v.draw();
         let close = v.modal_chrome.close_button_rect.expect("close");
-        assert!(v
-            .handle_crossterm(mouse_down(close.x + 2, close.y))
-            .is_none());
+        let (col, row) = (close.x + 2, close.y);
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
         assert!(v.help.is_none());
+        assert_eq!(v.focus, Focus::Input);
+    }
+
+    #[test]
+    fn modal_close_button_mouse_up_does_not_steal_focus() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 20);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let close = v.modal_chrome.close_button_rect.expect("close");
+        let (col, row) = (close.x + 2, close.y);
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert!(v.help.is_none());
+        assert_eq!(v.focus, Focus::Input);
+        assert!(v.selection.is_none());
     }
 
     #[test]
