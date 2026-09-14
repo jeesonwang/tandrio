@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path};
+use std::time::{Duration, SystemTime};
 
 use mcp::{McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
 use skills::{SkillDiagnostic, SkillDiagnosticKind, SkillInfo};
@@ -8,6 +9,122 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const FALLBACK_DETAIL_COLS: usize = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkillModalGroup {
+    Project,
+    User,
+    Config,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum McpModalGroup {
+    Ready,
+    Attention,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResumeAgeGroup {
+    Today,
+    ThisWeek,
+    Older,
+}
+
+fn ends_with_components(path: &Path, parts: &[&str]) -> bool {
+    let mut comps = path.components().rev();
+    for part in parts.iter().rev() {
+        match comps.next() {
+            Some(Component::Normal(name)) if name == *part => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn classify_skill_source(
+    source: &Path,
+    user_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> SkillModalGroup {
+    if user_dir
+        .map(|dir| dir.join("skills") == source)
+        .unwrap_or(false)
+        || home
+            .map(|dir| dir.join(".agents").join("skills") == source)
+            .unwrap_or(false)
+    {
+        return SkillModalGroup::User;
+    }
+    if ends_with_components(source, &[".nanobuild", "skills"])
+        || ends_with_components(source, &[".agents", "skills"])
+    {
+        SkillModalGroup::Project
+    } else {
+        SkillModalGroup::Config
+    }
+}
+
+pub fn mcp_modal_group(status: McpServerStatus) -> McpModalGroup {
+    match status {
+        McpServerStatus::Ready | McpServerStatus::Connecting => McpModalGroup::Ready,
+        McpServerStatus::Failed | McpServerStatus::AuthRequired => McpModalGroup::Attention,
+        McpServerStatus::Disabled | McpServerStatus::Stopped => McpModalGroup::Disabled,
+    }
+}
+
+pub fn resume_age_group(modified: SystemTime, now: SystemTime) -> ResumeAgeGroup {
+    let secs = now
+        .duration_since(modified)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    if secs < 24 * 3600 {
+        ResumeAgeGroup::Today
+    } else if secs < 7 * 24 * 3600 {
+        ResumeAgeGroup::ThisWeek
+    } else {
+        ResumeAgeGroup::Older
+    }
+}
+
+fn counted(noun_one: &str, noun_many: &str, n: usize) -> String {
+    if n == 1 {
+        noun_one.to_string()
+    } else {
+        noun_many.to_string()
+    }
+}
+
+pub fn skill_group_header(group: SkillModalGroup, n: usize) -> String {
+    match group {
+        SkillModalGroup::Project => {
+            format!("Project ({n} {})", counted("skill", "skills", n))
+        }
+        SkillModalGroup::User => format!("User ({n} {})", counted("skill", "skills", n)),
+        SkillModalGroup::Config => {
+            format!("Config ({n} {})", counted("skill", "skills", n))
+        }
+        SkillModalGroup::Diagnostics => format!("Diagnostics ({n})"),
+    }
+}
+
+pub fn mcp_group_header(group: McpModalGroup, n: usize) -> String {
+    let noun = counted("server", "servers", n);
+    match group {
+        McpModalGroup::Ready => format!("Ready ({n} {noun})"),
+        McpModalGroup::Attention => format!("Needs attention ({n} {noun})"),
+        McpModalGroup::Disabled => format!("Disabled ({n} {noun})"),
+    }
+}
+
+pub fn resume_group_header(group: ResumeAgeGroup, n: usize) -> String {
+    match group {
+        ResumeAgeGroup::Today => format!("Today ({n})"),
+        ResumeAgeGroup::ThisWeek => format!("This week ({n})"),
+        ResumeAgeGroup::Older => format!("Older ({n})"),
+    }
+}
 
 pub fn format_mcp_status(servers: &[McpServerInfo]) -> Vec<String> {
     if servers.is_empty() {
@@ -316,5 +433,107 @@ mod tests {
             last_errors: BTreeMap::new(),
         };
         assert!(mcp_tools_by_server(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn classify_skill_source_user_before_nanobuild_suffix() {
+        let home = Path::new("/Users/me");
+        let user_dir = Path::new("/Users/me/.nanobuild");
+        assert_eq!(
+            classify_skill_source(
+                Path::new("/Users/me/.nanobuild/skills"),
+                Some(user_dir),
+                Some(home)
+            ),
+            SkillModalGroup::User
+        );
+        assert_eq!(
+            classify_skill_source(
+                Path::new("/Users/me/.agents/skills"),
+                Some(user_dir),
+                Some(home)
+            ),
+            SkillModalGroup::User
+        );
+        assert_eq!(
+            classify_skill_source(
+                Path::new("/repo/.nanobuild/skills"),
+                Some(user_dir),
+                Some(home)
+            ),
+            SkillModalGroup::Project
+        );
+        assert_eq!(
+            classify_skill_source(
+                Path::new("/repo/.agents/skills"),
+                Some(user_dir),
+                Some(home)
+            ),
+            SkillModalGroup::Project
+        );
+        assert_eq!(
+            classify_skill_source(
+                Path::new("/opt/team-skills"),
+                Some(user_dir),
+                Some(home)
+            ),
+            SkillModalGroup::Config
+        );
+    }
+
+    #[test]
+    fn mcp_and_resume_groups_and_headers() {
+        assert_eq!(mcp_modal_group(McpServerStatus::Ready), McpModalGroup::Ready);
+        assert_eq!(
+            mcp_modal_group(McpServerStatus::Connecting),
+            McpModalGroup::Ready
+        );
+        assert_eq!(
+            mcp_modal_group(McpServerStatus::Failed),
+            McpModalGroup::Attention
+        );
+        assert_eq!(
+            mcp_modal_group(McpServerStatus::AuthRequired),
+            McpModalGroup::Attention
+        );
+        assert_eq!(
+            mcp_modal_group(McpServerStatus::Disabled),
+            McpModalGroup::Disabled
+        );
+        assert_eq!(
+            mcp_modal_group(McpServerStatus::Stopped),
+            McpModalGroup::Disabled
+        );
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(
+            resume_age_group(now - Duration::from_secs(23 * 3600), now),
+            ResumeAgeGroup::Today
+        );
+        assert_eq!(
+            resume_age_group(now + Duration::from_secs(5), now),
+            ResumeAgeGroup::Today
+        );
+        assert_eq!(
+            resume_age_group(now - Duration::from_secs(2 * 86400), now),
+            ResumeAgeGroup::ThisWeek
+        );
+        assert_eq!(
+            resume_age_group(now - Duration::from_secs(8 * 86400), now),
+            ResumeAgeGroup::Older
+        );
+        assert_eq!(skill_group_header(SkillModalGroup::Project, 1), "Project (1 skill)");
+        assert_eq!(skill_group_header(SkillModalGroup::Project, 2), "Project (2 skills)");
+        assert_eq!(
+            skill_group_header(SkillModalGroup::Diagnostics, 3),
+            "Diagnostics (3)"
+        );
+        assert_eq!(mcp_group_header(McpModalGroup::Attention, 1), "Needs attention (1 server)");
+        assert_eq!(mcp_group_header(McpModalGroup::Ready, 2), "Ready (2 servers)");
+        assert_eq!(resume_group_header(ResumeAgeGroup::Today, 4), "Today (4)");
+        assert_eq!(
+            resume_group_header(ResumeAgeGroup::ThisWeek, 1),
+            "This week (1)"
+        );
+        assert_eq!(resume_group_header(ResumeAgeGroup::Older, 2), "Older (2)");
     }
 }

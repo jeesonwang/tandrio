@@ -7,6 +7,8 @@ mod file_mentions;
 mod git_header;
 mod input_box;
 mod markdown;
+mod modal_window;
+mod modal_list;
 mod render;
 mod scrollback;
 mod slash;
