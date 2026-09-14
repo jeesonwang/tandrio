@@ -270,6 +270,7 @@ pub struct TuiView {
     card_layout: Option<CardLayout>,
     modal_list: ModalListState,
     modal_chrome: ModalWindowState,
+    modal_row_hits: Vec<(usize, Rect)>,
     last_permission_click: Option<(Instant, usize)>,
     permission_press: Option<usize>,
     toast: Option<Toast>,
@@ -389,6 +390,7 @@ impl TuiView {
             card_layout: None,
             modal_list: ModalListState::new(),
             modal_chrome: ModalWindowState::new(),
+            modal_row_hits: Vec::new(),
             last_permission_click: None,
             permission_press: None,
             toast: None,
@@ -438,8 +440,7 @@ impl TuiView {
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
                 self.cancel_esc_arm();
-                self.session_picker = None;
-                self.help = None;
+                self.close_modal();
                 self.copy = None;
                 self.status = None;
                 self.model_overlay = None;
@@ -685,6 +686,24 @@ impl TuiView {
 
     fn mcps_or_skills_open(&self) -> bool {
         self.mcps.is_some() || self.skills.is_some()
+    }
+
+    fn modal_is_open(&self) -> bool {
+        self.help.is_some()
+            || self.mcps.is_some()
+            || self.skills.is_some()
+            || self.session_picker.is_some()
+    }
+
+    fn close_modal(&mut self) {
+        self.help = None;
+        self.mcps = None;
+        self.skills = None;
+        self.session_picker = None;
+        self.modal_list = ModalListState::new();
+        self.modal_chrome = ModalWindowState::new();
+        self.modal_row_hits.clear();
+        self.dirty = true;
     }
 
     fn cancel_esc_arm(&mut self) {
@@ -2178,10 +2197,24 @@ impl TuiView {
                 self.pointer_dragged = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
+                if self.permission.is_some() || self.delete.is_some() || self.rewind.is_some() {
+                    self.begin_text_selection(mouse.column, mouse.row);
+                    return self.handle_click(mouse.column, mouse.row);
+                }
+                if self.modal_is_open() {
+                    return self.handle_modal_click(mouse.column, mouse.row);
+                }
                 self.begin_text_selection(mouse.column, mouse.row);
                 self.handle_click(mouse.column, mouse.row)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.modal_is_open()
+                    && self.permission.is_none()
+                    && self.delete.is_none()
+                    && self.rewind.is_none()
+                {
+                    return None;
+                }
                 self.pointer_dragged = true;
                 if self.permission.is_some() {
                     self.permission_press = None;
@@ -2191,6 +2224,13 @@ impl TuiView {
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.modal_is_open()
+                    && self.permission.is_none()
+                    && self.delete.is_none()
+                    && self.rewind.is_none()
+                {
+                    return None;
+                }
                 let transcript_dragged =
                     self.pointer_dragged || self.text_selection.is_some_and(|state| state.dragging);
                 let permission_dragged = self
@@ -2218,6 +2258,35 @@ impl TuiView {
             }
             _ => None,
         }
+    }
+
+    fn handle_modal_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {
+        let pos = Position::new(col, row);
+        if self
+            .modal_chrome
+            .close_button_rect
+            .is_some_and(|rect| rect.contains(pos))
+        {
+            self.close_modal();
+            return None;
+        }
+        if self
+            .modal_chrome
+            .popup_area
+            .is_some_and(|rect| rect.contains(pos))
+        {
+            if let Some(&(idx, _)) = self
+                .modal_row_hits
+                .iter()
+                .find(|(_, rect)| rect.contains(pos))
+            {
+                self.disarm_resume_delete();
+                self.modal_list.selected = idx;
+                self.dirty = true;
+            }
+            return None;
+        }
+        None
     }
 
     fn begin_text_selection(&mut self, column: u16, row: u16) {
@@ -3217,6 +3286,7 @@ impl TuiView {
         let box_cells = self.message_selection_box_cells(offset, page as usize, screen.transcript);
         let mut chrome = std::mem::take(&mut self.modal_chrome);
         let mut modal_list = std::mem::take(&mut self.modal_list);
+        let mut modal_row_hits = Vec::new();
         let help_session = self.help.as_ref().map(|state| state.session_id.clone());
         let draw_help = help_session.is_some() && self.permission.is_none();
         let skills_overlay = self.skills.clone();
@@ -3231,6 +3301,7 @@ impl TuiView {
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
             let modal_list = &mut modal_list;
+            let modal_row_hits = &mut modal_row_hits;
             move |f| {
                 let area = f.area();
                 f.render_widget(
@@ -3362,7 +3433,7 @@ impl TuiView {
                 }
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {
-                        render_help_modal(f, chrome, modal_list, session_id);
+                        render_help_modal(f, chrome, modal_list, modal_row_hits, session_id);
                     }
                 }
                 if draw_skills {
@@ -3371,6 +3442,7 @@ impl TuiView {
                             f,
                             chrome,
                             modal_list,
+                            modal_row_hits,
                             overlay,
                             &skills_cwd,
                             skills_home.as_deref(),
@@ -3379,18 +3451,24 @@ impl TuiView {
                 }
                 if draw_mcps {
                     if let Some(overlay) = mcps_overlay.as_ref() {
-                        render_mcps_modal(f, chrome, modal_list, overlay);
+                        render_mcps_modal(f, chrome, modal_list, modal_row_hits, overlay);
                     }
                 }
                 if draw_resume {
                     if let Some(state) = resume_state.as_ref() {
-                        render_resume_modal(f, chrome, modal_list, state);
+                        render_resume_modal(f, chrome, modal_list, modal_row_hits, state);
                     }
                 }
             }
         });
         self.modal_chrome = chrome;
         self.modal_list = modal_list;
+        self.modal_row_hits = modal_row_hits;
+        if self.permission.is_some() {
+            self.modal_chrome.popup_area = None;
+            self.modal_chrome.close_button_rect = None;
+            self.modal_row_hits.clear();
+        }
         draw_result?;
         #[cfg(test)]
         {
@@ -5222,6 +5300,7 @@ fn render_help_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
+    hits: &mut Vec<(usize, Rect)>,
     session_id: &str,
 ) {
     let cfg = ModalWindowConfig {
@@ -5327,6 +5406,7 @@ fn render_help_modal(
             width: list_area.width,
             height: 1,
         };
+        hits.push((start + offset, row_rect));
         frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
@@ -5448,6 +5528,7 @@ fn render_skills_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
+    hits: &mut Vec<(usize, Rect)>,
     overlay: &SkillsOverlay,
     cwd: &Path,
     home: Option<&Path>,
@@ -5573,6 +5654,7 @@ fn render_skills_modal(
             width: list_area.width,
             height: 1,
         };
+        hits.push((start + offset, row_rect));
         frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
@@ -5680,6 +5762,7 @@ fn render_mcps_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
+    hits: &mut Vec<(usize, Rect)>,
     overlay: &McpsOverlay,
 ) {
     let cfg = ModalWindowConfig {
@@ -5792,6 +5875,7 @@ fn render_mcps_modal(
             width: list_area.width,
             height: 1,
         };
+        hits.push((idx, row_rect));
         frame.render_widget(Paragraph::new(line), row_rect);
         visual = visual.saturating_add(1);
         if let VisibleRow::Leaf { item_id, .. } = row {
@@ -5940,6 +6024,7 @@ fn render_resume_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
+    hits: &mut Vec<(usize, Rect)>,
     state: &SessionPickerState,
 ) {
     let (title, shortcuts) = if state.pending_delete {
@@ -6035,6 +6120,7 @@ fn render_resume_modal(
             width: list_area.width,
             height: 1,
         };
+        hits.push((start + offset, row_rect));
         frame.render_widget(Paragraph::new(line), row_rect);
     }
     if let Some(thumb) = thumb {
@@ -9800,6 +9886,93 @@ mod tests {
         );
         assert!(v.selection.is_none());
         assert!(v.help.is_some());
+    }
+
+    #[test]
+    fn modal_close_button_closes_help() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let close = v.modal_chrome.close_button_rect.expect("close");
+        assert!(v
+            .handle_crossterm(mouse_down(close.x + 2, close.y))
+            .is_none());
+        assert!(v.help.is_none());
+    }
+
+    #[test]
+    fn permission_hides_skills_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }],
+            selected: 0,
+        })));
+        v.set_permission_ask(Some(("bash", "echo")));
+        let _ = v.draw();
+        assert!(v.skills_overlay_is_open());
+        assert!(v.modal_chrome.popup_area.is_none());
+        assert!(buffer_has(&v, "Run"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn set_skills_overlay_closes_session_picker() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&[picker_entry(
+            "/tmp/first.jsonl",
+            "First conversation",
+            "first",
+        )]));
+        assert!(v.session_picker.is_some());
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }],
+            selected: 0,
+        })));
+        assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn set_session_picker_closes_skills_mcps_and_help() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let entries = [picker_entry(
+            "/tmp/first.jsonl",
+            "First conversation",
+            "first",
+        )];
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }],
+            selected: 0,
+        })));
+        v.set_session_picker(Some(&entries));
+        assert!(v.skills.is_none());
+
+        assert!(v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        v.set_session_picker(Some(&entries));
+        assert!(v.mcps.is_none());
+
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        v.set_session_picker(Some(&entries));
+        assert!(v.help.is_none());
+        assert!(v.skills.is_none());
+        assert!(v.mcps.is_none());
     }
 
     #[test]
@@ -14100,7 +14273,26 @@ Untracked files:
             .session_picker
             .as_ref()
             .is_some_and(|state| state.pending_delete));
-        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        let leaf_hits: Vec<_> = v
+            .modal_row_hits
+            .iter()
+            .copied()
+            .filter(|(idx, _)| *idx > 0)
+            .collect();
+        assert!(
+            leaf_hits.len() >= 2,
+            "need two leaf hits\n{}",
+            v.test_backend()
+        );
+        let (idx, rect) = leaf_hits[1];
+        assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
+        assert_eq!(v.modal_list.selected, idx);
+        assert!(
+            !v.session_picker
+                .as_ref()
+                .is_some_and(|state| state.pending_delete),
+            "clicking a leaf must disarm pending delete"
+        );
         let _ = v.draw();
         assert!(
             !buffer_has(&v, "Delete this session?"),
@@ -14108,14 +14300,8 @@ Untracked files:
             v.test_backend()
         );
         assert!(
-            !v.session_picker
-                .as_ref()
-                .is_some_and(|state| state.pending_delete),
-            "move_selection must disarm pending delete"
-        );
-        assert!(
             v.handle_crossterm(key('y')).is_none(),
-            "Down must disarm delete so y is not confirm"
+            "click must disarm delete so y is not confirm"
         );
         assert!(v.session_picker.is_some());
     }
@@ -14209,6 +14395,46 @@ Untracked files:
         assert!(v.mcps_overlay_is_open());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(!v.mcps_overlay_is_open());
+    }
+
+    #[test]
+    fn ctrl_c_closes_mcps_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC)
+        ));
+        assert!(!v.mcps_overlay_is_open());
+    }
+
+    #[test]
+    fn mcps_tool_rows_are_not_modal_row_hits() {
+        let mut v = TuiView::headless_for_test(80, 36);
+        assert!(v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![McpsOverlayRow {
+                name: "docs".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 2,
+                last_error: None,
+                tools: vec!["echo".into(), "search".into()],
+            }],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "echo"), "{}", v.test_backend());
+        assert_eq!(
+            v.modal_row_hits.len(),
+            2,
+            "tool lines must not be modal_row_hits\n{:?}",
+            v.modal_row_hits
+        );
     }
 
     fn overlay_skill(enabled: bool, user_invocable: bool) -> SkillInfo {
@@ -14336,6 +14562,20 @@ Untracked files:
         })));
         assert!(v.skills_overlay_is_open());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(!v.skills_overlay_is_open());
+    }
+
+    #[test]
+    fn ctrl_c_closes_skills_overlay() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![],
+            selected: 0,
+        })));
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC)
+        ));
         assert!(!v.skills_overlay_is_open());
     }
 

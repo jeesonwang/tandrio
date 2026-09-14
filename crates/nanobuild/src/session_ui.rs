@@ -2116,6 +2116,8 @@ fn apply_replaced_session_to_view(
     view.set_delete_overlay(None);
     let _ = view.set_mcps_overlay(None);
     let _ = view.set_skills_overlay(None);
+    let _ = view.set_help_overlay(None);
+    view.set_session_picker(None);
     let _ = view.set_copy_overlay(None);
     let _ = view.set_status_overlay(None);
     let _ = view.set_model_overlay(None);
@@ -3477,6 +3479,38 @@ mod tests {
             "y after session replace must type into the box, not act as Allow"
         );
         assert!(!v.input_is_empty());
+    }
+
+    #[test]
+    fn apply_replaced_session_to_view_clears_help_and_picker() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
+        let a = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(v.handle_crossterm(a.clone()).is_none());
+        assert!(
+            !v.input_is_empty(),
+            "help must close on session replace so typing goes to the input"
+        );
+
+        v.clear_input();
+        v.set_session_picker(Some(&[SessionPickerEntry {
+            path: PathBuf::from("/tmp/a.jsonl"),
+            title: "A".into(),
+            detail: "now".into(),
+            modified: SystemTime::UNIX_EPOCH,
+        }]));
+        apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
+        assert!(v.handle_crossterm(a).is_none());
+        assert!(
+            !v.input_is_empty(),
+            "picker must close on session replace so typing goes to the input"
+        );
     }
 
     fn overlay_esc() -> crossterm::event::Event {
