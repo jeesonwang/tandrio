@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{BRANCH, DIM, FG, SELECT_BG};
 
 pub const MODAL_CHEVRON: &str = "\u{203A}";
+pub const MODAL_CHEVRON_DOWN: &str = "\u{2304}";
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(c.0, c.1, c.2)
@@ -263,13 +264,23 @@ impl ModalListRowKind {
             Self::Header { collapsed: true }
             | Self::Leaf {
                 collapsed: Some(true),
-            } => "› ",
+            } => Self::glyph_slot(MODAL_CHEVRON),
             Self::Header { collapsed: false }
             | Self::Leaf {
                 collapsed: Some(false),
-            } => "⌄ ",
-            Self::Leaf { collapsed: None } if selected => "› ",
+            } => Self::glyph_slot(MODAL_CHEVRON_DOWN),
+            Self::Leaf { collapsed: None } if selected => Self::glyph_slot(MODAL_CHEVRON),
             Self::Leaf { collapsed: None } => "  ",
+        }
+    }
+
+    fn glyph_slot(glyph: &'static str) -> &'static str {
+        if glyph == MODAL_CHEVRON {
+            "\u{203A} "
+        } else if glyph == MODAL_CHEVRON_DOWN {
+            "\u{2304} "
+        } else {
+            "  "
         }
     }
 

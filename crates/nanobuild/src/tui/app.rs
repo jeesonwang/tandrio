@@ -48,7 +48,6 @@ use super::modal_list::{
 use super::modal_window::{
     compute_modal_dims, modal_list_row_line, paint_search_bar, render_modal_window,
     shortcuts_rows_needed, ModalListRowKind, ModalSizing, ModalWindowConfig, ModalWindowState,
-    MODAL_CHEVRON,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -7168,6 +7167,7 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
+    use super::super::modal_window::MODAL_CHEVRON;
     use super::*;
     use crate::config::ModelCatalogEntry;
     use crate::input::{parse_input, ParsedInput, SlashCommand};
