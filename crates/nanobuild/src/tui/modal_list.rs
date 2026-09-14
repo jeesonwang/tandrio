@@ -7,6 +7,7 @@ pub struct ModalListState {
     pub selected: usize,
     pub scroll: usize,
     pub fresh: bool,
+    pub search_active: bool,
 }
 
 impl ModalListState {
@@ -133,9 +134,10 @@ pub fn retain_selection(state: &mut ModalListState, old: &[VisibleRow], new: &[V
             return;
         }
         let gid = old_row.group_id();
-        if let Some(index) = new.iter().position(|row| {
-            matches!(row, VisibleRow::Header { group_id, .. } if group_id == gid)
-        }) {
+        if let Some(index) = new
+            .iter()
+            .position(|row| matches!(row, VisibleRow::Header { group_id, .. } if group_id == gid))
+        {
             state.selected = index;
             return;
         }
@@ -174,7 +176,29 @@ pub fn push_query_char(state: &mut ModalListState, ch: char) {
     if ch.is_control() {
         return;
     }
+    if ch == '/' && state.query.is_empty() {
+        state.search_active = true;
+        return;
+    }
+    state.search_active = true;
     state.query.push(ch);
+}
+
+/// Unfocus the search bar and clear any query.
+///
+/// Returns `None` when search was already idle (caller should close the modal).
+/// `Some(true)` if the query was cleared (visible rows may change).
+/// `Some(false)` if only the caret was dismissed.
+pub fn dismiss_search(state: &mut ModalListState) -> Option<bool> {
+    if !state.search_active && state.query.is_empty() {
+        return None;
+    }
+    let query_changed = !state.query.is_empty();
+    state.search_active = false;
+    if query_changed {
+        state.query.clear();
+    }
+    Some(query_changed)
 }
 
 pub fn backspace_query(state: &mut ModalListState) {
@@ -182,10 +206,6 @@ pub fn backspace_query(state: &mut ModalListState) {
     if chars.pop().is_some() {
         state.query = chars.into_iter().collect();
     }
-}
-
-pub fn clear_query(state: &mut ModalListState) {
-    state.query.clear();
 }
 
 pub fn toggle_fold(state: &mut ModalListState, group_id: &str) {
@@ -348,13 +368,64 @@ mod tests {
             .position(|row| matches!(row, VisibleRow::Leaf { item_id, .. } if item_id == "review"))
             .unwrap();
         state.fresh = false;
-        clear_query(&mut state);
+        assert_eq!(dismiss_search(&mut state), Some(true));
         let new = visible_rows(&groups, &state);
         retain_selection(&mut state, &old, &new);
         assert!(matches!(
             selected_row(&new, &state),
             Some(VisibleRow::Header { group_id, collapsed: true, .. }) if group_id == "project"
         ));
+    }
+
+    #[test]
+    fn empty_query_slash_is_activation_not_literal() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        push_query_char(&mut state, '/');
+        assert!(
+            state.query.is_empty(),
+            "placeholder `/` must not become the query"
+        );
+        assert!(state.search_active, "slash must focus the search bar");
+        assert_eq!(dismiss_search(&mut state), Some(false));
+        assert!(!state.search_active);
+        push_query_char(&mut state, '/');
+        for ch in "review".chars() {
+            push_query_char(&mut state, ch);
+        }
+        assert_eq!(state.query, "review");
+        let rows = visible_rows(&groups, &state);
+        let ids: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                VisibleRow::Leaf { item_id, .. } => Some(item_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["review"]);
+    }
+
+    #[test]
+    fn slash_inserts_once_query_is_non_empty() {
+        let mut state = ModalListState::new();
+        push_query_char(&mut state, 'a');
+        push_query_char(&mut state, '/');
+        push_query_char(&mut state, 'b');
+        assert_eq!(state.query, "a/b");
+    }
+
+    #[test]
+    fn query_hits_is_case_insensitive_substring_not_fuzzy() {
+        assert!(query_hits("CODE", "code-review the diff"));
+        assert!(query_hits("review", "code-review the diff"));
+        assert!(
+            !query_hits("/code", "code-review the diff"),
+            "a leading slash is a literal, not a search activator inside the haystack"
+        );
+        assert!(
+            !query_hits("cd", "code-review"),
+            "gaps are not fuzzy-matched"
+        );
     }
 
     #[test]
