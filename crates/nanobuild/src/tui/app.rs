@@ -5522,7 +5522,7 @@ fn paint_entry_line(
         .into_iter()
         .map(|span| {
             let text = if span.style.role == SpanRole::ToolIndicator {
-                selection_indicator_glyph(header, selected).to_string()
+                selection_indicator_glyph(header).to_string()
             } else {
                 span.text
             };
@@ -5548,9 +5548,9 @@ fn paint_entry_line(
     pad_line_to_width(painted, width)
 }
 
-fn selection_indicator_glyph(header: Option<HeaderPresentation>, selected: bool) -> &'static str {
+fn selection_indicator_glyph(header: Option<HeaderPresentation>) -> &'static str {
     match header {
-        Some(header) if header.group || (header.readonly && selected) => {
+        Some(header) if header.group => {
             if header.expanded {
                 "⌄"
             } else {
@@ -6468,28 +6468,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn activity_selected_readonly_swaps_indicator_without_reflow() {
-        let mut v = TuiView::headless_for_test(80, 24);
-        finish_view_tool(&mut v, "r1", "read_file", "solo.rs (1-2 of 2)");
-        v.draw().expect("unselected");
-        let y = find_row(&v, "solo.rs").expect("read row");
-        let unselected = buffer_row(&v, y);
-        assert!(unselected.contains('◆'), "{unselected:?}");
-        assert!(!unselected.contains('›'), "{unselected:?}");
-        let body = unselected.split_once('◆').expect("diamond").1.to_string();
+    fn row_keeps_diamond(v: &TuiView, needle: &str) {
+        let y = find_row(v, needle).unwrap_or_else(|| panic!("missing {needle}"));
+        let row = buffer_row(v, y);
+        assert!(row.contains('◆'), "{needle} should keep diamond: {row:?}");
+        assert!(
+            !row.contains('›') && !row.contains('⌄'),
+            "{needle} should not swap to a fold glyph: {row:?}"
+        );
+    }
 
+    #[test]
+    fn selected_tool_cards_keep_diamond() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        start_view_read(&mut v, "r1", "solo.rs", "fn solo() {}");
+        finish_view_read(&mut v, "r1", "solo.rs", "fn solo() {}");
+        finish_view_tool(&mut v, "b1", "bash", "echo hi");
+        v.draw().expect("unselected");
+        row_keeps_diamond(&v, "solo.rs");
+        row_keeps_diamond(&v, "echo hi");
+
+        let read_id = tool_id(&v, "r1");
+        let bash_id = tool_id(&v, "b1");
         v.focus = Focus::Scrollback;
-        v.selection = Some(InteractionTarget::Member(v.transcript.entries()[0].id()));
-        v.draw().expect("selected");
-        let selected = buffer_row(&v, y);
+        v.selection = Some(InteractionTarget::Member(read_id));
+        v.draw().expect("selected collapsed read");
+        row_keeps_diamond(&v, "solo.rs");
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        v.draw().expect("selected expanded read");
+        row_keeps_diamond(&v, "solo.rs");
+        assert!(
+            buffer_has(&v, "fn solo()"),
+            "expanded read should show body\n{}",
+            v.test_backend()
+        );
+
+        v.selection = Some(InteractionTarget::Member(bash_id));
+        v.draw().expect("selected run");
+        row_keeps_diamond(&v, "echo hi");
+    }
+
+    #[test]
+    fn activity_group_header_keeps_fold_glyphs() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        start_view_read(&mut v, "r1", "one.rs", "fn one() {}");
+        finish_view_read(&mut v, "r1", "one.rs", "fn one() {}");
+        start_view_read(&mut v, "r2", "two.rs", "fn two() {}");
+        finish_view_read(&mut v, "r2", "two.rs", "fn two() {}");
+        v.draw().expect("collapsed group");
+        let header_y = find_row(&v, "Read 2 files").expect("group header");
+        let collapsed = buffer_row(&v, header_y);
+        assert!(collapsed.contains('›'), "{collapsed:?}");
+        assert!(
+            !collapsed.contains('◆') && !collapsed.contains('⌄'),
+            "{collapsed:?}"
+        );
+
+        let group_id = tool_id(&v, "r1");
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::GroupHeader(group_id));
+        v.draw().expect("selected collapsed group");
+        let selected = buffer_row(&v, header_y);
         assert!(selected.contains('›'), "{selected:?}");
         assert!(!selected.contains('◆'), "{selected:?}");
-        assert_eq!(
-            selected.split_once('›').expect("chevron").1,
-            body.as_str(),
-            "glyph swap must not reflow the title"
-        );
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        v.draw().expect("expanded group");
+        let expanded_y = find_row(&v, "Read 2 files").expect("expanded header");
+        let expanded = buffer_row(&v, expanded_y);
+        assert!(expanded.contains('⌄'), "{expanded:?}");
+        assert!(!expanded.contains('◆'), "{expanded:?}");
+
+        v.selection = Some(InteractionTarget::Member(group_id));
+        v.draw().expect("selected member");
+        row_keeps_diamond(&v, "one.rs");
     }
 
     #[test]
@@ -10927,7 +10980,6 @@ mod tests {
     #[test]
     fn activity_unselected_status_is_not_dimmed() {
         let header = Some(HeaderPresentation {
-            readonly: true,
             expanded: false,
             group: false,
             status_diamond: false,
@@ -10987,7 +11039,6 @@ mod tests {
     #[test]
     fn skill_expanded_header_stays_bright_when_unselected() {
         let header = Some(HeaderPresentation {
-            readonly: false,
             expanded: true,
             group: false,
             status_diamond: false,
@@ -11011,7 +11062,6 @@ mod tests {
         assert_eq!(verb_style.fg, Some(rgb(FG)));
         assert!(verb_style.add_modifier.contains(Modifier::BOLD));
         let collapsed = Some(HeaderPresentation {
-            readonly: false,
             expanded: false,
             group: false,
             status_diamond: false,
@@ -11033,7 +11083,6 @@ mod tests {
     #[test]
     fn activity_expanded_group_header_stays_bright_when_unselected() {
         let header = Some(HeaderPresentation {
-            readonly: true,
             expanded: true,
             group: true,
             status_diamond: false,
@@ -11065,7 +11114,6 @@ mod tests {
     #[test]
     fn activity_running_and_failed_keep_status_colors_together() {
         let header = Some(HeaderPresentation {
-            readonly: true,
             expanded: false,
             group: true,
             status_diamond: false,
@@ -11105,7 +11153,6 @@ mod tests {
 
     fn bash_status_header(expanded: bool) -> HeaderPresentation {
         HeaderPresentation {
-            readonly: false,
             expanded,
             group: false,
             status_diamond: true,
@@ -11212,7 +11259,6 @@ mod tests {
     #[test]
     fn readonly_diamond_stays_dim_when_unselected() {
         let header = Some(HeaderPresentation {
-            readonly: true,
             expanded: false,
             group: false,
             status_diamond: false,

@@ -94,7 +94,6 @@ pub(crate) enum ToolLineBg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HeaderPresentation {
-    pub readonly: bool,
     pub expanded: bool,
     pub group: bool,
     pub status_diamond: bool,
@@ -329,7 +328,6 @@ pub(crate) fn render_activity_group(
     let mut header_line = painted_activity_header_line(&header, expanded, width, status);
     header_line.target = Some(InteractionTarget::GroupHeader(group_id));
     header_line.header = Some(HeaderPresentation {
-        readonly: true,
         expanded,
         group: true,
         status_diamond: false,
@@ -552,14 +550,12 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
         TranscriptEntry::Tool {
             name, collapsed, ..
         } => Some(HeaderPresentation {
-            readonly: is_readonly_tool(name),
             expanded: !*collapsed,
             group: false,
             status_diamond: name == "bash",
             keep_expanded_bright: name == "load_skill",
         }),
         TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
-            readonly: false,
             expanded: !*collapsed,
             group: false,
             status_diamond: false,
@@ -595,10 +591,6 @@ fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
         }
         _ => false,
     }
-}
-
-fn is_readonly_tool(name: &str) -> bool {
-    matches!(name, "read_file" | "list_dir" | "grep")
 }
 
 fn flatten_painted(line: PaintedLine) -> String {
