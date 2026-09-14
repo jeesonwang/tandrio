@@ -68,8 +68,8 @@ use super::{
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::{
-    compact_source, diagnostic_kind_label, skill_badge, skill_group_header, truncate_ellipsis,
-    SkillModalGroup,
+    compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, skill_badge,
+    skill_group_header, truncate_ellipsis, McpModalGroup, SkillModalGroup,
 };
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
@@ -89,6 +89,13 @@ const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
     "Enter run",
     "space toggle",
     "r reload",
+    "←/→ fold",
+    "Esc close",
+];
+const MCPS_MODAL_SHORTCUTS: &[&str] = &[
+    "↑/↓ nav",
+    "Enter tools",
+    "r reconnect",
     "←/→ fold",
     "Esc close",
 ];
@@ -563,6 +570,10 @@ impl TuiView {
                 self.push_skills_query_chars(text.chars());
                 None
             }
+            Event::Paste(text) if self.mcps.is_some() => {
+                self.push_mcps_query_chars(text.chars());
+                None
+            }
             Event::Paste(text) if self.rename.is_some() => {
                 self.cancel_esc_arm();
                 if let Some(overlay) = self.rename.as_mut() {
@@ -575,7 +586,6 @@ impl TuiView {
                     || self.delete.is_some()
                     || self.rewind.is_some()
                     || self.session_picker.is_some()
-                    || self.mcps.is_some()
                     || self.copy.is_some()
                     || self.status.is_some()
                     || self.model_overlay.is_some()
@@ -1469,6 +1479,40 @@ impl TuiView {
         ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
     }
 
+    fn mcps_list_view_rows(&self) -> usize {
+        const SHORTCUTS: &[&str] = MCPS_MODAL_SHORTCUTS;
+        let sizing = ModalSizing::large();
+        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
+        let (mw, mh) = compute_modal_dims(area, &sizing);
+        if mw < 20 || mh < 6 {
+            return 1;
+        }
+        let inner_h = mh.saturating_sub(2);
+        let inner_w = mw.saturating_sub(2);
+        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
+        let footer_lines = sizing
+            .footer_lines
+            .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
+        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
+        content_h.saturating_sub(1).max(1) as usize
+    }
+
+    fn push_mcps_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
+        let Some(overlay) = self.mcps.clone() else {
+            return;
+        };
+        let prep = prepare_mcps_modal(&overlay);
+        let groups = mcps_modal_groups(&prep);
+        let old = visible_rows(&groups, &self.modal_list);
+        for ch in chars {
+            push_query_char(&mut self.modal_list, ch);
+        }
+        let new = visible_rows(&groups, &self.modal_list);
+        retain_selection(&mut self.modal_list, &old, &new);
+        let list_view_rows = self.mcps_list_view_rows();
+        ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+    }
+
     fn dismiss_peer_modals(&mut self, keep: ModalKind) {
         if keep != ModalKind::Help {
             self.help = None;
@@ -1496,34 +1540,108 @@ impl TuiView {
         if overlay_blocks_modified_char(&key) {
             return None;
         }
-        match key.code {
+        let Some(overlay) = self.mcps.clone() else {
+            return None;
+        };
+        let prep = prepare_mcps_modal(&overlay);
+        let groups = mcps_modal_groups(&prep);
+        let old = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &old);
+        let list_view_rows = self.mcps_list_view_rows();
+        let mut query_changed = false;
+        let mut fold_changed = false;
+        let event = match key.code {
             KeyCode::Up => {
-                self.move_mcps_selection(-1);
+                move_selection(&mut self.modal_list, &old, -1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::Down => {
-                self.move_mcps_selection(1);
+                move_selection(&mut self.modal_list, &old, 1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
-            KeyCode::Esc => {
-                self.mcps = None;
-                None
-            }
-            KeyCode::Enter => {
-                self.toggle_mcps_expanded();
-                None
-            }
-            KeyCode::Char('r' | 'R') => self.mcps_reconnect_selected(),
             KeyCode::PageUp => {
-                self.move_mcps_selection(-self.overlay_page_step());
+                move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::PageDown => {
-                self.move_mcps_selection(self.overlay_page_step());
+                move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                None
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                }
+                None
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                }
+                None
+            }
+            KeyCode::Enter => match selected_row(&old, &self.modal_list) {
+                Some(VisibleRow::Header { group_id, .. }) => {
+                    let id = group_id.clone();
+                    toggle_fold(&mut self.modal_list, &id);
+                    fold_changed = true;
+                    None
+                }
+                Some(VisibleRow::Leaf { .. }) => {
+                    self.toggle_mcps_expanded();
+                    None
+                }
+                None => None,
+            },
+            KeyCode::Char(' ') => None,
+            KeyCode::Char('r' | 'R') => self.mcps_reconnect_selected(),
+            KeyCode::Backspace => {
+                backspace_query(&mut self.modal_list);
+                query_changed = true;
+                None
+            }
+            KeyCode::Esc => {
+                if !self.modal_list.query.is_empty() {
+                    clear_query(&mut self.modal_list);
+                    query_changed = true;
+                    None
+                } else {
+                    let _ = self.set_mcps_overlay(None);
+                    return None;
+                }
+            }
+            KeyCode::Char(ch) => {
+                push_query_char(&mut self.modal_list, ch);
+                query_changed = true;
                 None
             }
             _ => None,
+        };
+        if query_changed || fold_changed {
+            let new = visible_rows(&groups, &self.modal_list);
+            retain_selection(&mut self.modal_list, &old, &new);
+            ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
         }
+        event
     }
 
     fn handle_skills_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
@@ -1916,9 +2034,16 @@ impl TuiView {
     }
 
     fn move_mcps_selection(&mut self, delta: i32) {
-        if let Some(overlay) = self.mcps.as_mut() {
-            move_list_selection(&mut overlay.selected, overlay.servers.len(), delta);
-        }
+        let Some(overlay) = self.mcps.clone() else {
+            return;
+        };
+        let prep = prepare_mcps_modal(&overlay);
+        let groups = mcps_modal_groups(&prep);
+        let rows = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &rows);
+        move_selection(&mut self.modal_list, &rows, delta);
+        let list_view_rows = self.mcps_list_view_rows();
+        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
     }
 
     fn move_skills_selection(&mut self, delta: i32) {
@@ -1935,14 +2060,10 @@ impl TuiView {
     }
 
     fn toggle_mcps_expanded(&mut self) {
-        let Some(overlay) = self.mcps.as_mut() else {
+        let Some(name) = self.mcps_selected_server() else {
             return;
         };
-        let Some(name) = overlay
-            .servers
-            .get(overlay.selected)
-            .map(|server| server.name.clone())
-        else {
+        let Some(overlay) = self.mcps.as_mut() else {
             return;
         };
         if !overlay.expanded.remove(&name) {
@@ -1951,13 +2072,19 @@ impl TuiView {
     }
 
     fn mcps_reconnect_selected(&self) -> Option<InputEvent> {
+        self.mcps_selected_server()
+            .map(|server| InputEvent::McpsReconnect { server })
+    }
+
+    fn mcps_selected_server(&self) -> Option<String> {
         let overlay = self.mcps.as_ref()?;
-        overlay
-            .servers
-            .get(overlay.selected)
-            .map(|server| InputEvent::McpsReconnect {
-                server: server.name.clone(),
-            })
+        let prep = prepare_mcps_modal(overlay);
+        let groups = mcps_modal_groups(&prep);
+        let rows = visible_rows(&groups, &self.modal_list);
+        match selected_row(&rows, &self.modal_list)? {
+            VisibleRow::Leaf { item_id, .. } => Some(item_id.clone()),
+            _ => None,
+        }
     }
 
     fn skills_invoke_selected(&mut self) -> Option<InputEvent> {
@@ -2560,7 +2687,6 @@ impl TuiView {
             .as_ref()
             .map(|state| state.entries.len())
             .unwrap_or(0);
-        let mcps_rows = self.mcps.as_ref().map(mcps_overlay_row_count).unwrap_or(0);
         let copy_rows = self
             .copy
             .as_ref()
@@ -2622,7 +2748,6 @@ impl TuiView {
                 .max(slash_entries.len())
                 .max(rewind_rows)
                 .max(delete_rows)
-                .max(mcps_rows)
                 .max(copy_rows)
                 .max(status_rows)
                 .max(model_rows)
@@ -2853,29 +2978,6 @@ impl TuiView {
                 scroll,
             ));
             card_selected = Some(selected);
-        } else if let Some(overlay) = self.mcps.as_ref().filter(|_| screen.card.height > 0) {
-            let n = mcps_overlay_row_count(overlay);
-            let content_w = overlay_inner_width(inner_w, n);
-            let (body, selected_line) = mcps_overlay_lines(overlay, content_w);
-            card_title = mcps_overlay_title(overlay);
-            card_body_lines = body;
-            card_scrollbar = scrollbar_thumb(selected_line.unwrap_or(0), n, MAX_BODY_ROWS);
-            let selected = selected_line.unwrap_or(0);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
-            } else {
-                0
-            };
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = selected_line;
         } else if let Some(overlay) = self.copy.as_ref().filter(|_| screen.card.height > 0) {
             let selected = overlay.selected;
             let n = overlay.items.len();
@@ -3130,6 +3232,8 @@ impl TuiView {
         let draw_skills = skills_overlay.is_some() && self.permission.is_none();
         let skills_cwd = self.cwd.clone();
         let skills_home = dirs::home_dir();
+        let mcps_overlay = self.mcps.clone();
+        let draw_mcps = mcps_overlay.is_some() && self.permission.is_none();
 
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -3278,6 +3382,11 @@ impl TuiView {
                             &skills_cwd,
                             skills_home.as_deref(),
                         );
+                    }
+                }
+                if draw_mcps {
+                    if let Some(overlay) = mcps_overlay.as_ref() {
+                        render_mcps_modal(f, chrome, modal_list, overlay);
                     }
                 }
             }
@@ -3675,15 +3784,6 @@ impl TuiView {
                             }
                         }
                         self.dirty = true;
-                    }
-                } else if let Some(overlay) = self.mcps.as_mut() {
-                    if let Some(&(idx, _)) =
-                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
-                    {
-                        if let Some(server) = mcps_server_index_at_line(overlay, idx) {
-                            overlay.selected = server;
-                            self.dirty = true;
-                        }
                     }
                 } else if let Some(overlay) = self.copy.as_mut() {
                     if let Some(&(idx, _)) =
@@ -4645,35 +4745,54 @@ impl SessionView for TuiView {
 
     fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
         self.cancel_esc_arm();
-        self.mcps = match overlay {
-            None => None,
-            Some(mut overlay) => {
-                let old_name = self
-                    .mcps
-                    .as_ref()
-                    .and_then(|old| old.servers.get(old.selected).map(|row| row.name.clone()));
-                let incoming_name = overlay
-                    .servers
-                    .get(overlay.selected)
-                    .map(|row| row.name.clone());
-                let retain_name = old_name.or(incoming_name);
-                overlay.selected = retain_overlay_selection(
-                    retain_name.as_deref(),
-                    overlay.servers.iter().map(|row| row.name.clone()),
-                );
-                let keep_expanded = self
-                    .mcps
-                    .as_ref()
-                    .map(|old| old.expanded.clone())
-                    .unwrap_or_else(|| overlay.expanded.clone());
-                overlay.expanded = keep_expanded
-                    .into_iter()
-                    .filter(|name| overlay.servers.iter().any(|row| &row.name == name))
-                    .collect();
-                self.dismiss_peer_modals(ModalKind::Mcps);
-                Some(overlay)
-            }
-        };
+        let opening = overlay.is_some() && self.mcps.is_none();
+        if overlay.is_some() {
+            self.dismiss_peer_modals(ModalKind::Mcps);
+        }
+        let overlay = overlay.map(|mut overlay| {
+            let keep_expanded = self
+                .mcps
+                .as_ref()
+                .map(|old| old.expanded.clone())
+                .unwrap_or_else(|| overlay.expanded.clone());
+            overlay.expanded = keep_expanded
+                .into_iter()
+                .filter(|name| overlay.servers.iter().any(|row| &row.name == name))
+                .collect();
+            overlay
+        });
+        if opening || overlay.is_none() {
+            self.modal_list = ModalListState::new();
+            self.modal_chrome = ModalWindowState::new();
+            self.mcps = overlay;
+        } else if let Some(new_overlay) = overlay {
+            let old_prep = self
+                .mcps
+                .as_ref()
+                .map(prepare_mcps_modal)
+                .unwrap_or_else(|| McpsModalPrep {
+                    groups: Vec::new(),
+                    ids: Vec::new(),
+                    search: Vec::new(),
+                });
+            let old_groups = mcps_modal_groups(&old_prep);
+            let old_rows = visible_rows(&old_groups, &self.modal_list);
+            self.mcps = Some(new_overlay);
+            let new_prep = self
+                .mcps
+                .as_ref()
+                .map(prepare_mcps_modal)
+                .unwrap_or_else(|| McpsModalPrep {
+                    groups: Vec::new(),
+                    ids: Vec::new(),
+                    search: Vec::new(),
+                });
+            let new_groups = mcps_modal_groups(&new_prep);
+            let new_rows = visible_rows(&new_groups, &self.modal_list);
+            retain_selection(&mut self.modal_list, &old_rows, &new_rows);
+            let list_view_rows = self.mcps_list_view_rows();
+            ensure_visible(&mut self.modal_list, new_rows.len(), list_view_rows);
+        }
         self.dirty = true;
         true
     }
@@ -5429,6 +5548,262 @@ fn render_skills_modal(
     }
 }
 
+const MCP_GROUP_ORDER: [McpModalGroup; 3] = [
+    McpModalGroup::Ready,
+    McpModalGroup::Attention,
+    McpModalGroup::Disabled,
+];
+
+struct McpsModalPrep {
+    groups: Vec<McpModalGroup>,
+    ids: Vec<Vec<String>>,
+    search: Vec<Vec<String>>,
+}
+
+fn mcp_group_id(group: McpModalGroup) -> &'static str {
+    match group {
+        McpModalGroup::Ready => "ready",
+        McpModalGroup::Attention => "attention",
+        McpModalGroup::Disabled => "disabled",
+    }
+}
+
+fn mcp_group_label(group: McpModalGroup) -> &'static str {
+    match group {
+        McpModalGroup::Ready => "Ready",
+        McpModalGroup::Attention => "Needs attention",
+        McpModalGroup::Disabled => "Disabled",
+    }
+}
+
+fn mcp_item_search_text(row: &McpsOverlayRow, group: McpModalGroup) -> String {
+    let error = row.last_error.as_deref().unwrap_or("");
+    let tools = row.tools.join(" ");
+    format!("{} {error} {tools} {}", row.name, mcp_group_label(group))
+}
+
+fn prepare_mcps_modal(overlay: &McpsOverlay) -> McpsModalPrep {
+    let mut buckets: [Vec<&McpsOverlayRow>; 3] = Default::default();
+    for server in &overlay.servers {
+        let group = mcp_modal_group(server.status);
+        let idx = MCP_GROUP_ORDER
+            .iter()
+            .position(|candidate| *candidate == group)
+            .unwrap_or(0);
+        buckets[idx].push(server);
+    }
+    let mut groups = Vec::new();
+    let mut ids = Vec::new();
+    let mut search = Vec::new();
+    for (idx, items) in buckets.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let group = MCP_GROUP_ORDER[idx];
+        groups.push(group);
+        ids.push(items.iter().map(|row| row.name.clone()).collect());
+        search.push(
+            items
+                .iter()
+                .map(|row| mcp_item_search_text(row, group))
+                .collect(),
+        );
+    }
+    McpsModalPrep {
+        groups,
+        ids,
+        search,
+    }
+}
+
+fn mcps_modal_groups(prep: &McpsModalPrep) -> Vec<ModalGroup<'_>> {
+    prep.groups
+        .iter()
+        .zip(prep.ids.iter())
+        .zip(prep.search.iter())
+        .map(|((group, ids), search)| ModalGroup {
+            id: mcp_group_id(*group),
+            label: mcp_group_label(*group),
+            items: ids
+                .iter()
+                .zip(search)
+                .map(|(id, search_text)| ModalLeaf {
+                    id: id.as_str(),
+                    search_text: search_text.as_str(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn mcp_group_from_id(group_id: &str) -> McpModalGroup {
+    match group_id {
+        "attention" => McpModalGroup::Attention,
+        "disabled" => McpModalGroup::Disabled,
+        _ => McpModalGroup::Ready,
+    }
+}
+
+fn render_mcps_modal(
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    list: &mut ModalListState,
+    overlay: &McpsOverlay,
+) {
+    let cfg = ModalWindowConfig {
+        title: "MCP",
+        shortcuts: MCPS_MODAL_SHORTCUTS,
+        sizing: ModalSizing::large(),
+    };
+    let area = frame.area();
+    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+        return;
+    };
+    let content = areas.content;
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let search = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: content.height.min(1),
+    };
+    render_search_bar(frame, search, &list.query);
+    if content.height < 2 {
+        return;
+    }
+    let list_area = Rect {
+        x: content.x,
+        y: content.y.saturating_add(1),
+        width: content.width,
+        height: content.height.saturating_sub(1),
+    };
+    if list_area.height == 0 {
+        return;
+    }
+    if overlay.servers.is_empty() {
+        let lines = [
+            "No MCP servers configured",
+            "Add [mcp_servers.<name>] in ~/.nanobuild/config.toml",
+        ];
+        for (offset, text) in lines.iter().enumerate() {
+            if offset as u16 >= list_area.height {
+                break;
+            }
+            let row_rect = Rect {
+                x: list_area.x,
+                y: list_area.y.saturating_add(offset as u16),
+                width: list_area.width,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(*text, Style::default().fg(rgb(DIM)))),
+                row_rect,
+            );
+        }
+        return;
+    }
+    let prep = prepare_mcps_modal(overlay);
+    let groups = mcps_modal_groups(&prep);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
+    let view_rows = list_area.height as usize;
+    ensure_visible(list, rows.len(), view_rows);
+    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    let inner_w = if thumb.is_some() {
+        list_area.width.saturating_sub(1) as usize
+    } else {
+        list_area.width as usize
+    };
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            list_area,
+        );
+        return;
+    }
+    let start = list.scroll.min(rows.len().saturating_sub(1));
+    let mut visual = 0usize;
+    let mut idx = start;
+    while idx < rows.len() && visual < view_rows {
+        let row = &rows[idx];
+        let selected = idx == list.selected;
+        let line = match row {
+            VisibleRow::Header {
+                group_id, count, ..
+            } => {
+                let header = mcp_group_header(mcp_group_from_id(group_id), *count);
+                let marker = if selected { "› " } else { "  " };
+                Line::from(Span::styled(
+                    format!("{marker}{header}"),
+                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
+                ))
+            }
+            VisibleRow::Leaf { item_id, .. } => {
+                let line = overlay
+                    .servers
+                    .iter()
+                    .find(|server| server.name == *item_id)
+                    .map(|server| mcps_server_line(server, inner_w))
+                    .unwrap_or_default();
+                if selected {
+                    highlight_selected_line(line, inner_w)
+                } else {
+                    line
+                }
+            }
+        };
+        let row_rect = Rect {
+            x: list_area.x,
+            y: list_area.y.saturating_add(visual as u16),
+            width: list_area.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(line), row_rect);
+        visual = visual.saturating_add(1);
+        if let VisibleRow::Leaf { item_id, .. } = row {
+            if overlay.expanded.contains(item_id) {
+                if let Some(server) = overlay
+                    .servers
+                    .iter()
+                    .find(|server| server.name == *item_id)
+                {
+                    let extras: Vec<String> = if server.tools.is_empty() {
+                        vec!["  no tools".into()]
+                    } else {
+                        server
+                            .tools
+                            .iter()
+                            .map(|tool| format!("  {tool}"))
+                            .collect()
+                    };
+                    for text in extras {
+                        if visual >= view_rows {
+                            break;
+                        }
+                        let tool_rect = Rect {
+                            x: list_area.x,
+                            y: list_area.y.saturating_add(visual as u16),
+                            width: list_area.width,
+                            height: 1,
+                        };
+                        frame.render_widget(
+                            Paragraph::new(dim_overlay_line(&text, inner_w)),
+                            tool_rect,
+                        );
+                        visual = visual.saturating_add(1);
+                    }
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    if let Some(thumb) = thumb {
+        paint_overlay_scrollbar(frame, list_area, thumb);
+    }
+}
+
 fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char(_))
         && key.modifiers.intersects(
@@ -5485,27 +5860,6 @@ fn rewind_card_rows(overlay: &RewindOverlay, inner_width: usize) -> Vec<Line<'st
     }
 }
 
-fn retain_overlay_selection(old_name: Option<&str>, names: impl Iterator<Item = String>) -> usize {
-    let names: Vec<String> = names.collect();
-    old_name
-        .and_then(|name| names.iter().position(|candidate| candidate == name))
-        .unwrap_or(0)
-}
-
-fn move_list_selection(selected: &mut usize, len: usize, delta: i32) {
-    if len == 0 {
-        *selected = 0;
-    } else if delta < 0 {
-        *selected = if *selected == 0 {
-            len - 1
-        } else {
-            *selected - 1
-        };
-    } else if delta > 0 {
-        *selected = (*selected + 1) % len;
-    }
-}
-
 fn copy_overlay_preview(content: &str) -> String {
     content
         .trim()
@@ -5542,32 +5896,6 @@ fn skills_overlay_item_key(item: &SkillsOverlayItem) -> String {
         SkillsOverlayItem::Diagnostic(diagnostic) => {
             format!("d:{}", diagnostic.path.display())
         }
-    }
-}
-
-fn mcps_overlay_row_count(overlay: &McpsOverlay) -> usize {
-    if overlay.servers.is_empty() {
-        2
-    } else {
-        overlay
-            .servers
-            .iter()
-            .map(|server| {
-                1 + if overlay.expanded.contains(&server.name) {
-                    server.tools.len().max(1)
-                } else {
-                    0
-                }
-            })
-            .sum()
-    }
-}
-
-fn mcps_overlay_title(overlay: &McpsOverlay) -> String {
-    if overlay.servers.is_empty() {
-        "MCP servers · ↑/↓ · Enter tools · r reconnect · Esc".into()
-    } else {
-        format!("MCP servers · {} configured", overlay.servers.len())
     }
 }
 
@@ -5648,59 +5976,6 @@ fn mcps_server_line(row: &McpsOverlayRow, inner_width: usize) -> Line<'static> {
         push_overlay_span(&mut spans, &mut used, inner_width, error, DIM);
     }
     Line::from(spans)
-}
-
-fn mcps_overlay_lines(
-    overlay: &McpsOverlay,
-    inner_width: usize,
-) -> (Vec<Line<'static>>, Option<usize>) {
-    if overlay.servers.is_empty() {
-        return (
-            vec![
-                dim_overlay_line("No MCP servers configured", inner_width),
-                dim_overlay_line(
-                    "Add [mcp_servers.<name>] in ~/.nanobuild/config.toml",
-                    inner_width,
-                ),
-            ],
-            None,
-        );
-    }
-    let mut lines = Vec::new();
-    let mut selected_line = None;
-    for (idx, server) in overlay.servers.iter().enumerate() {
-        if idx == overlay.selected {
-            selected_line = Some(lines.len());
-        }
-        lines.push(mcps_server_line(server, inner_width));
-        if overlay.expanded.contains(&server.name) {
-            if server.tools.is_empty() {
-                lines.push(dim_overlay_line("  no tools", inner_width));
-            } else {
-                for tool in &server.tools {
-                    lines.push(dim_overlay_line(&format!("  {tool}"), inner_width));
-                }
-            }
-        }
-    }
-    (lines, selected_line)
-}
-
-fn mcps_server_index_at_line(overlay: &McpsOverlay, line: usize) -> Option<usize> {
-    let mut current = 0usize;
-    for (idx, server) in overlay.servers.iter().enumerate() {
-        if current == line {
-            return Some(idx);
-        }
-        current = current.saturating_add(1);
-        if overlay.expanded.contains(&server.name) {
-            current = current.saturating_add(server.tools.len().max(1));
-        }
-        if current > line {
-            return None;
-        }
-    }
-    None
 }
 
 fn skills_skill_line(
@@ -13564,33 +13839,44 @@ Untracked files:
 
     #[test]
     fn mcps_overlay_lists_servers_and_reconnects_selected() {
-        let mut v = TuiView::headless_for_test(80, 24);
+        let mut v = TuiView::headless_for_test(80, 36);
         let overlay = McpsOverlay {
-            servers: vec![McpsOverlayRow {
-                name: "docs".into(),
-                status: McpServerStatus::Ready,
-                tool_count: 2,
-                last_error: None,
-                tools: vec!["echo".into(), "search".into()],
-            }],
+            servers: vec![
+                McpsOverlayRow {
+                    name: "docs".into(),
+                    status: McpServerStatus::Ready,
+                    tool_count: 2,
+                    last_error: None,
+                    tools: vec!["echo".into(), "search".into()],
+                },
+                McpsOverlayRow {
+                    name: "broken".into(),
+                    status: McpServerStatus::Failed,
+                    tool_count: 0,
+                    last_error: Some("boom".into()),
+                    tools: vec![],
+                },
+            ],
             selected: 0,
             expanded: BTreeSet::new(),
         };
         assert!(v.set_mcps_overlay(Some(overlay)));
         let _ = v.draw();
-        assert!(buffer_has(&v, "MCP servers"));
-        assert!(buffer_has(&v, "docs"));
-        assert!(buffer_has(&v, "ready"));
+        assert!(v.card_layout.is_none(), "mcp must not use the 8-row card");
+        assert!(buffer_has(&v, "MCP"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Ready"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "docs"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Needs attention"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "broken"), "{}", v.test_backend());
         assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
         let _ = v.draw();
-        assert!(buffer_has(&v, "echo"));
+        assert!(buffer_has(&v, "echo"), "{}", v.test_backend());
         assert!(matches!(
             v.handle_crossterm(key('r')),
             Some(InputEvent::McpsReconnect { ref server }) if server == "docs"
         ));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         let _ = v.draw();
-        assert!(!buffer_has(&v, "MCP servers"));
         assert!(!v.mcps_overlay_is_open());
     }
 
@@ -13743,9 +14029,21 @@ Untracked files:
             selected: 0,
             expanded: BTreeSet::new(),
         }));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "No MCP servers configured"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(
+            buffer_has(&v, "Add [mcp_servers.<name>] in ~/.nanobuild/config.toml"),
+            "{}",
+            v.test_backend()
+        );
         assert!(v.handle_crossterm(key(' ')).is_none());
-        assert!(v.handle_crossterm(Event::Paste("secret".into())).is_none());
-        assert!(!buffer_has(&v, "secret"));
+        assert!(v.handle_crossterm(Event::Paste("docs".into())).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "search: docs") || v.modal_list.query == "docs");
     }
 
     #[test]
