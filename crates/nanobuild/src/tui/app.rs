@@ -40,6 +40,15 @@ use super::card::{
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{filter_mention_files, list_mention_files};
+use super::modal_list::{
+    backspace_query, clear_query, ensure_visible, move_selection, push_query_char,
+    retain_selection, selected_row, set_fold, sync_selection, toggle_fold, visible_rows,
+    ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+};
+use super::modal_window::{
+    compute_modal_dims, render_modal_window, shortcuts_rows_needed, ModalSizing, ModalWindowConfig,
+    ModalWindowState,
+};
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
@@ -47,14 +56,14 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    fmt_tokens, help_overlay_rows, mention_chip_ranges, render_footer, render_header, shorten_cwd,
-    slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
-    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
-    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg,
-    ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR,
-    ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
-    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG,
-    TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    fmt_tokens, help_modal_sections, mention_chip_ranges, render_footer, render_header,
+    shorten_cwd, slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint,
+    EntryId, Focus, HeaderPresentation, HelpRow, InputBox, LineStyle, PaintedLine, ScrollAnchor,
+    SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame,
+    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
+    ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
+    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK,
+    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -71,6 +80,7 @@ const NEW_MESSAGES_CUE: &str = "↓ New messages";
 const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
 const ESC_CLEAR_HINT: &str = "press again to clear";
+const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ fold", "Esc close"];
 type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
@@ -311,6 +321,8 @@ pub struct TuiView {
     confirmation_area: Rect,
     cue_area: Rect,
     card_layout: Option<CardLayout>,
+    modal_list: ModalListState,
+    modal_chrome: ModalWindowState,
     last_permission_click: Option<(Instant, usize)>,
     permission_press: Option<usize>,
     toast: Option<Toast>,
@@ -428,6 +440,8 @@ impl TuiView {
             confirmation_area: Rect::default(),
             cue_area: Rect::default(),
             card_layout: None,
+            modal_list: ModalListState::new(),
+            modal_chrome: ModalWindowState::new(),
             last_permission_click: None,
             permission_press: None,
             toast: None,
@@ -530,6 +544,10 @@ impl TuiView {
                 }
                 None
             }
+            Event::Paste(text) if self.help.is_some() => {
+                self.push_help_query_chars(text.chars());
+                None
+            }
             Event::Paste(text) if self.rename.is_some() => {
                 self.cancel_esc_arm();
                 if let Some(overlay) = self.rename.as_mut() {
@@ -541,7 +559,6 @@ impl TuiView {
                 if self.permission.is_some()
                     || self.delete.is_some()
                     || self.rewind.is_some()
-                    || self.help.is_some()
                     || self.session_picker.is_some()
                     || self.mcps.is_some()
                     || self.skills.is_some()
@@ -1267,37 +1284,164 @@ impl TuiView {
         if overlay_blocks_modified_char(&key) {
             return None;
         }
+        let Some(session_id) = self.help.as_ref().map(|state| state.session_id.clone()) else {
+            return None;
+        };
+        let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(&session_id);
+        let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+        let old = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &old);
+        let list_view_rows = self.help_list_view_rows();
+        let mut query_changed = false;
+        let mut fold_changed = false;
         match key.code {
-            KeyCode::Up | KeyCode::Char('k' | 'K') => {
-                self.move_help_selection(-1);
-                None
+            KeyCode::Up => {
+                move_selection(&mut self.modal_list, &old, -1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
             }
-            KeyCode::Down | KeyCode::Char('j' | 'J') => {
-                self.move_help_selection(1);
-                None
+            KeyCode::Down => {
+                move_selection(&mut self.modal_list, &old, 1);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
             }
             KeyCode::PageUp => {
-                self.move_help_selection(-self.overlay_page_step());
-                None
+                move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
             }
             KeyCode::PageDown => {
-                self.move_help_selection(self.overlay_page_step());
-                None
+                move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
+                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(&mut self.modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let KeyCode::Char(ch) = key.code {
+                    push_query_char(&mut self.modal_list, ch);
+                    query_changed = true;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(VisibleRow::Header { group_id, .. }) =
+                    selected_row(&old, &self.modal_list)
+                {
+                    let id = group_id.clone();
+                    toggle_fold(&mut self.modal_list, &id);
+                    fold_changed = true;
+                }
+            }
+            KeyCode::Char(' ') => {}
+            KeyCode::Backspace => {
+                backspace_query(&mut self.modal_list);
+                query_changed = true;
             }
             KeyCode::Esc => {
-                self.help = None;
-                None
+                if !self.modal_list.query.is_empty() {
+                    clear_query(&mut self.modal_list);
+                    query_changed = true;
+                } else {
+                    let _ = self.set_help_overlay(None);
+                    return None;
+                }
             }
-            _ => None,
+            KeyCode::Char(ch) => {
+                push_query_char(&mut self.modal_list, ch);
+                query_changed = true;
+            }
+            _ => {}
         }
+        if query_changed || fold_changed {
+            let new = visible_rows(&groups, &self.modal_list);
+            retain_selection(&mut self.modal_list, &old, &new);
+            ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+        }
+        None
     }
 
     fn move_help_selection(&mut self, delta: i32) {
-        let Some(state) = self.help.as_mut() else {
+        let Some(session_id) = self.help.as_ref().map(|state| state.session_id.clone()) else {
             return;
         };
-        let last = help_overlay_rows(&state.session_id).len().saturating_sub(1) as i32;
-        state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
+        let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(&session_id);
+        let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+        let rows = visible_rows(&groups, &self.modal_list);
+        sync_selection(&mut self.modal_list, &rows);
+        move_selection(&mut self.modal_list, &rows, delta);
+        let list_view_rows = self.help_list_view_rows();
+        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+    }
+
+    fn push_help_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
+        let Some(session_id) = self.help.as_ref().map(|state| state.session_id.clone()) else {
+            return;
+        };
+        let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(&session_id);
+        let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+        let old = visible_rows(&groups, &self.modal_list);
+        for ch in chars {
+            push_query_char(&mut self.modal_list, ch);
+        }
+        let new = visible_rows(&groups, &self.modal_list);
+        retain_selection(&mut self.modal_list, &old, &new);
+        let list_view_rows = self.help_list_view_rows();
+        ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+    }
+
+    fn help_list_view_rows(&self) -> usize {
+        const SHORTCUTS: &[&str] = HELP_MODAL_SHORTCUTS;
+        let sizing = ModalSizing::large();
+        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
+        let (mw, mh) = compute_modal_dims(area, &sizing);
+        if mw < 20 || mh < 6 {
+            return 1;
+        }
+        let inner_h = mh.saturating_sub(2);
+        let inner_w = mw.saturating_sub(2);
+        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
+        let footer_lines = sizing
+            .footer_lines
+            .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
+        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
+        content_h.saturating_sub(2).max(1) as usize
+    }
+
+    fn dismiss_peer_modals(&mut self, keep: ModalKind) {
+        if keep != ModalKind::Help {
+            self.help = None;
+        }
+        if keep != ModalKind::Skills {
+            self.skills = None;
+        }
+        if keep != ModalKind::Mcps {
+            self.mcps = None;
+        }
+        if keep != ModalKind::Resume {
+            self.session_picker = None;
+        }
+        self.copy = None;
+        self.status = None;
+        self.model_overlay = None;
+        self.rename = None;
+        self.queue_pane = None;
+        self.input.dismiss_slash();
+        self.input.dismiss_mention();
+        self.sync_mention_list();
     }
 
     fn handle_mcps_overlay_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
@@ -2280,11 +2424,6 @@ impl TuiView {
             .as_ref()
             .map(|state| state.entries.len())
             .unwrap_or(0);
-        let help_rows = self
-            .help
-            .as_ref()
-            .map(|state| help_overlay_rows(&state.session_id).len())
-            .unwrap_or(0);
         let mcps_rows = self.mcps.as_ref().map(mcps_overlay_row_count).unwrap_or(0);
         let skills_rows = self
             .skills
@@ -2352,7 +2491,6 @@ impl TuiView {
                 .max(slash_entries.len())
                 .max(rewind_rows)
                 .max(delete_rows)
-                .max(help_rows)
                 .max(mcps_rows)
                 .max(skills_rows)
                 .max(copy_rows)
@@ -2569,42 +2707,6 @@ impl TuiView {
             let content_w = overlay_inner_width(inner_w, n);
             card_title = rewind_card_title(overlay, inner_w);
             card_body_lines = rewind_card_rows(overlay, content_w);
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
-            } else {
-                0
-            };
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = Some(selected);
-        } else if let Some(state) = self.help.as_ref().filter(|_| screen.card.height > 0) {
-            let selected = state.selected;
-            let show_detail = screen.mode != LayoutMode::SlashTiny;
-            card_title = "Help".to_string();
-            let rows = help_overlay_rows(&state.session_id);
-            let n = rows.len();
-            let content_w = overlay_inner_width(inner_w, n);
-            card_body_lines = rows
-                .iter()
-                .map(|row| {
-                    if row.heading {
-                        Line::from(Span::styled(
-                            row.label.clone(),
-                            Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
-                        ))
-                    } else {
-                        slash_row(&row.label, &row.detail, false, content_w, show_detail)
-                    }
-                })
-                .collect();
             card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
@@ -2915,137 +3017,153 @@ impl TuiView {
             None
         };
         let box_cells = self.message_selection_box_cells(offset, page as usize, screen.transcript);
+        let mut chrome = std::mem::take(&mut self.modal_chrome);
+        let mut modal_list = std::mem::take(&mut self.modal_list);
+        let help_session = self.help.as_ref().map(|state| state.session_id.clone());
+        let draw_help = help_session.is_some() && self.permission.is_none();
 
-        self.terminal.draw(move |f| {
-            let area = f.area();
-            f.render_widget(
-                Block::default().style(Style::default().bg(reset_bg()).fg(rgb(FG))),
-                area,
-            );
-            let header_a = screen.header;
-            let trans_a = screen.transcript;
-            let overlay_a = screen.confirmation;
-            let cue_a = screen.cue;
-            let toast_a = screen.toast;
-            let status_a = screen.status;
-            let input_a = screen.input;
-            let footer_a = screen.footer;
+        let draw_result = self.terminal.draw({
+            let chrome = &mut chrome;
+            let modal_list = &mut modal_list;
+            move |f| {
+                let area = f.area();
+                f.render_widget(
+                    Block::default().style(Style::default().bg(reset_bg()).fg(rgb(FG))),
+                    area,
+                );
+                let header_a = screen.header;
+                let trans_a = screen.transcript;
+                let overlay_a = screen.confirmation;
+                let cue_a = screen.cue;
+                let toast_a = screen.toast;
+                let status_a = screen.status;
+                let input_a = screen.input;
+                let footer_a = screen.footer;
 
-            if header_a.height > 0 {
-                f.render_widget(Paragraph::new(header_line), header_a);
-            }
-            if trans_a.height > 0 {
-                f.render_widget(Paragraph::new(transcript_lines), trans_a);
-                render_text_selection(f, trans_a, &selection_highlights);
-            }
-            if !box_cells.is_empty() {
-                let buf = f.buffer_mut();
-                for (x, y, ch) in &box_cells {
-                    if buf.area().contains(Position::new(*x, *y)) {
-                        let cell = &mut buf[(*x, *y)];
-                        cell.set_symbol(*ch);
-                        cell.set_fg(rgb(DIM));
-                        cell.modifier = Modifier::empty();
-                    }
+                if header_a.height > 0 {
+                    f.render_widget(Paragraph::new(header_line), header_a);
                 }
-            }
-            if overlay_a.height > 0 && !overlay.is_empty() {
-                f.render_widget(Paragraph::new(overlay), overlay_a);
-            }
-            if let Some(cue_line) = cue_line {
-                f.render_widget(Paragraph::new(cue_line), cue_a);
-            }
-            if let Some(toast_line) = draw_toast {
-                f.render_widget(Paragraph::new(toast_line), toast_a);
-            }
-            if let Some(status_line) = draw_status {
-                let status_row = Rect {
-                    x: status_a.x,
-                    y: status_a.bottom().saturating_sub(1),
-                    width: status_a.width,
-                    height: 1,
-                };
-                f.render_widget(Paragraph::new(status_line), status_row);
-            }
-            if input_a.height > 0 {
-                let border = if input_focused {
-                    rgb(INPUT_FOCUS)
-                } else {
-                    rgb(INPUT_BORDER)
-                };
-                let mut block = Block::default().border_style(Style::default().fg(border));
-                if input_a.height >= 2 {
-                    block = block.borders(Borders::ALL).border_type(BorderType::Rounded);
+                if trans_a.height > 0 {
+                    f.render_widget(Paragraph::new(transcript_lines), trans_a);
+                    render_text_selection(f, trans_a, &selection_highlights);
                 }
-                f.render_widget(
-                    Paragraph::new(input_lines)
-                        .style(Style::default().fg(rgb(FG)))
-                        .block(block),
-                    input_a,
-                );
-                if input_focused && input_a.height >= 2 {
-                    let inner = input_a.inner(Margin::new(1, 1));
-                    if inner.width > 0 && inner.height > 0 {
-                        let x = inner
-                            .x
-                            .saturating_add(cursor_col)
-                            .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
-                        let y = inner
-                            .y
-                            .saturating_add(cursor_row)
-                            .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
-                        f.set_cursor_position(Position::new(x, y));
-                    }
-                }
-            }
-            if footer_a.height > 0 {
-                f.render_widget(
-                    Paragraph::new(footer)
-                        .alignment(Alignment::Right)
-                        .style(Style::default().fg(rgb(DIM))),
-                    footer_a,
-                );
-            }
-            if let Some(layout) = draw_card.as_ref() {
-                if card_is_permission {
-                    render_permission_card(
-                        f,
-                        layout,
-                        &card_title,
-                        &card_header_lines,
-                        &card_body_lines,
-                        card_selected.unwrap_or(0),
-                        card_hovered,
-                    );
-                } else {
-                    render_card(
-                        f,
-                        layout,
-                        &card_title,
-                        &card_header_lines,
-                        &card_body_lines,
-                        &card_footer_lines,
-                        card_selected,
-                    );
-                    if let Some(thumb) = draw_scrollbar {
-                        paint_overlay_scrollbar(f, layout.body, thumb);
-                    }
-                    if let Some(col) = rename_cursor_col {
-                        if layout.body.height > 0 && layout.body.width > 0 {
-                            let x = layout
-                                .body
-                                .x
-                                .saturating_add(col)
-                                .min(layout.body.right().saturating_sub(1));
-                            f.set_cursor_position(Position::new(x, layout.body.y));
+                if !box_cells.is_empty() {
+                    let buf = f.buffer_mut();
+                    for (x, y, ch) in &box_cells {
+                        if buf.area().contains(Position::new(*x, *y)) {
+                            let cell = &mut buf[(*x, *y)];
+                            cell.set_symbol(*ch);
+                            cell.set_fg(rgb(DIM));
+                            cell.modifier = Modifier::empty();
                         }
                     }
                 }
+                if overlay_a.height > 0 && !overlay.is_empty() {
+                    f.render_widget(Paragraph::new(overlay), overlay_a);
+                }
+                if let Some(cue_line) = cue_line {
+                    f.render_widget(Paragraph::new(cue_line), cue_a);
+                }
+                if let Some(toast_line) = draw_toast {
+                    f.render_widget(Paragraph::new(toast_line), toast_a);
+                }
+                if let Some(status_line) = draw_status {
+                    let status_row = Rect {
+                        x: status_a.x,
+                        y: status_a.bottom().saturating_sub(1),
+                        width: status_a.width,
+                        height: 1,
+                    };
+                    f.render_widget(Paragraph::new(status_line), status_row);
+                }
+                if input_a.height > 0 {
+                    let border = if input_focused {
+                        rgb(INPUT_FOCUS)
+                    } else {
+                        rgb(INPUT_BORDER)
+                    };
+                    let mut block = Block::default().border_style(Style::default().fg(border));
+                    if input_a.height >= 2 {
+                        block = block.borders(Borders::ALL).border_type(BorderType::Rounded);
+                    }
+                    f.render_widget(
+                        Paragraph::new(input_lines)
+                            .style(Style::default().fg(rgb(FG)))
+                            .block(block),
+                        input_a,
+                    );
+                    if input_focused && input_a.height >= 2 {
+                        let inner = input_a.inner(Margin::new(1, 1));
+                        if inner.width > 0 && inner.height > 0 {
+                            let x = inner
+                                .x
+                                .saturating_add(cursor_col)
+                                .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
+                            let y = inner
+                                .y
+                                .saturating_add(cursor_row)
+                                .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
+                            f.set_cursor_position(Position::new(x, y));
+                        }
+                    }
+                }
+                if footer_a.height > 0 {
+                    f.render_widget(
+                        Paragraph::new(footer)
+                            .alignment(Alignment::Right)
+                            .style(Style::default().fg(rgb(DIM))),
+                        footer_a,
+                    );
+                }
+                if let Some(layout) = draw_card.as_ref() {
+                    if card_is_permission {
+                        render_permission_card(
+                            f,
+                            layout,
+                            &card_title,
+                            &card_header_lines,
+                            &card_body_lines,
+                            card_selected.unwrap_or(0),
+                            card_hovered,
+                        );
+                    } else {
+                        render_card(
+                            f,
+                            layout,
+                            &card_title,
+                            &card_header_lines,
+                            &card_body_lines,
+                            &card_footer_lines,
+                            card_selected,
+                        );
+                        if let Some(thumb) = draw_scrollbar {
+                            paint_overlay_scrollbar(f, layout.body, thumb);
+                        }
+                        if let Some(col) = rename_cursor_col {
+                            if layout.body.height > 0 && layout.body.width > 0 {
+                                let x = layout
+                                    .body
+                                    .x
+                                    .saturating_add(col)
+                                    .min(layout.body.right().saturating_sub(1));
+                                f.set_cursor_position(Position::new(x, layout.body.y));
+                            }
+                        }
+                    }
+                }
+                if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
+                    render_text_selection(f, *area, highlights);
+                }
+                if draw_help {
+                    if let Some(session_id) = help_session.as_deref() {
+                        render_help_modal(f, chrome, modal_list, session_id);
+                    }
+                }
             }
-            if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
-                render_text_selection(f, *area, highlights);
-            }
-        })?;
+        });
+        self.modal_chrome = chrome;
+        self.modal_list = modal_list;
+        draw_result?;
         #[cfg(test)]
         {
             self.draw_count = self.draw_count.saturating_add(1);
@@ -4381,12 +4499,7 @@ impl SessionView for TuiView {
     fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
         self.cancel_esc_arm();
         if entries.is_some() {
-            self.help = None;
-            self.copy = None;
-            self.status = None;
-            self.model_overlay = None;
-            self.rename = None;
-            self.queue_pane = None;
+            self.dismiss_peer_modals(ModalKind::Resume);
         }
         self.session_picker = entries.and_then(SessionPickerState::new);
         self.input.clear();
@@ -4396,15 +4509,13 @@ impl SessionView for TuiView {
 
     fn set_help_overlay(&mut self, overlay: Option<HelpOverlay>) -> bool {
         self.cancel_esc_arm();
+        let opening = overlay.is_some() && self.help.is_none();
         if overlay.is_some() {
-            self.session_picker = None;
-            self.mcps = None;
-            self.skills = None;
-            self.copy = None;
-            self.status = None;
-            self.model_overlay = None;
-            self.rename = None;
-            self.queue_pane = None;
+            self.dismiss_peer_modals(ModalKind::Help);
+        }
+        if opening || overlay.is_none() {
+            self.modal_list = ModalListState::new();
+            self.modal_chrome = ModalWindowState::new();
         }
         self.help = overlay;
         self.focus = Focus::Input;
@@ -4447,13 +4558,7 @@ impl SessionView for TuiView {
                     .into_iter()
                     .filter(|name| overlay.servers.iter().any(|row| &row.name == name))
                     .collect();
-                self.skills = None;
-                self.help = None;
-                self.copy = None;
-                self.status = None;
-                self.model_overlay = None;
-                self.rename = None;
-                self.queue_pane = None;
+                self.dismiss_peer_modals(ModalKind::Mcps);
                 Some(overlay)
             }
         };
@@ -4479,13 +4584,7 @@ impl SessionView for TuiView {
                     retain_name.as_deref(),
                     overlay.items.iter().map(skills_overlay_item_key),
                 );
-                self.mcps = None;
-                self.help = None;
-                self.copy = None;
-                self.status = None;
-                self.model_overlay = None;
-                self.rename = None;
-                self.queue_pane = None;
+                self.dismiss_peer_modals(ModalKind::Skills);
                 Some(overlay)
             }
         };
@@ -4770,6 +4869,190 @@ fn is_copy_chord(key: &KeyEvent) -> bool {
 fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
     matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&expected))
         && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModalKind {
+    Help,
+    Skills,
+    Mcps,
+    Resume,
+}
+
+fn help_row_search_text(row: &HelpRow) -> String {
+    format!("{} {}", row.label, row.detail)
+}
+
+fn prepare_help_rows(session_id: &str) -> (Vec<HelpRow>, Vec<HelpRow>, Vec<String>, Vec<String>) {
+    let (_, keyboard, commands) = help_modal_sections(session_id);
+    let kb_search = keyboard.iter().map(help_row_search_text).collect();
+    let cmd_search = commands.iter().map(help_row_search_text).collect();
+    (keyboard, commands, kb_search, cmd_search)
+}
+
+fn help_modal_groups<'a>(
+    keyboard: &'a [HelpRow],
+    commands: &'a [HelpRow],
+    kb_search: &'a [String],
+    cmd_search: &'a [String],
+) -> Vec<ModalGroup<'a>> {
+    vec![
+        ModalGroup {
+            id: "keyboard",
+            label: "Keyboard",
+            items: keyboard
+                .iter()
+                .zip(kb_search)
+                .map(|(row, search)| ModalLeaf {
+                    id: row.label.as_str(),
+                    search_text: search.as_str(),
+                })
+                .collect(),
+        },
+        ModalGroup {
+            id: "commands",
+            label: "Commands",
+            items: commands
+                .iter()
+                .zip(cmd_search)
+                .map(|(row, search)| ModalLeaf {
+                    id: row.label.as_str(),
+                    search_text: search.as_str(),
+                })
+                .collect(),
+        },
+    ]
+}
+
+fn render_search_bar(frame: &mut Frame<'_>, area: Rect, query: &str) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let text = if query.is_empty() {
+        " / to search".to_string()
+    } else {
+        format!(" search: {query}")
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(text, Style::default().fg(rgb(DIM)))),
+        area,
+    );
+}
+
+fn render_help_modal(
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    list: &mut ModalListState,
+    session_id: &str,
+) {
+    let cfg = ModalWindowConfig {
+        title: "Help",
+        shortcuts: HELP_MODAL_SHORTCUTS,
+        sizing: ModalSizing::large(),
+    };
+    let area = frame.area();
+    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+        return;
+    };
+    let content = areas.content;
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let (session, keyboard, commands) = help_modal_sections(session_id);
+    let kb_search: Vec<String> = keyboard.iter().map(help_row_search_text).collect();
+    let cmd_search: Vec<String> = commands.iter().map(help_row_search_text).collect();
+    let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
+
+    let subtitle = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: content.height.min(1),
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(session, Style::default().fg(rgb(DIM)))),
+        subtitle,
+    );
+    if content.height < 2 {
+        return;
+    }
+    let search = Rect {
+        x: content.x,
+        y: content.y.saturating_add(1),
+        width: content.width,
+        height: 1,
+    };
+    render_search_bar(frame, search, &list.query);
+    let list_area = Rect {
+        x: content.x,
+        y: content.y.saturating_add(2),
+        width: content.width,
+        height: content.height.saturating_sub(2),
+    };
+    if list_area.height == 0 {
+        return;
+    }
+    let view_rows = list_area.height as usize;
+    ensure_visible(list, rows.len(), view_rows);
+    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    let inner_w = if thumb.is_some() {
+        list_area.width.saturating_sub(1) as usize
+    } else {
+        list_area.width as usize
+    };
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            list_area,
+        );
+        return;
+    }
+    let start = list.scroll.min(rows.len().saturating_sub(1));
+    let end = start.saturating_add(view_rows).min(rows.len());
+    for (offset, row) in rows[start..end].iter().enumerate() {
+        let selected = start + offset == list.selected;
+        let line = match row {
+            VisibleRow::Header {
+                group_id, count, ..
+            } => {
+                let label = if group_id == "keyboard" {
+                    "Keyboard"
+                } else {
+                    "Commands"
+                };
+                let marker = if selected { "› " } else { "  " };
+                Line::from(Span::styled(
+                    format!("{marker}{label} ({count})"),
+                    Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD),
+                ))
+            }
+            VisibleRow::Leaf { item_id, group_id } => {
+                let src = if group_id == "commands" {
+                    commands.as_slice()
+                } else {
+                    keyboard.as_slice()
+                };
+                let (label, detail) = src
+                    .iter()
+                    .find(|item| item.label == *item_id)
+                    .map(|item| (item.label.as_str(), item.detail.as_str()))
+                    .unwrap_or((item_id.as_str(), ""));
+                slash_row(label, detail, selected, inner_w, true)
+            }
+        };
+        let row_rect = Rect {
+            x: list_area.x,
+            y: list_area.y.saturating_add(offset as u16),
+            width: list_area.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(line), row_rect);
+    }
+    if let Some(thumb) = thumb {
+        paint_overlay_scrollbar(frame, list_area, thumb);
+    }
 }
 
 fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
@@ -8561,56 +8844,23 @@ mod tests {
     }
 
     #[test]
-    fn help_overlay_scrollbar_when_more_than_eight_rows() {
+    fn help_modal_is_centered_and_not_a_bottom_card() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.set_help_overlay(Some(HelpOverlay {
             session_id: "sess-1".into(),
             selected: 0,
         })));
         let _ = v.draw();
-        let n = help_overlay_rows("sess-1").len();
-        assert!(n > 8, "help overlay must overflow the eight-row body");
-        let gutter = card_body_gutter_cells(&v);
-        assert_eq!(gutter.len(), MAX_BODY_ROWS);
-        assert!(
-            gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
-            "body right column must hold the scrollbar\n{}",
-            v.test_backend()
-        );
-        assert_eq!(
-            gutter[0].1,
-            rgb(FG),
-            "thumb starts at the top when selected=0\n{}",
-            v.test_backend()
-        );
-
-        let last = n.saturating_sub(1);
-        for _ in 0..n {
-            if v.help.as_ref().is_some_and(|state| state.selected >= last) {
-                break;
-            }
-            assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
-        }
-        assert_eq!(v.help.as_ref().map(|state| state.selected), Some(last));
-        let _ = v.draw();
-        let gutter = card_body_gutter_cells(&v);
-        assert!(
-            gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
-            "body right column must keep the scrollbar after paging\n{}",
-            v.test_backend()
-        );
-        assert_eq!(
-            gutter.last().map(|(_, fg)| *fg),
-            Some(rgb(FG)),
-            "thumb moves down when selection is at the end\n{}",
-            v.test_backend()
-        );
-        assert_ne!(
-            gutter[0].1,
-            rgb(FG),
-            "top of the track is not the thumb at the last row\n{}",
-            v.test_backend()
-        );
+        assert!(v.card_layout.is_none(), "help must not use the 8-row card");
+        assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "↑/↓ nav"), "{}", v.test_backend());
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert!(popup.x > 0, "centered, not full width");
+        assert!(popup.y > 0, "not glued to the top");
     }
 
     #[test]
@@ -8626,7 +8876,7 @@ mod tests {
         assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
         assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
-        for _ in 0..4 {
+        for _ in 0..20 {
             assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
         }
         let _ = v.draw();
@@ -8710,11 +8960,11 @@ mod tests {
             selected: 0,
         })));
         let _ = v.draw();
-        let card = v.card_layout.as_ref().expect("help card").outer;
+        let popup = v.modal_chrome.popup_area.expect("popup");
         assert!(
-            row < card.y,
-            "click target must be above the help card ({row} < {})",
-            card.y
+            row < popup.y,
+            "click target must be above the help modal ({row} < {})",
+            popup.y
         );
         assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
         assert!(v.handle_crossterm(mouse_up(col, row)).is_none());

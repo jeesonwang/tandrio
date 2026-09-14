@@ -312,6 +312,31 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
     rows
 }
 
+pub fn help_modal_sections(session_id: &str) -> (String, Vec<HelpRow>, Vec<HelpRow>) {
+    let rows = help_overlay_rows(session_id);
+    // 契约：help_overlay_rows 第 0 行是 session 字幕，随后 heading 切段。
+    let session = rows
+        .first()
+        .filter(|row| !row.heading)
+        .map(|row| row.label.clone())
+        .unwrap_or_default();
+    let mut keyboard = Vec::new();
+    let mut commands = Vec::new();
+    let mut section = 0u8;
+    for row in rows.into_iter().skip(1) {
+        if row.heading {
+            section = if row.label == "Commands" { 2 } else { 1 };
+            continue;
+        }
+        if section == 2 {
+            commands.push(row);
+        } else {
+            keyboard.push(row);
+        }
+    }
+    (session, keyboard, commands)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +550,16 @@ mod tests {
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
+    }
+
+    #[test]
+    fn help_modal_sections_split_keyboard_and_commands() {
+        let (session, keyboard, commands) = help_modal_sections("sess-1");
+        assert_eq!(session, "session sess-1");
+        assert!(keyboard.iter().any(|row| row.label == "Esc"));
+        assert!(commands.iter().any(|row| row.label == "/exit"), "has /exit");
+        assert!(!keyboard.iter().any(|row| row.heading));
+        assert!(!commands.iter().any(|row| row.heading));
     }
 
     #[test]
