@@ -4,7 +4,7 @@
 
 **Goal:** 把 `/skills`、`/mcps`、`/resume`、`/help` 从 transcript 底部 8 行卡改成共享的居中浮窗（搜索栏 + 可折叠分组 + 底栏快捷键），操作语义保持不变。
 
-**Architecture:** `extensions_ui` 放分组纯函数（不依赖 ratatui）。`tui/modal_window.rs` 只画 chrome（几何、Clear、圆角框、标题、`[X]`、底栏）。`tui/modal_list.rs` 管搜索/折叠/可见行。`TuiView` 同一时刻一份 `ModalListState` + `ModalWindowState`（四窗互斥）。`session_ui` 快照类型基本不动；Resume 条目补 `modified`。`allocate_screen` 不再把这四张算进 `slash_rows`。
+**Architecture:** `extensions_ui` 放分组纯函数（不依赖 ratatui）。`tui/modal_window.rs` 只画 chrome。`tui/modal_list.rs` 管搜索/折叠/可见行/滚动。`TuiView` 同一时刻一份 `ModalListState` + `ModalWindowState`；四个 setter 互斥。`session_ui` 在 `build_skills_overlay` 写入 `SkillModalGroup`（`SessionWiring.skill_user_dir` / `skill_home`），Resume 条目补 `modified`。`allocate_screen` 不再把这四张算进 `slash_rows`。
 
 **Tech Stack:** 现有 ratatui / crossterm；不新增 crate。几何对齐 Grok `ModalSizing::{large,medium}` 与 `compute_modal_dims`。
 
@@ -28,11 +28,11 @@
 | 路径 | 职责 |
 | --- | --- |
 | `crates/nanobuild/src/extensions_ui.rs` | 分组枚举、分类、组头文案 |
-| `crates/nanobuild/src/tui/modal_window.rs` | chrome：尺寸、Clear、圆角框、标题、`[X]`、底栏 |
-| `crates/nanobuild/src/tui/modal_list.rs` | 查询、折叠、可见行、选中钳位 |
+| `crates/nanobuild/src/tui/modal_window.rs` | chrome：尺寸、Clear、圆角框、标题、`[X]`、底栏（过窄折行） |
+| `crates/nanobuild/src/tui/modal_list.rs` | 查询、折叠、可见行、滚动偏移、选中钳位 |
 | `crates/nanobuild/src/tui/mod.rs` | `mod modal_window; mod modal_list;` |
 | `crates/nanobuild/src/tui/slash.rs` | Help 行拆成 Keyboard / Commands，session 行当字幕 |
-| `crates/nanobuild/src/session_ui.rs` | `SessionPickerEntry.modified`；`resume_picker_entries` 写入 |
+| `crates/nanobuild/src/session_ui.rs` | `SessionPickerEntry.modified`；`SkillsOverlayItem` 带组；`build_skills_overlay` 分类 |
 | `crates/nanobuild/src/tui/app.rs` | 绘制、键鼠、四窗互斥、`slash_rows` 不计这四张 |
 | `README.md` / `README.zh-CN.md` | 浮窗一句 |
 
@@ -49,6 +49,12 @@
 7. **Resume 的 `SessionPickerState.query` 迁到 `modal_list.query`。** T8 之前 Resume 仍可走旧字段；T8 删掉 picker 自己的 query，避免两套过滤。
 8. **权限卡开着不画浮窗，但状态可仍开着。** 输入仍进权限卡。`/new` 必须把四张都清掉（今日已清 mcps/skills，补 help/picker 若有漏）。
 9. **`cargo test -p nanobuild` 不能一次传多个测试名。** 每个 Step 一个 filter。
+10. **Skills 分组在快照写入，禁止 TuiView 猜 `NANOBUILD_HOME`。** `run_session_loop_with_factory` 的 `_wiring` 今日未使用；T6 把它传进 loop，`build_skills_overlay(..., user_dir, home)` 调 `classify_skill_source`。`SkillsOverlayItem::Skill { skill, group }`。测试夹具显式写 `group: User`，不要设 `v.skill_user_dir`。
+11. **`ModalListState` 必须有 `scroll`。** 选中行始终夹在 content 列表高度内。Page 步长用该高度，停用 `overlay_page_step()` 的 `MAX_BODY_ROWS`（8）。停用 `move_skills_selection` / `move_mcps_selection` 对 `overlay.selected` 的修改。
+12. **`set_session_picker(Some)` 不得一律 reset。** `None → Some` 才 reset；删除刷新是 `Some → Some`，按 path 保住选中与 query。
+13. **四个 setter 共用 `dismiss_peer_modals()`。** 今日 `set_mcps`/`set_skills` 不清 picker，`set_session_picker` 不清 mcps/skills。T5 引入该函数，T6–T8 必须调用。
+14. **`retain_selection` 叶子消失时先找同组 Header。** 清查询后折叠恢复必须落到组头，不能 `first_leaf_index` 跳到别组。
+15. **Ctrl+C 在 `handle_crossterm` 约 478 行。** 今日清 picker/help/copy，**不清 mcps/skills**。T9 在该 match 臂加 `self.mcps = None; self.skills = None;`（或 `close_modal()`）。
 
 ---
 
@@ -594,20 +600,48 @@ fn render_footer(buf: &mut Buffer, area: Rect, shortcuts: &[&str]) {
         return;
     }
     let sep = " · ";
-    let line = shortcuts.join(sep);
-    let width = line.width().min(area.width as usize);
-    let start = area.x + (area.width.saturating_sub(width as u16)) / 2;
-    let mut x = start;
-    for ch in line.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
-        if x + w > area.x + area.width {
+    let sep_w = sep.width();
+    let avail = area.width as usize;
+    let mut lines: Vec<String> = vec![String::new()];
+    for label in shortcuts {
+        let cur = lines.last().map(|s| s.width()).unwrap_or(0);
+        let needed = if cur == 0 {
+            label.width()
+        } else {
+            cur + sep_w + label.width()
+        };
+        if needed > avail && cur > 0 {
+            lines.push(label.to_string());
+        } else if cur == 0 {
+            *lines.last_mut().unwrap() = label.to_string();
+        } else {
+            let last = lines.last_mut().unwrap();
+            last.push_str(sep);
+            last.push_str(label);
+        }
+    }
+    let start_y = area
+        .y
+        .saturating_add(area.height.saturating_sub(lines.len() as u16));
+    for (i, line) in lines.iter().enumerate() {
+        let y = start_y.saturating_add(i as u16);
+        if y >= area.y + area.height {
             break;
         }
-        if let Some(cell) = buf.cell_mut((x, area.y + area.height.saturating_sub(1))) {
-            cell.set_symbol(&ch.to_string());
-            cell.set_style(Style::default().fg(rgb(DIM)));
+        let width = line.width().min(avail);
+        let x0 = area.x + (area.width.saturating_sub(width as u16)) / 2;
+        let mut x = x0;
+        for ch in line.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
+            if x + w > area.x + area.width {
+                break;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(&ch.to_string());
+                cell.set_style(Style::default().fg(rgb(DIM)));
+            }
+            x = x.saturating_add(w);
         }
-        x = x.saturating_add(w);
     }
 }
 
@@ -640,8 +674,7 @@ mod tests {
         assert_eq!(lh, 26);
         assert_eq!(mh, 32);
         let mut state = ModalWindowState::new();
-        let mut backend = TestBackend::new(100, 40);
-        let mut term = Terminal::new(backend).unwrap();
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
         term.draw(|f| {
             let cfg = ModalWindowConfig {
                 title: "Skills",
@@ -651,21 +684,47 @@ mod tests {
             let content = render_modal_window(f.buffer_mut(), f.area(), &mut state, &cfg)
                 .expect("draw");
             assert!(content.content.width > 0);
+            assert!(buf_has(f.buffer(), "Skills"));
+            assert!(buf_has(f.buffer(), "[X]"));
+            assert!(buf_has(f.buffer(), "↑/↓ nav"));
+            assert!(buf_has(f.buffer(), "Esc close"));
         })
         .unwrap();
         let popup = state.popup_area.expect("popup");
         assert_eq!(popup.x, (100 - 90) / 2);
-        assert!(buf_has(term.backend().buffer(), "Skills"));
-        assert!(buf_has(term.backend().buffer(), "[X]"));
-        assert!(buf_has(term.backend().buffer(), "↑/↓ nav"));
-        assert!(buf_has(term.backend().buffer(), "Esc close"));
+    }
+
+    #[test]
+    fn footer_wraps_on_narrow_width_instead_of_clipping() {
+        let mut state = ModalWindowState::new();
+        let mut term = Terminal::new(TestBackend::new(50, 24)).unwrap();
+        let shortcuts = [
+            "↑/↓ nav",
+            "Enter run",
+            "space toggle",
+            "r reload",
+            "←/→ fold",
+            "Esc close",
+        ];
+        term.draw(|f| {
+            let cfg = ModalWindowConfig {
+                title: "Skills",
+                shortcuts: &shortcuts,
+                sizing: ModalSizing::medium(),
+            };
+            assert!(render_modal_window(f.buffer_mut(), f.area(), &mut state, &cfg).is_some());
+            assert!(
+                buf_has(f.buffer(), "Esc close"),
+                "wrapped footer must keep the last shortcut"
+            );
+        })
+        .unwrap();
     }
 
     #[test]
     fn too_small_does_not_draw() {
         let mut state = ModalWindowState::new();
-        let mut backend = TestBackend::new(19, 10);
-        let mut term = Terminal::new(backend).unwrap();
+        let mut term = Terminal::new(TestBackend::new(19, 10)).unwrap();
         term.draw(|f| {
             let cfg = ModalWindowConfig {
                 title: "Help",
@@ -673,19 +732,15 @@ mod tests {
                 sizing: ModalSizing::large(),
             };
             assert!(render_modal_window(f.buffer_mut(), f.area(), &mut state, &cfg).is_none());
+            assert!(!buf_has(f.buffer(), "Help"));
         })
         .unwrap();
         assert!(state.popup_area.is_none());
-        assert!(!buf_has(term.backend().buffer(), "Help"));
     }
 }
 ```
 
-注意：`term.backend()` 在 `draw` 之后；`TestBackend` 的 `buffer()` 是 `&Buffer`。若编译抱怨 `term.backend()` 需要 mut，改成 `term.backend().buffer()`（ratatui 0.29 是 `&TestBackend`）。以编译器为准，不要引入新依赖。
-
-`large_is_wider_than_medium` 里 `term.backend().buffer()` 在 `draw` 闭包外。把 `buf_has` 的调用放到 `let buf = term.backend(); buf_has(buf.buffer(), …)`。
-
-若 `Terminal::draw` 之后 backend 仍可借：保持测试结构。编不过就改成在闭包里 `assert!(buf_has(f.buffer(), "Skills"))`。
+断言一律写在 `term.draw(|f| …)` 闭包里，用 `f.buffer()`，不要在闭包外借 `term.backend()`。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -715,7 +770,8 @@ git commit -m "feat(tui): add shared modal window chrome"
 **Interfaces:**
 - Consumes: 无 ratatui、无 extensions_ui
 - Produces:
-  - `pub struct ModalListState { pub query: String, pub collapsed: BTreeSet<String>, pub selected: usize, pub fresh: bool }`
+  - `pub struct ModalListState { pub query: String, pub collapsed: BTreeSet<String>, pub selected: usize, pub scroll: usize, pub fresh: bool }`
+  - `pub fn ensure_visible(state: &mut ModalListState, n_rows: usize, view_rows: usize)`
   - `pub struct ModalGroup<'a> { pub id: &'a str, pub label: &'a str, pub items: Vec<ModalLeaf<'a>> }`
   - `pub struct ModalLeaf<'a> { pub id: &'a str, pub search_text: &'a str }`
   - `pub enum VisibleRow { Header { group_id: String, collapsed: bool, count: usize }, Leaf { group_id: String, item_id: String } }`
@@ -746,6 +802,7 @@ pub struct ModalListState {
     pub query: String,
     pub collapsed: BTreeSet<String>,
     pub selected: usize,
+    pub scroll: usize,
     pub fresh: bool,
 }
 
@@ -863,6 +920,7 @@ pub fn retain_selection(state: &mut ModalListState, old: &[VisibleRow], new: &[V
     state.fresh = false;
     if new.is_empty() {
         state.selected = 0;
+        state.scroll = 0;
         return;
     }
     if let Some(old_row) = old.get(state.selected) {
@@ -871,8 +929,29 @@ pub fn retain_selection(state: &mut ModalListState, old: &[VisibleRow], new: &[V
             state.selected = index;
             return;
         }
+        let gid = old_row.group_id();
+        if let Some(index) = new.iter().position(|row| {
+            matches!(row, VisibleRow::Header { group_id, .. } if group_id == gid)
+        }) {
+            state.selected = index;
+            return;
+        }
     }
     state.selected = first_leaf_index(new).min(new.len() - 1);
+}
+
+pub fn ensure_visible(state: &mut ModalListState, n_rows: usize, view_rows: usize) {
+    if view_rows == 0 || n_rows == 0 {
+        state.scroll = 0;
+        return;
+    }
+    if state.selected < state.scroll {
+        state.scroll = state.selected;
+    } else if state.selected >= state.scroll.saturating_add(view_rows) {
+        state.scroll = state.selected.saturating_add(1).saturating_sub(view_rows);
+    }
+    let max_scroll = n_rows.saturating_sub(view_rows);
+    state.scroll = state.scroll.min(max_scroll);
 }
 
 pub fn move_selection(state: &mut ModalListState, rows: &[VisibleRow], delta: i32) {
@@ -1053,6 +1132,39 @@ mod tests {
         backspace_query(&mut state);
         assert_eq!(state.query, "a");
     }
+
+    #[test]
+    fn clear_query_after_search_selects_collapsed_group_header() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        set_fold(&mut state, "project", true);
+        state.query = "review".into();
+        let old = visible_rows(&groups, &state);
+        state.selected = old
+            .iter()
+            .position(|row| matches!(row, VisibleRow::Leaf { item_id, .. } if item_id == "review"))
+            .unwrap();
+        state.fresh = false;
+        clear_query(&mut state);
+        let new = visible_rows(&groups, &state);
+        retain_selection(&mut state, &old, &new);
+        assert!(matches!(
+            selected_row(&new, &state),
+            Some(VisibleRow::Header { group_id, collapsed: true, .. }) if group_id == "project"
+        ));
+    }
+
+    #[test]
+    fn ensure_visible_keeps_selected_in_window() {
+        let mut state = ModalListState::new();
+        state.fresh = false;
+        state.selected = 12;
+        ensure_visible(&mut state, 20, 5);
+        assert_eq!(state.scroll, 8);
+        state.selected = 2;
+        ensure_visible(&mut state, 20, 5);
+        assert_eq!(state.scroll, 2);
+    }
 }
 ```
 
@@ -1229,16 +1341,16 @@ Expected: FAIL，`no field modal_chrome` 或 `card_layout is Some`。
 ```rust
 pub fn help_modal_sections(session_id: &str) -> (String, Vec<HelpRow>, Vec<HelpRow>) {
     let rows = help_overlay_rows(session_id);
-    let mut session = String::new();
+    // 契约：help_overlay_rows 第 0 行是 session 字幕，随后 heading 切段。
+    let session = rows
+        .first()
+        .filter(|row| !row.heading)
+        .map(|row| row.label.clone())
+        .unwrap_or_default();
     let mut keyboard = Vec::new();
     let mut commands = Vec::new();
     let mut section = 0u8;
-    for row in rows {
-        if session.is_empty() && !row.heading && row.detail.is_empty() && row.label.starts_with("session ")
-        {
-            session = row.label;
-            continue;
-        }
+    for row in rows.into_iter().skip(1) {
         if row.heading {
             section = if row.label == "Commands" { 2 } else { 1 };
             continue;
@@ -1262,7 +1374,9 @@ pub fn help_modal_sections(session_id: &str) -> (String, Vec<HelpRow>, Vec<HelpR
 
 `new()`：`modal_list: ModalListState::new()`，`modal_chrome: ModalWindowState::new()`。
 
-`set_help_overlay`：打开时 `self.session_picker/mcps/skills/copy/status/model_overlay/rename/queue_pane = None`（已有），并：
+抽 `fn dismiss_peer_modals(&mut self, keep: ModalKind)`：清掉另外三张浮窗以及 copy/status/model/rename/queue/slash/`@`。`set_help_overlay(Some)` 必须调用它（含 `session_picker = None`）。T6–T8 的 setter 同样调用，禁止再漏 picker↔mcps。
+
+`set_help_overlay`：打开时：
 
 ```rust
         let opening = overlay.is_some() && self.help.is_none();
@@ -1294,7 +1408,9 @@ y+2+: 组头 / 叶子
 
 `handle_help_key` 重写：
 
-- `↑` `↓` Page：`move_selection`（先 `visible_rows` + `sync_selection`）
+- `↑` `↓`：`move_selection` + `ensure_visible(rows.len(), list_view_rows)`（`list_view_rows` = content 高度减去字幕与搜索栏）
+- PageUp/PageDown：步长为 `list_view_rows.max(1)`，**不要**用 `overlay_page_step()` / `MAX_BODY_ROWS`
+- 列表超过可视高度时在 content 右侧画滚动条（复用 `scrollbar_thumb` / `paint_overlay_scrollbar`，view 参数用 `list_view_rows`）
 - 组头 `←`/`h`：`set_fold(id, true)`；`→`/`l`：`set_fold(id, false)`；组头 Enter：`toggle_fold`
 - 叶子 `h`/`l`：`push_query_char`
 - Enter / Space：吞掉
@@ -1304,24 +1420,7 @@ y+2+: 组头 / 叶子
 - Paste：写入 query（去控制字符）
 - 查询变化后 `retain_selection`
 
-组头折叠后若选中落在被藏叶子上：折叠前若当前是该组叶子，选中改到该组头（在 toggle 后 `visible_rows` 再 `retain_selection`；identity 是叶子会丢，retain 退到 `first_leaf_index`——不够。toggle 时若当前 `Leaf.group_id == id`，先把 selected 改到该 Header。写辅助：
-
-```rust
-fn fold_current_group(state: &mut ModalListState, rows: &[VisibleRow], collapsed: Option<bool>) {
-    let Some(row) = selected_row(rows, state) else { return };
-    let id = row.group_id().to_string();
-    if row.is_header() {
-        match collapsed {
-            Some(flag) => set_fold(state, &id, flag),
-            None => toggle_fold(state, &id),
-        }
-    } else if collapsed == Some(true) || collapsed.is_none() {
-        // only fold from header per spec; leaf h/l is search
-    }
-}
-```
-
-叶子不折叠。组头才 fold。
+组头才 fold。toggle/set_fold 之后重新 `visible_rows` 并 `retain_selection`（T3 已规定叶子消失则选同组 Header）。叶子 `h`/`l` 只进 query。
 
 `handle_wheel` 的 help 分支改成对 `modal_list` `move_selection`。
 
@@ -1370,14 +1469,17 @@ git commit -m "feat(tui): render /help as a centered modal window"
 ### Task 6: Skills 浮窗
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` 现有 `skills_overlay_*` 测试
+- Modify: `crates/nanobuild/src/session_ui.rs`（`SkillsOverlayItem`、`build_skills_overlay`、`open_skills_overlay`、loop 传入 wiring 根）
+- Modify: `crates/nanobuild/src/tui/app.rs`（绘制、键、测试夹具）
 
 **Interfaces:**
-- Consumes: `classify_skill_source`、`skill_group_header`、`SkillInfo.source`
+- Consumes: `classify_skill_source`、`skill_group_header`
+- `SkillsOverlayItem::Skill { skill: SkillInfo, group: SkillModalGroup }`
+- `build_skills_overlay(skills, diagnostics, selected_key, user_dir: Option<&Path>, home: Option<&Path>)`
 - 底栏：`["↑/↓ nav", "Enter run", "space toggle", "r reload", "←/→ fold", "Esc close"]`
 - `ModalSizing::large()`
 - `InputEvent::SkillsToggle` / `SkillsReload` / `Line("/skills {name}")` 不变
+- **不要**给 `TuiView` 加 `skill_user_dir`，不要在绘制里调 `classify_skill_source`
 
 - [ ] **Step 1: 改测试并补分组/搜索用例**
 
@@ -1388,20 +1490,21 @@ git commit -m "feat(tui): render /help as a centered modal window"
 追加测试：
 
 ```rust
+    fn overlay_item(skill: SkillInfo, group: SkillModalGroup) -> SkillsOverlayItem {
+        SkillsOverlayItem::Skill { skill, group }
+    }
+
     #[test]
     fn skills_modal_groups_search_and_space_not_in_query() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.cwd = PathBuf::from("/repo");
-        v.skill_user_dir = Some(PathBuf::from("/Users/me/.nanobuild"));
-        // 若字段不存在：本任务给 TuiView 加 `skill_user_dir: Option<PathBuf>`，new() 为 None。
         let mut user = overlay_skill(true, true);
         user.name = "presentations".into();
         user.source = "/Users/me/.agents/skills".into();
         user.description = "slides".into();
         assert!(v.set_skills_overlay(Some(SkillsOverlay {
             items: vec![
-                SkillsOverlayItem::Skill(overlay_skill(true, true)),
-                SkillsOverlayItem::Skill(user),
+                overlay_item(overlay_skill(true, true), SkillModalGroup::Project),
+                overlay_item(user, SkillModalGroup::User),
             ],
             selected: 0,
         })));
@@ -1422,7 +1525,30 @@ git commit -m "feat(tui): render /help as a centered modal window"
     }
 ```
 
-`TuiView` 加 `skill_user_dir: Option<PathBuf>`（`new()` = `None`）。绘制时 `home = dirs::home_dir()`，`classify_skill_source(Path::new(&skill.source), self.skill_user_dir.as_deref(), home.as_deref())`。
+所有现有 `SkillsOverlayItem::Skill(x)` 改成 `Skill { skill: x, group: SkillModalGroup::Project }`（诊断保持 `Diagnostic`）。
+
+在 `session_ui.rs` 的 tests（`sample_skill` 旁）追加：
+
+```rust
+    #[test]
+    fn build_skills_overlay_tags_user_dir_as_user_group() {
+        let mut skill = sample_skill();
+        skill.source = "/Users/me/.nanobuild/skills".into();
+        let overlay = build_skills_overlay(
+            &[skill],
+            &[],
+            None,
+            Some(Path::new("/Users/me/.nanobuild")),
+            Some(Path::new("/Users/me")),
+        );
+        match &overlay.items[0] {
+            SkillsOverlayItem::Skill { group, .. } => {
+                assert_eq!(*group, SkillModalGroup::User)
+            }
+            _ => panic!("expected skill"),
+        }
+    }
+```
 
 诊断行进 `Diagnostics` 组。空 overlay：content 画 `No skills found` 与现有第二行放置说明（`format_skills_status` 前两行），搜索栏仍在。
 
@@ -1438,11 +1564,27 @@ Expected: FAIL。
 
 - [ ] **Step 3: 实现**
 
-`set_skills_overlay`：`None→Some` 重置 `modal_list`；`Some→Some` 保留 query/折叠，`retain_selection`。仍按 name 映射 `overlay.selected`（给 session_ui 拷贝用），但键盘以 `modal_list` 为准。
+`SkillsOverlayItem`：
 
-构建 groups：按 `SkillModalGroup` 顺序 `Project, User, Config, Diagnostics`。空组不放。叶子 `id` = skill name 或 `d:{path}`（与 `skills_overlay_item_key` 一致）。`search_text` = `name + " " + description`；诊断 = kind 文案 + message + 父目录名 + `"Diagnostics"`。组 `label` = `"Project"` 等（供组名命中）。展示组头用 `skill_group_header(group, visible_count)`，`visible_count` 来自 `VisibleRow::Header.count`。
+```rust
+pub enum SkillsOverlayItem {
+    Skill {
+        skill: SkillInfo,
+        group: crate::extensions_ui::SkillModalGroup,
+    },
+    Diagnostic(SkillDiagnostic),
+}
+```
 
-叶子行继续用 `skills_skill_line` / 诊断行函数。
+`build_skills_overlay` 对每条 Skill：`classify_skill_source(Path::new(&skill.source), user_dir, home)`。诊断不分类。
+
+把 `run_session_loop_with_factory` 的 `_wiring: SessionWiring` 改成使用：向下传入 `skill_user_dir` / `skill_home`。`run_session_loop_with_max_turns` 增加这两个 `Option<PathBuf>` 参数（或直接传 `SessionWiring`）。`open_skills_overlay` / `refresh_skills_overlay` / `finish_skills_reload` 签名补上 `user_dir`/`home`，所有调用点改掉（含 `session_ui.rs` 测试里的 `open_skills_overlay(..., Path::new("/repo"), None, ...)`，测试要传 `Some(user_dir)` 才能断言 User 组）。
+
+`set_skills_overlay`：调用 `dismiss_peer_modals`（含 picker）。`None→Some` 重置 `modal_list`；`Some→Some` 保留 query/折叠/scroll，`retain_selection`。**停止** `move_skills_selection` 改 `overlay.selected`。键盘只动 `modal_list`。
+
+构建 groups：按快照上的 `group` 字段，顺序 `Project, User, Config, Diagnostics`。空组不放。叶子 `id` = skill name 或 `d:{path}`。`search_text` = `name + " " + description`；诊断 = kind 文案 + message + 父目录名。组 `label` = `"Project"` 等。组头用 `skill_group_header(group, visible_count)`。
+
+叶子行继续用 `skills_skill_line` / 诊断行函数。导航后 `ensure_visible`。Page 步长 = 列表可视行数。
 
 `handle_skills_overlay_key`：
 
@@ -1475,12 +1617,16 @@ Expected: PASS。再跑 session_ui 里 overlay 刷新：
 cargo test -p nanobuild --lib refresh_skills_overlay
 ```
 
+```bash
+cargo test -p nanobuild --lib build_skills_overlay_tags_user_dir_as_user_group
+```
+
 Expected: PASS。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/session_ui.rs
 git commit -m "feat(tui): render /skills as a grouped modal window"
 ```
 
@@ -1534,7 +1680,7 @@ Enter：组头折叠；叶子切换 `expanded`。工具行画在该服务器下�
 
 `r`：仅叶子发 `McpsReconnect`。组头 no-op。
 
-`set_mcps_overlay` 刷新保留 `expanded`（今日已有）和 `modal_list` query/折叠。
+`set_mcps_overlay`：`dismiss_peer_modals`（含 picker）。刷新保留 `expanded`（今日已有）和 `modal_list` query/折叠/scroll。`None→Some` 才 reset。停止用 `overlay.selected` 导航；`r`/Enter 看 `selected_row`。工具行不可选、不进 `modal_row_hits`。`ensure_visible` + Page 步长同 T5。
 
 - [ ] **Step 4: 跑测试**
 
@@ -1582,6 +1728,8 @@ git commit -m "feat(tui): render /mcps as a grouped modal window"
 
 追加：两条 `modified = now`、一条 8 天前 → 有 `Today` 与 `Older`。
 
+追加：过滤后删一条仍保住 query，选中落到仍可见的另一条（`Some → Some` 不 reset）。可在 TuiView 单测里 `set_session_picker` 第二次传入更短列表，断言 `modal_list.query` 仍在。
+
 - [ ] **Step 2: 跑测试确认失败**
 
 Run:
@@ -1604,7 +1752,7 @@ struct SessionPickerState {
 }
 ```
 
-query/selected 全部用 `TuiView.modal_list`。`set_session_picker(Some)` 重置 `modal_list`。`new()` 设 `grouped_at = SystemTime::now()`。
+query/selected 全部用 `TuiView.modal_list`。`set_session_picker`：`dismiss_peer_modals`（**必须**清 mcps/skills/help）。`None → Some` 才 `modal_list = ModalListState::new()`；`Some → Some`（删除刷新）保留 query/折叠/scroll，按 path identity `retain_selection`。`new()` 设 `grouped_at = SystemTime::now()`（仅 opening 时刷新时钟；刷新重列沿用已有 `grouped_at`，避免删一条后跳桶）。
 
 `selected_path`：当前可见行是 Leaf 时用 `item_id`（path 的 `display` 可能不稳）。**叶子 id 用 `path.to_string_lossy()` 或在 entries 里按 path 比。** 推荐 id = `path.to_str()` 的 owned string，查找 `entries.iter().find(|e| e.path.to_string_lossy() == id)`。
 
@@ -1677,24 +1825,27 @@ git commit -m "feat(tui): render /resume as a grouped modal window"
     fn permission_hides_skills_modal() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert!(v.set_skills_overlay(Some(SkillsOverlay {
-            items: vec![SkillsOverlayItem::Skill(overlay_skill(true, true))],
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }],
             selected: 0,
         })));
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
         assert!(v.skills_overlay_is_open());
-        assert!(!buffer_has(&v, "[X]") || buffer_has(&v, "Run"), "{}", v.test_backend());
-        assert!(v.modal_chrome.popup_area.is_none() || v.permission.is_some());
+        assert!(v.modal_chrome.popup_area.is_none());
+        assert!(buffer_has(&v, "Run"), "{}", v.test_backend());
     }
 ```
 
-更硬的断言：`popup_area.is_none()` 当 permission 开着（绘制跳过，draw 后把 chrome.popup 清掉或根本不 render）。实现：permission 开着不 render modal，并 `self.modal_chrome.popup_area = None`（关闭按钮失效，避免点穿）。
+实现：permission 开着不 render modal，draw 后 `self.modal_chrome.popup_area = None`（关闭按钮失效，避免点穿）。
 
-互斥：`set_help_overlay(Some)` 已清 skills；补测 `set_skills` 清 help。
+互斥：补测 `set_skills_overlay(Some)` 后 `session_picker.is_none()`；`set_session_picker(Some)` 后 `skills`/`mcps`/`help` 皆无。
 
-Resume 点行：把 T8 挪来的 `resume_picker_click_disarms_pending_delete` 改成 `draw` 后用 `modal_row_hits` 里第二条叶子的 `Rect` 点击，断言解除武装且选中该行。
+Resume 点行：把 T8 挪来的 `resume_picker_click_disarms_pending_delete` 改成 `draw` 后用 `modal_row_hits` 里第二条**叶子**的 `Rect` 点击，断言解除武装且选中该行。MCP 工具行不得出现在 `modal_row_hits`。
 
-Ctrl+C：help 开着发 `CtrlC` 且 `help.is_none()`。今日若未关，本任务补上四窗都关。
+Ctrl+C：改 `handle_crossterm` 里 `ctrl_char(&key, 'c')` 那一臂（约 478 行，今日清 picker/help/copy，**不清 mcps/skills**）。改为 `close_modal()`（help/mcps/skills/picker 全 None）再 `Some(InputEvent::CtrlC)`。测试：`set_mcps_overlay(Some(...))` 后 Ctrl+C，`!v.mcps_overlay_is_open()` 且事件是 `CtrlC`。Skills 同样一条。
 
 README 英文 Features 里 skills/mcps 行和交互段 `/help` `/resume` 各加「centered modal」；中文「居中浮窗，可搜索、按组折叠」。
 
@@ -1730,7 +1881,7 @@ Expected: FAIL。
 
 `close_modal()`：help/mcps/skills/picker 全 None，reset modal_list/chrome。
 
-`dispatch_key` 里 Ctrl+C 全局路径：若 modal 开着先 `close_modal()` 再 `CtrlC`（查今日 Ctrl+C 处理点，叠加上关窗）。
+Ctrl+C 不走 `dispatch_key`：它在 `handle_crossterm` 的 `ctrl_char('c')` 臂，早于 overlay key。只改那一臂，调用 `close_modal()`。
 
 `/new` 清窗：搜 `set_mcps_overlay(None)` 的 session_ui 路径，确认 help/picker 也关。TuiView `replace` 会话已有 `set_session_picker(None)`。
 
@@ -1772,15 +1923,18 @@ git commit -m "feat(tui): close modal on [X] and document floating windows"
 | large/medium 几何、`<20x6` 不画、`[X]`、圆角、Clear、底栏 | T2、T5–T8 |
 | `slash_rows` 不计四张、居中叠整帧 | T5–T8 |
 | 搜索栏 ` / to search`、动作键不进查询 | T3、T5–T8 |
-| Skills 来源组；`~/.nanobuild/skills` 是 User | T1、T6 |
+| Skills 来源组；`{user_dir}/skills` 是 User（快照写入） | T1、T6 |
 | MCP 三态组；工具展开独立 | T1、T7 |
 | Resume 24h/7d；mtime 冻结 | T1、T4、T8 |
 | Help Keyboard/Commands；session 字幕 | T5 |
-| 折叠；查询中忽略折叠集 | T3 |
-| Esc 分层；`[X]`/Ctrl+C 直接关 | T5、T8、T9 |
-| 刷新按 name/path 保住；query 在视图 | T6–T8 |
+| 折叠；清查询后选中落组头 | T3 |
+| 列表滚动偏移；Page 步长 = 可视行 | T3、T5–T8 |
+| Esc 分层；`[X]`/Ctrl+C 关四张 | T5、T8、T9 |
+| 刷新 `Some→Some` 保住选中与 query | T6–T8 |
+| 四窗 setter 互斥（含 picker↔mcps） | T5–T8 |
 | 点窗外不关；点行只选中 | T9 |
 | 权限不画浮窗 | T9 |
+| 底栏过窄折行 | T2 |
 | 回退表格不改 | 无任务（不碰 `format_*_status` 调用） |
 | README | T9 |
 | 不改写盘 / InputEvent 变体 | 全局 |

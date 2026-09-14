@@ -9,6 +9,7 @@
 - `2026-09-11-tui-mcps-skills-overlay-design.md` 的**展示形态**（§4 卡片叠层、`allocate_screen` 占底卡槽、标题里塞快捷键）。斜杠解析、调用预检、Space 写盘、busy、回退表格、InputEvent 仍以那份为准。
 - `2026-09-11-tui-resume-picker-polish-design.md` 的**展示形态**（8 行底卡）。相对时间、只搜标题、`j`/`k` 不进查询、`d` 再 `y` 删除其它会话，仍以那份为准。
 - `/help` 目前是同一套 8 行卡；本文件把它一并改成浮窗。命令列表来源仍是 `help_overlay_rows`。
+- 2026-09-14 审核后锁定：Skills 分组在 `session_ui` 快照写入组枚举（不在 TuiView 猜 `user_dir`）；列表必须有滚动偏移；`overlay.selected` 不再表示当前可见行；四窗 setter 互斥；Ctrl+C 关掉全部四张（含 `/mcps` `/skills`）。
 
 ## 1. 目标与非目标
 
@@ -49,23 +50,25 @@
 
 ```text
 tui/modal_window.rs   chrome：居中、Clear、圆角边框、标题、[X]、底栏
-tui/modal_list.rs     内容：搜索栏、可折叠组头、可选中行、滚动
-session_ui            仍推数据快照（Skill / MCP / resume / help）
-TuiView               持有 chrome + 列表视图状态
-extensions_ui         纯函数：分组、过滤、空态文案（供单测，不依赖 ratatui）
+tui/modal_list.rs     查询、折叠、可见行、滚动偏移、选中钳位
+session_ui            数据快照；Skills 条目在此写入组枚举
+TuiView               持有 chrome + 一份列表视图状态；四窗 setter 互斥
+extensions_ui         纯函数：分组枚举、分类、组头文案（不依赖 ratatui）
 ```
 
 **Chrome** 每帧根据配置画框，返回 content 矩形给列表。无 Tab 栏。不处理业务键。
 
-**列表** 把「组 + 行」画进 content：第一行搜索栏，其余是扁平可见行（组头 + 未折叠且命中过滤的叶子）。选中下标是可见行下标，不是数据下标。
+**列表** 把「组 + 行」画进 content：第一行搜索栏，其余是扁平可见行（组头 + 未折叠且命中过滤的叶子）。选中下标是可见行下标，不是数据下标。可见行数超过 content 高度时滚动，选中行始终落在窗口内；右侧画滚动条（与今日卡相同的 thumb/track，高度跟 content 而不是 8 行）。
 
 **快照 vs 视图状态：**
 
 | 在 session_ui 快照里 | 只在 TuiView 里 |
 | --- | --- |
-| Skill 行 / 诊断、MCP 服务器与工具、resume 条目（含 mtime）、help 的 session id | `query`、折叠组集合、滚动偏移、选中身份 |
+| Skill 行（含组枚举）/ 诊断、MCP 服务器与工具、resume 条目（含 mtime）、help 的 session id | `query`、折叠组集合、滚动偏移、选中身份（可见行） |
 
-打开一张窗：清空另外三张浮窗，并关掉 copy / status / model / rename / queue / slash / `@`（与今日「一张操作叠层」相同）。权限 / delete / rewind 确认仍优先：出现时**不画**浮窗，状态可仍开着；它们收下键盘。`/new` `/clear` `/resume` 换会话、`/delete` 确认、rewind 成功：关掉全部浮窗。
+`McpsOverlay.selected` / `SkillsOverlay.selected` / `HelpOverlay.selected` **不再表示当前可见行**。键盘、滚轮、绘制、Enter/Space/`r`/`d` 只读 `ModalListState`。快照里的 `selected` 可留着给旧测试编译，导航不得再 `move_list_selection(&mut overlay.selected, overlay.items.len())`。
+
+打开一张窗：清空另外三张浮窗，并关掉 copy / status / model / rename / queue / slash / `@`（与今日「一张操作叠层」相同）。四个 `set_*` 都必须互斥：`set_skills_overlay(Some)` 清 picker/help/mcps，`set_session_picker(Some)` 清 mcps/skills/help，反之亦然。权限 / delete / rewind 确认仍优先：出现时**不画**浮窗，状态可仍开着；它们收下键盘。`/new` `/clear` `/resume` 换会话、`/delete` 确认、rewind 成功：关掉全部浮窗。Ctrl+C 关掉全部四张（含今日漏掉的 mcps/skills）并仍发 `CtrlC`。
 
 同一时刻最多一张浮窗。后打开的取代先打开的。
 
@@ -121,13 +124,16 @@ extensions_ui         纯函数：分组、过滤、空态文案（供单测，�
 - 匹配：大小写无关子串。
 - Backspace：删一个 Unicode 标量；已空则无操作（不关窗）。
 - 粘贴：写入 query（去掉控制字符），与今日 Resume 相同。
-- 查询变化后：选中钳到仍可见的同一身份；身份消失则钳到最近可见行。可见为空时 `selected = 0`，Enter / 动作键对叶子为空操作。
+- 查询变化后：选中钳到仍可见的同一身份。身份消失时：若该行的组头还在，选组头；否则选最近可见行。可见为空时 `selected = 0`，Enter / 动作键对叶子为空操作。
+- 清查询后折叠集恢复：若当前叶子所在组被折上，选中落到该组头（与「折叠掉当前叶子所在组」同一条规则）。
 
 **谁进查询、谁不进：**
 
 | | 进查询 | 不进查询（动作） |
 | --- | --- | --- |
 | 四窗共用 | 未列出的无修饰可打印字符、Backspace、粘贴 | `↑` `↓` PageUp/PageDown、`Enter`、`Esc`、组头上的 `←` `→` `h` `l` |
+
+PageUp/PageDown 的步长是**当前列表可视行数**（content 里搜索栏/字幕之下的高度），不是旧卡的 8。
 | Skills | `j` `k`（当叶子） | Space（开关）、`r`/`R`（重扫） |
 | MCP | `j` `k`、Space（吞掉，不进查询也不开关） | `r`/`R`（重连） |
 | Resume | Space（标题里有空格）、`h` `l`（当叶子） | `j` `k`（移动）、`d`、武装时的 `y` `n` |
@@ -164,7 +170,7 @@ extensions_ui         纯函数：分组、过滤、空态文案（供单测，�
 
 组顺序：`Project` → `User` → `Config` → `Diagnostics`。名词：`skill` / `skills`（`n==1` 用单数）；Diagnostics 用 `Diagnostics (n)`，不加 skill。
 
-分类发生在 **session_ui 组快照时**（视图不重解析路径），按 `Path` 比较，不要对 `display()` 字符串做后缀：
+分类发生在 **session_ui 组快照时**，写入每条 Skill 的组枚举。视图只读快照，不调用 `classify_skill_source`，不读 `NANOBUILD_HOME`。`open_skills_overlay` / `build_skills_overlay` 使用 `SessionWiring.skill_user_dir` 与 `skill_home`（与发现层同一份，不是 `dirs::home_dir()` 再猜一遍）。按 `Path` 比较，不要对 `display()` 字符串做后缀：
 
 | 组 | 规则（先匹配先生效） |
 | --- | --- |
@@ -286,8 +292,8 @@ busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 �
 
 ```text
 modal_window.rs    几何、Clear、圆角框、标题、[X]、底栏；返回 content Rect
-modal_list.rs      搜索栏、组头、叶子、滚动条；视图状态
-extensions_ui.rs   纯函数：skill 分组、mcp 分组、resume 时间桶、过滤、组文案
+modal_list.rs      查询、折叠、可见行、滚动偏移、选中钳位
+extensions_ui.rs   纯函数：skill 分组、mcp 分组、resume 时间桶、组文案
 session_ui.rs      快照仍是 McpsOverlay / SkillsOverlay / SessionPickerEntry / HelpOverlay
 TuiView            四窗互斥、键鼠、把动作变成现有 InputEvent
 card.rs            这四张不再贡献 slash_rows
@@ -295,7 +301,9 @@ card.rs            这四张不再贡献 slash_rows
 
 `SessionView` 方法签名保持：`set_mcps_overlay` / `set_skills_overlay` / `set_help_overlay` 返回 bool；`set_session_picker` 仍推 resume 列表。`TuiView` 返回 true 并画浮窗。假视图仍 false / 忽略。
 
-Skills 快照给每条 Skill 带上分组（或带上可分类的 `source` + 由 session_ui 写入的组枚举）。推荐在组快照时写入枚举，避免视图猜 `user_dir`。Resume 快照带 `modified`。MCP 组由 `McpServerStatus` 纯函数得出，不必改快照。
+Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（诊断仍是 `Diagnostic(...)`，组固定 `Diagnostics`）。`build_skills_overlay(skills, diagnostics, selected_key, user_dir, home)` 调用 `classify_skill_source`。Resume 快照带 `modified`。MCP 组由 `McpServerStatus` 纯函数得出，不必改快照。
+
+`set_*` 刷新语义：`None → Some` 重置 `ModalListState`（空 query、全展开、`fresh`）；`Some → Some` 保留 query / 折叠 / 滚动，按 identity 保住选中（含 Resume 删除后的重列）。
 
 `InputEvent` 不新增：仍是 `SkillsReload`、`SkillsToggle { name }`、`McpsReconnect { server }`、`Line("/skills <name>")`、`ResumeSession`、`DeleteListedSession`、`CtrlC`。
 
@@ -315,10 +323,11 @@ Skills 快照给每条 Skill 带上分组（或带上可分类的 `source` + 由
 **Chrome / 布局**
 
 - Skills/MCP/Help 使用 large 几何，Resume 使用 medium；居中；`Clear` 后背后单元格不透出
-- 标题、`[X]`、底栏文案
+- 标题、`[X]`、底栏文案；底栏过窄时折行，不裁掉最后一项
 - 这四张开着时 `slash_rows == 0`，transcript 高度与无卡相同
 - 宽 `< 20` 或高 `< 6` 不画，状态仍开
 - 权限卡开着不画浮窗
+- 可见行超过 content 时滚动，选中行始终在窗口内
 
 **分组（纯函数）**
 
@@ -337,22 +346,24 @@ Skills 快照给每条 Skill 带上分组（或带上可分类的 `source` + 由
 - Resume 空格进查询；Skills 空格开关
 - 叶子 `h` 进查询；组头 `h` 折叠
 - Esc：Resume 先解除删除 → 清查询 → 关窗
-- 查询非空时折叠被忽略；清查询后恢复
+- 查询非空时折叠被忽略；清查询后恢复；若当前叶子所在组被折上，选中落到该组头
 - 无命中画 `No matches`，Enter 无 `InputEvent`
 
 **键位（TuiView）**
 
 - Enter / Space / `r` / Resume `d` `y` 发出与今日相同的 `InputEvent`
 - 组头 Enter 不调用 Skill、不恢复会话、不展开 MCP 工具
-- 点 `[X]` 关窗无事件；点窗外不关、不选中工具
-- Ctrl+C 关窗并发 `CtrlC`
+- 点 `[X]` 关窗无事件；点窗外不关、不选中工具；点行只选中（MCP 工具行不可点选）
+- Ctrl+C 关掉 help/mcps/skills/picker 并发 `CtrlC`
+- 打开 Skills 时 Resume 关掉（反向亦然）
 - `/new` 后浮窗关闭
 
 **刷新**
 
 - reload 后按 name 保住选中与 query
 - MCP reconnect 后保住 server name 与工具展开集
-- Resume 删光关窗
+- Resume 删除后 `Some → Some` 按 path 保住选中与 query；删光关窗
+- `{user_dir}/skills` 的 Skill 出现在 User 组（`build_skills_overlay` 传入 user_dir，不是 TuiView 猜环境变量）
 
 **回退**
 
@@ -382,6 +393,8 @@ Skills 快照给每条 Skill 带上分组（或带上可分类的 `source` + 由
 | W11 | `[X]` 关窗；点窗外不关 |
 | W12 | 窄于 20 列或矮于 6 行不画，Esc 仍关 |
 | W13 | 回退视图仍是表格；TUI 不 dump 目录 |
+| W14 | 列表超过 content 时滚动，选中行可见；Page 步长为可视行数 |
+| W15 | `{user_dir}/skills` 在 User 组（快照写入，不靠 TuiView 猜环境） |
 
 未验证：真实 MCP 登录、手工极窄终端观感（与既有 overlay spec 相同）。
 
