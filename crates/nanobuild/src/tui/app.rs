@@ -1500,7 +1500,7 @@ impl TuiView {
         let new = visible_rows(&groups, &self.modal_list);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.mcps_list_view_rows();
-        ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+        ensure_mcps_visible(&mut self.modal_list, &new, &overlay, list_view_rows);
     }
 
     fn resume_list_view_rows(&self) -> usize {
@@ -1621,22 +1621,22 @@ impl TuiView {
         let event = match key.code {
             KeyCode::Up => {
                 move_selection(&mut self.modal_list, &old, -1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
                 None
             }
             KeyCode::Down => {
                 move_selection(&mut self.modal_list, &old, 1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
                 None
             }
             KeyCode::PageUp => {
                 move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
                 None
             }
             KeyCode::PageDown => {
                 move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
                 None
             }
             KeyCode::Left | KeyCode::Char('h' | 'H') => {
@@ -1676,6 +1676,9 @@ impl TuiView {
                 }
                 Some(VisibleRow::Leaf { .. }) => {
                     self.toggle_mcps_expanded();
+                    if let Some(overlay) = self.mcps.as_ref() {
+                        ensure_mcps_visible(&mut self.modal_list, &old, overlay, list_view_rows);
+                    }
                     None
                 }
                 None => None,
@@ -1707,7 +1710,7 @@ impl TuiView {
         if query_changed || fold_changed {
             let new = visible_rows(&groups, &self.modal_list);
             retain_selection(&mut self.modal_list, &old, &new);
-            ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+            ensure_mcps_visible(&mut self.modal_list, &new, &overlay, list_view_rows);
         }
         event
     }
@@ -2111,7 +2114,7 @@ impl TuiView {
         sync_selection(&mut self.modal_list, &rows);
         move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.mcps_list_view_rows();
-        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+        ensure_mcps_visible(&mut self.modal_list, &rows, &overlay, list_view_rows);
     }
 
     fn move_skills_selection(&mut self, delta: i32) {
@@ -4910,7 +4913,9 @@ impl SessionView for TuiView {
             let new_rows = visible_rows(&new_groups, &self.modal_list);
             retain_selection(&mut self.modal_list, &old_rows, &new_rows);
             let list_view_rows = self.mcps_list_view_rows();
-            ensure_visible(&mut self.modal_list, new_rows.len(), list_view_rows);
+            if let Some(overlay) = self.mcps.as_ref() {
+                ensure_mcps_visible(&mut self.modal_list, &new_rows, overlay, list_view_rows);
+            }
         }
         self.dirty = true;
         true
@@ -5767,6 +5772,69 @@ fn mcp_group_from_id(group_id: &str) -> McpModalGroup {
     }
 }
 
+fn mcp_expanded_tool_lines(overlay: &McpsOverlay, item_id: &str) -> usize {
+    if !overlay.expanded.contains(item_id) {
+        return 0;
+    }
+    overlay
+        .servers
+        .iter()
+        .find(|server| server.name == item_id)
+        .map(|server| server.tools.len().max(1))
+        .unwrap_or(0)
+}
+
+fn mcp_row_visual_height(row: &VisibleRow, overlay: &McpsOverlay) -> usize {
+    match row {
+        VisibleRow::Header { .. } => 1,
+        VisibleRow::Leaf { item_id, .. } => 1 + mcp_expanded_tool_lines(overlay, item_id),
+    }
+}
+
+fn mcp_visual_offset(
+    rows: &[VisibleRow],
+    overlay: &McpsOverlay,
+    from: usize,
+    index: usize,
+) -> usize {
+    let end = index.min(rows.len());
+    if end <= from {
+        return 0;
+    }
+    rows[from..end]
+        .iter()
+        .map(|row| mcp_row_visual_height(row, overlay))
+        .sum()
+}
+
+fn ensure_mcps_visible(
+    state: &mut ModalListState,
+    rows: &[VisibleRow],
+    overlay: &McpsOverlay,
+    view_rows: usize,
+) {
+    if view_rows == 0 || rows.is_empty() {
+        state.scroll = 0;
+        return;
+    }
+    let selected = state.selected.min(rows.len() - 1);
+    if mcp_visual_offset(rows, overlay, 0, rows.len()) <= view_rows {
+        state.scroll = 0;
+        return;
+    }
+    if selected < state.scroll {
+        state.scroll = selected;
+    }
+    let needed = mcp_row_visual_height(&rows[selected], overlay).min(view_rows);
+    while state.scroll < selected {
+        let offset = mcp_visual_offset(rows, overlay, state.scroll, selected);
+        if offset.saturating_add(needed) <= view_rows {
+            break;
+        }
+        state.scroll = state.scroll.saturating_add(1);
+    }
+}
+
 fn render_mcps_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
@@ -5833,8 +5901,10 @@ fn render_mcps_modal(
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
-    ensure_visible(list, rows.len(), view_rows);
-    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    ensure_mcps_visible(list, &rows, overlay, view_rows);
+    let visual_n = mcp_visual_offset(&rows, overlay, 0, rows.len());
+    let visual_selected = mcp_visual_offset(&rows, overlay, 0, list.selected);
+    let thumb = scrollbar_thumb(visual_selected, visual_n, view_rows);
     let inner_w = if thumb.is_some() {
         list_area.width.saturating_sub(1) as usize
     } else {
@@ -14487,6 +14557,56 @@ Untracked files:
             v.modal_row_hits.len(),
             2,
             "tool lines must not be modal_row_hits\n{:?}",
+            v.modal_row_hits
+        );
+    }
+
+    #[test]
+    fn mcps_overlay_expanded_tools_keep_selection_visible() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let tools: Vec<String> = (0..8).map(|i| format!("tool-{i}")).collect();
+        assert!(v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![
+                McpsOverlayRow {
+                    name: "alpha-mcp".into(),
+                    status: McpServerStatus::Ready,
+                    tool_count: tools.len(),
+                    last_error: None,
+                    tools,
+                },
+                McpsOverlayRow {
+                    name: "omega-mcp".into(),
+                    status: McpServerStatus::Ready,
+                    tool_count: 1,
+                    last_error: None,
+                    tools: vec!["omega-tool".into()],
+                },
+            ],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "alpha-mcp"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "omega-mcp"),
+            "second server must stay in the visual window after expanding tools\n{}",
+            v.test_backend()
+        );
+        let y = find_row(&v, "omega-mcp").expect("omega-mcp row");
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert!(
+            y >= popup.y && y < popup.bottom(),
+            "omega-mcp y={y} outside popup {popup:?}\n{}",
+            v.test_backend()
+        );
+        assert!(
+            v.modal_row_hits
+                .iter()
+                .any(|(idx, _)| *idx == v.modal_list.selected),
+            "selected leaf must be painted\n{:?}",
             v.modal_row_hits
         );
     }
