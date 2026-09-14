@@ -9916,7 +9916,19 @@ mod tests {
     #[test]
     fn modal_close_button_mouse_up_does_not_steal_focus() {
         let mut v = TuiView::headless_for_test(80, 24);
-        fill_users(&mut v, 20);
+        seed_clickable_bash(&mut v);
+        // Pack extra collapsed bash headers so one shares the modal top-border
+        // row with [X]. rebuild_hits still records those rects under the popup.
+        for i in 0..24 {
+            finish_view_tool(
+                &mut v,
+                &format!("close-pad-{i}"),
+                "bash",
+                &format!("echo close-pad-{i}"),
+            );
+            let id = v.transcript.entries().last().expect("padded tool").id();
+            v.transcript.set_collapsed(id, true);
+        }
         assert!(v.set_help_overlay(Some(HelpOverlay {
             session_id: "sess-1".into(),
             selected: 0,
@@ -9924,11 +9936,25 @@ mod tests {
         let _ = v.draw();
         let close = v.modal_chrome.close_button_rect.expect("close");
         let (col, row) = (close.x + 2, close.y);
+        let click = Position::new(col, row);
+        let &(target, hit) = v
+            .header_hits
+            .iter()
+            .find(|(_, rect)| rect.contains(click) || rect.intersects(close))
+            .expect("tool header must overlap [X] so a leak would steal focus / toggle collapse");
+        assert_eq!(hit.y, close.y, "header under [X] (y={})", close.y);
+        let id = target.entry_id();
+        let collapsed_before = v.member_collapsed(id);
         assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
         assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
         assert!(v.help.is_none());
         assert_eq!(v.focus, Focus::Input);
         assert!(v.selection.is_none());
+        assert_eq!(
+            v.member_collapsed(id),
+            collapsed_before,
+            "closing [X] must not fold the overlapping tool header"
+        );
     }
 
     #[test]
