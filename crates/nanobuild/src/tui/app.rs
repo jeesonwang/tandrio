@@ -5651,7 +5651,7 @@ fn render_mcps_modal(
     overlay: &McpsOverlay,
 ) {
     let cfg = ModalWindowConfig {
-        title: "MCP",
+        title: "MCP servers",
         shortcuts: MCPS_MODAL_SHORTCUTS,
         sizing: ModalSizing::large(),
     };
@@ -13863,7 +13863,7 @@ Untracked files:
         assert!(v.set_mcps_overlay(Some(overlay)));
         let _ = v.draw();
         assert!(v.card_layout.is_none(), "mcp must not use the 8-row card");
-        assert!(buffer_has(&v, "MCP"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "MCP servers"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Ready"), "{}", v.test_backend());
         assert!(buffer_has(&v, "docs"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Needs attention"), "{}", v.test_backend());
