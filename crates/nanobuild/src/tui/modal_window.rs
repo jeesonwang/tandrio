@@ -34,6 +34,7 @@ pub struct ModalSizing {
     pub h_pad: u16,
     pub v_pad: u16,
     pub footer_lines: u16,
+    pub fill: bool,
 }
 
 impl ModalSizing {
@@ -46,6 +47,7 @@ impl ModalSizing {
             h_pad: 2,
             v_pad: 2,
             footer_lines: 2,
+            fill: false,
         }
     }
 
@@ -58,6 +60,20 @@ impl ModalSizing {
             h_pad: 2,
             v_pad: 1,
             footer_lines: 2,
+            fill: false,
+        }
+    }
+
+    pub fn full() -> Self {
+        Self {
+            width_pct: 1.0,
+            max_width: u16::MAX,
+            min_width: 20,
+            v_margin: 1,
+            h_pad: 2,
+            v_pad: 1,
+            footer_lines: 2,
+            fill: true,
         }
     }
 }
@@ -85,6 +101,12 @@ pub struct ModalContentArea {
 }
 
 pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
+    if sizing.fill {
+        return (
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+    }
     let max_width = area.width.saturating_sub(4).min(sizing.max_width);
     let preferred_width = (area.width as f32 * sizing.width_pct) as u16;
     let modal_width = preferred_width
@@ -742,6 +764,53 @@ mod tests {
         .unwrap();
         let popup = state.popup_area.expect("popup");
         assert_eq!(popup.x, (100 - 90) / 2);
+    }
+
+    #[test]
+    fn full_fills_terminal_minus_one_cell_gutter() {
+        let area = Rect::new(0, 0, 100, 40);
+        let (w, h) = compute_modal_dims(area, &ModalSizing::full());
+        assert_eq!((w, h), (98, 38));
+        let (lw, lh) = compute_modal_dims(area, &ModalSizing::large());
+        assert_eq!((lw, lh), (90, 26));
+        let mut state = ModalWindowState::new();
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            let cfg = ModalWindowConfig {
+                title: "Resume session",
+                shortcuts: &["↑/↓ nav", "Esc close"],
+                sizing: ModalSizing::full(),
+            };
+            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+        })
+        .unwrap();
+        let popup = state.popup_area.expect("popup");
+        assert_eq!(popup, Rect::new(1, 1, 98, 38));
+    }
+
+    #[test]
+    fn full_does_not_lift_width_with_medium_min_on_narrow_terminal() {
+        let area = Rect::new(0, 0, 40, 24);
+        let (w, h) = compute_modal_dims(area, &ModalSizing::full());
+        assert_eq!((w, h), (38, 22));
+        let mut state = ModalWindowState::new();
+        let mut term = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            let cfg = ModalWindowConfig {
+                title: "Resume session",
+                shortcuts: &["Esc close"],
+                sizing: ModalSizing::full(),
+            };
+            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+        })
+        .unwrap();
+        let popup = state.popup_area.expect("popup");
+        assert_eq!(popup.x, 1);
+        assert_eq!(popup.y, 1);
+        assert_eq!(popup.width, 38);
+        assert_ne!(popup.width, 40);
     }
 
     #[test]
