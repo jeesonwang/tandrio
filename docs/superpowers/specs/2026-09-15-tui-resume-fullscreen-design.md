@@ -134,7 +134,7 @@ height = area.height.saturating_sub(2)
 - 展开非首条：`scroll == selected`；列表第一行是该标题，不是它上面的会话。即使随后又走了绘制/`ensure_visible` 路径，scroll 仍不是 0。
 - 详情行数 > 剩余高度：底边裁切；`SessionPickerState` 无 `detail_scroll` 字段；`↑`/`↓`/滚轮只改 `selected`。
 - 短详情：下一条标题仍画在详情后面。
-- 3 条会话、展开后绘制行 > `view_rows`：不因详情而出现滚动条，列表右缘不让出 gutter。
+- 3 条会话、展开后绘制行 > `view_rows`：不因详情而出现滚动条，列表右缘不让出 gutter。不要用 `80×24` 做这条：`full()` 后 list 约 15 行，3 条 + 空预览详情（约 8 行）仍 ≤ `view_rows`，`painted_total` 也不会出滑块。短终端（例如 `80×16`，`full()` list 约 7 行）才能让「详情把 painted 行撑过窗口」和「叶子数不够出条」分开。
 - 20 条会话：有滚动条，thumb 跟 `selected` 走；展开不把 thumb 算法换成详情行数。
 - 底栏在展开前后都是 `↑/↓ nav`，没有 `scroll`。
 - 既有：`→` 后有 `Session:` / `Created:` / `Conversation:`；`←` 消失；Enter `ResumeSession`；点详情 `group_id: None`；`e`/`h`/`l` 进查询；6 条消息；过滤不清 expanded。

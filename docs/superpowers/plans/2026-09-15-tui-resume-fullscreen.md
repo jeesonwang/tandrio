@@ -264,8 +264,12 @@ git commit -m "feat(tui): size the resume modal to the full terminal"
     - `pin_selected_title == true`：`list.scroll = list.selected.min(n_rows.saturating_sub(1))`（`n_rows==0` 则 0）。**不要**调用 `ensure_visible`。
     - 否则：`ensure_visible(list, n_rows, view_rows)`。
   - `render_resume_modal`：`ensure_visible` 换成 `resume_sync_scroll(..., resume_pin_selected_title(...))`。滚动条 `scrollbar_thumb(list.selected, rows.len(), view_rows)`，不要 `rows.len() + detail_lines.len()`。有 thumb 才把 `inner_w` 减 1。
-  - `handle_session_picker_key` 里 `↑↓`/`j k`/Page、以及 `move_resume_selection`（滚轮）：`ensure_visible` 换成同一条 `resume_sync_scroll`。`←`/`→` 展开/折叠之后也要调（用**当前** `self.session_picker`，不要用函数开头那份 clone）。
-- 底栏文案不改。
+  - Resume 每一处 `ensure_visible` 都换成同一条 `resume_sync_scroll`（用**当前** `self.session_picker` 和**当前**可见行，不要用 `handle_session_picker_key` 开头那份 clone）：
+    - `handle_session_picker_key`：`↑↓`/`j k`/Page（`old`）；`query_changed || fold_changed` 之后（`new`）；`←`/`→` 在 `collapse_selected_resume_session` / `expand_selected_resume_session` 之后
+    - `move_resume_selection`（滚轮）
+    - `push_resume_query_chars`
+    - `set_session_picker` 的 Some→Some 刷新
+- 底栏文案不改。不要改 Skills/MCP/Help 的 `ensure_visible`。
 
 - [ ] **Step 1: 写失败单测**
 
@@ -298,7 +302,9 @@ git commit -m "feat(tui): size the resume modal to the full terminal"
             picker_entry("/tmp/b.jsonl", "Beta session title", "2h ago"),
             picker_entry("/tmp/c.jsonl", "Gamma session title", "3h ago"),
         ];
-        let mut v = TuiView::headless_for_test(80, 24);
+        // 80×16 + full() → list view_rows ≈ 7. 3 titles + ~8 empty-preview
+        // detail lines ≈ 11 > 7, so painted_total would show a thumb.
+        let mut v = TuiView::headless_for_test(80, 16);
         v.set_session_picker(Some(&entries));
         let _ = v.draw();
         assert!(!buffer_has(&v, "█"), "collapsed 3 rows need no thumb\n{}", v.test_backend());
@@ -335,7 +341,7 @@ git commit -m "feat(tui): size the resume modal to the full terminal"
 
 Run: `cargo test -p nanobuild --lib --offline resume_expand_pins_selected_title_to_top resume_expand_does_not_add_scrollbar_gutter_for_three_sessions resume_scrollbar_follows_leaf_index_when_many_sessions -- --nocapture`
 
-Expected: FAIL。今日每帧 `ensure_visible` 在 `n <= view` 时把 `scroll` 打回 0，`Pin0` 仍在；展开用 `painted_total` 算 thumb，3 条带长详情可能出现 `█`。
+Expected: FAIL。今日每帧 `ensure_visible` 在 `n <= view` 时把 `scroll` 打回 0，`Pin0` 仍在；`80×16` 上 3 条 + 空预览详情的 `painted_total` > `view_rows`，展开后出现 `█`。
 
 - [ ] **Step 3: 最小实现**
 
@@ -400,9 +406,14 @@ fn resume_sync_scroll(
 
 删掉 `painted_total`。
 
-`handle_session_picker_key` 里四处 `ensure_visible(&mut self.modal_list, old.len(), list_view_rows)`（Up/Down/PageUp/PageDown）改成先算 pin（用**当前** `self.session_picker` 和 `old`），再 `resume_sync_scroll`。`Left`/`Right` 在 `collapse_selected_resume_session` / `expand_selected_resume_session` 之后同样调用（此时 expanded 已变，必须读 `self.session_picker`）。
+把 Resume 路径上每一处 `ensure_visible` 换成 `resume_sync_scroll`（先 `resume_pin_selected_title`）：
 
-`move_resume_selection` 末尾同样换掉 `ensure_visible`（滚轮走这里）。
+- `handle_session_picker_key`：Up/Down/Page 用 `old`；`query_changed || fold_changed` 用 `new`；`Left`/`Right` 在 collapse/expand **之后**调用（expanded 已变，必须读 `self.session_picker`，不要用函数开头那份 clone）
+- `move_resume_selection`
+- `push_resume_query_chars`（`new`）
+- `set_session_picker` 的 Some→Some 刷新（`new_rows`）
+
+不要改 Help/Skills/MCP 的 `ensure_visible`。
 
 README.md 把
 
@@ -452,7 +463,8 @@ git commit -m "feat(tui): pin expanded resume titles and scrollbar to session ro
 | `resume_list_view_rows` 用 `full()`，Page 步长变大 | T2 |
 | 点 1 格边关窗 | T2（既有 outside 测 + 新测 `(0,20)`） |
 | 选中且展开：`scroll = selected`，禁止 `ensure_visible` | T3 |
-| 滚动条 / gutter 只看叶子数 | T3 |
+| 滚动条 / gutter 只看叶子数（3 条用 `80×16` 才能 RED） | T3 |
+| Resume 所有 `ensure_visible`（含 query / 滚轮 / Some→Some）走 pin | T3 |
 | 无 `detail_scroll`；`↑↓`/滚轮只换会话 | T3 + 既有测 |
 | README 近全屏 | T3 |
 | 字段 / `←→` / Enter / `e` 进查询 | 不改代码；T3 回归既有测 |
