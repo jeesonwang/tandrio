@@ -7,7 +7,7 @@ use protocol::{ConversationItem, SessionMetaItem, UserItem};
 const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
 const SESSION_PREVIEW_MAX_LINES: usize = 64;
 pub const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
-pub const TRANSCRIPT_PREVIEW_MAX_MESSAGES: usize = 6;
+pub const TRANSCRIPT_PREVIEW_MAX_LINES: usize = 6;
 pub const TRANSCRIPT_PREVIEW_SCAN_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +131,28 @@ pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
     })
 }
 
+fn append_transcript_preview_text(
+    lines: &mut Vec<TranscriptPreviewLine>,
+    speaker: TranscriptSpeaker,
+    text: &str,
+) {
+    let remaining = TRANSCRIPT_PREVIEW_MAX_LINES.saturating_sub(lines.len());
+    if remaining == 0 {
+        return;
+    }
+    lines.extend(
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(remaining)
+            .map(|line| TranscriptPreviewLine {
+                speaker,
+                text: line.to_string(),
+            }),
+    );
+}
+
 pub fn transcript_preview_from_tail(path: &Path) -> std::io::Result<Vec<TranscriptPreviewLine>> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -161,31 +183,24 @@ pub fn transcript_preview_from_tail(path: &Path) -> std::io::Result<Vec<Transcri
     }
     let mut preview = Vec::new();
     for item in items.iter().rev() {
-        let line = match item {
+        match item {
             ConversationItem::User(user) if !item.is_environment_context() => {
-                let text = user.content.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                TranscriptPreviewLine {
-                    speaker: TranscriptSpeaker::User,
-                    text: text.to_string(),
-                }
+                append_transcript_preview_text(
+                    &mut preview,
+                    TranscriptSpeaker::User,
+                    &user.content,
+                );
             }
             ConversationItem::Assistant(assistant) => {
-                let text = assistant.content.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                TranscriptPreviewLine {
-                    speaker: TranscriptSpeaker::Assistant,
-                    text: text.to_string(),
-                }
+                append_transcript_preview_text(
+                    &mut preview,
+                    TranscriptSpeaker::Assistant,
+                    &assistant.content,
+                );
             }
             _ => continue,
-        };
-        preview.push(line);
-        if preview.len() == TRANSCRIPT_PREVIEW_MAX_MESSAGES {
+        }
+        if preview.len() == TRANSCRIPT_PREVIEW_MAX_LINES {
             break;
         }
     }
@@ -631,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_preview_from_tail_returns_last_six_messages() {
+    fn transcript_preview_from_tail_returns_last_six_source_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
         let mut lines = vec![
@@ -664,6 +679,74 @@ mod tests {
         assert_eq!(preview[5].speaker, TranscriptSpeaker::User);
         assert_eq!(preview[0].text, "assistant-2");
         assert_eq!(preview[0].speaker, TranscriptSpeaker::Assistant);
+    }
+
+    #[test]
+    fn transcript_preview_from_tail_keeps_last_six_source_lines_of_one_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut body = String::new();
+        for i in 1..=20 {
+            if i == 10 {
+                body.push('\n');
+            }
+            body.push_str(&format!("line-{i:02}\n"));
+        }
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::assistant(body, Vec::new())),
+            ],
+        );
+        let preview = transcript_preview_from_tail(&path).expect("preview");
+        let texts: Vec<&str> = preview.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["line-15", "line-16", "line-17", "line-18", "line-19", "line-20"],
+            "{preview:?}"
+        );
+        assert!(
+            preview
+                .iter()
+                .all(|line| line.speaker == TranscriptSpeaker::Assistant && !line.text.contains('\n')),
+            "{preview:?}"
+        );
+    }
+
+    #[test]
+    fn transcript_preview_from_tail_fills_line_budget_across_two_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let older = (1..=10)
+            .map(|i| format!("old-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::assistant(older, Vec::new())),
+                item_line(ConversationItem::user("new-a\n\nnew-b")),
+            ],
+        );
+        let preview = transcript_preview_from_tail(&path).expect("preview");
+        let texts: Vec<&str> = preview.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["old-07", "old-08", "old-09", "old-10", "new-a", "new-b"],
+            "{preview:?}"
+        );
+        assert_eq!(preview[4].speaker, TranscriptSpeaker::User);
+        assert_eq!(preview[5].speaker, TranscriptSpeaker::User);
+        assert!(
+            preview[..4]
+                .iter()
+                .all(|line| line.speaker == TranscriptSpeaker::Assistant),
+            "{preview:?}"
+        );
     }
 
     #[test]

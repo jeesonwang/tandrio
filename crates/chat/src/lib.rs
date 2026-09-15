@@ -27,7 +27,7 @@ pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview, session_file_id,
     session_picker_meta, session_picker_title, transcript_preview_from_tail, SessionPickerMeta,
     TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
-    TRANSCRIPT_PREVIEW_MAX_MESSAGES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
+    TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
 
