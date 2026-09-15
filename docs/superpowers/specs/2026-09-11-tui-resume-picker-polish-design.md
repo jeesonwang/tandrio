@@ -3,8 +3,8 @@
 日期：2026-09-11  
 状态：已实现；展示形态被后续规格取代  
 范围：`/resume` 叠层的副标题、即输即滤、列表内删除。  
-参考：Grok Build session picker（相对时间、substring 过滤、`d` 再 `y`）；Codex resume picker（相对时间、键入即搜）。沿用 nanobuild 现有 8 行卡片叠层，不换成全屏 picker。  
-修订：2026-09-14，展示改为居中浮窗，见 `2026-09-14-tui-modal-window-design.md`。相对时间（折叠行右侧短串）、只搜标题、`j`/`k` 不进查询、`d` 再 `y` 删除其它会话、删空文案，本文仍有效。2026-09-15：时间分组（Today / This week / Older）以 modal-window spec 为准，不再画组头；会话可 `←`/`→` 展开 Codex 详情块。
+参考：Grok Build session picker（相对时间、substring 过滤、`d` 再 `y`）；Codex resume picker（相对时间、键入即搜）。  
+修订：2026-09-14，展示改为浮窗，见 `2026-09-14-tui-modal-window-design.md`。相对时间（折叠行右侧短串）、只搜标题、`j`/`k` 不进查询、`d` 再 `y` 删除其它会话、删空文案，本文仍有效。2026-09-15：时间分组（Today / This week / Older）以 modal-window spec 为准，不再画组头；会话可 `←`/`→` 展开 Codex 详情块。同日晚：Resume 近全屏、详情不内滚，见 `2026-09-15-tui-resume-fullscreen-design.md`。
 
 ## 1. 目标与非目标
 
@@ -16,7 +16,7 @@
 
 ### 非目标
 
-- 不改成全屏 picker、不分页、不做内容全文搜索、不展开 Recap 卡。
+- 不分页、不做内容全文搜索、不展开 Recap 卡。近全屏浮窗（仍用 nanobuild chrome，不是 Codex 无边框 picker）见 fullscreen spec。
 - 不在副标题里显示 cwd / branch / model / token。
 - 不从列表删除当前会话（本来就不在列表里）。
 - 不批量 GC 历史 Untitled（仍只藏不删）。
