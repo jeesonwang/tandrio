@@ -12,7 +12,7 @@
 - 2026-09-14 审核后锁定：Skills 分组在 `session_ui` 快照写入组枚举（不在 TuiView 猜 `user_dir`）；列表必须有滚动偏移；`overlay.selected` 不再表示当前可见行；四窗 setter 互斥；Ctrl+C 关掉全部四张（含 `/mcps` `/skills`）。
 - 2026-09-14 方案 B：四窗共用 2 列符号槽（组头 `›`/`⌄`，不可折叠叶子未选中两个空格、选中 `›`）；选中叶子标题 `BRANCH` + `SELECT_BG`；点 `popup_area` 外关窗。不再画浮窗列表 `◆`。
 - 2026-09-15 方案 A：未选中叶子标题、未选中组头标题用 `FG` `#E6E6E6`（组头仍 bold）。`DIM` `#6A6A6A` 只留给右侧栏、开合符、搜索栏、底栏、边框。选中行不变。不新增色值。
-- 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。
+- 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。同日补锁：Conversation「6」是消息条数、展开按绘制高度命中/滚动、jsonl 尾扫 1 MiB、`metadata.created()` 失败画 `-`。
 
 ## 1. 目标与非目标
 
@@ -70,7 +70,7 @@ extensions_ui         纯函数：分组枚举、分类、组头文案、skill �
 
 **Chrome** 每帧根据配置画框，返回 content 矩形给列表。无 Tab 栏。不处理业务键。
 
-**列表** 把「组 + 行」画进 content：搜索栏 → 分割线 → 扁平可见行（组头 + 未折叠且命中过滤的叶子）。Resume 不画组头，可见行全是叶子。选中下标是可见行下标，不是数据下标。可见行数超过列表区高度时滚动，选中行始终落在窗口内；右侧画滚动条（与今日卡相同的 thumb/track）。Resume 展开的详情行算进绘制高度，但不进可见行、不可选。
+**列表** 把「组 + 行」画进 content：搜索栏 → 分割线 → 扁平可见行（组头 + 未折叠且命中过滤的叶子）。Resume 不画组头，可见行全是叶子。选中下标是**可见行**下标（只有可点选的组头/叶子），不是数据下标，也不是绘制行下标。Resume 展开的详情只增加**绘制高度**，不进可见行、不可选。滚动条按绘制行数算 thumb；`ensure_visible` 保证选中标题行在窗口内。点击按绘制 y 命中（见 §5.3 / §7）。
 
 **快照 vs 视图状态：**
 
@@ -153,7 +153,7 @@ PageUp/PageDown 步长是**分割线之下**的列表可视行数。
 - 匹配：大小写无关子串（不是模糊 / 子序列）。`code` 能命中 `code-review`；`cd` 或 `/code` 不能。
 - Backspace：删一个 Unicode 标量；已空则无操作（不关窗）。
 - 粘贴：写入 query（去掉控制字符），与今日 Resume 相同。
-- 查询变化后：选中钳到仍可见的同一身份。身份消失时：若该行的组头还在，选组头；否则选最近可见行。可见为空时 `selected = 0`，Enter / 动作键对叶子为空操作。
+- 查询变化后：选中钳到仍可见的同一身份。身份消失时：若该行的组头还在，选组头；否则选最近可见行。可见为空时 `selected = 0`，Enter / 动作键对叶子为空操作。Resume 的 `expanded` path **不**因过滤而清除：被滤掉时不画详情；该会话重新可见且仍是选中时再画（对齐 Codex 保住 `expanded_thread_id`）。
 - 清查询后折叠集恢复：若当前叶子所在组被折上，选中落到该组头（与「折叠掉当前叶子所在组」同一条规则）。Resume 无组头，清查询后选中仍按 path 钳叶子。
 
 **谁进查询、谁不进：**
@@ -209,7 +209,7 @@ Resume（无组头）：
 
 不可折叠叶子 = Resume 会话（折叠态）、Skills（含诊断）、Help 键位/命令。它们未选中也必须占符号槽，否则标题会顶到组头 `›`/`⌄` 那一列。Resume **不要**做成 MCP 那种未选中也画开合符：未选中永远空槽，只有选中才 `›`/`⌄`（对齐 Codex `selection_marker`）。
 
-MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 列后画工具名，不进 `modal_row_hits`。↑↓ 仍跳过。Resume 详情行同样不可选、不进 hits、↑↓ 跳过。
+MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 列后画工具名，不进 `modal_row_hits`。↑↓ 仍跳过。Resume 详情不是独立可见行，↑↓ 跳过；点击按绘制 y 命中所属叶子（§7），不把详情当成单独 selected。
 
 **右侧栏对齐：**
 
@@ -218,9 +218,9 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 | Resume | 短相对时间（`2h ago`） | 贴右，`DIM` |
 | MCP | 状态与工具数 | 贴右，`DIM` |
 | Help | 说明 | 贴右，`DIM` |
-| Skills | 短路径 + 描述 | **标题块后空 2 格**接着画，不贴窗口右边，`DIM` |
+| Skills（含诊断） | 短路径 + 描述 / kind 文案 | **标题块后空 2 格**接着画，不贴窗口右边，`DIM` |
 
-超宽时省略号截断。未选中标题不用 `DIM`（Skills 关掉的名字除外，见 §5.3）。
+超宽时省略号截断。未选中标题不用 `DIM`（Skills 关掉的名字除外，见 §5.3）。FollowTitle 选中行仍要把行铺到 `width`（`SELECT_BG` 通栏），不要只盖住标题+右栏那一段。
 
 - 搜索栏、底栏、边框、分割线、MCP 不可选工具行、Resume 详情标签与树线仍 `DIM`。不新增主题 token。`[disabled]` 用已有 `ACCENT_ERROR`。
 - 点组头：选中并切换折叠。点叶子：只选中（Resume **不**因此展开）。
@@ -233,7 +233,7 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 - 组头 Space：Skills **不**批量开关；MCP / Help 仍吞掉；Resume 无组头。
 - 组头 `d`（Resume）/ `r`（MCP）：空操作。Skills 的 `r` 仍重扫整个 catalog。
 - 折叠掉当前选中叶子所在组：选中落到该组头。
-- Resume 叶子 `→`：展开当前选中会话（已展开则无操作）。`←`：折叠（已折叠则无操作）。同时只记录一条 `expanded` path。换选中后，详情只画在「当前选中且 path == expanded」的那一行（对齐 Codex `is_selected && expanded_thread_id`）。`e` / Ctrl+E **不**展开。
+- Resume 叶子 `→`：展开当前选中会话（已展开则无操作）。`←`：折叠（已折叠则无操作）。同时只记录一条 `expanded` path。详情只画在「当前选中且 path == expanded」的那一行（对齐 Codex `is_selected && expanded_thread_id`）。换选中后详情隐藏，但 `expanded` 仍保留：再选回来不用再按 `→`。过滤掉该会话也不清 `expanded`。`e` / Ctrl+E **不**展开。
 
 打开时选中**第一组的第一条叶子**（不是组头）。没有叶子则选中第一组头。Resume 选中第一条会话。打开 Resume 时 `expanded = None`。
 
@@ -258,7 +258,7 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 
 `~/.nanobuild/skills` 是 User，不是 Project：必须先比 `user_dir`，不能只看末两段。
 
-叶子行：`name`（关掉则后面跟徽章）+ 短来源（扫描根 `SkillInfo.source`）+ 截断 description。`inner_width < 40`：只画 name（和徽章，若有）。否则来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。路径+描述跟在标题块后空 2 格，**不要**走共用 painter 的贴右逻辑。
+叶子行：`name`（关掉则后面跟徽章）+ 短来源（扫描根 `SkillInfo.source`）+ 截断 description。`inner_width < 40`：只画 name（和徽章，若有）。否则来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。路径+描述跟在标题块后空 2 格，**不要**走共用 painter 的贴右逻辑。诊断行同样 FollowTitle（kind 文案 / message 跟在标题后，不贴右）。
 
 徽章（覆盖 overlay spec §4.2）：
 
@@ -270,7 +270,7 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 `[disabled]` 必须是独立 span，色 `ACCENT_ERROR` `#DC5A64`：
 
 - 未选中：名字 `DIM`，徽章 `ACCENT_ERROR`，符号槽两个空格。
-- 选中：`›` + `SELECT_BG` + 名字 `BRANCH` + bold；徽章仍 `ACCENT_ERROR`（不跟着重色变紫）。
+- 选中：`›` + 通栏 `SELECT_BG` + 名字 `BRANCH` + bold；徽章仍 `ACCENT_ERROR`（不跟着重色变紫）。选中行铺满 `width`。
 
 Space 仍写 `[skills].disabled`，语义仍按 overlay spec §5。诊断 kind 文案、Enter 调用、`r` 重扫仍按 overlay spec §4.2 / §5。诊断行 Enter/Space 仍为空操作。选中组头时 Space 为空操作（不批量开关），`r` 仍重扫整个 catalog。无 Plugin / Bundled。
 
@@ -301,7 +301,7 @@ Enter：组头切换折叠；服务器行切换工具展开（工具行不可选
 | 字段 | 来源 |
 | --- | --- |
 | `id` | 会话文件名 UUID stem（`session_id` 解析失败则展开时 Session 值只画标题） |
-| `created_at` | 第一条非 environment-context 的 User `created_at`（RFC3339）；没有则文件创建时间；再没有则 `None`（画 `-`） |
+| `created_at` | 第一条非 environment-context 的 User `created_at`（RFC3339）；没有则 `std::fs::Metadata::created()`（birth time）；再没有或调用失败则 `None`（画 `-`）。**不要**用 Linux `ctime`（那是变更时间，不是创建时间） |
 | `modified` | 文件 mtime（Updated 与右侧短时间都用它） |
 | `git_branch` | 会话里第一条 environment context 的 `<git_branch>`；没有则 `None`（画 `no branch`） |
 | cwd | 不写进每条也能画：会话按当前 handle cwd 存，Directory 用 `shorten_cwd(cwd, home)` |
@@ -310,7 +310,9 @@ Enter：组头切换折叠；服务器行切换工具展开（工具行不可选
 
 Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其它会话，语义同 resume polish spec。列表仍不含当前会话。
 
-**展开块**对齐 Codex `render_expanded_session_details` + `render_transcript_preview_lines`（`codex-rs/tui/src/resume_picker.rs`）。画在选中标题行下面，前缀树线 `DIM`，标签 `DIM` 左对齐宽度 10，值 `FG`：
+**展开块**对齐 Codex `render_expanded_session_details` + `render_transcript_preview_lines`（`codex-rs/tui/src/resume_picker.rs`）。画在选中标题行下面。详情行**没有** `SELECT_BG`（只有标题行有选中底）。
+
+前缀 4 列 `  │ `（U+2502，两侧空格；最后一条**绘制**行改 `  └ `）。元数据标签 `DIM`、左对齐宽度 **10**，标签和值之间 2 格，值 `FG` 按剩余宽度截断。`Conversation:` 单独一行（`"  │ " + "Conversation:"`），**不**走 10 列标签槽。
 
 ```
   │ Session:    {title} ({id})
@@ -320,18 +322,28 @@ Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其�
   │ Branch:     main
   │
   │ Conversation:
-  │ {预览行}
-  └ {最后一行预览}
+  │ {预览}
+  └ {最后一条绘制行}
 ```
 
 规则：
 
 - Session：有 title 与 id 则 `{title} ({id})`；缺一则画有的那个；都缺画 `-`。
-- Created / Updated：有时间戳则 `{long relative} · {YYYY-MM-DD HH:MM:SS}`。long relative 对齐 Codex `format_relative_time_long`（`now` / `1 minute ago` / `17 minutes ago` / `1 hour ago` / `2 hours ago` / `1 day ago` / `21 days ago`）。绝对时间按 UTC `Naive` 格式化（与 Codex 单测相同），不写时区后缀。缺时间画 `-`。Updated 用 `modified`，没有则回退 `created_at`。
+- Created / Updated：有时间戳则 `{long relative} · {YYYY-MM-DD HH:MM:SS}`。long relative 对齐 Codex `format_relative_time_long`（`now` / `1 minute ago` / `17 minutes ago` / `1 hour ago` / `2 hours ago` / `1 day ago` / `21 days ago`）。`(now - ts)` 小于 0（时钟回拨）按 0 秒 → `now`。绝对时间按 UTC `Naive` 格式化（与 Codex 单测相同），不写时区后缀。缺时间画 `-`。Updated 用 `modified`，没有则回退 `created_at`。
 - Directory：`shorten_cwd`；cwd 不可用则 `-`。
 - Branch：有分支只写分支名（不移植 ``）；没有写 `no branch`（这一行始终在）。
-- Conversation：展开时同步读该 jsonl（不在打开列表时预加载全部）。从文件尾部收集 User / Assistant 的非空正文行，**跳过** environment-context User。最多 **6** 行，收集顺序与 Codex 相同：先拿到最新的，再反转成从上到下由旧到新。User 斜体 `FG`；Assistant 纯文本换行 `DIM`（不移植 `render_assistant` markdown）。空预览：`No transcript preview available`（斜体 DIM）。读失败：`Could not load transcript preview`。预览按 path 缓存在 TuiView，同一会话再展开不重读；列表 `Some → Some` 刷新时清掉已删除 path 的缓存。
-- 详情行不进 `modal_row_hits`，滚轮 / ↑↓ 仍按可见叶子走。展开后若详情把选中标题顶出窗口，滚动以标题行为准把它留在窗口内（详情可以向下溢出再滚）。
+- Conversation：展开时同步读该 jsonl（不在打开列表时预加载全部）。对齐 Codex `MAX_TRANSCRIPT_PREVIEW_LINES`：**6 是消息条数，不是终端行数**。从文件尾部收集 User / Assistant 条目，跳过 environment-context User、空 `content`、以及 ToolResult / Reasoning / System / SessionMeta 等其它类型。先拿到最新的 6 条，再反转成从上到下由旧到新。每条消息按 `列表内宽 - 4` 换行；续行仍用 `│`，**全部绘制行里的最后一行**才用 `└`。User 斜体 `FG`；Assistant 纯文本 `DIM`（不移植 `render_assistant` markdown）。空预览仍先画 `Conversation:` 头，再 `└ No transcript preview available`（斜体 DIM）。读失败同样保留 `Conversation:` 头，└ 行换成 `Could not load transcript preview`。
+- 读盘：只扫文件**尾部最多 1 MiB**（对齐 Codex `MAX_LEGACY_TRANSCRIPT_PREVIEW_SCAN_BYTES`）。超大 jsonl 不从头读。预览按 path 缓存在 TuiView，同一会话再展开不重读；列表 `Some → Some` 刷新时清掉已删除 path 的缓存。
+
+**绘制 / 点击 / 滚动（Resume 展开时）：**
+
+今日实现是「1 条可见行 = 1 格 y」。展开后必须改成按绘制高度走，否则点下面的会话会点错行。
+
+- 可见行仍只有可选中的叶子（Resume 无组头）。`selected` / `j` `k` / 滚轮按可见行下标。
+- 绘制时：未展开叶子占 1 行；选中且 `path == expanded` 的那条占 `1 + 详情绘制行数`。详情裁切在 `list_area` 底边。
+- 点击按**绘制 y** 命中：落在标题或该条详情上，都选中这条会话；点详情不切换展开、不 resume。落在其它叶子标题上则选中那条（不展开）。
+- 滚动条 thumb 按**绘制行数**（标题 + 详情），不是可见叶子数。
+- `ensure_visible` 保证选中**标题行**在窗口内；详情可以在底边被裁切。PageUp/PageDown 步长仍是列表区高度能放下的可见叶子数（不要按详情行数翻页）。
 
 **Help**
 
@@ -398,12 +410,15 @@ busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 �
 | --- | --- |
 | `[X]` | 关窗（§5.5） |
 | 可见组头 | 选中该行并切换折叠（与键盘 Enter 相同） |
-| 可见叶子 | 选中该行；不触发 Enter；Resume **不**展开 |
-| Resume 详情行 / MCP 工具行 | 吞掉，不改选中 |
+| 可见叶子标题 | 选中该行；不触发 Enter；Resume **不**展开 |
+| Resume 详情行 | 按绘制 y 命中所属会话：选中该会话，不切换展开、不 resume |
+| MCP 工具行 | 吞掉，不改选中 |
 | 窗内其它区域（搜索栏、分割线、底栏、内边距、边框） | 吞掉，不关 |
 | 窗外（`popup_area` 不含的格子） | **关窗**；这次按下设置 `modal_pointer_capture`，随后 MouseUp / Drag 不落到 scrollback / 输入框 / 工具标题 |
 | 滚轮 | 在可见行上移动选中，与今日叠层相同；不关窗 |
 | 底栏快捷键 | 不可点 |
+
+Resume 展开后，`modal_row_hits` 的 y 必须按绘制高度累加，不能再 `list_area.y + visible_index`。点详情矩形选中所属叶子，但不把这次点击当成组头折叠或 Enter。
 
 不新增双击调用。`/copy` `/status` `/model` `/rename` `/queue` 底卡仍是点窗外吞掉不关。
 
@@ -424,8 +439,9 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 共用行 painter 增加：
 
-- 右栏模式：`Trailing`（贴右，Resume/MCP/Help）与 `FollowTitle`（标题后 2 格，Skills）。
+- 右栏模式：`Trailing`（贴右，Resume/MCP/Help）与 `FollowTitle`（标题后 2 格，Skills 的 skill 行和诊断行）。
 - 可选徽章 span（文本 + 色）。不要把 `[disabled]` 编进 label 再整段染色。
+- FollowTitle 选中行仍 `pad` 到 `width`，`SELECT_BG` 通栏。
 
 `set_*` 刷新语义：`None → Some` 重置 `ModalListState`（空 query、全展开、`fresh`）并清 Resume expanded/缓存；`Some → Some` 保留 query / 折叠 / 滚动 / expanded（若 path 仍在），按 identity 保住选中（含 Resume 删除后的重列）。
 
@@ -482,8 +498,12 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - 点 `[X]` 关窗无事件；点窗外关窗、不选中工具、MouseUp 不进 scrollback；点行只选中（MCP 工具行不可点选；Resume 点叶子不展开）
 - 不可折叠叶子未选中符号槽为两个空格、标题 `FG`；选中为 `› ` + `BRANCH` + `SELECT_BG`；组头未选中标题 `FG` + bold，开合符仍 `DIM`；组头选中不把 `⌄` 换成选中 `›`
 - Skills / Help / Resume 折叠态叶子都不画 `◆`；MCP 服务器未选中仍用 `›`/`⌄` 开合
-- Resume：`→` 后缓冲含 `Session:` / `Created:` / `Updated:` / `Directory:` / `Branch:` / `Conversation:`；选中符号为 `⌄`；再 `←` 详情消失；Enter 仍 `ResumeSession` 并关窗
-- 缺时间/目录画 `-`；无预览画 `No transcript preview available`
+- Resume：`→` 后缓冲含 `Session:` / `Created:` / `Updated:` / `Directory:` / `Branch:` / `Conversation:`；选中符号为 `⌄`；详情行无 `SELECT_BG`；再 `←` 详情消失；Enter 仍 `ResumeSession` 并关窗
+- 缺时间/目录画 `-`；空预览仍有 `Conversation:` 头，└ 为 `No transcript preview available`
+- Conversation 抽取：6 条消息（不是 6 条终端行）；跳过 environment-context / ToolResult；尾扫不超过 1 MiB
+- 相对时间时钟回拨 → `now`；`Metadata::created()` 失败 → Created `-`
+- 展开后点击按绘制 y：点详情选中该会话且不展开切换；点详情下方另一条叶子选中那条
+- 过滤掉 expanded 会话后再清查询：若该会话仍选中则详情还在，不必再按 `→`
 - Ctrl+C 关掉 help/mcps/skills/picker 并发 `CtrlC`
 - 打开 Skills 时 Resume 关掉（反向亦然）
 - `/new` 后浮窗关闭
@@ -493,7 +513,8 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - 开着的行缓冲不含 `enabled`、`user/model`、`user`、`model`、`none`、`[disabled]`
 - 关掉未选中：名字 `DIM`，`[disabled]` 为 `ACCENT_ERROR`
 - 关掉选中：`›` + `SELECT_BG` + 紫标题，`[disabled]` 仍 `ACCENT_ERROR`
-- 路径+描述的起始列紧跟标题块（中间 2 格），不贴 `width - 1`
+- 路径+描述（及诊断右栏）的起始列紧跟标题块（中间 2 格），不贴 `width - 1`
+- 选中行 `SELECT_BG` 通栏（FollowTitle 也要 pad 到 `width`）
 
 **刷新**
 
@@ -511,7 +532,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 ## 10. 文档
 
-`README.md` / `README.zh-CN.md`：`/skills` `/mcps` `/resume` `/help` 改为「居中浮窗，可搜索、按组折叠」；Resume 写「可展开会话详情」，不写时间分组。Space / `r` / `d` 语义不改。`/skills` 列表说明里的 user/model eligibility 改为 enabled/disabled（关掉显示 `[disabled]`）。不写 Grok 的 Tab 名。
+`README.md` / `README.zh-CN.md`：`/skills` `/mcps` `/resume` `/help` 改为「居中浮窗，可搜索、按组折叠」；Resume 写「可展开会话详情」，不写时间分组。Space / `r` / `d` 语义不改。`/skills` 列表说明删掉 user/model eligibility：开着的 skill 不画徽章，关掉显示 `[disabled]`。不要写 `enabled` 字样。不写 Grok 的 Tab 名。
 
 ## 11. 验收清单
 
@@ -535,8 +556,8 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W16 | 四窗不可折叠叶子：未选中无 `◆`、标题与选中行齐平、标题 `FG`；选中 `›` + `BRANCH` + `SELECT_BG`；右侧栏与开合符仍 `DIM` |
 | W18 | 未选中组头标题 `FG` + bold；MCP 未选中服务器标题 `FG`，开合符 `DIM`；不可选工具行仍 `DIM` |
 | W17 | MCP 服务器开合符不因选中而换成空列；工具行仍不可选 |
-| W19 | Resume `→` 展开 Codex 字段块 + Conversation 预览；`←` 折叠；Enter 仍 resume；点行不展开 |
-| W20 | Skills 开着无徽章；关掉 `[disabled]` + `ACCENT_ERROR`；路径+描述跟在标题后 |
+| W19 | Resume `→` 展开 Codex 字段块 + 最多 6 条 Conversation 消息（可换行）；`←` 折叠；Enter 仍 resume；点标题不展开；点详情不 resume；详情无 `SELECT_BG` |
+| W20 | Skills 开着无徽章；关掉 `[disabled]` + `ACCENT_ERROR`；skill 与诊断的右栏都跟在标题后；选中通栏底 |
 
 未验证：真实 MCP 登录、手工极窄终端观感（与既有 overlay spec 相同）。
 
@@ -570,4 +591,4 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 ## 14. Open Questions
 
-无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。
+无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。同日补锁：6 条消息、绘制高度命中/滚动、1 MiB 尾扫、`created()` 失败画 `-`、过滤不清 `expanded`、诊断也 FollowTitle。
