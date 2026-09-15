@@ -89,6 +89,7 @@ pub struct ModalWindowConfig<'a> {
 pub struct ModalWindowState {
     pub popup_area: Option<Rect>,
     pub close_button_rect: Option<Rect>,
+    pub search_bar_rect: Option<Rect>,
 }
 
 impl ModalWindowState {
@@ -156,8 +157,10 @@ pub fn render_modal_window(
     if modal_width < 20 || modal_height < 6 {
         state.popup_area = None;
         state.close_button_rect = None;
+        state.search_bar_rect = None;
         return None;
     }
+    state.search_bar_rect = None;
     let modal_area = Rect {
         x: area.x + (area.width.saturating_sub(modal_width)) / 2,
         y: area.y + (area.height.saturating_sub(modal_height)) / 2,

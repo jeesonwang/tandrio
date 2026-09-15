@@ -178,6 +178,38 @@ pub fn move_selection(state: &mut ModalListState, rows: &[VisibleRow], delta: i3
     state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
 }
 
+/// Grok-style edge nav between the search bar and the list.
+///
+/// - Up from the first row (or an empty list) focuses search.
+/// - Down from search lands on the first leaf (or row 0).
+/// - Up while search is focused is a no-op.
+///
+/// Returns `true` when the list selection moved and the caller should
+/// `ensure_visible` / pin. Returns `false` when only search focus changed.
+pub fn step_search_or_list(state: &mut ModalListState, rows: &[VisibleRow], delta: i32) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    if state.search_active {
+        if delta < 0 {
+            return false;
+        }
+        state.search_active = false;
+        if rows.is_empty() {
+            state.selected = 0;
+            return false;
+        }
+        state.selected = first_leaf_index(rows).min(rows.len() - 1);
+        return true;
+    }
+    if rows.is_empty() || (delta < 0 && state.selected == 0) {
+        state.search_active = true;
+        return false;
+    }
+    move_selection(state, rows, delta);
+    true
+}
+
 pub fn selected_row<'a>(rows: &'a [VisibleRow], state: &ModalListState) -> Option<&'a VisibleRow> {
     rows.get(state.selected)
 }
@@ -277,6 +309,25 @@ mod tests {
             selected_row(&rows, &state),
             Some(VisibleRow::Leaf { item_id, .. }) if item_id == "review"
         ));
+    }
+
+    #[test]
+    fn up_from_first_row_focuses_search_and_down_returns_to_first_leaf() {
+        let groups = sample_groups();
+        let mut state = ModalListState::new();
+        let rows = visible_rows(&groups, &state);
+        sync_selection(&mut state, &rows);
+        assert!(state.selected > 0, "first leaf is below the group header");
+        assert!(step_search_or_list(&mut state, &rows, -1));
+        assert_eq!(state.selected, 0);
+        assert!(!state.search_active);
+        assert!(!step_search_or_list(&mut state, &rows, -1));
+        assert!(state.search_active);
+        assert!(!step_search_or_list(&mut state, &rows, -1));
+        assert!(state.search_active, "up in search stays in search");
+        assert!(step_search_or_list(&mut state, &rows, 1));
+        assert!(!state.search_active);
+        assert_eq!(state.selected, first_leaf_index(&rows));
     }
 
     #[test]

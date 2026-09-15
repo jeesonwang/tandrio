@@ -43,8 +43,8 @@ use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, Sy
 use super::file_mentions::{filter_mention_files, list_mention_files};
 use super::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
-    retain_selection, selected_row, set_fold, sync_selection, toggle_fold, visible_rows,
-    visible_rows_ex, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+    retain_selection, selected_row, set_fold, step_search_or_list, sync_selection, toggle_fold,
+    visible_rows, visible_rows_ex, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use super::modal_window::{
     compute_modal_dims, modal_list_row_line, modal_list_row_line_with, modal_search_stack,
@@ -1156,26 +1156,44 @@ impl TuiView {
         let mut fold_changed = false;
         let pending = state.pending_delete;
         let event = match key.code {
-            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+            KeyCode::Up => {
                 self.disarm_resume_delete();
-                move_selection(&mut self.modal_list, &old, -1);
-                self.resume_sync_current_scroll(&old, list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, -1) {
+                    self.resume_sync_current_scroll(&old, list_view_rows);
+                }
                 None
             }
-            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+            KeyCode::Down => {
                 self.disarm_resume_delete();
-                move_selection(&mut self.modal_list, &old, 1);
-                self.resume_sync_current_scroll(&old, list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, 1) {
+                    self.resume_sync_current_scroll(&old, list_view_rows);
+                }
+                None
+            }
+            KeyCode::Char('k' | 'K') if !self.modal_list.search_active => {
+                self.disarm_resume_delete();
+                if step_search_or_list(&mut self.modal_list, &old, -1) {
+                    self.resume_sync_current_scroll(&old, list_view_rows);
+                }
+                None
+            }
+            KeyCode::Char('j' | 'J') if !self.modal_list.search_active => {
+                self.disarm_resume_delete();
+                if step_search_or_list(&mut self.modal_list, &old, 1) {
+                    self.resume_sync_current_scroll(&old, list_view_rows);
+                }
                 None
             }
             KeyCode::PageUp => {
                 self.disarm_resume_delete();
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
                 self.resume_sync_current_scroll(&old, list_view_rows);
                 None
             }
             KeyCode::PageDown => {
                 self.disarm_resume_delete();
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
                 self.resume_sync_current_scroll(&old, list_view_rows);
                 None
@@ -1219,7 +1237,7 @@ impl TuiView {
                 }
                 None
             }
-            KeyCode::Char('d' | 'D') => {
+            KeyCode::Char('d' | 'D') if !self.modal_list.search_active => {
                 if self.resume_selected_path().is_some() {
                     if let Some(picker) = self.session_picker.as_mut() {
                         picker.pending_delete = true;
@@ -1335,18 +1353,22 @@ impl TuiView {
         let mut fold_changed = false;
         match key.code {
             KeyCode::Up => {
-                move_selection(&mut self.modal_list, &old, -1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, -1) {
+                    ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                }
             }
             KeyCode::Down => {
-                move_selection(&mut self.modal_list, &old, 1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, 1) {
+                    ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                }
             }
             KeyCode::PageUp => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
                 ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
             }
             KeyCode::PageDown => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
                 ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
             }
@@ -1385,7 +1407,12 @@ impl TuiView {
                     fold_changed = true;
                 }
             }
-            KeyCode::Char(' ') => {}
+            KeyCode::Char(' ') => {
+                if self.modal_list.search_active {
+                    push_query_char(&mut self.modal_list, ' ');
+                    query_changed = true;
+                }
+            }
             KeyCode::Backspace => {
                 backspace_query(&mut self.modal_list);
                 query_changed = true;
@@ -1420,9 +1447,10 @@ impl TuiView {
         let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
         let rows = visible_rows(&groups, &self.modal_list);
         sync_selection(&mut self.modal_list, &rows);
-        move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.help_list_view_rows();
-        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+        if step_search_or_list(&mut self.modal_list, &rows, delta) {
+            ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+        }
     }
 
     fn push_help_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
@@ -1616,9 +1644,10 @@ impl TuiView {
         let groups = resume_modal_groups(&prep);
         let rows = visible_rows_ex(&groups, &self.modal_list, false);
         sync_selection(&mut self.modal_list, &rows);
-        move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.resume_list_view_rows();
-        self.resume_sync_current_scroll(&rows, list_view_rows);
+        if step_search_or_list(&mut self.modal_list, &rows, delta) {
+            self.resume_sync_current_scroll(&rows, list_view_rows);
+        }
     }
 
     fn push_resume_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
@@ -1677,21 +1706,25 @@ impl TuiView {
         let mut fold_changed = false;
         let event = match key.code {
             KeyCode::Up => {
-                move_selection(&mut self.modal_list, &old, -1);
-                ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, -1) {
+                    ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
+                }
                 None
             }
             KeyCode::Down => {
-                move_selection(&mut self.modal_list, &old, 1);
-                ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, 1) {
+                    ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
+                }
                 None
             }
             KeyCode::PageUp => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
                 ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
                 None
             }
             KeyCode::PageDown => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
                 ensure_mcps_visible(&mut self.modal_list, &old, &overlay, list_view_rows);
                 None
@@ -1740,8 +1773,16 @@ impl TuiView {
                 }
                 None => None,
             },
-            KeyCode::Char(' ') => None,
-            KeyCode::Char('r' | 'R') => self.mcps_reconnect_selected(),
+            KeyCode::Char(' ') => {
+                if self.modal_list.search_active {
+                    push_query_char(&mut self.modal_list, ' ');
+                    query_changed = true;
+                }
+                None
+            }
+            KeyCode::Char('r' | 'R') if !self.modal_list.search_active => {
+                self.mcps_reconnect_selected()
+            }
             KeyCode::Backspace => {
                 backspace_query(&mut self.modal_list);
                 query_changed = true;
@@ -1787,15 +1828,15 @@ impl TuiView {
         let mut fold_changed = false;
         let event = match key.code {
             KeyCode::Up => {
-                self.modal_list.search_active = false;
-                move_selection(&mut self.modal_list, &old, -1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, -1) {
+                    ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                }
                 None
             }
             KeyCode::Down => {
-                self.modal_list.search_active = false;
-                move_selection(&mut self.modal_list, &old, 1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                if step_search_or_list(&mut self.modal_list, &old, 1) {
+                    ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                }
                 None
             }
             KeyCode::PageUp => {
@@ -1857,7 +1898,9 @@ impl TuiView {
                     self.skills_toggle_selected()
                 }
             }
-            KeyCode::Char('r' | 'R') => Some(InputEvent::SkillsReload),
+            KeyCode::Char('r' | 'R') if !self.modal_list.search_active => {
+                Some(InputEvent::SkillsReload)
+            }
             KeyCode::Backspace => {
                 backspace_query(&mut self.modal_list);
                 query_changed = true;
@@ -2179,9 +2222,10 @@ impl TuiView {
         let groups = mcps_modal_groups(&prep);
         let rows = visible_rows(&groups, &self.modal_list);
         sync_selection(&mut self.modal_list, &rows);
-        move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.mcps_list_view_rows();
-        ensure_mcps_visible(&mut self.modal_list, &rows, &overlay, list_view_rows);
+        if step_search_or_list(&mut self.modal_list, &rows, delta) {
+            ensure_mcps_visible(&mut self.modal_list, &rows, &overlay, list_view_rows);
+        }
     }
 
     fn move_skills_selection(&mut self, delta: i32) {
@@ -2192,10 +2236,10 @@ impl TuiView {
         let groups = skills_modal_groups(&prep);
         let rows = visible_rows(&groups, &self.modal_list);
         sync_selection(&mut self.modal_list, &rows);
-        self.modal_list.search_active = false;
-        move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.skills_list_view_rows();
-        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+        if step_search_or_list(&mut self.modal_list, &rows, delta) {
+            ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+        }
     }
 
     fn toggle_mcps_expanded(&mut self) {
@@ -2348,6 +2392,15 @@ impl TuiView {
             .is_some_and(|rect| rect.contains(pos))
         {
             self.close_modal();
+            return None;
+        }
+        if self
+            .modal_chrome
+            .search_bar_rect
+            .is_some_and(|rect| rect.contains(pos))
+        {
+            self.modal_list.search_active = true;
+            self.dirty = true;
             return None;
         }
         if self
@@ -5488,6 +5541,7 @@ fn render_help_modal(
     let Some((search, divider, list_area)) = modal_search_stack(content, 1) else {
         return;
     };
+    chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
@@ -5508,7 +5562,7 @@ fn render_help_modal(
     let start = list.scroll.min(rows.len().saturating_sub(1));
     let end = start.saturating_add(view_rows).min(rows.len());
     for (offset, row) in rows[start..end].iter().enumerate() {
-        let selected = start + offset == list.selected;
+        let selected = !list.search_active && start + offset == list.selected;
         let line = match row {
             VisibleRow::Header {
                 group_id,
@@ -5694,6 +5748,7 @@ fn render_skills_modal(
     let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
         return;
     };
+    chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
     if overlay.items.is_empty() {
@@ -6006,6 +6061,7 @@ fn render_mcps_modal(
     let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
         return;
     };
+    chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
     if overlay.servers.is_empty() {
@@ -6056,7 +6112,7 @@ fn render_mcps_modal(
     let mut idx = start;
     while idx < rows.len() && visual < view_rows {
         let row = &rows[idx];
-        let selected = idx == list.selected;
+        let selected = !list.search_active && idx == list.selected;
         let line = match row {
             VisibleRow::Header {
                 group_id,
@@ -6307,6 +6363,7 @@ fn render_resume_modal(
     let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
         return;
     };
+    chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
     let prep = prepare_resume_modal(state);
@@ -6342,7 +6399,7 @@ fn render_resume_modal(
             break;
         }
         let idx = start + offset;
-        let selected = idx == list.selected;
+        let selected = !list.search_active && idx == list.selected;
         let line = match row {
             VisibleRow::Header {
                 group_id,
@@ -14559,10 +14616,14 @@ Untracked files:
             picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
         ]));
         assert!(v.handle_crossterm(key('k')).is_none());
+        assert!(
+            v.modal_list.search_active,
+            "k from the first row focuses search like up"
+        );
+        assert!(v.modal_list.query.is_empty());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(!v.modal_list.search_active);
         let first = v.modal_list.selected;
-        assert!(v.handle_crossterm(key('k')).is_none());
-        assert_eq!(v.modal_list.selected, first);
-        assert!(v.handle_crossterm(key('j')).is_none());
         assert!(v.handle_crossterm(key('j')).is_none());
         let last = v.modal_list.selected;
         assert!(v.handle_crossterm(key('j')).is_none());
@@ -14570,10 +14631,10 @@ Untracked files:
         assert!(last > first);
         assert!(
             v.modal_list.query.is_empty(),
-            "j/k must not enter the query"
+            "j/k must not enter the query while the list is focused"
         );
         assert!(v.handle_crossterm(key('k')).is_none());
-        assert!(v.modal_list.selected < last);
+        assert_eq!(v.modal_list.selected, first);
     }
 
     #[test]
@@ -14662,6 +14723,11 @@ Untracked files:
         assert!(v.modal_list.query.is_empty());
         let _ = v.draw();
         assert!(buffer_has(&v, "Alpha one"));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(
+            !v.modal_list.search_active,
+            "down leaves search onto the first session"
+        );
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert!(matches!(
             v.handle_crossterm(key_enter()),
@@ -14765,6 +14831,13 @@ Untracked files:
             v.modal_list.selected, first,
             "flat resume has no header above the first leaf"
         );
+        assert!(
+            v.modal_list.search_active,
+            "up from the first row focuses search"
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(!v.modal_list.search_active);
+        assert_eq!(v.modal_list.selected, first);
         assert!(v.handle_crossterm(key('d')).is_none());
         assert!(
             v.session_picker
@@ -14784,18 +14857,24 @@ Untracked files:
     fn resume_picker_j_moves_visible_rows_not_query() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
-        assert!(v.handle_crossterm(key('o')).is_none());
-        assert_eq!(v.modal_list.query, "o");
-        let _ = v.draw();
-        assert!(buffer_has(&v, "Alpha one"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "Beta two"), "{}", v.test_backend());
         assert!(v.handle_crossterm(key('j')).is_none());
-        assert_eq!(v.modal_list.query, "o", "j must move, not append to query");
+        assert!(v.modal_list.query.is_empty(), "list-focused j must move");
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::ResumeSession(path))
                 if path.as_path() == Path::new("/tmp/beta.jsonl")
         ));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('o')).is_none());
+        assert_eq!(v.modal_list.query, "o");
+        assert!(v.modal_list.search_active);
+        assert!(v.handle_crossterm(key('j')).is_none());
+        assert_eq!(
+            v.modal_list.query, "oj",
+            "search-focused j types into the query"
+        );
     }
 
     #[test]
@@ -15579,6 +15658,142 @@ Untracked files:
             Some(InputEvent::SkillsToggle { ref name }) if name == "codebase-memory"
         ));
         assert_eq!(v.modal_list.query, "code");
+    }
+
+    #[test]
+    fn skills_up_from_first_row_focuses_search_and_down_returns_to_list() {
+        let mut v = TuiView::headless_for_test(80, 26);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::User
+            )],
+            selected: 0,
+        })));
+        let _ = v.draw();
+        assert!(!v.modal_list.search_active);
+        while !v.modal_list.search_active {
+            let prev = v.modal_list.selected;
+            assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+            if v.modal_list.search_active {
+                break;
+            }
+            assert!(
+                v.modal_list.selected < prev,
+                "up must move toward the first row or focus search"
+            );
+        }
+        let _ = v.draw();
+        assert!(buffer_has(&v, "search:"), "{}", v.test_backend());
+        let skill_y = find_row(&v, "review").expect("skill");
+        let buf = v.test_backend().buffer();
+        assert!(
+            (0..buf.area().width).all(|x| buf[(x, skill_y)].bg != rgb(SELECT_BG)),
+            "search focus hides list selection\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key(' ')).is_none());
+        assert_eq!(v.modal_list.query, " ");
+        assert!(v.handle_crossterm(key_code(KeyCode::Backspace)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(!v.modal_list.search_active);
+        assert!(matches!(
+            v.handle_crossterm(key(' ')),
+            Some(InputEvent::SkillsToggle { ref name }) if name == "review"
+        ));
+    }
+
+    #[test]
+    fn skills_click_search_bar_focuses_search() {
+        let mut v = TuiView::headless_for_test(80, 26);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::User
+            )],
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let search = v.modal_chrome.search_bar_rect.expect("search hit");
+        assert!(v
+            .handle_crossterm(mouse_down(search.x.saturating_add(2), search.y))
+            .is_none());
+        assert!(v.modal_list.search_active);
+        let _ = v.draw();
+        assert!(buffer_has(&v, "search:"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key(' ')).is_none());
+        assert_eq!(v.modal_list.query, " ");
+    }
+
+    #[test]
+    fn resume_help_mcps_up_and_click_focus_search() {
+        let mut resume = TuiView::headless_for_test(80, 24);
+        resume.set_session_picker(Some(&resume_entries()));
+        let _ = resume.draw();
+        assert!(resume.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert!(resume.modal_list.search_active);
+        let search = resume.modal_chrome.search_bar_rect.expect("resume search");
+        resume.modal_list.search_active = false;
+        let _ = resume.draw();
+        assert!(resume
+            .handle_crossterm(mouse_down(search.x.saturating_add(2), search.y))
+            .is_none());
+        assert!(resume.modal_list.search_active);
+        assert!(resume.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(!resume.modal_list.search_active);
+
+        let mut help = TuiView::headless_for_test(80, 26);
+        assert!(help.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        let _ = help.draw();
+        while !help.modal_list.search_active {
+            let prev = help.modal_list.selected;
+            assert!(help.handle_crossterm(key_code(KeyCode::Up)).is_none());
+            if help.modal_list.search_active {
+                break;
+            }
+            assert!(help.modal_list.selected < prev);
+        }
+        let search = help.modal_chrome.search_bar_rect.expect("help search");
+        help.modal_list.search_active = false;
+        let _ = help.draw();
+        assert!(help
+            .handle_crossterm(mouse_down(search.x.saturating_add(2), search.y))
+            .is_none());
+        assert!(help.modal_list.search_active);
+
+        let mut mcps = TuiView::headless_for_test(80, 36);
+        assert!(mcps.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![McpsOverlayRow {
+                name: "docs".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 0,
+                last_error: None,
+                tools: vec![],
+            }],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        })));
+        let _ = mcps.draw();
+        while !mcps.modal_list.search_active {
+            let prev = mcps.modal_list.selected;
+            assert!(mcps.handle_crossterm(key_code(KeyCode::Up)).is_none());
+            if mcps.modal_list.search_active {
+                break;
+            }
+            assert!(mcps.modal_list.selected < prev);
+        }
+        assert!(mcps.handle_crossterm(key(' ')).is_none());
+        assert_eq!(mcps.modal_list.query, " ");
+        let search = mcps.modal_chrome.search_bar_rect.expect("mcps search");
+        mcps.modal_list.search_active = false;
+        let _ = mcps.draw();
+        assert!(mcps
+            .handle_crossterm(mouse_down(search.x.saturating_add(2), search.y))
+            .is_none());
+        assert!(mcps.modal_list.search_active);
     }
 
     #[test]
