@@ -2,13 +2,15 @@
 
 日期：2026-09-15  
 状态：待实施  
-范围：只改 `/resume` 浮窗的几何与展开滚动模型。字段、`←`/`→`、点选、Enter、搜索、删除仍以 `2026-09-14-tui-modal-window-design.md` §5.3 为准。  
+范围：只改 `/resume` 浮窗的几何与展开滚动模型。字段、`←`/`→`、点选、Enter、搜索、删除仍以 `2026-09-14-tui-modal-window-design.md` §5.3 为准。Conversation 抽取以 modal-window spec 为准（6 行源文本，不是 6 条消息）。  
 参考：Codex `resume_picker.rs` `draw_picker`（`Render full-screen overlay`、详情插进列表、无详情内滚）。不移植 Codex 无边框整页、Filter `[Cwd]` / Status / Sort、Ctrl+E、两行叶子、选中暖黄。
 
 覆盖：
 
-- `2026-09-14-tui-modal-window-design.md`：Resume 尺寸从 Grok `medium()` 改为近全屏；展开后**不要**给详情单独做滚动。绘制高度命中仍有效，但不再把「详情撑破列表、用内滚阅读」当目标。
+- `2026-09-14-tui-modal-window-design.md`：Resume 尺寸从 Grok `medium()` 改为近全屏；展开后**不要**给详情单独做滚动。绘制高度命中仍有效，但不再把「详情撑破列表、用内滚阅读」当目标。Conversation「6」以 modal-window 同日晚修订为准（源文本行，不是消息）。
 - `2026-09-11-tui-resume-picker-polish-design.md`：展示形态不再禁止近全屏；仍禁止 Codex 无边框 picker 和 Filter/Status/Sort。
+
+修订：2026-09-15 晚，对齐 Codex `MAX_TRANSCRIPT_PREVIEW_LINES`：抽取最多 6 行非空源文本；仍不做展开块视口限高。
 
 ## 1. 目标与非目标
 
@@ -22,10 +24,10 @@
 
 - Skills / MCP / Help 仍是 `large()` 居中浮窗，不跟着铺满。
 - 不套 `ModalSizing::large()`。`large()` 比 `medium()` 矮（`v_margin=7`），对话更塞不下。
-- 不做详情内滚、限高、到顶/底换条、底栏「scroll / nav」两套文案、`↑↓` 与 `j/k` 分流。
+- 不做详情内滚、展开块 N 格视口 clamp、到顶/底换条、底栏「scroll / nav」两套文案、`↑↓` 与 `j/k` 分流。抽取上限（6 行源文本）不是视口限高。
 - 不移植 Grok Recap / Messages / Model / Source，不移植 Codex Filter / Status / Sort。
 - 不实现 TUI 滑块拖拽（全项目从未做）。
-- 不改 Conversation 抽取（仍 6 条消息、1 MiB 尾扫）。
+- 不做展开块视口限高。Conversation 靠抽取上限变短：最多 6 行非空源文本（覆盖本文早先「不改抽取 / 仍 6 条消息」）。1 MiB 尾扫不变。细节以 modal-window spec §5.3 Conversation 为准。
 
 ## 2. 关键决策
 
@@ -33,7 +35,7 @@
 | --- | --- | --- |
 | 尺寸 | 近全屏，四周 1 格 | Codex 全屏才能一次放下详情；1 格边保留点窗外关窗 |
 | 形态 | 同一套 chrome（标题、`[X]`、搜索、`─`、底栏、圆角） | 不是 Codex 无边框整页；四窗仍共享 `ModalWindow` |
-| 详情滚动 | 无。全文插入，底边裁切 | 内滚会让快滑误切会话，交互点太多 |
+| 详情滚动 | 无。抽出的预览行全部插入，底边裁切 | 内滚会让快滑误切会话，交互点太多 |
 | 展开时列表 | 选中标题钉在列表顶 | 把剩余高度都给详情 |
 | 换会话 | `↑↓` / `j k` / 滚轮 / Page 一律换条 | 折叠列表同一套；展开不改这套 |
 | 滚动条 | 按会话条数，不按详情行数 | 详情不能滚，滑块不能假装能滚它 |
@@ -73,7 +75,7 @@ height = area.height.saturating_sub(2)
 
 ## 4. 展开与滚动
 
-详情仍只画在「当前选中且 `path == expanded`」。字段、树线、6 条消息、空预览、读失败，全部不变。
+详情仍只画在「当前选中且 `path == expanded`」。字段、树线、空预览、读失败不变。Conversation 正文是抽出的最多 6 行源文本（可再换行），不是 6 条完整消息。
 
 绘制：
 
@@ -119,7 +121,8 @@ height = area.height.saturating_sub(2)
 | `app.rs` 滚动条 | Resume 用叶子条数，不用 `rows.len() + detail_lines.len()` |
 | `app.rs` 键盘 | `↑↓`/`j k`/Page/`→` 之后走同一条 pin / `ensure_visible` 规则 |
 | `modal_list.rs` | 不必为详情内滚加 API |
-| `session_ui` / `extensions_ui` / chat 预览 | 不改 |
+| `session_ui` / `extensions_ui` | 不改 |
+| `crates/chat/src/session_preview.rs` | Conversation 抽取改为最多 6 行非空源文本（常量改名 `TRANSCRIPT_PREVIEW_MAX_LINES`）；1 MiB 尾扫不变 |
 
 `medium()` 可以留着给几何对照单测。产品 Resume 路径（`render_resume_modal`、`resume_list_view_rows`，以及任何其它算 Resume 窗高的函数）不得再调用。
 
@@ -137,7 +140,8 @@ height = area.height.saturating_sub(2)
 - 3 条会话、展开后绘制行 > `view_rows`：不因详情而出现滚动条，列表右缘不让出 gutter。不要用 `80×24` 做这条：`full()` 后 list 约 15 行，3 条 + 空预览详情（约 8 行）仍 ≤ `view_rows`，`painted_total` 也不会出滑块。短终端（例如 `80×16`，`full()` list 约 7 行）才能让「详情把 painted 行撑过窗口」和「叶子数不够出条」分开。
 - 20 条会话：有滚动条，thumb 跟 `selected` 走；展开不把 thumb 算法换成详情行数。
 - 底栏在展开前后都是 `↑/↓ nav`，没有 `scroll`。
-- 既有：`→` 后有 `Session:` / `Created:` / `Conversation:`；`←` 消失；Enter `ResumeSession`；点详情 `group_id: None`；`e`/`h`/`l` 进查询；6 条消息；过滤不清 expanded。
+- 既有：`→` 后有 `Session:` / `Created:` / `Conversation:`；`←` 消失；Enter `ResumeSession`；点详情 `group_id: None`；`e`/`h`/`l` 进查询；过滤不清 expanded。
+- Conversation：一条含 20 行非空文本的消息只抽出最后 6 行；8 条各 1 行的消息只留最新 6 行；展开块不另做 N 格高 clamp。
 
 改掉仍断言 Resume `medium`（`60×32`、`ModalSizing::medium()`）或「thumb 按标题+详情总行数」的测试。
 
@@ -151,7 +155,7 @@ height = area.height.saturating_sub(2)
 | --- | --- |
 | R1 | Resume 四周各 1 格；背后 transcript 只从这 1 格露出来 |
 | R2 | Skills/MCP/Help 尺寸与位置不变 |
-| R3 | 展开一次能看见元数据 + Conversation 开头；大终端上 6 条消息通常不用裁 |
+| R3 | 展开一次能看见元数据 + 最近 6 行源文本（可换行）；详情短时邻条仍能露出来；一条长提示不能铺满整窗 |
 | R4 | 快滑滚轮只换会话，不会「先滚对话再甩到下一条」——因为对话根本不单独滚 |
 | R5 | `←`/`→`、点选、Enter、删除、搜索与 modal-window spec 一致 |
 | R6 | 点 1 格边关窗；`[X]` / Esc 仍关 |

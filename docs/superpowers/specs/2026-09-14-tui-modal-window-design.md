@@ -12,8 +12,9 @@
 - 2026-09-14 审核后锁定：Skills 分组在 `session_ui` 快照写入组枚举（不在 TuiView 猜 `user_dir`）；列表必须有滚动偏移；`overlay.selected` 不再表示当前可见行；四窗 setter 互斥；Ctrl+C 关掉全部四张（含 `/mcps` `/skills`）。
 - 2026-09-14 方案 B：四窗共用 2 列符号槽（组头 `›`/`⌄`，不可折叠叶子未选中两个空格、选中 `›`）；选中叶子标题 `BRANCH` + `SELECT_BG`；点 `popup_area` 外关窗。不再画浮窗列表 `◆`。
 - 2026-09-15 方案 A：未选中叶子标题、未选中组头标题用 `FG` `#E6E6E6`（组头仍 bold）。`DIM` `#6A6A6A` 只留给右侧栏、开合符、搜索栏、底栏、边框。选中行不变。不新增色值。
-- 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。同日补锁：Conversation「6」是消息条数、展开按绘制高度命中/滚动、jsonl 尾扫 1 MiB、`metadata.created()` 失败画 `-`。
+- 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。同日补锁：展开按绘制高度命中/滚动、jsonl 尾扫 1 MiB、`metadata.created()` 失败画 `-`。
 - 2026-09-15（晚）：Resume 改为近全屏（四周 1 格），不再用 `medium()` / `large()`。详情不内滚，展开时标题置顶，底边裁切。见 `2026-09-15-tui-resume-fullscreen-design.md`。
+- 2026-09-15（对齐 Codex 源码）：Conversation 的「6」是非空源文本行，不是消息条数，也不是展开块视口高度。覆盖同日早先「6 条消息」的锁。
 
 ## 1. 目标与非目标
 
@@ -334,7 +335,11 @@ Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其�
 - Created / Updated：有时间戳则 `{long relative} · {YYYY-MM-DD HH:MM:SS}`。long relative 对齐 Codex `format_relative_time_long`（`now` / `1 minute ago` / `17 minutes ago` / `1 hour ago` / `2 hours ago` / `1 day ago` / `21 days ago`）。`(now - ts)` 小于 0（时钟回拨）按 0 秒 → `now`。绝对时间按 UTC `Naive` 格式化（与 Codex 单测相同），不写时区后缀。缺时间画 `-`。Updated 用 `modified`，没有则回退 `created_at`。
 - Directory：`shorten_cwd`；cwd 不可用则 `-`。
 - Branch：有分支只写分支名（不移植 ``）；没有写 `no branch`（这一行始终在）。
-- Conversation：展开时同步读该 jsonl（不在打开列表时预加载全部）。对齐 Codex `MAX_TRANSCRIPT_PREVIEW_LINES`：**6 是消息条数，不是终端行数**。从文件尾部收集 User / Assistant 条目，跳过 environment-context User、空 `content`、以及 ToolResult / Reasoning / System / SessionMeta 等其它类型。先拿到最新的 6 条，再反转成从上到下由旧到新。每条消息按 `列表内宽 - 4` 换行；续行仍用 `│`，**全部绘制行里的最后一行**才用 `└`。User 斜体 `FG`；Assistant 纯文本 `DIM`（不移植 `render_assistant` markdown）。空预览仍先画 `Conversation:` 头，再 `└ No transcript preview available`（斜体 DIM）。读失败同样保留 `Conversation:` 头，└ 行换成 `Could not load transcript preview`。
+- Conversation：展开时同步读该 jsonl（不在打开列表时预加载全部）。对齐 Codex `MAX_TRANSCRIPT_PREVIEW_LINES`（`codex-rs/tui/src/resume_picker_transcript_preview.rs` 的 `append_transcript_preview_text`）。产品常量名 `TRANSCRIPT_PREVIEW_MAX_LINES`（替换错误的 `TRANSCRIPT_PREVIEW_MAX_MESSAGES`）：**6 是 trim 后非空的源文本行，不是消息条数，也不是终端绘制行数，更不是展开块的视口高度**。
+  从文件尾部按新→旧走 User / Assistant 条目，跳过 environment-context User、整条 `content` trim 为空、以及 ToolResult / Reasoning / System / SessionMeta。对每条消息再按 `text.lines()` 从后往前取 trim 非空行，填满剩余名额；凑满 6 行即停。收集完后反转成从上到下由旧到新。
+  每条 `TranscriptPreviewLine` 只含一行源文本（不含 `\n`）。绘制时按 `列表内宽 - 4` 换行；一条很长的源文本可以占多行终端，所以画出的 Conversation 行数可以大于 6。续行仍用 `│`，**全部绘制行里的最后一行**才用 `└`。
+  **不要**把整条消息当一行塞进去；**不要**给展开块再加 N 格高 clamp（fullscreen spec 仍否决限高）。一条 20 行的 user 提示只露它最后 6 行非空源文本。
+  User 斜体 `FG`；Assistant 纯文本 `DIM`（不移植 `render_assistant` markdown）。空预览仍先画 `Conversation:` 头，再 `└ No transcript preview available`（斜体 DIM）。读失败同样保留 `Conversation:` 头，└ 行换成 `Could not load transcript preview`。
 - 读盘：只扫文件**尾部最多 1 MiB**（对齐 Codex `MAX_LEGACY_TRANSCRIPT_PREVIEW_SCAN_BYTES`）。超大 jsonl 不从头读。预览按 path 缓存在 TuiView，同一会话再展开不重读；列表 `Some → Some` 刷新时清掉已删除 path 的缓存。
 
 **绘制 / 点击 / 滚动（Resume 展开时）：**
@@ -503,7 +508,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - Skills / Help / Resume 折叠态叶子都不画 `◆`；MCP 服务器未选中仍用 `›`/`⌄` 开合
 - Resume：`→` 后缓冲含 `Session:` / `Created:` / `Updated:` / `Directory:` / `Branch:` / `Conversation:`；选中符号为 `⌄`；详情行无 `SELECT_BG`；再 `←` 详情消失；Enter 仍 `ResumeSession` 并关窗
 - 缺时间/目录画 `-`；空预览仍有 `Conversation:` 头，└ 为 `No transcript preview available`
-- Conversation 抽取：6 条消息（不是 6 条终端行）；跳过 environment-context / ToolResult；尾扫不超过 1 MiB
+- Conversation 抽取：最多 6 行非空源文本（从最新消息从后往前抠，不是 6 条完整消息，也不是展开块限高）；一条 20 行消息只留最后 6 行非空；跳过 environment-context / ToolResult；尾扫不超过 1 MiB；常量名 `TRANSCRIPT_PREVIEW_MAX_LINES`
 - 相对时间时钟回拨 → `now`；`Metadata::created()` 失败 → Created `-`
 - 展开后点击按绘制 y：点详情选中该会话且不展开切换；点详情下方另一条叶子选中那条
 - 过滤掉 expanded 会话后再清查询：若该会话仍选中则详情还在，不必再按 `→`
@@ -559,7 +564,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W16 | 四窗不可折叠叶子：未选中无 `◆`、标题与选中行齐平、标题 `FG`；选中 `›` + `BRANCH` + `SELECT_BG`；右侧栏与开合符仍 `DIM` |
 | W18 | 未选中组头标题 `FG` + bold；MCP 未选中服务器标题 `FG`，开合符 `DIM`；不可选工具行仍 `DIM` |
 | W17 | MCP 服务器开合符不因选中而换成空列；工具行仍不可选 |
-| W19 | Resume `→` 展开 Codex 字段块 + 最多 6 条 Conversation 消息（可换行）；标题置顶；详情不内滚，底边可裁；`←` 折叠；Enter 仍 resume；点标题不展开；点详情不 resume；详情无 `SELECT_BG` |
+| W19 | Resume `→` 展开 Codex 字段块 + 最多 6 行 Conversation 源文本（可再换行）；标题置顶；详情不内滚、不另做限高，底边可裁；`←` 折叠；Enter 仍 resume；点标题不展开；点详情不 resume；详情无 `SELECT_BG` |
 | W20 | Skills 开着无徽章；关掉 `[disabled]` + `ACCENT_ERROR`；skill 与诊断的右栏都跟在标题后；选中通栏底 |
 
 未验证：真实 MCP 登录、手工极窄终端观感（与既有 overlay spec 相同）。
@@ -594,4 +599,4 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 ## 14. Open Questions
 
-无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。同日补锁：6 条消息、绘制高度命中/滚动、1 MiB 尾扫、`created()` 失败画 `-`、过滤不清 `expanded`、诊断也 FollowTitle。
+无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。同日补锁：绘制高度命中/滚动、1 MiB 尾扫、`created()` 失败画 `-`、过滤不清 `expanded`、诊断也 FollowTitle。同日晚覆盖：Conversation「6」= 非空源文本行（Codex `MAX_TRANSCRIPT_PREVIEW_LINES`），不是消息条数，不加展开块视口限高。
