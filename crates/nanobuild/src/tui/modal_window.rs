@@ -316,11 +316,7 @@ pub fn modal_list_row_line(
     let (glyph_style, label_style) = if kind.is_header() {
         (
             Style::default().fg(rgb(DIM)),
-            if selected {
-                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(rgb(DIM)).add_modifier(Modifier::BOLD)
-            },
+            Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
         )
     } else if selected {
         let purple = Style::default()
@@ -328,7 +324,7 @@ pub fn modal_list_row_line(
             .add_modifier(Modifier::BOLD);
         (purple, purple)
     } else {
-        (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(DIM)))
+        (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(FG)))
     };
     let right_style = Style::default().fg(rgb(DIM));
 
@@ -587,6 +583,33 @@ mod tests {
             !line_text(&expanded).contains('◆'),
             "fold headers must not use the leaf diamond"
         );
+        let title = expanded
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Today"))
+            .expect("header title");
+        let glyph = expanded
+            .spans
+            .iter()
+            .find(|span| span.content.contains(MODAL_CHEVRON_DOWN))
+            .expect("header glyph");
+        assert_eq!(title.style.fg, Some(rgb(FG)), "{title:?}");
+        assert!(
+            title.style.add_modifier.contains(Modifier::BOLD),
+            "{title:?}"
+        );
+        assert_eq!(glyph.style.fg, Some(rgb(DIM)), "{glyph:?}");
+
+        let collapsed_title = collapsed
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Older"))
+            .expect("collapsed title");
+        assert_eq!(collapsed_title.style.fg, Some(rgb(FG)));
+        assert!(collapsed_title
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
     }
 
     #[test]
@@ -608,7 +631,17 @@ mod tests {
             .iter()
             .find(|span| span.content.contains("当前代码"))
             .expect("title span");
-        assert_eq!(title_span.style.fg, Some(rgb(DIM)), "{title_span:?}");
+        assert_eq!(title_span.style.fg, Some(rgb(FG)), "{title_span:?}");
+        assert!(
+            !title_span.style.add_modifier.contains(Modifier::BOLD),
+            "{title_span:?}"
+        );
+        let meta = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("36m ago"))
+            .expect("meta");
+        assert_eq!(meta.style.fg, Some(rgb(DIM)), "{meta:?}");
     }
 
     #[test]
@@ -743,6 +776,28 @@ mod tests {
         );
         assert!(line_text(&line).starts_with("› "), "{}", line_text(&line));
         assert_eq!(prefix_cols(&line, "docs"), 2);
+        let caret = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(MODAL_CHEVRON))
+            .expect("caret");
+        let title = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("docs"))
+            .expect("title");
+        let meta = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("ready"))
+            .expect("meta");
+        assert_eq!(title.style.fg, Some(rgb(FG)), "{title:?}");
+        assert!(
+            !title.style.add_modifier.contains(Modifier::BOLD),
+            "{title:?}"
+        );
+        assert_eq!(caret.style.fg, Some(rgb(DIM)), "{caret:?}");
+        assert_eq!(meta.style.fg, Some(rgb(DIM)), "{meta:?}");
         let open = modal_list_row_line(
             "docs",
             "ready · 2 tools",
