@@ -7,7 +7,7 @@ use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{BRANCH, DIM, FG, SELECT_BG};
+use super::{ACCENT_ERROR, BRANCH, DIM, FG, SELECT_BG};
 
 pub const MODAL_CHEVRON: &str = "\u{203A}";
 pub const MODAL_CHEVRON_DOWN: &str = "\u{2304}";
@@ -289,6 +289,18 @@ impl ModalListRowKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalListRightAlign {
+    Trailing,
+    FollowTitle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalListBadge {
+    pub text: &'static str,
+    pub fg: (u8, u8, u8),
+}
+
 pub fn modal_list_row_line(
     label: &str,
     right: &str,
@@ -296,24 +308,55 @@ pub fn modal_list_row_line(
     selected: bool,
     kind: ModalListRowKind,
 ) -> Line<'static> {
+    modal_list_row_line_with(
+        label,
+        right,
+        width,
+        selected,
+        kind,
+        ModalListRightAlign::Trailing,
+        None,
+        false,
+    )
+}
+
+pub fn modal_list_row_line_with(
+    label: &str,
+    right: &str,
+    width: usize,
+    selected: bool,
+    kind: ModalListRowKind,
+    align: ModalListRightAlign,
+    badge: Option<ModalListBadge>,
+    dim_label: bool,
+) -> Line<'static> {
     if width == 0 {
         return Line::default();
     }
     let slot = kind.slot(selected);
     let prefix_width = UnicodeWidthStr::width(slot);
     let trailing_pad = 1usize;
+    let badge_gap = 1usize;
+    let badge_w = badge
+        .map(|b| badge_gap + UnicodeWidthStr::width(b.text))
+        .unwrap_or(0);
     let content_width = width.saturating_sub(prefix_width.saturating_add(trailing_pad));
     let (label_shown, right_shown) = if right.is_empty() {
-        (truncate_ellipsis(label, content_width), String::new())
+        (
+            truncate_ellipsis(label, content_width.saturating_sub(badge_w)),
+            String::new(),
+        )
     } else {
-        let usable = content_width.saturating_sub(2);
+        let usable = content_width.saturating_sub(2).saturating_sub(badge_w);
         let max_right = (usable / 2).max(1);
         let right_shown = truncate_ellipsis(right, max_right);
         let max_label = usable.saturating_sub(UnicodeWidthStr::width(right_shown.as_str()));
         (truncate_ellipsis(label, max_label), right_shown)
     };
 
-    let (glyph_style, label_style) = if kind.is_header() {
+    let (glyph_style, label_style) = if dim_label && !selected {
+        (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(DIM)))
+    } else if kind.is_header() {
         (
             Style::default().fg(rgb(DIM)),
             Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
@@ -331,12 +374,25 @@ pub fn modal_list_row_line(
     let mut spans = Vec::new();
     spans.push(Span::styled(slot.to_string(), glyph_style));
     spans.push(Span::styled(label_shown.clone(), label_style));
+    let mut used = prefix_width.saturating_add(UnicodeWidthStr::width(label_shown.as_str()));
+    if let Some(badge) = badge {
+        spans.push(Span::raw(" ".to_string()));
+        spans.push(Span::styled(
+            badge.text.to_string(),
+            Style::default().fg(rgb(badge.fg)),
+        ));
+        used = used.saturating_add(badge_gap + UnicodeWidthStr::width(badge.text));
+    }
 
-    let used = prefix_width.saturating_add(UnicodeWidthStr::width(label_shown.as_str()));
     let right_w = UnicodeWidthStr::width(right_shown.as_str());
     if right_w > 0 {
-        let right_x = width.saturating_sub(trailing_pad).saturating_sub(right_w);
-        let gap = right_x.saturating_sub(used).max(1);
+        let gap = match align {
+            ModalListRightAlign::FollowTitle => 2,
+            ModalListRightAlign::Trailing => {
+                let right_x = width.saturating_sub(trailing_pad).saturating_sub(right_w);
+                right_x.saturating_sub(used).max(1)
+            }
+        };
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(right_shown, right_style));
     }
@@ -932,5 +988,97 @@ mod tests {
         assert_eq!(divider.y, 6);
         assert_eq!(list.y, 7);
         assert_eq!(list.height, 7);
+    }
+
+    #[test]
+    fn follow_title_puts_right_column_after_label_not_at_edge() {
+        let line = modal_list_row_line_with(
+            "codebase-memory",
+            "~/.agents/skills  Use the graph",
+            80,
+            false,
+            ModalListRowKind::Leaf { collapsed: None },
+            ModalListRightAlign::FollowTitle,
+            None,
+            false,
+        );
+        let path_col = prefix_cols(&line, "~/.agents/skills");
+        let name_col = prefix_cols(&line, "codebase-memory");
+        assert_eq!(
+            path_col,
+            name_col + UnicodeWidthStr::width("codebase-memory  "),
+            "{}",
+            line_text(&line)
+        );
+        assert!(
+            path_col + 20 < 79,
+            "must not right-align: {}",
+            line_text(&line)
+        );
+    }
+
+    #[test]
+    fn disabled_unselected_skill_dims_name_and_paints_error_badge() {
+        let line = modal_list_row_line_with(
+            "catchup",
+            "~/.agents/skills",
+            60,
+            false,
+            ModalListRowKind::Leaf { collapsed: None },
+            ModalListRightAlign::FollowTitle,
+            Some(ModalListBadge {
+                text: "[disabled]",
+                fg: ACCENT_ERROR,
+            }),
+            true,
+        );
+        let name = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("catchup"))
+            .expect("name");
+        assert_eq!(name.style.fg, Some(rgb(DIM)), "{name:?}");
+        let badge = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("[disabled]"))
+            .expect("badge");
+        assert_eq!(badge.style.fg, Some(rgb(ACCENT_ERROR)), "{badge:?}");
+        assert!(
+            !line_text(&line).contains("enabled"),
+            "{}",
+            line_text(&line)
+        );
+    }
+
+    #[test]
+    fn disabled_selected_skill_keeps_error_badge_and_purple_title() {
+        let line = modal_list_row_line_with(
+            "catchup",
+            "~/.agents/skills",
+            60,
+            true,
+            ModalListRowKind::Leaf { collapsed: None },
+            ModalListRightAlign::FollowTitle,
+            Some(ModalListBadge {
+                text: "[disabled]",
+                fg: ACCENT_ERROR,
+            }),
+            false,
+        );
+        assert!(line_text(&line).starts_with("› "), "{}", line_text(&line));
+        let name = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("catchup"))
+            .expect("name");
+        assert_eq!(name.style.fg, Some(rgb(BRANCH)), "{name:?}");
+        let badge = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("[disabled]"))
+            .expect("badge");
+        assert_eq!(badge.style.fg, Some(rgb(ACCENT_ERROR)), "{badge:?}");
+        assert_eq!(line.style.bg, Some(rgb(SELECT_BG)), "{line:?}");
     }
 }

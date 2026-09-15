@@ -311,7 +311,7 @@ disable-model-invocation: false
 
 `allowed-tools`、`model`、`effort`、`context`、`agent`、`hooks` 以及 frontmatter 里的 `paths` 会记入「首期未应用」，绝不会赋权、换模型或执行。
 
-`/skills` 列出名称、描述、来源、enabled、用户/模型资格和诊断，不开启模型 turn。`/skills reload` 仅在空闲时重扫，并按模型可调用条目 0↔N 原子增删 `load_skill`；运行中返回 `busy`。`/skills <name> [args]` 是显式入口（与 `/help` 同名的 Skill 只能这样调用）。`/<name> [args]` 仅在内置命令未命中且该名称用户可调用时生效。`/help` 始终是帮助。Skills 叠层上的 Space 会写入 `[skills].disabled`。
+`/skills` 列出名称、描述、来源和诊断；关闭的显示 `[disabled]`，开启的不画徽章；不开启模型 turn。`/skills reload` 仅在空闲时重扫，并按模型可调用条目 0↔N 原子增删 `load_skill`；运行中返回 `busy`。`/skills <name> [args]` 是显式入口（与 `/help` 同名的 Skill 只能这样调用）。`/<name> [args]` 仅在内置命令未命中且该名称用户可调用时生效。`/help` 始终是帮助。Skills 叠层上的 Space 会写入 `[skills].disabled`。
 
 `$ARGUMENTS` 只替换一次为调用参数。`${SKILL_DIR}` 替换为 Skill 的 canonical 目录。没有命令替换，也没有 `$ARGUMENTS[n]` 展开。加载只通过现有 Read 策略读取该 `SKILL.md`（显式 Deny 始终有效，Ask 仍会提问）。脚本和参考文件不会自动跑；之后的 `read_file` / `bash` / MCP 仍走原来的权限链。
 
@@ -321,7 +321,7 @@ disable-model-invocation: false
 
 | 命令 | 作用 |
 | --- | --- |
-| `/skills` | 列出名称、描述、来源、enabled、用户/模型资格和诊断。不开启模型 turn。 |
+| `/skills` | 列出名称、描述、来源和诊断；关闭的显示 `[disabled]`，开启的不画徽章。不开启模型 turn。 |
 | `/skills reload` | 空闲时重扫。turn 进行中返回 `busy`。 |
 | `/skills <name> [args]` | 显式入口（与内置命令同名时必须用这条，例如 `help`）。 |
 | `/<name> [args]` | 仅在内置斜杠未命中、且该 Skill 用户可调用时生效。`/help` 始终是帮助。 |

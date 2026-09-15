@@ -46,9 +46,10 @@ use super::modal_list::{
     ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use super::modal_window::{
-    compute_modal_dims, modal_list_row_line, modal_search_stack, paint_search_bar,
-    paint_search_divider, render_modal_window, shortcuts_rows_needed, ModalListRowKind,
-    ModalSizing, ModalWindowConfig, ModalWindowState,
+    compute_modal_dims, modal_list_row_line, modal_list_row_line_with, modal_search_stack,
+    paint_search_bar, paint_search_divider, render_modal_window, shortcuts_rows_needed,
+    ModalListBadge, ModalListRightAlign, ModalListRowKind, ModalSizing, ModalWindowConfig,
+    ModalWindowState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -70,7 +71,7 @@ use super::{
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::{
     compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, resume_age_group,
-    resume_group_header, skill_badge, skill_group_header, truncate_ellipsis, McpModalGroup,
+    resume_group_header, skill_group_header, skill_modal_badge, truncate_ellipsis, McpModalGroup,
     ResumeAgeGroup, SkillModalGroup,
 };
 use crate::session_ui::{
@@ -5314,13 +5315,19 @@ fn paint_modal_leaf(
     selected: bool,
     width: usize,
     collapsed: Option<bool>,
+    align: ModalListRightAlign,
+    badge: Option<ModalListBadge>,
+    dim_label: bool,
 ) -> Line<'static> {
-    modal_list_row_line(
+    modal_list_row_line_with(
         label,
         right,
         width,
         selected,
         ModalListRowKind::Leaf { collapsed },
+        align,
+        badge,
+        dim_label,
     )
 }
 
@@ -5420,7 +5427,16 @@ fn render_help_modal(
                     .find(|item| item.label == *item_id)
                     .map(|item| (item.label.as_str(), item.detail.as_str()))
                     .unwrap_or((item_id.as_str(), ""));
-                paint_modal_leaf(label, detail, selected, inner_w, None)
+                paint_modal_leaf(
+                    label,
+                    detail,
+                    selected,
+                    inner_w,
+                    None,
+                    ModalListRightAlign::Trailing,
+                    None,
+                    false,
+                )
             }
         };
         let row_rect = Rect {
@@ -5645,14 +5661,48 @@ fn render_skills_modal(
                 .map(|item| match item {
                     SkillsOverlayItem::Skill { skill, .. } => {
                         let (label, right) = skills_skill_columns(skill, cwd, home);
-                        paint_modal_leaf(&label, &right, selected, inner_w, None)
+                        let badge = skill_modal_badge(skill).map(|text| ModalListBadge {
+                            text,
+                            fg: ACCENT_ERROR,
+                        });
+                        let dim_label = badge.is_some() && !selected;
+                        paint_modal_leaf(
+                            &label,
+                            &right,
+                            selected,
+                            inner_w,
+                            None,
+                            ModalListRightAlign::FollowTitle,
+                            badge,
+                            dim_label,
+                        )
                     }
                     SkillsOverlayItem::Diagnostic(diagnostic) => {
                         let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home);
-                        paint_modal_leaf(&label, &right, selected, inner_w, None)
+                        paint_modal_leaf(
+                            &label,
+                            &right,
+                            selected,
+                            inner_w,
+                            None,
+                            ModalListRightAlign::FollowTitle,
+                            None,
+                            false,
+                        )
                     }
                 })
-                .unwrap_or_else(|| paint_modal_leaf(item_id, "", selected, inner_w, None)),
+                .unwrap_or_else(|| {
+                    paint_modal_leaf(
+                        item_id,
+                        "",
+                        selected,
+                        inner_w,
+                        None,
+                        ModalListRightAlign::Trailing,
+                        None,
+                        false,
+                    )
+                }),
         };
         let row_rect = Rect {
             x: list_area.x,
@@ -5924,9 +5974,23 @@ fn render_mcps_modal(
                         selected,
                         inner_w,
                         Some(!overlay.expanded.contains(item_id)),
+                        ModalListRightAlign::Trailing,
+                        None,
+                        false,
                     )
                 })
-                .unwrap_or_else(|| paint_modal_leaf(item_id, "", selected, inner_w, None)),
+                .unwrap_or_else(|| {
+                    paint_modal_leaf(
+                        item_id,
+                        "",
+                        selected,
+                        inner_w,
+                        None,
+                        ModalListRightAlign::Trailing,
+                        None,
+                        false,
+                    )
+                }),
         };
         let row_rect = Rect {
             x: list_area.x,
@@ -6147,8 +6211,30 @@ fn render_resume_modal(
                 .entries
                 .iter()
                 .find(|entry| entry.path.to_string_lossy() == *item_id)
-                .map(|entry| paint_modal_leaf(&entry.title, &entry.detail, selected, inner_w, None))
-                .unwrap_or_else(|| paint_modal_leaf(item_id, "", selected, inner_w, None)),
+                .map(|entry| {
+                    paint_modal_leaf(
+                        &entry.title,
+                        &entry.detail,
+                        selected,
+                        inner_w,
+                        None,
+                        ModalListRightAlign::Trailing,
+                        None,
+                        false,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    paint_modal_leaf(
+                        item_id,
+                        "",
+                        selected,
+                        inner_w,
+                        None,
+                        ModalListRightAlign::Trailing,
+                        None,
+                        false,
+                    )
+                }),
         };
         let row_rect = Rect {
             x: list_area.x,
@@ -6292,7 +6378,6 @@ fn mcps_server_columns(row: &McpsOverlayRow) -> (String, String) {
 }
 
 fn skills_skill_columns(skill: &SkillInfo, cwd: &Path, home: Option<&Path>) -> (String, String) {
-    let label = format!("{}  {}", skill.name, skill_badge(skill));
     let source = compact_source(Path::new(&skill.source), cwd, home);
     let desc = skill.description.trim();
     let right = if desc.is_empty() {
@@ -6302,7 +6387,7 @@ fn skills_skill_columns(skill: &SkillInfo, cwd: &Path, home: Option<&Path>) -> (
     } else {
         format!("{source}  {desc}")
     };
-    (label, right)
+    (skill.name.clone(), right)
 }
 
 fn skills_diagnostic_columns(
@@ -14877,6 +14962,29 @@ Untracked files:
 
     fn overlay_item(skill: SkillInfo, group: SkillModalGroup) -> SkillsOverlayItem {
         SkillsOverlayItem::Skill { skill, group }
+    }
+
+    #[test]
+    fn skills_modal_hides_eligibility_and_marks_disabled() {
+        let mut enabled = overlay_skill(true, true);
+        enabled.name = "codebase-memory".into();
+        let mut disabled = overlay_skill(true, true);
+        disabled.name = "catchup".into();
+        disabled.enabled = false;
+        let mut v = TuiView::headless_for_test(80, 26);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![
+                overlay_item(enabled, SkillModalGroup::User),
+                overlay_item(disabled, SkillModalGroup::User),
+            ],
+            selected: 0,
+        })));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "codebase-memory"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "user/model"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "enabled"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "[disabled]"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "catchup"), "{}", v.test_backend());
     }
 
     #[test]

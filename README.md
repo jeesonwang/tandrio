@@ -311,7 +311,7 @@ Use ${SKILL_DIR}/references/checklist.md if it exists.
 
 `allowed-tools`, `model`, `effort`, `context`, `agent`, `hooks`, and frontmatter `paths` are reported as unused and never grant tools, change models, or execute.
 
-`/skills` lists name, description, source, enabled, and user/model eligibility plus diagnostics; it does not start a model turn. `/skills reload` rescans when idle and atomically adds or removes `load_skill` as model-invocable entries go 0↔N; a running turn returns `busy`. `/skills <name> [args]` is the explicit invoke path (use this for a skill named `help`). `/<name> [args]` works only after built-in commands miss, and only if that name is user-invocable. `/help` is always help. Space in the skills overlay writes `[skills].disabled`.
+`/skills` lists name, description, source, and diagnostics; disabled skills show `[disabled]`, enabled skills draw no badge; it does not start a model turn. `/skills reload` rescans when idle and atomically adds or removes `load_skill` as model-invocable entries go 0↔N; a running turn returns `busy`. `/skills <name> [args]` is the explicit invoke path (use this for a skill named `help`). `/<name> [args]` works only after built-in commands miss, and only if that name is user-invocable. `/help` is always help. Space in the skills overlay writes `[skills].disabled`.
 
 `$ARGUMENTS` is replaced once with the invoke args. `${SKILL_DIR}` is replaced with the canonical skill directory. There is no command substitution and no `$ARGUMENTS[n]` expansion. Loading reads only that `SKILL.md` through the existing Read policy (explicit Deny still wins; Ask still prompts). Scripts and reference files are not auto-run; later `read_file` / `bash` / MCP calls use the normal permission path.
 
@@ -321,7 +321,7 @@ In a session:
 
 | Command | Effect |
 | --- | --- |
-| `/skills` | List name, description, source, enabled, user/model eligibility, and diagnostics. No model turn. |
+| `/skills` | List name, description, source, and diagnostics; disabled skills show `[disabled]`, enabled skills draw no badge. No model turn. |
 | `/skills reload` | Rescan when idle. A running turn returns `busy`. |
 | `/skills <name> [args]` | Explicit invoke (use this when the name collides with a builtin such as `help`). |
 | `/<name> [args]` | Works only after builtin slash commands miss, and only if the skill is user-invocable. `/help` is always help. |

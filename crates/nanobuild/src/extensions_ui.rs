@@ -198,6 +198,14 @@ pub fn skill_badge(skill: &SkillInfo) -> &'static str {
     }
 }
 
+pub fn skill_modal_badge(skill: &SkillInfo) -> Option<&'static str> {
+    if !skill.enabled {
+        Some("[disabled]")
+    } else {
+        None
+    }
+}
+
 pub fn diagnostic_kind_label(kind: SkillDiagnosticKind) -> &'static str {
     match kind {
         SkillDiagnosticKind::InvalidMetadata => "invalid metadata",
@@ -398,6 +406,29 @@ mod tests {
         assert!(joined.contains("~/"), "{joined}");
         assert!(!joined.contains("Triggers on:"), "{joined}");
         assert!(joined.contains("user/model"), "{joined}");
+    }
+
+    #[test]
+    fn skill_modal_badge_only_marks_disabled() {
+        use std::path::PathBuf;
+        let mut skill = SkillInfo {
+            name: "catchup".into(),
+            description: "d".into(),
+            path: PathBuf::from("/tmp/catchup/SKILL.md"),
+            base_directory: PathBuf::from("/tmp/catchup"),
+            source: "/tmp".into(),
+            hash: "h".into(),
+            enabled: true,
+            user_invocable: true,
+            disable_model_invocation: false,
+            argument_hint: None,
+        };
+        assert_eq!(skill_modal_badge(&skill), None);
+        skill.enabled = false;
+        assert_eq!(skill_modal_badge(&skill), Some("[disabled]"));
+        skill.user_invocable = false;
+        skill.disable_model_invocation = true;
+        assert_eq!(skill_modal_badge(&skill), Some("[disabled]"));
     }
 
     #[test]
