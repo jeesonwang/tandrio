@@ -10,7 +10,7 @@
 - `2026-09-14-tui-modal-window-design.md`：Resume 尺寸从 Grok `medium()` 改为近全屏；展开后**不要**给详情单独做滚动。绘制高度命中仍有效，但不再把「详情撑破列表、用内滚阅读」当目标。Conversation「6」以 modal-window 同日晚修订为准（源文本行，不是消息）。
 - `2026-09-11-tui-resume-picker-polish-design.md`：展示形态不再禁止近全屏；仍禁止 Codex 无边框 picker 和 Filter/Status/Sort。
 
-修订：2026-09-15 晚，对齐 Codex `MAX_TRANSCRIPT_PREVIEW_LINES`：抽取最多 6 行非空源文本；仍不做展开块视口限高。
+修订：2026-09-15 晚，对齐 Codex `MAX_TRANSCRIPT_PREVIEW_LINES`：抽取最多 6 行非空源文本；仍不做展开块视口限高。同日更晚：展开**不**把标题钉到列表顶。对齐 Codex `toggle_selected_expansion`（只改展开态，不动 `scroll_top`）。覆盖本文早先「选中且展开：`scroll = selected`」。
 
 ## 1. 目标与非目标
 
@@ -36,7 +36,7 @@
 | 尺寸 | 近全屏，四周 1 格 | Codex 全屏才能一次放下详情；1 格边保留点窗外关窗 |
 | 形态 | 同一套 chrome（标题、`[X]`、搜索、`─`、底栏、圆角） | 不是 Codex 无边框整页；四窗仍共享 `ModalWindow` |
 | 详情滚动 | 无。抽出的预览行全部插入，底边裁切 | 内滚会让快滑误切会话，交互点太多 |
-| 展开时列表 | 选中标题钉在列表顶 | 把剩余高度都给详情 |
+| 展开时列表 | 就地打开，不动 `scroll` | Codex 展开不改 `scroll_top`；上面的会话留下 |
 | 换会话 | `↑↓` / `j k` / 滚轮 / Page 一律换条 | 折叠列表同一套；展开不改这套 |
 | 滚动条 | 按会话条数，不按详情行数 | 详情不能滚，滑块不能假装能滚它 |
 | 字段 | 仍 Codex 五字段 + Conversation | 只借 Codex 的全屏，不借 Grok 字段表 |
@@ -81,12 +81,13 @@ height = area.height.saturating_sub(2)
 
 - 可见行仍只有会话叶子。详情不进可见行、不可选、无 `SELECT_BG`。
 - 未展开叶子占 1 行。展开那条占 `1 + 已画出的详情行`。详情从标题下一格往下画，画到 `list_area.bottom()` 为止，多出来的不画、不提供内滚。
-- 只要当前选中且 `path == expanded`：`list.scroll = selected`（标题钉在列表第一行），**不要**再跑 `ensure_visible`。`n_leaves <= view_rows` 时 `ensure_visible` 的 `max_scroll = 0`，会把 pin 打回 0，非首条展开就钉不住。不是只在按下 `→` 的那一瞬：键盘路径和绘制路径同一条规则。选中已不是这条（详情隐藏）或已折叠：才 `ensure_visible`（标题在窗口内即可，不强制置顶）。
-- 详情短：下面的会话标题照常出现。详情长：后面的会话被裁在底边外。这两种都合法，不要为了「露出下一条」再做限高。
+- **不要**在选中且展开时设 `list.scroll = selected`。对齐 Codex：`→` / `←` 只改 `expanded`，不改 `scroll`。上面已经在窗口里的会话留在原位。绘制路径和键盘路径同一条规则：Resume 仍用叶子下标的 `ensure_visible`（标题在窗口内即可），**不要**每帧按展开态钉顶。删掉或停用 `resume_pin_selected_title` 的钉顶分支。
+- 详情短：下面的会话标题照常出现。详情长：后面的会话被裁在底边外。这两种都合法，不要为了「露出下一条」再做限高，也不要为了「给详情腾高度」把上面的会话滚走。
+- 换条（`↑↓` / 滚轮 / Page）仍按叶子 `ensure_visible`，不必移植 Codex `rendered_height_between`（按展开像素高度去吃掉上方会话）。展开本身不是换条。
 
 滚动条：`scrollbar_thumb(selected, n_leaves, view_rows)`。`n_leaves <= view_rows` 则不画，即使展开后详情在视觉上溢出。滑块位置只跟选中会话走。有无滚动条、列表是否让出 1 列 gutter，**只**看会话条数对可视行数；展开不得因为详情变长而突然出现滑块、把 Conversation 挤窄再多换行。
 
-`ensure_visible` 的对象仍是选中**标题**，不是详情最后一行。PageUp/Down 步长来自 `resume_list_view_rows()`，必须按 `full()` 几何算，不能写死 `medium()`。
+`ensure_visible` 的对象仍是选中**标题**（1 行叶子），不是详情最后一行，也不是「把展开块整块塞进窗口」。PageUp/Down 步长来自 `resume_list_view_rows()`，必须按 `full()` 几何算，不能写死 `medium()`。
 
 不新增 `SessionPickerState.detail_scroll`。`expanded` 与 Conversation 缓存语义不变：过滤不清 expanded；`Some → Some` 且 path 仍在则保留；关窗丢掉。
 
@@ -116,10 +117,10 @@ height = area.height.saturating_sub(2)
 | 处 | 改什么 |
 | --- | --- |
 | `modal_window.rs` | `ModalSizing::full()` + `compute_modal_dims` 的 full 分支（屏减 2，不经过 min/max）；Resume 详情 painter 不动 |
-| `app.rs` `render_resume_modal` | `sizing: full()`；选中且展开时只 `scroll = selected` |
+| `app.rs` `render_resume_modal` | `sizing: full()`；展开时**不要** `scroll = selected` |
 | `app.rs` `resume_list_view_rows()` | 必须用 `full()`，不得写死 `medium()`。Page / 键盘 `ensure_visible` 和绘制共用 |
 | `app.rs` 滚动条 | Resume 用叶子条数，不用 `rows.len() + detail_lines.len()` |
-| `app.rs` 键盘 | `↑↓`/`j k`/Page/`→` 之后走同一条 pin / `ensure_visible` 规则 |
+| `app.rs` 键盘 | `↑↓`/`j k`/Page/`→` 之后走叶子 `ensure_visible`，禁止钉顶 |
 | `modal_list.rs` | 不必为详情内滚加 API |
 | `session_ui` / `extensions_ui` | 不改 |
 | `crates/chat/src/session_preview.rs` | Conversation 抽取改为最多 6 行非空源文本（常量改名 `TRANSCRIPT_PREVIEW_MAX_LINES`）；1 MiB 尾扫不变 |
@@ -134,7 +135,7 @@ height = area.height.saturating_sub(2)
 - `40×24`：`full()` → `38×22` 于 `(1,1)`，宽度不是 40。
 - 点 `(0, 20)` 关 Resume；点窗内详情不关、不 resume。
 - `resume_list_view_rows` 在 `100×40` 上大于 medium 几何（PageDown 一步能走到 medium 到不了的下标）。
-- 展开非首条：`scroll == selected`；列表第一行是该标题，不是它上面的会话。即使随后又走了绘制/`ensure_visible` 路径，scroll 仍不是 0。
+- 展开非首条：`scroll` 与展开前相同（5 条会话、选中 `Pin2`、`80×24`：`scroll` 仍是 0）；列表里仍能看到它上面的会话（`Pin0`）。改掉 `resume_expand_pins_selected_title_to_top`。即使随后又走了绘制路径，也不得把 `scroll` 写成 `selected`。
 - 详情行数 > 剩余高度：底边裁切；`SessionPickerState` 无 `detail_scroll` 字段；`↑`/`↓`/滚轮只改 `selected`。
 - 短详情：下一条标题仍画在详情后面。
 - 3 条会话、展开后绘制行 > `view_rows`：不因详情而出现滚动条，列表右缘不让出 gutter。不要用 `80×24` 做这条：`full()` 后 list 约 15 行，3 条 + 空预览详情（约 8 行）仍 ≤ `view_rows`，`painted_total` 也不会出滑块。短终端（例如 `80×16`，`full()` list 约 7 行）才能让「详情把 painted 行撑过窗口」和「叶子数不够出条」分开。
@@ -155,7 +156,8 @@ height = area.height.saturating_sub(2)
 | --- | --- |
 | R1 | Resume 四周各 1 格；背后 transcript 只从这 1 格露出来 |
 | R2 | Skills/MCP/Help 尺寸与位置不变 |
-| R3 | 展开一次能看见元数据 + 最近 6 行源文本（可换行）；详情短时邻条仍能露出来；一条长提示不能铺满整窗 |
+| R3 | 展开一次能看见元数据 + 最近 6 行源文本（可换行）；详情短时下面邻条仍能露出来；一条长提示不能铺满整窗 |
+| R7 | 展开中间某条：它上面已在窗口里的会话还在；`scroll` 不因展开变成 `selected` |
 | R4 | 快滑滚轮只换会话，不会「先滚对话再甩到下一条」——因为对话根本不单独滚 |
 | R5 | `←`/`→`、点选、Enter、删除、搜索与 modal-window spec 一致 |
 | R6 | 点 1 格边关窗；`[X]` / Esc 仍关 |
@@ -165,6 +167,6 @@ height = area.height.saturating_sub(2)
 | 今日（medium 浮窗） | 之后 |
 | --- | --- |
 | Resume `60%` 宽、`v_margin=4` | 屏减 2，四周 1 格 |
-| 展开插在列表中间，详情常把邻条和对话下半裁掉 | 标题置顶，详情用满剩余高度 |
+| 展开非首条把标题钉到顶，上面的会话消失 | 就地展开，上面的会话留下；详情向下长，底边可裁 |
 | 滚轮换会话，裁掉的对话看不到 | 同样只换会话；窗够大，对话多半能看见 |
 | 滚动条用 `selected` 对「标题+详情行数」 | 只对会话条数 |

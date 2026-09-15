@@ -13,7 +13,7 @@
 - 2026-09-14 方案 B：四窗共用 2 列符号槽（组头 `›`/`⌄`，不可折叠叶子未选中两个空格、选中 `›`）；选中叶子标题 `BRANCH` + `SELECT_BG`；点 `popup_area` 外关窗。不再画浮窗列表 `◆`。
 - 2026-09-15 方案 A：未选中叶子标题、未选中组头标题用 `FG` `#E6E6E6`（组头仍 bold）。`DIM` `#6A6A6A` 只留给右侧栏、开合符、搜索栏、底栏、边框。选中行不变。不新增色值。
 - 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。同日补锁：展开按绘制高度命中/滚动、jsonl 尾扫 1 MiB、`metadata.created()` 失败画 `-`。
-- 2026-09-15（晚）：Resume 改为近全屏（四周 1 格），不再用 `medium()` / `large()`。详情不内滚，展开时标题置顶，底边裁切。见 `2026-09-15-tui-resume-fullscreen-design.md`。
+- 2026-09-15（晚）：Resume 改为近全屏（四周 1 格），不再用 `medium()` / `large()`。详情不内滚，底边裁切。见 `2026-09-15-tui-resume-fullscreen-design.md`。同日更晚：展开就地打开，不把标题钉到列表顶。
 - 2026-09-15（对齐 Codex 源码）：Conversation 的「6」是非空源文本行，不是消息条数，也不是展开块视口高度。覆盖同日早先「6 条消息」的锁。
 
 ## 1. 目标与非目标
@@ -72,7 +72,7 @@ extensions_ui         纯函数：分组枚举、分类、组头文案、skill �
 
 **Chrome** 每帧根据配置画框，返回 content 矩形给列表。无 Tab 栏。不处理业务键。
 
-**列表** 把「组 + 行」画进 content：搜索栏 → 分割线 → 扁平可见行（组头 + 未折叠且命中过滤的叶子）。Resume 不画组头，可见行全是叶子。选中下标是**可见行**下标（只有可点选的组头/叶子），不是数据下标，也不是绘制行下标。Resume 展开的详情只增加**绘制高度**，不进可见行、不可选。滚动条按**会话条数**算 thumb（不要用标题+详情总行数）。`ensure_visible` 保证选中标题行在窗口内；展开时标题置顶。点击按绘制 y 命中（见 §5.3 / §7）。几何与「详情不内滚」见 fullscreen spec。
+**列表** 把「组 + 行」画进 content：搜索栏 → 分割线 → 扁平可见行（组头 + 未折叠且命中过滤的叶子）。Resume 不画组头，可见行全是叶子。选中下标是**可见行**下标（只有可点选的组头/叶子），不是数据下标，也不是绘制行下标。Resume 展开的详情只增加**绘制高度**，不进可见行、不可选。滚动条按**会话条数**算 thumb（不要用标题+详情总行数）。`ensure_visible` 保证选中标题行在窗口内；展开不钉顶。点击按绘制 y 命中（见 §5.3 / §7）。几何与「详情不内滚 / 不钉顶」见 fullscreen spec。
 
 **快照 vs 视图状态：**
 
@@ -348,7 +348,7 @@ Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其�
 
 - 可见行仍只有可选中的叶子（Resume 无组头）。`selected` / `j` `k` / 滚轮 / PageUp/Down 按可见行下标换会话，到顶/底 clamp。
 - 绘制时：未展开叶子占 1 行；选中且 `path == expanded` 的那条占 `1 + 实际画出的详情行`。详情从标题下画到 `list_area` 底边，多的不画。
-- 只要当前选中且展开：只设 `scroll = selected`，不要再跑 `ensure_visible`。折叠或换条后才 `ensure_visible`。`resume_list_view_rows()` 按 `full()` 算。
+- 展开不改 `scroll`（不要 `scroll = selected`）。折叠、换条、绘制都走叶子 `ensure_visible`（标题在窗口内即可，不强制置顶）。`resume_list_view_rows()` 按 `full()` 算。
 - 点击按**绘制 y** 命中：落在标题或已画出的详情上，都选中这条会话；点详情不切换展开、不 resume。落在其它叶子标题上则选中那条（不展开）。
 - 滚动条 thumb 按**会话条数**，不是标题+详情总行数。会话数不超过可视行时不画滚动条，即使详情在视觉上溢出。
 - PageUp/PageDown 步长仍是列表区高度能放下的可见叶子数（不要按详情行数翻页）。
@@ -564,7 +564,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W16 | 四窗不可折叠叶子：未选中无 `◆`、标题与选中行齐平、标题 `FG`；选中 `›` + `BRANCH` + `SELECT_BG`；右侧栏与开合符仍 `DIM` |
 | W18 | 未选中组头标题 `FG` + bold；MCP 未选中服务器标题 `FG`，开合符 `DIM`；不可选工具行仍 `DIM` |
 | W17 | MCP 服务器开合符不因选中而换成空列；工具行仍不可选 |
-| W19 | Resume `→` 展开 Codex 字段块 + 最多 6 行 Conversation 源文本（可再换行）；标题置顶；详情不内滚、不另做限高，底边可裁；`←` 折叠；Enter 仍 resume；点标题不展开；点详情不 resume；详情无 `SELECT_BG` |
+| W19 | Resume `→` 展开 Codex 字段块 + 最多 6 行 Conversation 源文本（可再换行）；就地展开不钉顶；详情不内滚、不另做限高，底边可裁；`←` 折叠；Enter 仍 resume；点标题不展开；点详情不 resume；详情无 `SELECT_BG` |
 | W20 | Skills 开着无徽章；关掉 `[disabled]` + `ACCENT_ERROR`；skill 与诊断的右栏都跟在标题后；选中通栏底 |
 
 未验证：真实 MCP 登录、手工极窄终端观感（与既有 overlay spec 相同）。
@@ -599,4 +599,4 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 ## 14. Open Questions
 
-无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。同日补锁：绘制高度命中/滚动、1 MiB 尾扫、`created()` 失败画 `-`、过滤不清 `expanded`、诊断也 FollowTitle。同日晚覆盖：Conversation「6」= 非空源文本行（Codex `MAX_TRANSCRIPT_PREVIEW_LINES`），不是消息条数，不加展开块视口限高。
+无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。同日补锁：绘制高度命中/滚动、1 MiB 尾扫、`created()` 失败画 `-`、过滤不清 `expanded`、诊断也 FollowTitle。同日晚覆盖：Conversation「6」= 非空源文本行（Codex `MAX_TRANSCRIPT_PREVIEW_LINES`），不是消息条数，不加展开块视口限高。同日更晚：展开就地打开，不钉顶（覆盖早先「标题置顶」）。
