@@ -12,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::card::wrap_card_lines;
-use super::{shorten_cwd, ACCENT_ERROR, BRANCH, DIM, FG, SELECT_BG};
+use super::{shorten_cwd, BRANCH, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
 };
@@ -51,6 +51,7 @@ impl ModalSizing {
         }
     }
 
+    #[cfg(test)]
     pub fn medium() -> Self {
         Self {
             width_pct: 0.60,
@@ -717,6 +718,7 @@ pub fn resume_expanded_detail_lines(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ACCENT_ERROR;
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
