@@ -218,12 +218,28 @@ pub fn push_query_char(state: &mut ModalListState, ch: char) {
     if ch.is_control() {
         return;
     }
-    if ch == '/' && state.query.is_empty() {
-        state.search_active = true;
+    if !state.search_active {
+        if ch == '/' && state.query.is_empty() {
+            state.search_active = true;
+        }
         return;
     }
-    state.search_active = true;
     state.query.push(ch);
+}
+
+/// Paste always focuses search. A leading `/` on an empty query is the
+/// activation key, not a literal (same as typing `/`).
+pub fn push_query_paste(state: &mut ModalListState, chars: impl IntoIterator<Item = char>) {
+    let mut chars = chars.into_iter().filter(|ch| !ch.is_control()).peekable();
+    if !state.search_active {
+        state.search_active = true;
+        if chars.peek() == Some(&'/') && state.query.is_empty() {
+            chars.next();
+        }
+    }
+    for ch in chars {
+        push_query_char(state, ch);
+    }
 }
 
 /// Unfocus the search bar and clear any query.
@@ -335,6 +351,7 @@ mod tests {
         let groups = sample_groups();
         let mut state = ModalListState::new();
         state.fresh = false;
+        push_query_char(&mut state, '/');
         push_query_char(&mut state, 'r');
         push_query_char(&mut state, 'e');
         let rows = visible_rows(&groups, &state);
@@ -469,10 +486,33 @@ mod tests {
     #[test]
     fn slash_inserts_once_query_is_non_empty() {
         let mut state = ModalListState::new();
+        push_query_char(&mut state, '/');
         push_query_char(&mut state, 'a');
         push_query_char(&mut state, '/');
         push_query_char(&mut state, 'b');
         assert_eq!(state.query, "a/b");
+    }
+
+    #[test]
+    fn letters_do_not_start_search_until_slash() {
+        let mut state = ModalListState::new();
+        push_query_char(&mut state, 'c');
+        push_query_char(&mut state, ' ');
+        assert!(
+            !state.search_active && state.query.is_empty(),
+            "list-focused typing must not open search"
+        );
+        push_query_char(&mut state, '/');
+        push_query_char(&mut state, 'c');
+        push_query_char(&mut state, ' ');
+        assert!(state.search_active);
+        assert_eq!(state.query, "c ");
+        push_query_paste(&mut state, "docs".chars());
+        assert_eq!(state.query, "c docs");
+        let mut pasted = ModalListState::new();
+        push_query_paste(&mut pasted, "/foo".chars());
+        assert!(pasted.search_active);
+        assert_eq!(pasted.query, "foo");
     }
 
     #[test]

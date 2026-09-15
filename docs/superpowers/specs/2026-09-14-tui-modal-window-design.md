@@ -1,7 +1,7 @@
 # TUI Skills / MCP / Resume / Help 独立浮窗
 
 日期：2026-09-14  
-状态：浮窗、叶子列、未选中标题 `FG`、`Type to search`、分割线、Skills `[disabled]`、Resume 去时间分组并可展开已落地。Resume 近全屏、6 行源文本已落地；就地展开不钉顶见 `2026-09-15-tui-resume-fullscreen-design.md`（待实施）。  
+状态：浮窗、叶子列、未选中标题 `FG`、`/ to search`、分割线、Skills `[disabled]`、Resume 去时间分组并可展开已落地。Resume 近全屏、6 行源文本已落地；就地展开不钉顶见 `2026-09-15-tui-resume-fullscreen-design.md`（待实施）。  
 范围：把 `/skills`、`/mcps`、`/resume`、`/help` 从 transcript 底部 8 行卡片，改成 Grok Build 式独立浮窗（搜索栏 + 可折叠分组 + 底栏快捷键）。Skills/MCP/Help 居中 `large()`；Resume 近全屏。  
 参考：Grok Build `modal_window.rs`、`picker.rs`、`extensions_modal.rs`；Codex `codex-rs/tui/src/resume_picker.rs`（`render_expanded_session_details`、`Type to search`、全屏 overlay）。不移植 Tab、vim、embedded 无边框、footer 可点、Codex Filter/Status/Sort、Ctrl+E、Codex 无边框整页。点窗外关窗见 §7。叶子列视觉参考 Codex 会话列表（未选中留空列、选中 `›`），选中色用主题紫而不是 Codex 暖黄。  
 修订：
@@ -17,6 +17,7 @@
 - 2026-09-15（对齐 Codex 源码）：Conversation 的「6」是非空源文本行，不是消息条数，也不是展开块视口高度。覆盖同日早先「6 条消息」的锁。
 - 2026-09-15：Skills 搜索栏聚焦时 Space 进查询、列表不画选中态；覆盖早先「Skills Space 一律开关且不进查询」。
 - 2026-09-15：四窗对齐 Grok picker：列表顶 `↑` 聚焦搜索；搜索聚焦时 `↓` 回第一条叶子；点搜索栏聚焦。搜索聚焦时动作键进查询。
+- 2026-09-15：空搜索改回 ` / to search`。`/` 进入搜索；未聚焦时字母/空格不进查询，避免和 Skills Space 开关冲突。覆盖同日早先 `Type to search` / 打开即过滤。
 
 ## 1. 目标与非目标
 
@@ -50,9 +51,9 @@
 | 关闭 `[X]` | ASCII `[X]`，点它关窗 | 用户截图是 `[X]`；不引入 Grok `✗` 在部分终端变 tofu |
 | 点窗外 | 关窗，点击不落到 scrollback | 用户明确要；MouseUp 仍走 `modal_pointer_capture` |
 | 叶子列 | 四窗同一套 2 列符号槽；不可折叠叶子未选中留空、选中 `›` + 紫标题 | 对齐 Codex 未选中缩进；选中用 `BRANCH` 而不是暖黄 |
-| 搜索 | 打开即过滤；空态 `Type to search`；动作键不进查询 | 对齐 Codex 占位；Resume 今日已是即输即滤 |
+| 搜索 | `/` / ↑ / 点击进入；空态 ` / to search`；未聚焦时字母不进查询 | 对齐 Grok picker；避免 Space 和打字抢键 |
 | 分割线 | 搜索栏下一行暗色 `─`，四窗共用 | 用户对照 Grok：搜索与列表之间要有线，不要空缝 |
-| 折叠键 | 组头上 `←`/`→`/`h`/`l`；叶子上 `h`/`l` 进查询；**Resume 叶子** `←`/`→` 展开详情 | `e` 必须进搜索（Type to search）；不移植 Ctrl+E |
+| 折叠键 | 组头上 `←`/`→`/`h`/`l`；叶子上 `h`/`l` 仅搜索聚焦时进查询；**Resume 叶子** `←`/`→` 展开详情 | 不移植 Ctrl+E |
 | 分组 | Skills 来源；MCP 状态；Resume **无组头**；Help 现成两段 | 用户认为 Today/7 day 分组奇怪 |
 | Skills 徽章 | 开着不画；关掉 `[disabled]` + `ACCENT_ERROR` | `user/model` 是调用入口，不是开关；Space 才是 enable |
 | Skills 右栏 | 跟在标题后空 2 格，不贴右 | 贴右会把路径+描述甩到窗口最右边 |
@@ -151,9 +152,9 @@ PageUp/PageDown 步长是**分割线之下**的列表可视行数。
 
 搜索栏永远是分割线之上那一行（Help 则在 session 字幕下面）。
 
-- 空查询且未聚焦：DIM 占位 ` Type to search`（前导空格，对齐今日 ` / to search` 的缩进；文案对齐 Codex `resume_picker.rs` `search_line`）。
+- 空查询且未聚焦：DIM 占位 ` / to search`（前导空格，对齐 Grok picker ` / to search`）。
 - 聚焦或查询非空：` search: {query}`。光标（反色块）只在搜索栏聚焦时画在末尾（只追加 / Backspace，不在查询串里移动；`←`/`→` 留给折叠或 Resume 展开）。聚焦时同时把**终端光标**移到该格，IME 预编辑跟搜索栏而不是底部输入框。
-- 空查询时按 `/`：聚焦搜索栏（query 仍空，占位换成 ` search: ` + 光标）。查询非空时 `/` 写入 query（路径类检索）。直接键入可打印字符同样聚焦并写入（打开即可过滤）。粘贴走同一 `push_query_char`，因此粘贴串若以 `/` 开头且当时 query 为空，会丢掉那一个前导 `/` 并只聚焦。
+- 空查询且未聚焦时按 `/`：聚焦搜索栏（query 仍空，占位换成 ` search: ` + 光标）。**未聚焦时其它可打印字符不进查询**（Space 才能当开关）。已聚焦后 `/` 写入 query。粘贴会聚焦搜索；粘贴串若以 `/` 开头且当时 query 为空，丢掉那一个前导 `/`。
 - 四窗与 Grok picker 相同：列表第一行再 `↑` 聚焦搜索栏（列表不画选中）；搜索聚焦时 `↓` 回到第一条叶子。点搜索栏同样聚焦。搜索聚焦时 Space / 动作字母进查询；未聚焦时才走开关、删除、重连。
 - Esc：若搜索栏聚焦或 query 非空，先取消聚焦并清空 query（不关窗）；两者都空时关窗。
 - 匹配：大小写无关子串（不是模糊 / 子序列）。`code` 能命中 `code-review`；`cd` 或 `/code` 不能。
@@ -166,7 +167,7 @@ PageUp/PageDown 步长是**分割线之下**的列表可视行数。
 
 | | 进查询 | 不进查询（动作） |
 | --- | --- | --- |
-| 四窗共用 | 未列出的无修饰可打印字符、Backspace、粘贴；搜索聚焦时的 Space | `↑` `↓`（含列表顶到搜索 / 搜索到第一条叶子）、PageUp/PageDown、`Enter`、`Esc`（先取消搜索聚焦/清查询）、组头上的 `←` `→` `h` `l`、空查询时的 `/`（聚焦搜索栏）、点搜索栏聚焦 |
+| 四窗共用 | **仅搜索聚焦时**的可打印字符、Space、Backspace、粘贴 | 未聚焦时的字母（不开始过滤）、`↑` `↓`、PageUp/PageDown、`Enter`、`Esc`、组头 `←` `→` `h` `l`、空查询 `/`（聚焦搜索）、点搜索栏 |
 
 PageUp/PageDown 的步长是**分割线之下**的列表可视行数，不是旧卡的 8。
 | Skills | `j` `k`（当叶子）；搜索聚焦时的 Space | 搜索未聚焦时的 Space（开关）、`r`/`R`（重扫） |
@@ -174,7 +175,7 @@ PageUp/PageDown 的步长是**分割线之下**的列表可视行数，不是旧
 | Resume | Space（标题里有空格）、`h` `l`（当叶子） | `j` `k`（移动）、`d`、武装时的 `y` `n`、**叶子上的 `←`/`→`（展开/折叠详情）** |
 | Help | `j` `k`、Space（吞掉） | Enter（吞掉） |
 
-叶子上的 `h`/`l`：Skills / MCP / Help / Resume 都进查询。组头上的 `h`/`l` 只折叠。Resume 叶子上的方向键 `←`/`→` 不进查询。
+叶子上的 `h`/`l`：只有搜索已聚焦才进查询。组头上的 `h`/`l` 只折叠。Resume 叶子上的方向键 `←`/`→` 不进查询。
 
 查询非空时：**忽略**折叠集，命中组全部展开；不清空折叠集。清查询后按原折叠集画。Resume 无折叠集。
 
@@ -230,7 +231,7 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 
 - 搜索栏、底栏、边框、分割线、MCP 不可选工具行、Resume 详情标签与树线仍 `DIM`。不新增主题 token。`[disabled]` 用已有 `ACCENT_ERROR`。
 - 点组头：选中并切换折叠。点叶子：只选中（Resume **不**因此展开）。
-- 搜索栏：未聚焦空查询占位 ` Type to search`；按 `/`（或开始输入）聚焦后为 ` search: {query}` + 末尾反色块光标。
+- 搜索栏：未聚焦空查询占位 ` / to search`；按 `/`、列表顶 `↑` 或点搜索栏聚焦后为 ` search: {query}` + 末尾反色块光标。
 - 这四张开着时，TUI 底栏不再重复旧卡的 `type to filter · …` hint。
 
 - 组头 `←` / `h`：已展开则折叠；已折叠则无操作。
@@ -479,7 +480,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - 宽 `< 20` 或高 `< 6` 不画，状态仍开
 - 权限卡开着不画浮窗
 - 可见行超过 content 时滚动，选中行始终在窗口内
-- 四窗空搜索占位为 `Type to search`，不再出现 ` / to search`
+- 四窗空搜索占位为 ` / to search`；未聚焦时字母不开始过滤
 - 搜索栏下一行是 `─`；Help 为字幕 → 搜索 → `─` → 列表
 
 **分组（纯函数）**
@@ -551,7 +552,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | --- | --- |
 | W1 | `/skills` `/mcps` `/help` 打开居中圆角浮窗；`/resume` 近全屏（四周 1 格）；transcript 从缝里露出来；无底卡 |
 | W2 | 无 Tab；四窗互斥 |
-| W3 | 搜索栏空态 ` Type to search`；其下一行 `─`；打开即可过滤 |
+| W3 | 搜索栏空态 ` / to search`；其下一行 `─`；按 `/`（或 ↑ / 点击）进入搜索 |
 | W4 | Skills 按 Project/User/Config/Diagnostics；`~/.nanobuild/skills` 在 User |
 | W5 | MCP 按 Ready / Needs attention / Disabled |
 | W6 | Resume 无 Today / This week / Older；按 mtime 平铺 |
@@ -579,7 +580,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | 四张都是 transcript 底 8 行卡 | Skills/MCP/Help 居中浮窗；Resume 近全屏；会话从缝里露出来 |
 | 快捷键写在卡片标题 | 短标题 + 底栏 |
 | Skills/MCP 无搜索 | 打开即过滤 |
-| 空搜索 ` / to search` | ` Type to search`；搜索下有 `─` |
+| 空搜索曾改为 `Type to search` | 改回 ` / to search`；`/` 进入；未聚焦字母不进查询 |
 | 扁平列表 | Skills/MCP/Help 可折叠分组；Resume 平铺 |
 | Resume Today / This week / Older | 无组头，mtime 新→旧 |
 | Resume 会话不可展开 | `←`/`→` 展开 Codex 详情 |

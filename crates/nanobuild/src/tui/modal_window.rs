@@ -463,7 +463,7 @@ pub fn render_search_bar(
         buf.set_span(
             area.x,
             area.y,
-            &Span::styled(" Type to search", dim),
+            &Span::styled(" / to search", dim),
             area.width,
         );
         return None;
@@ -1168,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn search_bar_placeholder_is_type_to_search() {
+    fn search_bar_placeholder_is_slash_to_search() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
         let pos = render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "", false);
         assert!(pos.is_none());
@@ -1176,8 +1176,8 @@ mod tests {
         for x in 0..40 {
             row.push_str(buf[(x, 0)].symbol());
         }
-        assert!(row.contains("Type to search"), "{row:?}");
-        assert!(!row.contains("/ to search"), "{row:?}");
+        assert!(row.contains("/ to search"), "{row:?}");
+        assert!(!row.contains("Type to search"), "{row:?}");
         assert_eq!(buf[(1, 0)].fg, rgb(DIM));
     }
 

@@ -43,8 +43,9 @@ use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, Sy
 use super::file_mentions::{filter_mention_files, list_mention_files};
 use super::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
-    retain_selection, selected_row, set_fold, step_search_or_list, sync_selection, toggle_fold,
-    visible_rows, visible_rows_ex, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+    push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
+    sync_selection, toggle_fold, visible_rows, visible_rows_ex, ModalGroup, ModalLeaf,
+    ModalListState, VisibleRow,
 };
 use super::modal_window::{
     compute_modal_dims, modal_list_row_line, modal_list_row_line_with, modal_search_stack,
@@ -1460,9 +1461,7 @@ impl TuiView {
         let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(&session_id);
         let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
         let old = visible_rows(&groups, &self.modal_list);
-        for ch in chars {
-            push_query_char(&mut self.modal_list, ch);
-        }
+        push_query_paste(&mut self.modal_list, chars);
         let new = visible_rows(&groups, &self.modal_list);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.help_list_view_rows();
@@ -1512,9 +1511,7 @@ impl TuiView {
         let prep = prepare_skills_modal(&overlay);
         let groups = skills_modal_groups(&prep);
         let old = visible_rows(&groups, &self.modal_list);
-        for ch in chars {
-            push_query_char(&mut self.modal_list, ch);
-        }
+        push_query_paste(&mut self.modal_list, chars);
         let new = visible_rows(&groups, &self.modal_list);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.skills_list_view_rows();
@@ -1546,9 +1543,7 @@ impl TuiView {
         let prep = prepare_mcps_modal(&overlay);
         let groups = mcps_modal_groups(&prep);
         let old = visible_rows(&groups, &self.modal_list);
-        for ch in chars {
-            push_query_char(&mut self.modal_list, ch);
-        }
+        push_query_paste(&mut self.modal_list, chars);
         let new = visible_rows(&groups, &self.modal_list);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.mcps_list_view_rows();
@@ -1658,9 +1653,7 @@ impl TuiView {
         let prep = prepare_resume_modal(&state);
         let groups = resume_modal_groups(&prep);
         let old = visible_rows_ex(&groups, &self.modal_list, false);
-        for ch in chars {
-            push_query_char(&mut self.modal_list, ch);
-        }
+        push_query_paste(&mut self.modal_list, chars);
         let new = visible_rows_ex(&groups, &self.modal_list, false);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.resume_list_view_rows();
@@ -10114,14 +10107,14 @@ mod tests {
         assert!(v.card_layout.is_none(), "help must not use the 8-row card");
         assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
         assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
         assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
         assert!(buffer_has(&v, "↑/↓ nav"), "{}", v.test_backend());
         let popup = v.modal_chrome.popup_area.expect("popup");
         assert!(popup.x > 0, "centered, not full width");
         assert!(popup.y > 0, "not glued to the top");
-        let search_y = find_row(&v, "Type to search").expect("search");
+        let search_y = find_row(&v, "/ to search").expect("search");
         let buf = v.test_backend().buffer();
         let popup = v.modal_chrome.popup_area.expect("popup");
         let divider_y = search_y + 1;
@@ -14430,7 +14423,7 @@ Untracked files:
         );
         assert!(buffer_has(&v, "Resume session"), "{}", v.test_backend());
         assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
         assert!(buffer_has(&v, "First conversation"), "{}", v.test_backend());
         assert!(
             buffer_has(&v, "Second conversation"),
@@ -14694,6 +14687,7 @@ Untracked files:
     fn resume_picker_type_filters_titles_and_backspace_restores() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('/')).is_none());
         for ch in "gam".chars() {
             assert!(v.handle_crossterm(key(ch)).is_none());
         }
@@ -14711,6 +14705,7 @@ Untracked files:
 
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('/')).is_none());
         for ch in "zzz".chars() {
             assert!(v.handle_crossterm(key(ch)).is_none());
         }
@@ -14764,6 +14759,7 @@ Untracked files:
     fn resume_picker_esc_clears_query_then_closes() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key('z')).is_none());
         assert_eq!(v.modal_list.query, "z");
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
@@ -14786,6 +14782,7 @@ Untracked files:
     fn resume_picker_enter_on_empty_filter_does_not_resume() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key('z')).is_none());
         assert!(v.handle_crossterm(key_enter()).is_none());
         assert!(v.session_picker.is_some());
@@ -14867,6 +14864,7 @@ Untracked files:
 
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key('o')).is_none());
         assert_eq!(v.modal_list.query, "o");
         assert!(v.modal_list.search_active);
@@ -15173,6 +15171,7 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         let entries = resume_entries();
         v.set_session_picker(Some(&entries));
+        assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key('a')).is_none());
         assert!(v.handle_crossterm(key(' ')).is_none());
         assert_eq!(v.modal_list.query, "a ");
@@ -15393,6 +15392,12 @@ Untracked files:
         let mut v = TuiView::headless_for_test(100, 32);
         v.set_session_picker(Some(&[entry]));
         assert!(v.handle_crossterm(key('e')).is_none());
+        assert!(
+            v.modal_list.query.is_empty(),
+            "list-focused letters must not start search"
+        );
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(v.handle_crossterm(key('e')).is_none());
         assert_eq!(v.modal_list.query, "e");
         let _ = v.draw();
         assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
@@ -15609,7 +15614,8 @@ Untracked files:
         assert!(v.card_layout.is_none());
         assert!(buffer_has(&v, "Project"), "{}", v.test_backend());
         assert!(buffer_has(&v, "User"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key('z')).is_none());
         let _ = v.draw();
         assert!(buffer_has(&v, "search: z"), "{}", v.test_backend());
@@ -15631,6 +15637,7 @@ Untracked files:
             items: vec![overlay_item(skill, SkillModalGroup::User)],
             selected: 0,
         })));
+        assert!(v.handle_crossterm(key('/')).is_none());
         for ch in "code".chars() {
             assert!(v.handle_crossterm(key(ch)).is_none());
         }
@@ -15823,7 +15830,7 @@ Untracked files:
             v.test_backend()
         );
         assert!(
-            !buffer_has(&v, "Type to search"),
+            !buffer_has(&v, "/ to search"),
             "focused search must not keep the placeholder\n{}",
             v.test_backend()
         );
@@ -15864,7 +15871,7 @@ Untracked files:
         assert!(v.skills_overlay_is_open());
         let _ = v.draw();
         assert!(
-            buffer_has(&v, "Type to search"),
+            buffer_has(&v, "/ to search"),
             "esc after slash should restore the placeholder\n{}",
             v.test_backend()
         );
