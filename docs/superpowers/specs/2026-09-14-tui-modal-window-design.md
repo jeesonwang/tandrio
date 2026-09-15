@@ -1,7 +1,7 @@
 # TUI Skills / MCP / Resume / Help 独立浮窗
 
 日期：2026-09-14  
-状态：浮窗已落地；本修订已实施（点窗外关窗 + 四窗叶子列对齐 Codex；`ebc4fcc`..`ac6df22`）  
+状态：浮窗与叶子列已落地；本修订待实施（未选中标题 `FG`，右侧栏仍 `DIM`）  
 范围：把 `/skills`、`/mcps`、`/resume`、`/help` 从 transcript 底部 8 行卡片，改成 Grok Build 式居中独立浮窗（搜索栏 + 可折叠分组 + 底栏快捷键）。  
 参考：Grok Build `crates/codegen/xai-grok-pager/src/views/modal_window.rs`（`ModalWindow` chrome）、`picker.rs`（` / to search`）、`extensions_modal.rs`（按来源分组）。不移植 Tab、vim、embedded 无边框、footer 可点。点窗外关窗见 §7。叶子列视觉参考 Codex 会话列表（未选中留空列、选中 `›`），选中色用主题紫而不是 Codex 暖黄。  
 修订：
@@ -11,6 +11,7 @@
 - `/help` 目前是同一套 8 行卡；本文件把它一并改成浮窗。命令列表来源仍是 `help_overlay_rows`。
 - 2026-09-14 审核后锁定：Skills 分组在 `session_ui` 快照写入组枚举（不在 TuiView 猜 `user_dir`）；列表必须有滚动偏移；`overlay.selected` 不再表示当前可见行；四窗 setter 互斥；Ctrl+C 关掉全部四张（含 `/mcps` `/skills`）。
 - 2026-09-14 方案 B：四窗共用 2 列符号槽（组头 `›`/`⌄`，不可折叠叶子未选中两个空格、选中 `›`）；选中叶子标题 `BRANCH` + `SELECT_BG`；点 `popup_area` 外关窗。不再画浮窗列表 `◆`。
+- 2026-09-15 方案 A：未选中叶子标题、未选中组头标题用 `FG` `#E6E6E6`（组头仍 bold）。`DIM` `#6A6A6A` 只留给右侧栏、开合符、搜索栏、底栏、边框。选中行不变。不新增色值。
 
 ## 1. 目标与非目标
 
@@ -167,18 +168,19 @@ PageUp/PageDown 的步长是**当前列表可视行数**（content 里搜索栏/
 
 | 行 | 符号槽（2 列） | 标题 | 选中时 |
 | --- | --- | --- | --- |
-| 组头，折叠 | `› `（U+203A） | `{label} ({n} …)`，`DIM` + bold | 符号不变；标题改 `FG` + bold；整行 `SELECT_BG` |
-| 组头，展开 | `⌄ `（U+2304） | 同上 | 同上 |
-| 不可折叠叶子，未选中 | 两个空格（与 `› ` 同宽，标题仍缩进） | `DIM` | — |
+| 组头，折叠 | `› `（U+203A），`DIM` | `{label} ({n} …)`，`FG` + bold | 符号仍 `DIM`；标题仍 `FG` + bold；整行 `SELECT_BG` |
+| 组头，展开 | `⌄ `（U+2304），`DIM` | 同上 | 同上 |
+| 不可折叠叶子，未选中 | 两个空格（与 `› ` 同宽，标题仍缩进） | `FG` `#E6E6E6` | — |
 | 不可折叠叶子，选中 | `› ` | `BRANCH` `#C4B5FD` + bold | 整行 `SELECT_BG`；`›` 也是 `BRANCH`。不用 Codex 暖黄、不用 `WRITING` |
-| 可折叠叶子（仅 MCP 服务器），折叠 | `› ` | 未选中 `DIM` | 选中：符号仍是开合符（不换成空槽）；`›`/`⌄` 与标题都用 `BRANCH` + bold；`SELECT_BG` |
-| 可折叠叶子（仅 MCP 服务器），展开 | `⌄ ` | 同上 | 同上 |
+| 可折叠叶子（仅 MCP 服务器），折叠 | `› `，未选中 `DIM` | 未选中 `FG` | 选中：符号仍是开合符（不换成空槽）；`›`/`⌄` 与标题都用 `BRANCH` + bold；`SELECT_BG` |
+| 可折叠叶子（仅 MCP 服务器），展开 | `⌄ `，未选中 `DIM` | 同上 | 同上 |
 
 不可折叠叶子 = Resume 会话、Skills（含诊断）、Help 键位/命令。它们未选中也必须占符号槽，否则标题会顶到组头 `›`/`⌄` 那一列（Codex 未选中同样留空列）。
 
 MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 列后画工具名，不进 `modal_row_hits`。↑↓ 仍跳过。
 
-- 右侧栏：Resume 相对时间、Skills 短路径/描述、MCP 状态与工具数、Help 说明；一律 `DIM`（选中行也不改成紫）。超宽时省略号截断。
+- 右侧栏：Resume 相对时间、Skills 短路径/描述、MCP 状态与工具数、Help 说明；一律 `DIM`（选中行也不改成紫）。超宽时省略号截断。未选中标题不用 `DIM`：那是时间戳灰，对比度不够。
+- 搜索栏、底栏、边框、MCP 不可选工具行仍 `DIM`。不新增主题 token。
 - 点组头：选中并切换折叠。点叶子：只选中。
 - 搜索栏：未聚焦空查询占位 ` / to search`；按 `/`（或开始输入）聚焦后为 ` search: {query}` + 末尾反色块光标。
 - 这四张开着时，TUI 底栏不再重复旧卡的 `type to filter · …` hint。
@@ -390,7 +392,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - Enter / Space / `r` / Resume `d` `y` 发出与今日相同的 `InputEvent`
 - 组头 Enter 不调用 Skill、不恢复会话、不展开 MCP 工具
 - 点 `[X]` 关窗无事件；点窗外关窗、不选中工具、MouseUp 不进 scrollback；点行只选中（MCP 工具行不可点选）
-- 不可折叠叶子未选中符号槽为两个空格、标题 `DIM`；选中为 `› ` + `BRANCH` + `SELECT_BG`；组头选中不把 `⌄` 换成选中 `›`
+- 不可折叠叶子未选中符号槽为两个空格、标题 `FG`；选中为 `› ` + `BRANCH` + `SELECT_BG`；组头未选中标题 `FG` + bold，开合符仍 `DIM`；组头选中不把 `⌄` 换成选中 `›`
 - Skills / Help / Resume 叶子都不画 `◆`；MCP 服务器未选中仍用 `›`/`⌄` 开合
 - Ctrl+C 关掉 help/mcps/skills/picker 并发 `CtrlC`
 - 打开 Skills 时 Resume 关掉（反向亦然）
@@ -433,7 +435,8 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W13 | 回退视图仍是表格；TUI 不 dump 目录 |
 | W14 | 列表超过 content 时滚动，选中行可见；Page 步长为可视行数 |
 | W15 | `{user_dir}/skills` 在 User 组（快照写入，不靠 TuiView 猜环境） |
-| W16 | 四窗不可折叠叶子：未选中无 `◆`、标题与选中行齐平；选中 `›` + `BRANCH` + `SELECT_BG`，右侧栏仍 `DIM` |
+| W16 | 四窗不可折叠叶子：未选中无 `◆`、标题与选中行齐平、标题 `FG`；选中 `›` + `BRANCH` + `SELECT_BG`；右侧栏与开合符仍 `DIM` |
+| W18 | 未选中组头标题 `FG` + bold；MCP 未选中服务器标题 `FG`，开合符 `DIM`；不可选工具行仍 `DIM` |
 | W17 | MCP 服务器开合符不因选中而换成空列；工具行仍不可选 |
 
 未验证：真实 MCP 登录、手工极窄终端观感（与既有 overlay spec 相同）。
@@ -449,16 +452,16 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | Help 含可选中的 session 行与「Keyboard」标题行 | session 字幕；标题变组头 |
 | Resume 过滤写在标题 `“query”` | 过滤只在搜索栏 |
 | 点窗外已吞掉（help） | 四张浮窗点窗外关窗；底卡仍吞掉不关 |
-| 叶子 `◆` + 选中只加灰底 | 未选中留 2 列空槽；选中 `›` + 紫标题 + `SELECT_BG` |
+| 叶子 `◆` + 选中只加灰底 | 未选中留 2 列空槽、标题 `FG`；选中 `›` + 紫标题 + `SELECT_BG` |
 
 ## 13. PR Plan
 
-浮窗主体已合入。本修订单 PR：
+浮窗主体与叶子列 chrome 已合入。本修订单 PR：
 
-- **标题：** `fix(tui): modal click-outside close and Codex-aligned leaf chrome`
-- **改动：** `modal_list_row_line` 符号槽（四窗同一绘制路径）；`handle_modal_click` 点窗外 `close_modal`；相关单测与 W11/W16/W17。
-- **验收：** §9 新增叶子列与点窗外断言；`cargo test -p nanobuild`；现有 reconnect/reload/toggle/resume 删除测试仍绿。
+- **标题：** `fix(tui): brighten unselected modal titles to FG`
+- **改动：** 只动 `modal_list_row_line` 未选中标题色（组头 / 叶子 / MCP 服务器）；单测把未选中标题从 `DIM` 改成 `FG`。
+- **验收：** W16/W18；`cargo test -p nanobuild --lib --offline`。
 
 ## 14. Open Questions
 
-无。形态、范围、分组桶、搜索与动作键冲突、点窗外关窗、四窗叶子列（方案 B：未选中留空列、选中主题紫 `›`），均已在设计对话与 HTML 预览中选定。
+无。未选中标题 `FG`、右侧栏仍 `DIM`、组头 `FG` + bold、开合符留 `DIM`，已在 2026-09-15 设计对话选定（方案 A）。
