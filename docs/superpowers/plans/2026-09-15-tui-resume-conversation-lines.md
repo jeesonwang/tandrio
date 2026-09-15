@@ -293,7 +293,14 @@ git commit -m "fix(chat): cap resume transcript preview at six source lines"
     }
 ```
 
-终端用 `80×28`：`full()` 后列表大约 19 行。元数据约 7 行 + 6 行预览仍能露出邻条；若仍按「1 条完整消息」wrap 出 20 行，邻条和 `prompt-line-01` 会暴露回归。
+终端用 `80×28`：`full()` 后列表大约 19 行。标题+7 行元数据+Conversation 头 ≈ 9 行。
+
+- 旧 dump（整条 20 行消息 wrap）：窗口里会看到 `prompt-line-01`，看不到 `prompt-line-20`，邻条被底边裁掉。
+- 新抽取（最后 6 行短文本）：`prompt-line-15..20` 都在，邻条还在。
+
+`!buffer_has("prompt-line-14")` **不能**拿来区分旧 dump：80×28 上旧实现也画不到第 14 行。它只锁「不要抽成 7 行」。区分旧实现靠 `prompt-line-01` / `prompt-line-20` / `Neighbor session`。
+
+邻条可见只证明这组 **6 行短文本** 没铺满窗口，**不是**「任何展开都必须露出下一条」。fullscreen spec 仍允许详情太长时裁邻条。不要为了这条断言去加 painter clamp。
 
 - [ ] **Step 2: 跑测**
 
