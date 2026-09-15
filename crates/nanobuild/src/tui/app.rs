@@ -46,8 +46,9 @@ use super::modal_list::{
     ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use super::modal_window::{
-    compute_modal_dims, modal_list_row_line, paint_search_bar, render_modal_window,
-    shortcuts_rows_needed, ModalListRowKind, ModalSizing, ModalWindowConfig, ModalWindowState,
+    compute_modal_dims, modal_list_row_line, modal_search_stack, paint_search_bar,
+    paint_search_divider, render_modal_window, shortcuts_rows_needed, ModalListRowKind,
+    ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -1422,7 +1423,7 @@ impl TuiView {
             .footer_lines
             .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
         let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(2).max(1) as usize
+        content_h.saturating_sub(3).max(1) as usize
     }
 
     fn skills_list_view_rows(&self) -> usize {
@@ -1440,7 +1441,7 @@ impl TuiView {
             .footer_lines
             .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
         let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(1).max(1) as usize
+        content_h.saturating_sub(2).max(1) as usize
     }
 
     fn push_skills_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
@@ -1474,7 +1475,7 @@ impl TuiView {
             .footer_lines
             .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
         let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(1).max(1) as usize
+        content_h.saturating_sub(2).max(1) as usize
     }
 
     fn push_mcps_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
@@ -1516,7 +1517,7 @@ impl TuiView {
             .footer_lines
             .max(shortcuts_rows_needed(shortcuts, footer_width));
         let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(1).max(1) as usize
+        content_h.saturating_sub(2).max(1) as usize
     }
 
     fn disarm_resume_delete(&mut self) {
@@ -5371,25 +5372,11 @@ fn render_help_modal(
         Paragraph::new(Span::styled(session, Style::default().fg(rgb(DIM)))),
         subtitle,
     );
-    if content.height < 2 {
+    let Some((search, divider, list_area)) = modal_search_stack(content, 1) else {
         return;
-    }
-    let search = Rect {
-        x: content.x,
-        y: content.y.saturating_add(1),
-        width: content.width,
-        height: 1,
     };
     paint_search_bar(frame, search, &list.query, list.search_active);
-    let list_area = Rect {
-        x: content.x,
-        y: content.y.saturating_add(2),
-        width: content.width,
-        height: content.height.saturating_sub(2),
-    };
-    if list_area.height == 0 {
-        return;
-    }
+    paint_search_divider(frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     ensure_visible(list, rows.len(), view_rows);
     let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
@@ -5582,25 +5569,11 @@ fn render_skills_modal(
     if content.width == 0 || content.height == 0 {
         return;
     }
-    let search = Rect {
-        x: content.x,
-        y: content.y,
-        width: content.width,
-        height: content.height.min(1),
+    let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
+        return;
     };
     paint_search_bar(frame, search, &list.query, list.search_active);
-    if content.height < 2 {
-        return;
-    }
-    let list_area = Rect {
-        x: content.x,
-        y: content.y.saturating_add(1),
-        width: content.width,
-        height: content.height.saturating_sub(1),
-    };
-    if list_area.height == 0 {
-        return;
-    }
+    paint_search_divider(frame.buffer_mut(), divider);
     if overlay.items.is_empty() {
         let lines = [
             "No skills found",
@@ -5874,25 +5847,11 @@ fn render_mcps_modal(
     if content.width == 0 || content.height == 0 {
         return;
     }
-    let search = Rect {
-        x: content.x,
-        y: content.y,
-        width: content.width,
-        height: content.height.min(1),
+    let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
+        return;
     };
     paint_search_bar(frame, search, &list.query, list.search_active);
-    if content.height < 2 {
-        return;
-    }
-    let list_area = Rect {
-        x: content.x,
-        y: content.y.saturating_add(1),
-        width: content.width,
-        height: content.height.saturating_sub(1),
-    };
-    if list_area.height == 0 {
-        return;
-    }
+    paint_search_divider(frame.buffer_mut(), divider);
     if overlay.servers.is_empty() {
         let lines = [
             "No MCP servers configured",
@@ -6145,25 +6104,11 @@ fn render_resume_modal(
     if content.width == 0 || content.height == 0 {
         return;
     }
-    let search = Rect {
-        x: content.x,
-        y: content.y,
-        width: content.width,
-        height: content.height.min(1),
+    let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
+        return;
     };
     paint_search_bar(frame, search, &list.query, list.search_active);
-    if content.height < 2 {
-        return;
-    }
-    let list_area = Rect {
-        x: content.x,
-        y: content.y.saturating_add(1),
-        width: content.width,
-        height: content.height.saturating_sub(1),
-    };
-    if list_area.height == 0 {
-        return;
-    }
+    paint_search_divider(frame.buffer_mut(), divider);
     let prep = prepare_resume_modal(state);
     let groups = resume_modal_groups(&prep);
     let rows = visible_rows(&groups, list);
@@ -9845,7 +9790,7 @@ mod tests {
 
     #[test]
     fn help_modal_is_centered_and_not_a_bottom_card() {
-        let mut v = TuiView::headless_for_test(80, 24);
+        let mut v = TuiView::headless_for_test(80, 26);
         assert!(v.set_help_overlay(Some(HelpOverlay {
             session_id: "sess-1".into(),
             selected: 0,
@@ -9854,18 +9799,28 @@ mod tests {
         assert!(v.card_layout.is_none(), "help must not use the 8-row card");
         assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
         assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
         assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
         assert!(buffer_has(&v, "↑/↓ nav"), "{}", v.test_backend());
         let popup = v.modal_chrome.popup_area.expect("popup");
         assert!(popup.x > 0, "centered, not full width");
         assert!(popup.y > 0, "not glued to the top");
+        let search_y = find_row(&v, "Type to search").expect("search");
+        let buf = v.test_backend().buffer();
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        let divider_y = search_y + 1;
+        assert!(
+            (popup.x + 1..popup.right().saturating_sub(1))
+                .any(|x| buf[(x, divider_y)].symbol() == "─"),
+            "search must sit on a divider\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]
     fn help_overlay_lists_shortcuts_and_esc_closes() {
-        let mut v = TuiView::headless_for_test(80, 24);
+        let mut v = TuiView::headless_for_test(80, 26);
         v.echo_user("hello");
         assert!(v.set_help_overlay(Some(HelpOverlay {
             session_id: "sess-1".into(),
@@ -14160,7 +14115,7 @@ Untracked files:
         );
         assert!(buffer_has(&v, "Resume session"), "{}", v.test_backend());
         assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
         assert!(buffer_has(&v, "First conversation"), "{}", v.test_backend());
         assert!(
@@ -14926,7 +14881,7 @@ Untracked files:
 
     #[test]
     fn skills_modal_groups_search_and_space_not_in_query() {
-        let mut v = TuiView::headless_for_test(80, 24);
+        let mut v = TuiView::headless_for_test(80, 26);
         let mut user = overlay_skill(true, true);
         user.name = "presentations".into();
         user.source = "/Users/me/.agents/skills".into();
@@ -14942,7 +14897,7 @@ Untracked files:
         assert!(v.card_layout.is_none());
         assert!(buffer_has(&v, "Project"), "{}", v.test_backend());
         assert!(buffer_has(&v, "User"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
         assert!(v.handle_crossterm(key('z')).is_none());
         let _ = v.draw();
         assert!(buffer_has(&v, "search: z"), "{}", v.test_backend());
@@ -14977,6 +14932,11 @@ Untracked files:
         );
         assert!(
             !buffer_has(&v, "/ to search"),
+            "focused search must not keep the placeholder\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "Type to search"),
             "focused search must not keep the placeholder\n{}",
             v.test_backend()
         );
@@ -15017,7 +14977,7 @@ Untracked files:
         assert!(v.skills_overlay_is_open());
         let _ = v.draw();
         assert!(
-            buffer_has(&v, "/ to search"),
+            buffer_has(&v, "Type to search"),
             "esc after slash should restore the placeholder\n{}",
             v.test_backend()
         );

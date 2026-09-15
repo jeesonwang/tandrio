@@ -372,7 +372,7 @@ pub fn render_search_bar(
         buf.set_span(
             area.x,
             area.y,
-            &Span::styled(" / to search", dim),
+            &Span::styled(" Type to search", dim),
             area.width,
         );
         return None;
@@ -416,6 +416,56 @@ pub fn paint_search_bar(frame: &mut Frame<'_>, area: Rect, query: &str, active: 
     if let Some(pos) = render_search_bar(frame.buffer_mut(), area, query, active) {
         frame.set_cursor_position(pos);
     }
+}
+
+pub fn paint_search_divider(buf: &mut Buffer, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let style = Style::default().fg(rgb(DIM));
+    for x in area.x..area.right() {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.set_symbol("─");
+            cell.set_style(style);
+        }
+    }
+}
+
+pub fn modal_search_stack(content: Rect, extra_top: u16) -> Option<(Rect, Rect, Rect)> {
+    let y0 = content.y.saturating_add(extra_top);
+    if y0 >= content.bottom() || content.width == 0 {
+        return None;
+    }
+    let search = Rect {
+        x: content.x,
+        y: y0,
+        width: content.width,
+        height: 1,
+    };
+    let divider_y = y0.saturating_add(1);
+    if divider_y >= content.bottom() {
+        return None;
+    }
+    let divider = Rect {
+        x: content.x,
+        y: divider_y,
+        width: content.width,
+        height: 1,
+    };
+    let list_y = divider_y.saturating_add(1);
+    if list_y >= content.bottom() {
+        return None;
+    }
+    Some((
+        search,
+        divider,
+        Rect {
+            x: content.x,
+            y: list_y,
+            width: content.width,
+            height: content.bottom().saturating_sub(list_y),
+        },
+    ))
 }
 
 fn truncate_ellipsis(text: &str, max: usize) -> String {
@@ -844,5 +894,43 @@ mod tests {
             "cursor cell {:?}",
             buf[(cursor_x, 0)]
         );
+    }
+
+    #[test]
+    fn search_bar_placeholder_is_type_to_search() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
+        let pos = render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "", false);
+        assert!(pos.is_none());
+        let mut row = String::new();
+        for x in 0..40 {
+            row.push_str(buf[(x, 0)].symbol());
+        }
+        assert!(row.contains("Type to search"), "{row:?}");
+        assert!(!row.contains("/ to search"), "{row:?}");
+        assert_eq!(buf[(1, 0)].fg, rgb(DIM));
+    }
+
+    #[test]
+    fn search_divider_fills_row_with_dim_box_drawing() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        paint_search_divider(&mut buf, Rect::new(0, 0, 8, 1));
+        for x in 0..8 {
+            assert_eq!(buf[(x, 0)].symbol(), "─", "x={x}");
+            assert_eq!(buf[(x, 0)].fg, rgb(DIM), "x={x}");
+        }
+    }
+
+    #[test]
+    fn modal_search_stack_puts_divider_between_search_and_list() {
+        let content = Rect::new(2, 4, 20, 10);
+        let (search, divider, list) = modal_search_stack(content, 0).expect("stack");
+        assert_eq!(search, Rect::new(2, 4, 20, 1));
+        assert_eq!(divider, Rect::new(2, 5, 20, 1));
+        assert_eq!(list, Rect::new(2, 6, 20, 8));
+        let (search, divider, list) = modal_search_stack(content, 1).expect("help");
+        assert_eq!(search.y, 5);
+        assert_eq!(divider.y, 6);
+        assert_eq!(list.y, 7);
+        assert_eq!(list.height, 7);
     }
 }
