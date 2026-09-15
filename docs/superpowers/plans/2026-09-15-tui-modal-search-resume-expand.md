@@ -187,7 +187,7 @@ pub fn modal_search_stack(content: Rect, extra_top: u16) -> Option<(Rect, Rect, 
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p nanobuild --lib --offline -- search_bar_ placeholder Type to search modal_search_stack help_modal_is_centered resume_picker_overlays skills_modal_esc_after_slash`
+Run: `cargo test -p nanobuild --lib --offline search_bar_placeholder_is_type_to_search search_divider_fills_row_with_dim_box_drawing modal_search_stack_puts_divider_between_search_and_list help_modal_is_centered_and_not_a_bottom_card resume_picker_overlays_history_and_emits_selected_path skills_modal_esc_after_slash_unfocuses_search_without_closing -- --nocapture`
 
 Expected: PASS。再跑 `cargo test -p nanobuild --lib --offline` 修仍断言 `/ to search` 的测试。
 
@@ -543,7 +543,8 @@ git commit -m "feat(tui): flatten the resume modal and drop age-group headers"
 - Modify: `crates/chat/src/lib.rs`（导出）
 - Modify: `crates/nanobuild/src/session_ui.rs`（`SessionPickerEntry` 字段；`resume_picker_entries` 填充）
 - Modify: `crates/nanobuild/src/extensions_ui.rs`（`format_relative_time_long`、`format_session_timestamp`、`format_resume_session_value`）
-- Modify: `crates/nanobuild/src/tui/app.rs` 测试里的 `picker_entry` 补默认字段
+- Modify: `crates/nanobuild/src/tui/app.rs` 测试里的 `picker_entry` 补默认字段（`resume_entries()` 走它）
+- Modify: `crates/nanobuild/src/session_ui.rs` 约 3502 行另一处 `SessionPickerEntry { ... }` 字面量，同样补 `id` / `created_at` / `git_branch`
 - Test: `crates/chat/src/session_preview.rs`、`crates/nanobuild/src/extensions_ui.rs`、`crates/nanobuild/src/session_ui_tests.rs`
 
 **Interfaces:**
@@ -588,11 +589,108 @@ pub git_branch: Option<String>,
 
 - [ ] **Step 1: 改失败单测**
 
-`session_preview.rs` tests：写一份 tempfile jsonl（environment-context User 含 `<git_branch>main</git_branch>`，再一条带 `created_at` 的 User，再 8 条交替 User/Assistant）。断言：
+`session_preview.rs` tests（沿用现有 `write_preview_jsonl` / `item_line`）：
 
-- `session_picker_meta` 的 `git_branch == Some("main")`，`created_at` 来自第一条非 env User。
-- `transcript_preview_from_tail` 长度为 6，顺序由旧到新，**不含** environment-context 文本，最后一条是文件里最新的 User/Assistant。
-- 只有空 User 的文件：预览 `Ok([])`。
+```rust
+    fn env_user(branch: &str) -> ConversationItem {
+        ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n<git_branch>{branch}</git_branch>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ))
+    }
+
+    fn user_with_created(content: &str, created_at: &str) -> ConversationItem {
+        ConversationItem::User(protocol::UserItem {
+            content: content.into(),
+            images: Vec::new(),
+            prompt_index: Some(1),
+            skill_invocation: None,
+            created_at: Some(created_at.into()),
+        })
+    }
+
+    #[test]
+    fn session_picker_meta_reads_branch_and_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("01a03252-4641-7d62-bcf4-efa2700ba4b3.jsonl");
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(env_user("main")),
+                item_line(user_with_created("first prompt", "2026-05-02T14:31:08Z")),
+                item_line(ConversationItem::assistant("ack", Vec::new())),
+            ],
+        );
+        let meta = session_picker_meta(&path).expect("meta");
+        assert_eq!(meta.title, "first prompt");
+        assert_eq!(meta.git_branch.as_deref(), Some("main"));
+        let created = meta.created_at.expect("created_at");
+        let stamp = chrono::DateTime::<chrono::Utc>::from(created)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(stamp, "2026-05-02 14:31:08");
+        assert_eq!(
+            session_file_id(&path).as_deref(),
+            Some("01a03252-4641-7d62-bcf4-efa2700ba4b3")
+        );
+    }
+
+    #[test]
+    fn transcript_preview_from_tail_returns_last_six_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut lines = vec![
+            br#"{"schema_version":2}"#.to_vec(),
+            item_line(ConversationItem::system("sys")),
+            item_line(env_user("main")),
+            item_line(user_with_created("first prompt", "2026-05-02T14:31:08Z")),
+        ];
+        for i in 0..8 {
+            if i % 2 == 0 {
+                lines.push(item_line(ConversationItem::assistant(
+                    format!("assistant-{i}"),
+                    Vec::new(),
+                )));
+            } else {
+                lines.push(item_line(ConversationItem::user(format!("user-{i}"))));
+            }
+        }
+        write_preview_jsonl(&path, lines);
+        let preview = transcript_preview_from_tail(&path).expect("preview");
+        assert_eq!(preview.len(), 6, "{preview:?}");
+        assert!(
+            preview
+                .iter()
+                .all(|line| !line.text.contains("environment_context")
+                    && line.text != "first prompt"),
+            "{preview:?}"
+        );
+        assert_eq!(preview[5].text, "user-7");
+        assert_eq!(preview[5].speaker, TranscriptSpeaker::User);
+        assert_eq!(preview[0].text, "assistant-2");
+        assert_eq!(preview[0].speaker, TranscriptSpeaker::Assistant);
+    }
+
+    #[test]
+    fn transcript_preview_from_tail_blank_user_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.jsonl");
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("   ")),
+            ],
+        );
+        assert_eq!(transcript_preview_from_tail(&path).unwrap(), Vec::new());
+    }
+```
+
+`first prompt` 是否落在 6 条之外：env 跳过；first user + 8 条 = 9 条合格消息，最新 6 条是 `assistant-2 … user-7`，不含 `first prompt`。若实现误把 env 算进去，`environment_context` 断言会红。
 
 `extensions_ui.rs`：
 
@@ -617,6 +715,18 @@ pub git_branch: Option<String>,
             format_relative_time_long(now + Duration::from_secs(30), now),
             "now"
         ); // 时钟回拨
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(1), now),
+            "1 second ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(17), now),
+            "17 seconds ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(60), now),
+            "1 minute ago"
+        );
     }
 
     #[test]
@@ -635,7 +745,7 @@ pub git_branch: Option<String>,
 
 - [ ] **Step 2: 跑测试，确认 RED**
 
-Run: `cargo test -p chat --lib --offline -- transcript_preview session_picker_meta`
+Run: `cargo test -p chat --lib --offline session_picker_meta_reads_branch_and_created_at transcript_preview_from_tail_returns_last_six_messages transcript_preview_from_tail_blank_user_is_empty -- --nocapture`
 
 Expected: FAIL，符号未定义。
 
@@ -645,7 +755,9 @@ Expected: FAIL。
 
 - [ ] **Step 3: 最小实现**
 
-`session_picker_meta`：在现有 title 那趟 `scan_conversation_items` 里同时取第一条非 env User 的 `created_at`（`chrono::DateTime::parse_from_rfc3339` → `SystemTime`）和第一条 env User 的 `<git_branch>...</git_branch>`。没有 `created_at` 字符串则 `std::fs::metadata(path).and_then(|m| m.created()).ok()`；再失败 `None`。
+`session_picker_meta`：在现有 title 那趟 `scan_conversation_items` 里同时取第一条非 env User 的 `created_at`（`chrono::DateTime::parse_from_rfc3339` → `SystemTime`）和第一条 env User 的 `<git_branch>...</git_branch>`。没有 `created_at` 字符串则 `std::fs::metadata(path).and_then(|m| m.created()).ok()`；再失败 `None`。无 User 回合时返回 `None`（与今日 `session_picker_title` 相同）。
+
+`resume_picker_entries` **只调** `session_picker_meta`（用 `meta.title`），不要再扫一遍 `session_picker_title`。`id` 用 `session_file_id`。
 
 `transcript_preview_from_tail`：
 
@@ -655,13 +767,13 @@ Expected: FAIL。
 4. 逆序收集 User（非 env、`content` trim 非空）和 Assistant（`content` trim 非空），最多 6 条。
 5. `reverse` 后返回。IO 错误用 `Err`。
 
-`format_relative_time_long`：`now.duration_since(ts)` 失败或 0 秒 → `"now"`；否则 Codex 桶（1 用单数 `minute/hour/day`）。`format_session_timestamp`：`DateTime::<Utc>::from(ts).format("%Y-%m-%d %H:%M:%S")`。
+`format_relative_time_long` 对齐 Codex：`duration_since` 失败或 0 秒 → `"now"`；`< 60` 秒 → `1 second ago` / `N seconds ago`；然后 minute / hour / day（1 用单数）。`format_session_timestamp`：`DateTime::<Utc>::from(ts).format("%Y-%m-%d %H:%M:%S")`。
 
 `resume_picker_entries` 填 `id: session_file_id(&path)` 与 meta 字段。`picker_entry` 测试辅助把新字段设为 `None`。
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p chat --lib --offline -- transcript_preview session_picker_meta`
+Run: `cargo test -p chat --lib --offline session_picker_meta_reads_branch_and_created_at transcript_preview_from_tail_returns_last_six_messages transcript_preview_from_tail_blank_user_is_empty -- --nocapture`
 
 Run: `cargo test -p nanobuild --lib --offline format_relative_time_long format_resume_session_value resume_picker_entries_exclude_current -- --nocapture`
 
@@ -731,6 +843,8 @@ fn resume_expanded_detail_lines(
 - `y` 累加绘制高度；标题 `height=1` 进 hits；每条详情行 hits 的 index 仍是该叶子下标（点详情只选中，不 resume、不切换展开）。
 - 滚动条 thumb 的 total 用绘制行数（可见叶子数 + 当前画出的详情行数）。
 - `ensure_visible` 仍按可见叶子下标，保证标题在 `list_area` 内。
+- 详情 hits 的 `group_id` 必须是 `None`（`handle_modal_click` 在 `Some` 时会 `toggle_fold`）。
+- `set_session_picker(Some)` 在已有 picker 时（`Some → Some`）：若 `expanded` 的 path 仍在新列表里则保留，并保留该 path 的 transcript cache；path 没了则 `expanded = None`。`None → Some` / 关窗仍清掉。
 
 - [ ] **Step 1: 改失败单测**
 
@@ -777,18 +891,95 @@ fn resume_expanded_detail_lines(
     }
 
     #[test]
-    fn resume_click_does_not_expand_and_char_e_goes_to_search() {
-        let entry = picker_entry("/tmp/a.jsonl", "alpha session", "1h ago");
-        let mut v = TuiView::headless_for_test(80, 24);
+    fn resume_click_maps_through_expanded_detail_height() {
+        let first = picker_entry("/tmp/first.jsonl", "First conversation", "1h ago");
+        let second = picker_entry("/tmp/second.jsonl", "Second conversation", "2h ago");
+        let mut v = TuiView::headless_for_test(100, 36);
+        v.set_session_picker(Some(&[first, second]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        let first_y = find_row(&v, "First conversation").expect("first");
+        let y = find_row(&v, "Second conversation").expect("second title below details");
+        assert!(
+            y > first_y + 1,
+            "details must occupy rows between titles\n{}",
+            v.test_backend()
+        );
+        let x = popup_col_of(&v, y, "Second conversation");
+        assert!(v.handle_crossterm(mouse_down(x, y)).is_none());
+        assert_eq!(v.modal_list.selected, 1);
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Session:"),
+            "details follow the selected row\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_detail_hits_use_leaf_index_without_group_id() {
+        let entry = picker_entry("/tmp/only.jsonl", "Only conversation", "1h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
         v.set_session_picker(Some(&[entry]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
         let _ = v.draw();
-        let y = find_row(&v, "alpha session").expect("leaf");
-        let popup = v.modal_chrome.popup_area.expect("popup");
-        assert!(v.handle_crossterm(mouse_down(popup.x + 4, y)).is_none());
+        let y = find_row(&v, "Session:").expect("detail");
+        let hit = v
+            .modal_row_hits
+            .iter()
+            .find(|(_, rect, _)| rect.y == y)
+            .expect("detail hit");
+        assert_eq!(hit.0, 0, "{:?}", v.modal_row_hits);
+        assert!(hit.2.is_none(), "detail click must not toggle_fold: {hit:?}");
+    }
+
+    #[test]
+    fn resume_filter_does_not_clear_expanded() {
+        let entry = picker_entry("/tmp/alpha.jsonl", "alpha session", "1h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.set_session_picker(Some(&[entry]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
         let _ = v.draw();
-        assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
-        assert!(v.handle_crossterm(key('e')).is_none());
-        assert_eq!(v.modal_list.query, "e");
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        for ch in "zzz".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        let _ = v.draw();
+        assert!(buffer_has(&v, "No matches"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        let _ = v.draw();
+        assert!(v.session_picker.is_some());
+        assert!(
+            buffer_has(&v, "Session:"),
+            "clearing the filter must keep expanded\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_refresh_keeps_expanded_if_path_remains() {
+        let a = picker_entry("/tmp/a.jsonl", "keep me", "1h ago");
+        let b = picker_entry("/tmp/b.jsonl", "other", "2h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.set_session_picker(Some(&[a.clone(), b.clone()]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        v.set_session_picker(Some(&[a.clone(), b.clone()]));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Session:"),
+            "Some→Some must keep expanded\n{}",
+            v.test_backend()
+        );
+        v.set_session_picker(Some(&[b]));
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Session:"),
+            "dropping the expanded path clears it\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]
@@ -812,27 +1003,30 @@ fn resume_expanded_detail_lines(
 
 - [ ] **Step 2: 跑测试，确认 RED**
 
-Run: `cargo test -p nanobuild --lib --offline resume_arrow_right_expands_codex_details_and_left_collapses resume_click_does_not_expand_and_char_e_goes_to_search resume_expanded_missing_preview_keeps_conversation_header -- --nocapture`
+Run: `cargo test -p nanobuild --lib --offline resume_arrow_right_expands_codex_details_and_left_collapses resume_click_maps_through_expanded_detail_height resume_detail_hits_use_leaf_index_without_group_id resume_filter_does_not_clear_expanded resume_refresh_keeps_expanded_if_path_remains resume_expanded_missing_preview_keeps_conversation_header -- --nocapture`
 
-Expected: FAIL，`Right` 无操作，缓冲无 `Session:`。
+Expected: FAIL，`Right` 无操作，缓冲无 `Session:`；或两条标题仍相邻（`y == first_y + 1`）。  
+不要用「点一下不展开 + 按 e」当 RED：那是今日已有行为，会假绿。
 
 - [ ] **Step 3: 最小实现**
 
-`SessionPickerState` 加字段；`new` / `None→Some` 清掉。
+`SessionPickerState` 加字段。`SessionPickerState::new` / `None → Some` / 关窗：`expanded = None`，cache 清空。
 
-`handle_session_picker_key`：在非 header、非 pending、`KeyCode::Right` 分支设 `expanded`；`Left` 清掉当前 path。`Char('h'|'l')` 仍进查询。
+`set_session_picker(Some)` 在已有 picker 时：复制旧 `expanded`，若 path 仍在 `entries` 里则留下，否则 `None`；cache 只保留还在的 path。
 
-`render_resume_modal`：用绘制 y 循环。展开时 `collapsed: Some(false)` 画标题，然后 `resume_expanded_detail_lines`。cache miss 则 `transcript_preview_from_tail`。
+`handle_session_picker_key`：在非 pending、选中叶子、`KeyCode::Right` 设 `expanded = Some(path)`（已是这条则无操作）；`KeyCode::Left` 若当前就是 expanded 则清掉。`Char('h'|'l')` 仍进查询。
 
-Directory 用 `self.cwd` 和 `dirs::home_dir()`（与 `self.cwd_disp` 同源）。
+`render_resume_modal`：`y` 从 `list_area.y` 累加。每条叶子先画 1 行标题并 `hits.push((index, title_rect, None))`。若该行 `selected && expanded == path`，再画详情，每行 `hits.push((index, detail_rect, None))`，`y += 1`，裁切在 `list_area.bottom()`。展开标题用 `Leaf { collapsed: Some(false) }`。cache miss 则 `transcript_preview_from_tail`。
+
+Directory 用 `self.cwd` 和 `dirs::home_dir()`（与 `self.cwd_disp` 同源）。底栏 `←/→ fold` 改成 `←/→ expand`。
 
 README `/resume` 句：去掉时间分组暗示，写可 `←`/`→` 展开详情。
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p nanobuild --lib --offline resume_arrow_right_expands resume_click_does_not_expand resume_expanded_missing resume_picker_is_flat resume_picker_overlays -- --nocapture`
+Run: `cargo test -p nanobuild --lib --offline resume_arrow_right_expands resume_click_maps_through resume_detail_hits_use_leaf resume_filter_does_not_clear resume_refresh_keeps_expanded resume_expanded_missing resume_picker_is_flat resume_picker_overlays -- --nocapture`
 
-Expected: PASS。
+Expected: PASS。回归：打开 Resume 后 `key('e')` 仍只把 `query` 变成 `"e"`，不出现 `Session:`。
 
 Run: `cargo test -p nanobuild --lib --offline` 与 `cargo test -p chat --lib --offline`
 
@@ -859,9 +1053,9 @@ git commit -m "feat(tui): expand resume sessions with Codex-style details"
 | 回退表仍 `user/model` | T2 不改 `skill_badge` |
 | W6 无年龄组 | T3 |
 | 元数据字段、6 条消息、1 MiB、created()、时钟回拨 | T4 |
-| W19 展开/折叠、Enter resume、点行不展开、详情无 SELECT_BG、绘制高度命中、过滤不清 expanded、底栏 expand | T5 |
+| W19 展开/折叠、Enter resume、点行不展开、详情无 SELECT_BG、绘制高度命中、详情 hits 无 group_id、过滤不清 expanded、Some→Some 保留 / 删 path 则清、底栏 expand | T5 |
 | README | T2 + T5 |
 
-**Placeholder scan:** 无 TBD。Directory 用 `TuiView.cwd`。
+**Placeholder scan:** 无 TBD。T4 Conversation 测试有完整 jsonl。T5 不用「点一下 + e」当 RED。Directory 用 `TuiView.cwd`。
 
 **Type consistency:** `TranscriptPreviewLine` / `SessionPickerMeta` / `visible_rows_ex` / `modal_search_stack` / `skill_modal_badge` 前后任务同名。
