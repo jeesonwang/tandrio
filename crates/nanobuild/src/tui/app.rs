@@ -1159,25 +1159,25 @@ impl TuiView {
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 self.disarm_resume_delete();
                 move_selection(&mut self.modal_list, &old, -1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                self.resume_sync_current_scroll(&old, list_view_rows);
                 None
             }
             KeyCode::Down | KeyCode::Char('j' | 'J') => {
                 self.disarm_resume_delete();
                 move_selection(&mut self.modal_list, &old, 1);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                self.resume_sync_current_scroll(&old, list_view_rows);
                 None
             }
             KeyCode::PageUp => {
                 self.disarm_resume_delete();
                 move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                self.resume_sync_current_scroll(&old, list_view_rows);
                 None
             }
             KeyCode::PageDown => {
                 self.disarm_resume_delete();
                 move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
-                ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
+                self.resume_sync_current_scroll(&old, list_view_rows);
                 None
             }
             KeyCode::Esc => {
@@ -1254,6 +1254,7 @@ impl TuiView {
                     None
                 } else {
                     self.collapse_selected_resume_session();
+                    self.resume_sync_current_scroll(&old, list_view_rows);
                     None
                 }
             }
@@ -1271,6 +1272,7 @@ impl TuiView {
                     None
                 } else {
                     self.expand_selected_resume_session();
+                    self.resume_sync_current_scroll(&old, list_view_rows);
                     None
                 }
             }
@@ -1312,7 +1314,7 @@ impl TuiView {
         if query_changed || fold_changed {
             let new = visible_rows_ex(&groups, &self.modal_list, false);
             retain_selection(&mut self.modal_list, &old, &new);
-            ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+            self.resume_sync_current_scroll(&new, list_view_rows);
         }
         event
     }
@@ -1551,6 +1553,14 @@ impl TuiView {
         content_h.saturating_sub(2).max(1) as usize
     }
 
+    fn resume_sync_current_scroll(&mut self, rows: &[VisibleRow], view_rows: usize) {
+        let pin = self
+            .session_picker
+            .as_ref()
+            .is_some_and(|state| resume_pin_selected_title(state, rows, &self.modal_list));
+        resume_sync_scroll(&mut self.modal_list, rows.len(), view_rows, pin);
+    }
+
     fn disarm_resume_delete(&mut self) {
         if let Some(state) = self.session_picker.as_mut() {
             state.pending_delete = false;
@@ -1608,7 +1618,7 @@ impl TuiView {
         sync_selection(&mut self.modal_list, &rows);
         move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.resume_list_view_rows();
-        ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
+        self.resume_sync_current_scroll(&rows, list_view_rows);
     }
 
     fn push_resume_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
@@ -1625,7 +1635,7 @@ impl TuiView {
         let new = visible_rows_ex(&groups, &self.modal_list, false);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.resume_list_view_rows();
-        ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
+        self.resume_sync_current_scroll(&new, list_view_rows);
     }
 
     fn dismiss_peer_modals(&mut self, keep: ModalKind) {
@@ -4919,7 +4929,7 @@ impl SessionView for TuiView {
                 let new_rows = visible_rows_ex(&new_groups, &self.modal_list, false);
                 retain_selection(&mut self.modal_list, &old_rows, &new_rows);
                 let list_view_rows = self.resume_list_view_rows();
-                ensure_visible(&mut self.modal_list, new_rows.len(), list_view_rows);
+                self.resume_sync_current_scroll(&new_rows, list_view_rows);
             }
         }
         self.input.clear();
@@ -6221,6 +6231,37 @@ fn resume_expanded_details(
     resume_expanded_detail_lines(entry, preview, width, cwd, home, now)
 }
 
+fn resume_pin_selected_title(
+    state: &SessionPickerState,
+    rows: &[VisibleRow],
+    list: &ModalListState,
+) -> bool {
+    match selected_row(rows, list) {
+        Some(VisibleRow::Leaf { item_id, .. }) => state
+            .expanded
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy() == *item_id),
+        _ => false,
+    }
+}
+
+fn resume_sync_scroll(
+    list: &mut ModalListState,
+    n_rows: usize,
+    view_rows: usize,
+    pin_selected_title: bool,
+) {
+    if pin_selected_title {
+        list.scroll = if n_rows == 0 {
+            0
+        } else {
+            list.selected.min(n_rows.saturating_sub(1))
+        };
+        return;
+    }
+    ensure_visible(list, n_rows, view_rows);
+}
+
 fn render_resume_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
@@ -6259,7 +6300,12 @@ fn render_resume_modal(
     let rows = visible_rows_ex(&groups, list, false);
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
-    ensure_visible(list, rows.len(), view_rows);
+    resume_sync_scroll(
+        list,
+        rows.len(),
+        view_rows,
+        resume_pin_selected_title(state, &rows, list),
+    );
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
@@ -6269,13 +6315,11 @@ fn render_resume_modal(
     }
     let mut inner_w = list_area.width as usize;
     let mut detail_lines = resume_expanded_details(state, &rows, list, inner_w, cwd, home, now);
-    let mut painted_total = rows.len().saturating_add(detail_lines.len());
-    let mut thumb = scrollbar_thumb(list.selected, painted_total, view_rows);
+    let mut thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
     if thumb.is_some() {
         inner_w = list_area.width.saturating_sub(1) as usize;
         detail_lines = resume_expanded_details(state, &rows, list, inner_w, cwd, home, now);
-        painted_total = rows.len().saturating_add(detail_lines.len());
-        thumb = scrollbar_thumb(list.selected, painted_total, view_rows);
+        thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
     }
     let start = list.scroll.min(rows.len().saturating_sub(1));
     let mut y = list_area.y;
@@ -14377,6 +14421,85 @@ Untracked files:
         assert_eq!(
             v.modal_list.selected, 27,
             "full() list height on 100x40 is > 25 (medium); one PageDown must reach the last of 28"
+        );
+    }
+
+    #[test]
+    fn resume_expand_pins_selected_title_to_top() {
+        let entries: Vec<SessionPickerEntry> = (0..5)
+            .map(|i| picker_entry(&format!("/tmp/pin{i}.jsonl"), &format!("Pin{i}"), "1h ago"))
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&entries));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert_eq!(v.modal_list.selected, 2);
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert_eq!(
+            v.modal_list.scroll, 2,
+            "ensure_visible must not reset pin to 0"
+        );
+        assert!(buffer_has(&v, "Pin2"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "Pin0"),
+            "sessions above the expanded title are scrolled away\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_expand_does_not_add_scrollbar_gutter_for_three_sessions() {
+        let entries = [
+            picker_entry("/tmp/a.jsonl", "Alpha session title", "1h ago"),
+            picker_entry("/tmp/b.jsonl", "Beta session title", "2h ago"),
+            picker_entry("/tmp/c.jsonl", "Gamma session title", "3h ago"),
+        ];
+        // 80×16 + full() → list view_rows ≈ 7. 3 titles + ~8 empty-preview
+        // detail lines ≈ 11 > 7, so painted_total would show a thumb.
+        let mut v = TuiView::headless_for_test(80, 16);
+        v.set_session_picker(Some(&entries));
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "█"),
+            "collapsed 3 rows need no thumb\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "█"),
+            "details must not create a scrollbar thumb\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_scrollbar_follows_leaf_index_when_many_sessions() {
+        let entries: Vec<SessionPickerEntry> = (0..40)
+            .map(|i| {
+                picker_entry(
+                    &format!("/tmp/many{i}.jsonl"),
+                    &format!("Many{i}"),
+                    "1h ago",
+                )
+            })
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&entries));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "█"),
+            "40 leaves need a thumb\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "█"),
+            "expand must keep leaf-count thumb\n{}",
+            v.test_backend()
         );
     }
 
