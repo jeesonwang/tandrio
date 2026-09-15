@@ -1,3 +1,7 @@
+use std::path::Path;
+use std::time::SystemTime;
+
+use chat::{TranscriptPreviewLine, TranscriptSpeaker};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -7,7 +11,12 @@ use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{ACCENT_ERROR, BRANCH, DIM, FG, SELECT_BG};
+use super::card::wrap_card_lines;
+use super::{shorten_cwd, ACCENT_ERROR, BRANCH, DIM, FG, SELECT_BG};
+use crate::extensions_ui::{
+    format_relative_time_long, format_resume_session_value, format_session_timestamp,
+};
+use crate::session_ui::SessionPickerEntry;
 
 pub const MODAL_CHEVRON: &str = "\u{203A}";
 pub const MODAL_CHEVRON_DOWN: &str = "\u{2304}";
@@ -549,6 +558,141 @@ fn truncate_ellipsis(text: &str, max: usize) -> String {
     out
 }
 
+const RESUME_TREE: &str = "  │ ";
+const RESUME_TREE_LAST: &str = "  └ ";
+const RESUME_TREE_BLANK: &str = "  │";
+const RESUME_LABEL_WIDTH: usize = 10;
+const RESUME_LABEL_GAP: usize = 2;
+
+fn resume_dim() -> Style {
+    Style::default().fg(rgb(DIM))
+}
+
+fn resume_fg() -> Style {
+    Style::default().fg(rgb(FG))
+}
+
+fn resume_time_value(ts: Option<SystemTime>, now: SystemTime) -> String {
+    match ts {
+        Some(ts) => format!(
+            "{} · {}",
+            format_relative_time_long(ts, now),
+            format_session_timestamp(ts)
+        ),
+        None => "-".into(),
+    }
+}
+
+fn resume_directory_value(cwd: &Path, home: Option<&Path>) -> String {
+    if cwd.as_os_str().is_empty() {
+        return "-".into();
+    }
+    let shown = shorten_cwd(cwd, home);
+    if shown.is_empty() {
+        "-".into()
+    } else {
+        shown
+    }
+}
+
+fn resume_meta_line(label: &str, value: &str, width: usize) -> Line<'static> {
+    let padded = format!("{label:<RESUME_LABEL_WIDTH$}");
+    let value_budget = width.saturating_sub(
+        UnicodeWidthStr::width(RESUME_TREE)
+            .saturating_add(RESUME_LABEL_WIDTH)
+            .saturating_add(RESUME_LABEL_GAP),
+    );
+    Line::from(vec![
+        Span::styled(RESUME_TREE.to_string(), resume_dim()),
+        Span::styled(padded, resume_dim()),
+        Span::raw(" ".repeat(RESUME_LABEL_GAP)),
+        Span::styled(truncate_ellipsis(value, value_budget), resume_fg()),
+    ])
+}
+
+fn resume_tree_text_line(text: &str, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(RESUME_TREE.to_string(), resume_dim()),
+        Span::styled(text.to_string(), style),
+    ])
+}
+
+fn mark_last_resume_tree_line(lines: &mut [Line<'static>]) {
+    let Some(last) = lines.last_mut() else {
+        return;
+    };
+    let Some(first) = last.spans.first_mut() else {
+        return;
+    };
+    if first.content.as_ref() == RESUME_TREE || first.content.as_ref() == RESUME_TREE_BLANK {
+        first.content = RESUME_TREE_LAST.into();
+    }
+}
+
+pub fn resume_expanded_detail_lines(
+    entry: &SessionPickerEntry,
+    preview: Result<&[TranscriptPreviewLine], &str>,
+    width: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+    now: SystemTime,
+) -> Vec<Line<'static>> {
+    let session = format_resume_session_value(&entry.title, entry.id.as_deref());
+    let created = resume_time_value(entry.created_at, now);
+    let updated = resume_time_value(Some(entry.modified).or(entry.created_at), now);
+    let directory = resume_directory_value(cwd, home);
+    let branch = entry
+        .git_branch
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("no branch");
+    let mut lines = vec![
+        resume_meta_line("Session:", &session, width),
+        resume_meta_line("Created:", &created, width),
+        resume_meta_line("Updated:", &updated, width),
+        resume_meta_line("Directory:", &directory, width),
+        resume_meta_line("Branch:", branch, width),
+        Line::from(Span::styled(RESUME_TREE_BLANK.to_string(), resume_dim())),
+        resume_tree_text_line("Conversation:", resume_dim()),
+    ];
+    let wrap_w = width.saturating_sub(UnicodeWidthStr::width(RESUME_TREE));
+    match preview {
+        Ok(messages) if !messages.is_empty() => {
+            let mut painted = 0usize;
+            for message in messages {
+                let style = match message.speaker {
+                    TranscriptSpeaker::User => resume_fg().add_modifier(Modifier::ITALIC),
+                    TranscriptSpeaker::Assistant => resume_dim(),
+                };
+                for wrapped in wrap_card_lines(&message.text, wrap_w) {
+                    lines.push(resume_tree_text_line(&wrapped, style));
+                    painted = painted.saturating_add(1);
+                }
+            }
+            if painted == 0 {
+                lines.push(resume_tree_text_line(
+                    "No transcript preview available",
+                    resume_dim().add_modifier(Modifier::ITALIC),
+                ));
+            }
+        }
+        Ok(_) => {
+            lines.push(resume_tree_text_line(
+                "No transcript preview available",
+                resume_dim().add_modifier(Modifier::ITALIC),
+            ));
+        }
+        Err(_) => {
+            lines.push(resume_tree_text_line(
+                "Could not load transcript preview",
+                resume_dim(),
+            ));
+        }
+    }
+    mark_last_resume_tree_line(&mut lines);
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,10 +856,7 @@ mod tests {
             .find(|span| span.content.contains("Older"))
             .expect("collapsed title");
         assert_eq!(collapsed_title.style.fg, Some(rgb(FG)));
-        assert!(collapsed_title
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
+        assert!(collapsed_title.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

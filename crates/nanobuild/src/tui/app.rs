@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use chat::{transcript_preview_from_tail, TranscriptPreviewLine};
 use chrono::Local;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -47,9 +48,9 @@ use super::modal_list::{
 };
 use super::modal_window::{
     compute_modal_dims, modal_list_row_line, modal_list_row_line_with, modal_search_stack,
-    paint_search_bar, paint_search_divider, render_modal_window, shortcuts_rows_needed,
-    ModalListBadge, ModalListRightAlign, ModalListRowKind, ModalSizing, ModalWindowConfig,
-    ModalWindowState,
+    paint_search_bar, paint_search_divider, render_modal_window, resume_expanded_detail_lines,
+    shortcuts_rows_needed, ModalListBadge, ModalListRightAlign, ModalListRowKind, ModalSizing,
+    ModalWindowConfig, ModalWindowState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -105,7 +106,7 @@ const RESUME_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ nav",
     "Enter select",
     "d delete",
-    "←/→ fold",
+    "←/→ expand",
     "Esc close",
 ];
 const RESUME_DELETE_SHORTCUTS: &[&str] = &["y confirm", "n cancel"];
@@ -148,6 +149,8 @@ struct PendingEsc {
 struct SessionPickerState {
     entries: Vec<SessionPickerEntry>,
     pending_delete: bool,
+    expanded: Option<PathBuf>,
+    transcript_cache: BTreeMap<PathBuf, Result<Vec<TranscriptPreviewLine>, String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +173,19 @@ impl SessionPickerState {
         (!entries.is_empty()).then(|| Self {
             entries: entries.to_vec(),
             pending_delete: false,
+            expanded: None,
+            transcript_cache: BTreeMap::new(),
         })
+    }
+
+    fn load_transcript(&mut self, path: &Path) {
+        if self.transcript_cache.contains_key(path) {
+            return;
+        }
+        self.transcript_cache.insert(
+            path.to_path_buf(),
+            transcript_preview_from_tail(path).map_err(|err| err.to_string()),
+        );
     }
 }
 
@@ -1225,7 +1240,7 @@ impl TuiView {
                 self.disarm_resume_delete();
                 None
             }
-            KeyCode::Left | KeyCode::Char('h' | 'H') => {
+            KeyCode::Left => {
                 if pending {
                     self.disarm_resume_delete();
                     None
@@ -1237,15 +1252,12 @@ impl TuiView {
                         fold_changed = true;
                     }
                     None
-                } else if let KeyCode::Char(ch) = key.code {
-                    push_query_char(&mut self.modal_list, ch);
-                    query_changed = true;
-                    None
                 } else {
+                    self.collapse_selected_resume_session();
                     None
                 }
             }
-            KeyCode::Right | KeyCode::Char('l' | 'L') => {
+            KeyCode::Right => {
                 if pending {
                     self.disarm_resume_delete();
                     None
@@ -1254,6 +1266,27 @@ impl TuiView {
                         selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
                     {
                         set_fold(&mut self.modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                    None
+                } else {
+                    self.expand_selected_resume_session();
+                    None
+                }
+            }
+            KeyCode::Char('h' | 'H' | 'l' | 'L') => {
+                if pending {
+                    self.disarm_resume_delete();
+                    None
+                } else if selected_row(&old, &self.modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, &self.modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(
+                            &mut self.modal_list,
+                            &id,
+                            matches!(key.code, KeyCode::Char('h' | 'H')),
+                        );
                         fold_changed = true;
                     }
                     None
@@ -1521,6 +1554,31 @@ impl TuiView {
     fn disarm_resume_delete(&mut self) {
         if let Some(state) = self.session_picker.as_mut() {
             state.pending_delete = false;
+        }
+    }
+
+    fn expand_selected_resume_session(&mut self) {
+        let Some(path) = self.resume_selected_path() else {
+            return;
+        };
+        let Some(picker) = self.session_picker.as_mut() else {
+            return;
+        };
+        if picker.expanded.as_ref() == Some(&path) {
+            return;
+        }
+        picker.expanded = Some(path.clone());
+        picker.load_transcript(&path);
+    }
+
+    fn collapse_selected_resume_session(&mut self) {
+        let Some(path) = self.resume_selected_path() else {
+            return;
+        };
+        if let Some(picker) = self.session_picker.as_mut() {
+            if picker.expanded.as_ref() == Some(&path) {
+                picker.expanded = None;
+            }
         }
     }
 
@@ -3300,8 +3358,16 @@ impl TuiView {
         let skills_home = dirs::home_dir();
         let mcps_overlay = self.mcps.clone();
         let draw_mcps = mcps_overlay.is_some() && self.permission.is_none();
+        if let Some(picker) = self.session_picker.as_mut() {
+            if let Some(path) = picker.expanded.clone() {
+                picker.load_transcript(&path);
+            }
+        }
         let resume_state = self.session_picker.clone();
         let draw_resume = resume_state.is_some() && self.permission.is_none();
+        let resume_cwd = self.cwd.clone();
+        let resume_home = dirs::home_dir();
+        let resume_now = SystemTime::now();
 
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -3461,7 +3527,16 @@ impl TuiView {
                 }
                 if draw_resume {
                     if let Some(state) = resume_state.as_ref() {
-                        render_resume_modal(f, chrome, modal_list, modal_row_hits, state);
+                        render_resume_modal(
+                            f,
+                            chrome,
+                            modal_list,
+                            modal_row_hits,
+                            state,
+                            &resume_cwd,
+                            resume_home.as_deref(),
+                            resume_now,
+                        );
                     }
                 }
             }
@@ -4815,9 +4890,25 @@ impl SessionView for TuiView {
                     .unwrap_or_else(ResumeModalPrep::empty);
                 let old_groups = resume_modal_groups(&old_prep);
                 let old_rows = visible_rows_ex(&old_groups, &self.modal_list, false);
+                let expanded = self.session_picker.as_ref().and_then(|old| {
+                    old.expanded
+                        .clone()
+                        .filter(|path| entries.iter().any(|entry| &entry.path == path))
+                });
+                let transcript_cache = match (expanded.as_ref(), self.session_picker.as_ref()) {
+                    (Some(path), Some(old)) => old
+                        .transcript_cache
+                        .get(path)
+                        .cloned()
+                        .map(|cached| BTreeMap::from([(path.clone(), cached)]))
+                        .unwrap_or_default(),
+                    _ => BTreeMap::new(),
+                };
                 self.session_picker = Some(SessionPickerState {
                     entries: entries.to_vec(),
                     pending_delete: false,
+                    expanded,
+                    transcript_cache,
                 });
                 let new_prep = self
                     .session_picker
@@ -6079,12 +6170,66 @@ fn resume_modal_groups(prep: &ResumeModalPrep) -> Vec<ModalGroup<'_>> {
     }]
 }
 
+fn resume_entry_for_id<'a>(
+    state: &'a SessionPickerState,
+    item_id: &str,
+) -> Option<&'a SessionPickerEntry> {
+    state
+        .entries
+        .iter()
+        .find(|entry| entry.path.to_string_lossy() == item_id)
+}
+
+fn resume_detail_preview<'a>(
+    state: &'a SessionPickerState,
+    path: &Path,
+    fallback: &'a mut Option<Result<Vec<TranscriptPreviewLine>, String>>,
+) -> Result<&'a [TranscriptPreviewLine], &'a str> {
+    if let Some(cached) = state.transcript_cache.get(path) {
+        return match cached {
+            Ok(lines) => Ok(lines.as_slice()),
+            Err(_) => Err("Could not load transcript preview"),
+        };
+    }
+    *fallback = Some(transcript_preview_from_tail(path).map_err(|err| err.to_string()));
+    match fallback.as_ref().expect("just stored") {
+        Ok(lines) => Ok(lines.as_slice()),
+        Err(_) => Err("Could not load transcript preview"),
+    }
+}
+
+fn resume_expanded_details(
+    state: &SessionPickerState,
+    rows: &[VisibleRow],
+    list: &ModalListState,
+    width: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+    now: SystemTime,
+) -> Vec<Line<'static>> {
+    let Some(VisibleRow::Leaf { item_id, .. }) = selected_row(rows, list) else {
+        return Vec::new();
+    };
+    let Some(entry) = resume_entry_for_id(state, item_id) else {
+        return Vec::new();
+    };
+    if state.expanded.as_ref() != Some(&entry.path) {
+        return Vec::new();
+    }
+    let mut fallback = None;
+    let preview = resume_detail_preview(state, &entry.path, &mut fallback);
+    resume_expanded_detail_lines(entry, preview, width, cwd, home, now)
+}
+
 fn render_resume_modal(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     state: &SessionPickerState,
+    cwd: &Path,
+    home: Option<&Path>,
+    now: SystemTime,
 ) {
     let (title, shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
@@ -6115,12 +6260,6 @@ fn render_resume_modal(
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     ensure_visible(list, rows.len(), view_rows);
-    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
-    let inner_w = if thumb.is_some() {
-        list_area.width.saturating_sub(1) as usize
-    } else {
-        list_area.width as usize
-    };
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
@@ -6128,53 +6267,94 @@ fn render_resume_modal(
         );
         return;
     }
+    let mut inner_w = list_area.width as usize;
+    let mut detail_lines = resume_expanded_details(state, &rows, list, inner_w, cwd, home, now);
+    let mut painted_total = rows.len().saturating_add(detail_lines.len());
+    let mut thumb = scrollbar_thumb(list.selected, painted_total, view_rows);
+    if thumb.is_some() {
+        inner_w = list_area.width.saturating_sub(1) as usize;
+        detail_lines = resume_expanded_details(state, &rows, list, inner_w, cwd, home, now);
+        painted_total = rows.len().saturating_add(detail_lines.len());
+        thumb = scrollbar_thumb(list.selected, painted_total, view_rows);
+    }
     let start = list.scroll.min(rows.len().saturating_sub(1));
-    let end = start.saturating_add(view_rows).min(rows.len());
-    for (offset, row) in rows[start..end].iter().enumerate() {
-        let selected = start + offset == list.selected;
+    let mut y = list_area.y;
+    for (offset, row) in rows[start..].iter().enumerate() {
+        if y >= list_area.bottom() {
+            break;
+        }
+        let idx = start + offset;
+        let selected = idx == list.selected;
         let line = match row {
             VisibleRow::Header {
                 group_id,
                 collapsed,
                 ..
             } => paint_modal_header(group_id, *collapsed, selected, inner_w),
-            VisibleRow::Leaf { item_id, .. } => state
-                .entries
-                .iter()
-                .find(|entry| entry.path.to_string_lossy() == *item_id)
-                .map(|entry| {
-                    paint_modal_leaf(
-                        &entry.title,
-                        &entry.detail,
-                        selected,
-                        inner_w,
-                        None,
-                        ModalListRightAlign::Trailing,
-                        None,
-                        false,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    paint_modal_leaf(
-                        item_id,
-                        "",
-                        selected,
-                        inner_w,
-                        None,
-                        ModalListRightAlign::Trailing,
-                        None,
-                        false,
-                    )
-                }),
+            VisibleRow::Leaf { item_id, .. } => {
+                let entry = resume_entry_for_id(state, item_id);
+                let collapsed = entry.and_then(|entry| {
+                    (selected && state.expanded.as_ref() == Some(&entry.path)).then_some(false)
+                });
+                entry
+                    .map(|entry| {
+                        paint_modal_leaf(
+                            &entry.title,
+                            &entry.detail,
+                            selected,
+                            inner_w,
+                            collapsed,
+                            ModalListRightAlign::Trailing,
+                            None,
+                            false,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        paint_modal_leaf(
+                            item_id,
+                            "",
+                            selected,
+                            inner_w,
+                            collapsed,
+                            ModalListRightAlign::Trailing,
+                            None,
+                            false,
+                        )
+                    })
+            }
         };
         let row_rect = Rect {
             x: list_area.x,
-            y: list_area.y.saturating_add(offset as u16),
+            y,
             width: list_area.width,
             height: 1,
         };
-        hits.push(modal_hit(start + offset, row_rect, row));
+        hits.push(modal_hit(idx, row_rect, row));
         frame.render_widget(Paragraph::new(line), row_rect);
+        y = y.saturating_add(1);
+        let show_details = match row {
+            VisibleRow::Leaf { item_id, .. } if selected => state
+                .expanded
+                .as_ref()
+                .is_some_and(|path| path.to_string_lossy() == *item_id),
+            _ => false,
+        };
+        if show_details {
+            for detail in &detail_lines {
+                if y >= list_area.bottom() {
+                    break;
+                }
+                let detail_rect = Rect {
+                    x: list_area.x,
+                    y,
+                    width: list_area.width,
+                    height: 1,
+                };
+                hits.push((idx, detail_rect, None));
+                frame.render_widget(Paragraph::new(detail.clone()), detail_rect);
+                y = y.saturating_add(1);
+            }
+        }
     }
     if let Some(thumb) = thumb {
         paint_overlay_scrollbar(frame, list_area, thumb);
@@ -7145,6 +7325,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::SystemTime;
 
     fn key(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
@@ -14742,6 +14923,184 @@ Untracked files:
             v.modal_list.query, "a ",
             "Some → Some must keep the typed query"
         );
+    }
+
+    #[test]
+    fn resume_arrow_right_expands_codex_details_and_left_collapses() {
+        let mut entry = picker_entry(
+            "/tmp/01a03252-4641-7d62-bcf4-efa2700ba4b3.jsonl",
+            "weekly report",
+            "2h ago",
+        );
+        entry.id = Some("01a03252-4641-7d62-bcf4-efa2700ba4b3".into());
+        entry.created_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_746_192_668));
+        entry.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_746_193_699);
+        entry.git_branch = Some("main".into());
+        let mut v = TuiView::headless_for_test(140, 32);
+        v.set_session_picker(Some(&[entry]));
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "←/→ expand") || buffer_has(&v, "expand"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(!buffer_has(&v, "←/→ fold"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Created:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Updated:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Directory:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Branch:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "weekly report (01a03252-4641-7d62-bcf4-efa2700ba4b3)"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(popup_has(&v, "⌄"), "{}", v.test_backend());
+        let session_y = find_row(&v, "Session:").expect("details");
+        let title_y = find_row(&v, "weekly report").expect("title");
+        assert!(session_y > title_y);
+        // 详情无 SELECT_BG：Session 行 bg 不是 SELECT_BG
+        let buf = v.test_backend().buffer();
+        let x = popup_col_of(&v, session_y, "Session:");
+        assert_ne!(buf[(x, session_y)].bg, rgb(SELECT_BG));
+        assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(_))
+        ));
+    }
+
+    #[test]
+    fn resume_click_maps_through_expanded_detail_height() {
+        let first = picker_entry("/tmp/first.jsonl", "First conversation", "1h ago");
+        let second = picker_entry("/tmp/second.jsonl", "Second conversation", "2h ago");
+        let mut v = TuiView::headless_for_test(100, 36);
+        v.set_session_picker(Some(&[first, second]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        let first_y = find_row(&v, "First conversation").expect("first");
+        let y = find_row(&v, "Second conversation").expect("second title below details");
+        assert!(
+            y > first_y + 1,
+            "details must occupy rows between titles\n{}",
+            v.test_backend()
+        );
+        let x = popup_col_of(&v, y, "Second conversation");
+        assert!(v.handle_crossterm(mouse_down(x, y)).is_none());
+        assert_eq!(v.modal_list.selected, 1);
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Session:"),
+            "details follow the selected row\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_detail_hits_use_leaf_index_without_group_id() {
+        let entry = picker_entry("/tmp/only.jsonl", "Only conversation", "1h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.set_session_picker(Some(&[entry]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        let y = find_row(&v, "Session:").expect("detail");
+        let hit = v
+            .modal_row_hits
+            .iter()
+            .find(|(_, rect, _)| rect.y == y)
+            .expect("detail hit");
+        assert_eq!(hit.0, 0, "{:?}", v.modal_row_hits);
+        assert!(
+            hit.2.is_none(),
+            "detail click must not toggle_fold: {hit:?}"
+        );
+    }
+
+    #[test]
+    fn resume_filter_does_not_clear_expanded() {
+        let entry = picker_entry("/tmp/alpha.jsonl", "alpha session", "1h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.set_session_picker(Some(&[entry]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        for ch in "zzz".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        let _ = v.draw();
+        assert!(buffer_has(&v, "No matches"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        let _ = v.draw();
+        assert!(v.session_picker.is_some());
+        assert!(
+            buffer_has(&v, "Session:"),
+            "clearing the filter must keep expanded\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_refresh_keeps_expanded_if_path_remains() {
+        let a = picker_entry("/tmp/a.jsonl", "keep me", "1h ago");
+        let b = picker_entry("/tmp/b.jsonl", "other", "2h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.set_session_picker(Some(&[a.clone(), b.clone()]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        v.set_session_picker(Some(&[a.clone(), b.clone()]));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Session:"),
+            "Some→Some must keep expanded\n{}",
+            v.test_backend()
+        );
+        v.set_session_picker(Some(&[b]));
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Session:"),
+            "dropping the expanded path clears it\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_expanded_missing_preview_keeps_conversation_header() {
+        let entry = picker_entry("/tmp/missing-preview.jsonl", "empty-ish", "just now");
+        let mut v = TuiView::headless_for_test(80, 28);
+        v.set_session_picker(Some(&[entry]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "No transcript preview available")
+                || buffer_has(&v, "Could not load transcript preview"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_key_e_types_query_and_does_not_expand() {
+        let entry = picker_entry("/tmp/alpha.jsonl", "alpha session", "1h ago");
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.set_session_picker(Some(&[entry]));
+        assert!(v.handle_crossterm(key('e')).is_none());
+        assert_eq!(v.modal_list.query, "e");
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key('l')).is_none());
+        assert!(v.handle_crossterm(key('h')).is_none());
+        assert_eq!(v.modal_list.query, "elh");
+        let _ = v.draw();
+        assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
     }
 
     #[test]
