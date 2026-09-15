@@ -1,7 +1,7 @@
 # TUI Skills / MCP / Resume / Help 独立浮窗
 
 日期：2026-09-14  
-状态：浮窗、叶子列、未选中标题 `FG`、`Type to search`、分割线、Skills `[disabled]`、Resume 去时间分组并可展开已落地。Resume 近全屏见 `2026-09-15-tui-resume-fullscreen-design.md`（待实施）。  
+状态：浮窗、叶子列、未选中标题 `FG`、`Type to search`、分割线、Skills `[disabled]`、Resume 去时间分组并可展开已落地。Resume 近全屏、6 行源文本已落地；就地展开不钉顶见 `2026-09-15-tui-resume-fullscreen-design.md`（待实施）。  
 范围：把 `/skills`、`/mcps`、`/resume`、`/help` 从 transcript 底部 8 行卡片，改成 Grok Build 式独立浮窗（搜索栏 + 可折叠分组 + 底栏快捷键）。Skills/MCP/Help 居中 `large()`；Resume 近全屏。  
 参考：Grok Build `modal_window.rs`、`picker.rs`、`extensions_modal.rs`；Codex `codex-rs/tui/src/resume_picker.rs`（`render_expanded_session_details`、`Type to search`、全屏 overlay）。不移植 Tab、vim、embedded 无边框、footer 可点、Codex Filter/Status/Sort、Ctrl+E、Codex 无边框整页。点窗外关窗见 §7。叶子列视觉参考 Codex 会话列表（未选中留空列、选中 `›`），选中色用主题紫而不是 Codex 暖黄。  
 修订：
@@ -153,6 +153,7 @@ PageUp/PageDown 步长是**分割线之下**的列表可视行数。
 - 空查询且未聚焦：DIM 占位 ` Type to search`（前导空格，对齐今日 ` / to search` 的缩进；文案对齐 Codex `resume_picker.rs` `search_line`）。
 - 聚焦或查询非空：` search: {query}`。光标（反色块）只在搜索栏聚焦时画在末尾（只追加 / Backspace，不在查询串里移动；`←`/`→` 留给折叠或 Resume 展开）。聚焦时同时把**终端光标**移到该格，IME 预编辑跟搜索栏而不是底部输入框。
 - 空查询时按 `/`：聚焦搜索栏（query 仍空，占位换成 ` search: ` + 光标）。查询非空时 `/` 写入 query（路径类检索）。直接键入可打印字符同样聚焦并写入（打开即可过滤）。粘贴走同一 `push_query_char`，因此粘贴串若以 `/` 开头且当时 query 为空，会丢掉那一个前导 `/` 并只聚焦。
+- 四窗与 Grok picker 相同：列表第一行再 `↑` 聚焦搜索栏（列表不画选中）；搜索聚焦时 `↓` 回到第一条叶子。点搜索栏同样聚焦。搜索聚焦时 Space / 动作字母进查询；未聚焦时才走开关、删除、重连。
 - Esc：若搜索栏聚焦或 query 非空，先取消聚焦并清空 query（不关窗）；两者都空时关窗。
 - 匹配：大小写无关子串（不是模糊 / 子序列）。`code` 能命中 `code-review`；`cd` 或 `/code` 不能。
 - Backspace：删一个 Unicode 标量；已空则无操作（不关窗）。
@@ -164,7 +165,7 @@ PageUp/PageDown 步长是**分割线之下**的列表可视行数。
 
 | | 进查询 | 不进查询（动作） |
 | --- | --- | --- |
-| 四窗共用 | 未列出的无修饰可打印字符、Backspace、粘贴 | `↑` `↓` PageUp/PageDown、`Enter`、`Esc`（先取消搜索聚焦/清查询）、组头上的 `←` `→` `h` `l`、空查询时的 `/`（聚焦搜索栏） |
+| 四窗共用 | 未列出的无修饰可打印字符、Backspace、粘贴；搜索聚焦时的 Space | `↑` `↓`（含列表顶到搜索 / 搜索到第一条叶子）、PageUp/PageDown、`Enter`、`Esc`（先取消搜索聚焦/清查询）、组头上的 `←` `→` `h` `l`、空查询时的 `/`（聚焦搜索栏）、点搜索栏聚焦 |
 
 PageUp/PageDown 的步长是**分割线之下**的列表可视行数，不是旧卡的 8。
 | Skills | `j` `k`（当叶子）；搜索聚焦时的 Space | 搜索未聚焦时的 Space（开关）、`r`/`R`（重扫） |

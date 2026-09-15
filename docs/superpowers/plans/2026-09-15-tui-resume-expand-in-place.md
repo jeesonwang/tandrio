@@ -17,6 +17,7 @@
 - 不要为了给详情腾高度把上面的会话滚走。不要为了露出下一条做限高。
 - 换条仍按叶子 `ensure_visible`。不要移植 Codex `rendered_height_between`。
 - 不改 `full()` 几何、滚动条按叶子、Conversation 6 行源文本、`←`/`→` 手势、点选、Enter、搜索、删除、详情不内滚。
+- 不要回改或再执行 `docs/superpowers/plans/2026-09-15-tui-resume-fullscreen.md` 里的钉顶任务；那是历史记录。
 - 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。
 - 测试：`cargo test -p nanobuild --lib --offline <filter>`（filter 不要有空格；多个测试名不要写在 `--` 前面）。
 - 每个任务单独提交；不要 `git add .`。不要加入 `docs/superpowers/plans/2026-09-15-tui-modal-unselected-fg.md`。
@@ -90,13 +91,24 @@ fn TuiView::resume_sync_current_scroll(&mut self, rows: &[VisibleRow], view_rows
     }
 ```
 
-不要保留旧函数名。`80×24` + 5 条会话：`full()` 列表约 15 行，5 条都进窗口，`ensure_visible` 会保持 `scroll = 0`。今日钉顶会把 `scroll` 写成 2，并滚走 `Pin0`。
+不要保留旧函数名。`80×24` + `full()` 列表正好 15 行（不是约数）：底栏 `footer_lines=2`，content 17，减去搜索+分割线得 15。5 条标题都进窗口，展开前 `ensure_visible` 保持 `scroll = 0`。
+
+**区分信号（今日钉顶必红，落地后必绿）：** `scroll == 0` 且缓冲有 `Pin0`。现有 `resume_expand_pins_selected_title_to_top` 今日绿：Right+draw 后 `scroll==2`、缓冲无 `Pin0`。因此反转这两条对今日代码必红。
+
+**不是区分信号（今日已绿，不能单独当红灯）：** `Pin2`、`Session:`。钉顶时标题在窗口顶、详情仍画出，这两条已经成立。只留它们会让 Step 2 假绿。
+
+换测试前可先跑旧名确认前提：`cargo test -p nanobuild --lib --offline resume_expand_pins_selected_title_to_top` → PASS。若已红，夹具前提变了，停下来。
 
 - [ ] **Step 2: 跑测确认失败**
 
 Run: `cargo test -p nanobuild --lib --offline resume_expand_keeps_sessions_above_selected -- --nocapture`
 
-Expected: FAIL。`scroll` 是 `2`（或缓冲里没有 `Pin0`）。不要在这一步改生产代码。
+Expected: FAIL，且失败点必须是区分信号之一：
+
+- `assert_eq!(scroll, 0)`：`left: 2` / `right: 0`（Right 在 `expand_selected_resume_session` 之后走 `resume_sync_current_scroll`，今日 pin 把 `scroll` 写成 `selected`；随后 `draw()` 再钉一次）
+- 或 `Pin0` 不可见（`scroll=2` 时绘制从叶子 2 起跳过 Pin0/Pin1）
+
+不要在这一步改生产代码。若测试已绿，或只在 Right 之前的 `scroll==0` 红了，夹具坏了：停下来改测试，不要改 `resume_sync_scroll`。
 
 - [ ] **Step 3: 最小实现**
 
@@ -171,4 +183,5 @@ git commit -m "fix(tui): expand resume sessions in place instead of pinning"
 
 - 无 TBD。单任务：钉顶与测试是同一交付。
 - 调用点不必逐个改：去掉 pin 参数后 `resume_sync_current_scroll` 的现有调用全部走 `ensure_visible`。
-- `80×24` + 5 条能区分旧钉顶（`scroll=2`、无 `Pin0`）和新就地展开（`scroll=0`、有 `Pin0`）。
+- `80×24` + 5 条能区分旧钉顶（`scroll=2`、无 `Pin0`）和新就地展开（`scroll=0`、有 `Pin0`）。`Pin2`/`Session:` 今日已绿，不是区分信号。
+- 只改 `render_resume_modal`、不改键盘路径会假绿失败：Right 已把 `scroll` 写成 2，叶子 `ensure_visible` 见标题在窗口内会保持 2。必须删掉 `resume_sync_scroll` 的钉顶分支。
