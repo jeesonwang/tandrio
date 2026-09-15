@@ -166,6 +166,8 @@ git add crates/nanobuild/src/tui/app.rs
 git commit -m "fix(tui): expand resume sessions in place instead of pinning"
 ```
 
+提交前看 `git diff --cached crates/nanobuild/src/tui/app.rs`：应只有删 `resume_pin_selected_title`、去掉 `pin_selected_title` 参数、测试改名反转。工作区若已有搜索焦点或其他未完成 hunk，不要整文件 add 把它们打进这次 commit。不要 `git add .`。
+
 ---
 
 ## Spec 覆盖
