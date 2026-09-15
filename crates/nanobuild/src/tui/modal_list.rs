@@ -69,6 +69,14 @@ pub fn query_hits(query: &str, text: &str) -> bool {
 }
 
 pub fn visible_rows(groups: &[ModalGroup<'_>], state: &ModalListState) -> Vec<VisibleRow> {
+    visible_rows_ex(groups, state, true)
+}
+
+pub fn visible_rows_ex(
+    groups: &[ModalGroup<'_>],
+    state: &ModalListState,
+    headers: bool,
+) -> Vec<VisibleRow> {
     let searching = !state.query.is_empty();
     let mut out = Vec::new();
     for group in groups {
@@ -82,13 +90,15 @@ pub fn visible_rows(groups: &[ModalGroup<'_>], state: &ModalListState) -> Vec<Vi
             continue;
         }
         let collapsed = !searching && state.collapsed.contains(group.id);
-        out.push(VisibleRow::Header {
-            group_id: group.id.to_string(),
-            collapsed,
-            count: leaves.len(),
-        });
-        if collapsed {
-            continue;
+        if headers {
+            out.push(VisibleRow::Header {
+                group_id: group.id.to_string(),
+                collapsed,
+                count: leaves.len(),
+            });
+            if collapsed {
+                continue;
+            }
         }
         for leaf in leaves {
             out.push(VisibleRow::Leaf {
@@ -412,6 +422,22 @@ mod tests {
         push_query_char(&mut state, '/');
         push_query_char(&mut state, 'b');
         assert_eq!(state.query, "a/b");
+    }
+
+    #[test]
+    fn visible_rows_ex_can_omit_headers() {
+        let groups = [ModalGroup {
+            id: "sessions",
+            label: "Today",
+            items: vec![ModalLeaf {
+                id: "/tmp/a.jsonl",
+                search_text: "alpha",
+            }],
+        }];
+        let state = ModalListState::new();
+        let rows = visible_rows_ex(&groups, &state, false);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0], VisibleRow::Leaf { .. }));
     }
 
     #[test]

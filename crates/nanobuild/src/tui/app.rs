@@ -3,7 +3,7 @@ use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use crossterm::event::{
@@ -43,7 +43,7 @@ use super::file_mentions::{filter_mention_files, list_mention_files};
 use super::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
     retain_selection, selected_row, set_fold, sync_selection, toggle_fold, visible_rows,
-    ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+    visible_rows_ex, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use super::modal_window::{
     compute_modal_dims, modal_list_row_line, modal_list_row_line_with, modal_search_stack,
@@ -70,9 +70,8 @@ use super::{
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::{
-    compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, resume_age_group,
-    resume_group_header, skill_group_header, skill_modal_badge, truncate_ellipsis, McpModalGroup,
-    ResumeAgeGroup, SkillModalGroup,
+    compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, skill_group_header,
+    skill_modal_badge, truncate_ellipsis, McpModalGroup, SkillModalGroup,
 };
 use crate::session_ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
@@ -149,7 +148,6 @@ struct PendingEsc {
 struct SessionPickerState {
     entries: Vec<SessionPickerEntry>,
     pending_delete: bool,
-    grouped_at: SystemTime,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -172,7 +170,6 @@ impl SessionPickerState {
         (!entries.is_empty()).then(|| Self {
             entries: entries.to_vec(),
             pending_delete: false,
-            grouped_at: SystemTime::now(),
         })
     }
 }
@@ -1137,7 +1134,7 @@ impl TuiView {
         };
         let prep = prepare_resume_modal(&state);
         let groups = resume_modal_groups(&prep);
-        let old = visible_rows(&groups, &self.modal_list);
+        let old = visible_rows_ex(&groups, &self.modal_list, false);
         sync_selection(&mut self.modal_list, &old);
         let list_view_rows = self.resume_list_view_rows();
         let mut query_changed = false;
@@ -1280,7 +1277,7 @@ impl TuiView {
             _ => None,
         };
         if query_changed || fold_changed {
-            let new = visible_rows(&groups, &self.modal_list);
+            let new = visible_rows_ex(&groups, &self.modal_list, false);
             retain_selection(&mut self.modal_list, &old, &new);
             ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
         }
@@ -1531,7 +1528,7 @@ impl TuiView {
         let state = self.session_picker.as_ref()?;
         let prep = prepare_resume_modal(state);
         let groups = resume_modal_groups(&prep);
-        let rows = visible_rows(&groups, &self.modal_list);
+        let rows = visible_rows_ex(&groups, &self.modal_list, false);
         match selected_row(&rows, &self.modal_list)? {
             VisibleRow::Leaf { item_id, .. } => state
                 .entries
@@ -1549,7 +1546,7 @@ impl TuiView {
         self.disarm_resume_delete();
         let prep = prepare_resume_modal(&state);
         let groups = resume_modal_groups(&prep);
-        let rows = visible_rows(&groups, &self.modal_list);
+        let rows = visible_rows_ex(&groups, &self.modal_list, false);
         sync_selection(&mut self.modal_list, &rows);
         move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.resume_list_view_rows();
@@ -1563,11 +1560,11 @@ impl TuiView {
         self.disarm_resume_delete();
         let prep = prepare_resume_modal(&state);
         let groups = resume_modal_groups(&prep);
-        let old = visible_rows(&groups, &self.modal_list);
+        let old = visible_rows_ex(&groups, &self.modal_list, false);
         for ch in chars {
             push_query_char(&mut self.modal_list, ch);
         }
-        let new = visible_rows(&groups, &self.modal_list);
+        let new = visible_rows_ex(&groups, &self.modal_list, false);
         retain_selection(&mut self.modal_list, &old, &new);
         let list_view_rows = self.resume_list_view_rows();
         ensure_visible(&mut self.modal_list, new.len(), list_view_rows);
@@ -4811,22 +4808,16 @@ impl SessionView for TuiView {
                 self.session_picker = SessionPickerState::new(entries);
             }
             Some(entries) => {
-                let grouped_at = self
-                    .session_picker
-                    .as_ref()
-                    .map(|state| state.grouped_at)
-                    .unwrap_or_else(SystemTime::now);
                 let old_prep = self
                     .session_picker
                     .as_ref()
                     .map(prepare_resume_modal)
                     .unwrap_or_else(ResumeModalPrep::empty);
                 let old_groups = resume_modal_groups(&old_prep);
-                let old_rows = visible_rows(&old_groups, &self.modal_list);
+                let old_rows = visible_rows_ex(&old_groups, &self.modal_list, false);
                 self.session_picker = Some(SessionPickerState {
                     entries: entries.to_vec(),
                     pending_delete: false,
-                    grouped_at,
                 });
                 let new_prep = self
                     .session_picker
@@ -4834,7 +4825,7 @@ impl SessionView for TuiView {
                     .map(prepare_resume_modal)
                     .unwrap_or_else(ResumeModalPrep::empty);
                 let new_groups = resume_modal_groups(&new_prep);
-                let new_rows = visible_rows(&new_groups, &self.modal_list);
+                let new_rows = visible_rows_ex(&new_groups, &self.modal_list, false);
                 retain_selection(&mut self.modal_list, &old_rows, &new_rows);
                 let list_view_rows = self.resume_list_view_rows();
                 ensure_visible(&mut self.modal_list, new_rows.len(), list_view_rows);
@@ -6043,104 +6034,49 @@ fn render_mcps_modal(
     }
 }
 
-const RESUME_GROUP_ORDER: [ResumeAgeGroup; 3] = [
-    ResumeAgeGroup::Today,
-    ResumeAgeGroup::ThisWeek,
-    ResumeAgeGroup::Older,
-];
-
 struct ResumeModalPrep {
-    groups: Vec<ResumeAgeGroup>,
-    ids: Vec<Vec<String>>,
-    search: Vec<Vec<String>>,
+    ids: Vec<String>,
+    search: Vec<String>,
 }
 
 impl ResumeModalPrep {
     fn empty() -> Self {
         Self {
-            groups: Vec::new(),
             ids: Vec::new(),
             search: Vec::new(),
         }
     }
 }
 
-fn resume_group_id(group: ResumeAgeGroup) -> &'static str {
-    match group {
-        ResumeAgeGroup::Today => "today",
-        ResumeAgeGroup::ThisWeek => "week",
-        ResumeAgeGroup::Older => "older",
-    }
-}
-
-fn resume_group_label(group: ResumeAgeGroup) -> &'static str {
-    match group {
-        ResumeAgeGroup::Today => "Today",
-        ResumeAgeGroup::ThisWeek => "This week",
-        ResumeAgeGroup::Older => "Older",
-    }
-}
-
-fn resume_group_from_id(group_id: &str) -> ResumeAgeGroup {
-    match group_id {
-        "today" => ResumeAgeGroup::Today,
-        "week" => ResumeAgeGroup::ThisWeek,
-        _ => ResumeAgeGroup::Older,
-    }
-}
-
 fn prepare_resume_modal(state: &SessionPickerState) -> ResumeModalPrep {
-    let mut buckets: [Vec<&SessionPickerEntry>; 3] = Default::default();
-    for entry in &state.entries {
-        let group = resume_age_group(entry.modified, state.grouped_at);
-        let idx = RESUME_GROUP_ORDER
-            .iter()
-            .position(|candidate| *candidate == group)
-            .unwrap_or(2);
-        buckets[idx].push(entry);
-    }
-    let mut groups = Vec::new();
-    let mut ids = Vec::new();
-    let mut search = Vec::new();
-    for (idx, items) in buckets.into_iter().enumerate() {
-        if items.is_empty() {
-            continue;
-        }
-        let group = RESUME_GROUP_ORDER[idx];
-        groups.push(group);
-        ids.push(
-            items
-                .iter()
-                .map(|entry| entry.path.to_string_lossy().into_owned())
-                .collect(),
-        );
-        search.push(items.iter().map(|entry| entry.title.clone()).collect());
-    }
     ResumeModalPrep {
-        groups,
-        ids,
-        search,
+        ids: state
+            .entries
+            .iter()
+            .map(|entry| entry.path.to_string_lossy().into_owned())
+            .collect(),
+        search: state
+            .entries
+            .iter()
+            .map(|entry| entry.title.clone())
+            .collect(),
     }
 }
 
 fn resume_modal_groups(prep: &ResumeModalPrep) -> Vec<ModalGroup<'_>> {
-    prep.groups
-        .iter()
-        .zip(prep.ids.iter())
-        .zip(prep.search.iter())
-        .map(|((group, ids), search)| ModalGroup {
-            id: resume_group_id(*group),
-            label: resume_group_label(*group),
-            items: ids
-                .iter()
-                .zip(search)
-                .map(|(id, search_text)| ModalLeaf {
-                    id: id.as_str(),
-                    search_text: search_text.as_str(),
-                })
-                .collect(),
-        })
-        .collect()
+    vec![ModalGroup {
+        id: "sessions",
+        label: "",
+        items: prep
+            .ids
+            .iter()
+            .zip(prep.search.iter())
+            .map(|(id, search_text)| ModalLeaf {
+                id: id.as_str(),
+                search_text: search_text.as_str(),
+            })
+            .collect(),
+    }]
 }
 
 fn render_resume_modal(
@@ -6175,7 +6111,7 @@ fn render_resume_modal(
     paint_search_divider(frame.buffer_mut(), divider);
     let prep = prepare_resume_modal(state);
     let groups = resume_modal_groups(&prep);
-    let rows = visible_rows(&groups, list);
+    let rows = visible_rows_ex(&groups, list, false);
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     ensure_visible(list, rows.len(), view_rows);
@@ -6199,14 +6135,9 @@ fn render_resume_modal(
         let line = match row {
             VisibleRow::Header {
                 group_id,
-                count,
                 collapsed,
-            } => paint_modal_header(
-                &resume_group_header(resume_group_from_id(group_id), *count),
-                *collapsed,
-                selected,
-                inner_w,
-            ),
+                ..
+            } => paint_modal_header(group_id, *collapsed, selected, inner_w),
             VisibleRow::Leaf { item_id, .. } => state
                 .entries
                 .iter()
@@ -14201,7 +14132,6 @@ Untracked files:
         assert!(buffer_has(&v, "Resume session"), "{}", v.test_backend());
         assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
         assert!(buffer_has(&v, "First conversation"), "{}", v.test_backend());
         assert!(
             buffer_has(&v, "Second conversation"),
@@ -14321,8 +14251,10 @@ Untracked files:
             v.card_layout.is_none(),
             "resume must not use the 8-row card"
         );
-        assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Today ("), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Older ("), "{}", v.test_backend());
         assert!(buffer_has(&v, "S0"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "S6"), "{}", v.test_backend());
     }
 
     fn resume_entries() -> [SessionPickerEntry; 3] {
@@ -14460,20 +14392,25 @@ Untracked files:
     }
 
     #[test]
-    fn resume_picker_d_on_header_does_not_arm_delete() {
+    fn resume_picker_up_from_first_leaf_does_not_select_a_header() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
+        let first = v.modal_list.selected;
         assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert_eq!(
+            v.modal_list.selected, first,
+            "flat resume has no header above the first leaf"
+        );
         assert!(v.handle_crossterm(key('d')).is_none());
         assert!(
-            !v.session_picker
+            v.session_picker
                 .as_ref()
                 .is_some_and(|state| state.pending_delete),
-            "d on a group header must not arm delete"
+            "first row is a leaf so d arms delete"
         );
         let _ = v.draw();
         assert!(
-            !buffer_has(&v, "Delete this session?"),
+            buffer_has(&v, "Delete this session?"),
             "{}",
             v.test_backend()
         );
@@ -14556,7 +14493,7 @@ Untracked files:
     }
 
     #[test]
-    fn resume_picker_groups_today_and_older() {
+    fn resume_picker_is_flat_mtime_list_without_age_headers() {
         let now = std::time::SystemTime::now();
         let mut today_a = picker_entry("/tmp/t1.jsonl", "Today A", "just now");
         today_a.modified = now;
@@ -14567,11 +14504,15 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&[today_a, today_b, older]));
         let _ = v.draw();
-        assert!(buffer_has(&v, "Today"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "Older"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Today ("), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "This week"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Older ("), "{}", v.test_backend());
         assert!(buffer_has(&v, "Today A"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Older C"), "{}", v.test_backend());
-        assert!(!buffer_has(&v, "This week"), "{}", v.test_backend());
+        let first = find_row(&v, "Today A").expect("first leaf");
+        let second = find_row(&v, "Today B").expect("second");
+        let third = find_row(&v, "Older C").expect("third");
+        assert!(first < second && second < third, "mtime order");
     }
 
     #[test]
@@ -14584,11 +14525,6 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&[today, older]));
         let _ = v.draw();
-        assert!(
-            popup_has(&v, "⌄"),
-            "expanded group headers use ⌄\n{}",
-            v.test_backend()
-        );
         assert!(
             !popup_has(&v, "◆"),
             "modal leaves must not use ◆\n{}",
@@ -14611,6 +14547,12 @@ Untracked files:
             "selected leaf caret two cols left of title\n{}",
             buffer_row(&v, today_y)
         );
+        assert_eq!(
+            v.test_backend().buffer()[(older_x.saturating_sub(2), older_y)].symbol(),
+            " ",
+            "unselected leaf caret slot is empty\n{}",
+            buffer_row(&v, older_y)
+        );
         let row = buffer_row(&v, today_y);
         let title = row.find("Today A").expect("title col");
         let time = row.find("just now").expect("time col");
@@ -14626,7 +14568,7 @@ Untracked files:
     }
 
     #[test]
-    fn resume_modal_click_header_toggles_fold() {
+    fn resume_modal_has_no_foldable_age_headers() {
         let now = std::time::SystemTime::now();
         let mut today = picker_entry("/tmp/t.jsonl", "Today A", "just now");
         today.modified = now;
@@ -14635,22 +14577,13 @@ Untracked files:
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&[today, older]));
         let _ = v.draw();
-        let (_, rect, _) = v
-            .modal_row_hits
-            .iter()
-            .find(|(_, _, group)| group.as_deref() == Some("older"))
-            .cloned()
-            .expect("older header hit");
-        assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
-        assert!(v.modal_list.collapsed.contains("older"));
-        let _ = v.draw();
         assert!(
-            popup_has(&v, "›"),
-            "collapsed header uses ›\n{}",
+            v.modal_row_hits.iter().all(|(_, _, group)| group.is_none()),
+            "flat resume has no group-header hits\n{}",
             v.test_backend()
         );
         assert!(buffer_has(&v, "Today A"), "{}", v.test_backend());
-        assert!(!buffer_has(&v, "Older C"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Older C"), "{}", v.test_backend());
     }
 
     #[test]
@@ -14778,9 +14711,18 @@ Untracked files:
         let docs_y = find_row(&v, "docs").expect("server");
         let echo_x = popup_col_of(&v, echo_y, "echo");
         let docs_x = popup_col_of(&v, docs_y, "docs");
-        assert_eq!(echo_x, docs_x + 2, "tools indent two cols under the title\n{}\n{}", buffer_row(&v, docs_y), buffer_row(&v, echo_y));
+        assert_eq!(
+            echo_x,
+            docs_x + 2,
+            "tools indent two cols under the title\n{}\n{}",
+            buffer_row(&v, docs_y),
+            buffer_row(&v, echo_y)
+        );
         let echo_row = buffer_row(&v, echo_y);
-        assert!(!echo_row.contains('›') && !echo_row.contains('⌄') && !echo_row.contains('◆'), "{echo_row:?}");
+        assert!(
+            !echo_row.contains('›') && !echo_row.contains('⌄') && !echo_row.contains('◆'),
+            "{echo_row:?}"
+        );
     }
 
     #[test]

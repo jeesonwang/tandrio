@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
-use std::time::{Duration, SystemTime};
 
 use mcp::{McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
 use skills::{SkillDiagnostic, SkillDiagnosticKind, SkillInfo};
@@ -23,13 +22,6 @@ pub enum McpModalGroup {
     Ready,
     Attention,
     Disabled,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ResumeAgeGroup {
-    Today,
-    ThisWeek,
-    Older,
 }
 
 fn ends_with_components(path: &Path, parts: &[&str]) -> bool {
@@ -74,20 +66,6 @@ pub fn mcp_modal_group(status: McpServerStatus) -> McpModalGroup {
     }
 }
 
-pub fn resume_age_group(modified: SystemTime, now: SystemTime) -> ResumeAgeGroup {
-    let secs = now
-        .duration_since(modified)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-    if secs < 24 * 3600 {
-        ResumeAgeGroup::Today
-    } else if secs < 7 * 24 * 3600 {
-        ResumeAgeGroup::ThisWeek
-    } else {
-        ResumeAgeGroup::Older
-    }
-}
-
 fn counted(noun_one: &str, noun_many: &str, n: usize) -> String {
     if n == 1 {
         noun_one.to_string()
@@ -115,14 +93,6 @@ pub fn mcp_group_header(group: McpModalGroup, n: usize) -> String {
         McpModalGroup::Ready => format!("Ready ({n} {noun})"),
         McpModalGroup::Attention => format!("Needs attention ({n} {noun})"),
         McpModalGroup::Disabled => format!("Disabled ({n} {noun})"),
-    }
-}
-
-pub fn resume_group_header(group: ResumeAgeGroup, n: usize) -> String {
-    match group {
-        ResumeAgeGroup::Today => format!("Today ({n})"),
-        ResumeAgeGroup::ThisWeek => format!("This week ({n})"),
-        ResumeAgeGroup::Older => format!("Older ({n})"),
     }
 }
 
@@ -503,18 +473,17 @@ mod tests {
             SkillModalGroup::Project
         );
         assert_eq!(
-            classify_skill_source(
-                Path::new("/opt/team-skills"),
-                Some(user_dir),
-                Some(home)
-            ),
+            classify_skill_source(Path::new("/opt/team-skills"), Some(user_dir), Some(home)),
             SkillModalGroup::Config
         );
     }
 
     #[test]
     fn mcp_and_resume_groups_and_headers() {
-        assert_eq!(mcp_modal_group(McpServerStatus::Ready), McpModalGroup::Ready);
+        assert_eq!(
+            mcp_modal_group(McpServerStatus::Ready),
+            McpModalGroup::Ready
+        );
         assert_eq!(
             mcp_modal_group(McpServerStatus::Connecting),
             McpModalGroup::Ready
@@ -535,36 +504,25 @@ mod tests {
             mcp_modal_group(McpServerStatus::Stopped),
             McpModalGroup::Disabled
         );
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert_eq!(
-            resume_age_group(now - Duration::from_secs(23 * 3600), now),
-            ResumeAgeGroup::Today
+            skill_group_header(SkillModalGroup::Project, 1),
+            "Project (1 skill)"
         );
         assert_eq!(
-            resume_age_group(now + Duration::from_secs(5), now),
-            ResumeAgeGroup::Today
+            skill_group_header(SkillModalGroup::Project, 2),
+            "Project (2 skills)"
         );
-        assert_eq!(
-            resume_age_group(now - Duration::from_secs(2 * 86400), now),
-            ResumeAgeGroup::ThisWeek
-        );
-        assert_eq!(
-            resume_age_group(now - Duration::from_secs(8 * 86400), now),
-            ResumeAgeGroup::Older
-        );
-        assert_eq!(skill_group_header(SkillModalGroup::Project, 1), "Project (1 skill)");
-        assert_eq!(skill_group_header(SkillModalGroup::Project, 2), "Project (2 skills)");
         assert_eq!(
             skill_group_header(SkillModalGroup::Diagnostics, 3),
             "Diagnostics (3)"
         );
-        assert_eq!(mcp_group_header(McpModalGroup::Attention, 1), "Needs attention (1 server)");
-        assert_eq!(mcp_group_header(McpModalGroup::Ready, 2), "Ready (2 servers)");
-        assert_eq!(resume_group_header(ResumeAgeGroup::Today, 4), "Today (4)");
         assert_eq!(
-            resume_group_header(ResumeAgeGroup::ThisWeek, 1),
-            "This week (1)"
+            mcp_group_header(McpModalGroup::Attention, 1),
+            "Needs attention (1 server)"
         );
-        assert_eq!(resume_group_header(ResumeAgeGroup::Older, 2), "Older (2)");
+        assert_eq!(
+            mcp_group_header(McpModalGroup::Ready, 2),
+            "Ready (2 servers)"
+        );
     }
 }
