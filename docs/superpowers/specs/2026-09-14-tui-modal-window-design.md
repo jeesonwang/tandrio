@@ -1,35 +1,39 @@
 # TUI Skills / MCP / Resume / Help 独立浮窗
 
 日期：2026-09-14  
-状态：浮窗与叶子列已落地；本修订待实施（未选中标题 `FG`，右侧栏仍 `DIM`）  
+状态：浮窗、叶子列、未选中标题 `FG` 已落地；本修订待实施（`Type to search`、搜索栏下分割线、Skills `[disabled]`、Resume 去时间分组并可展开）  
 范围：把 `/skills`、`/mcps`、`/resume`、`/help` 从 transcript 底部 8 行卡片，改成 Grok Build 式居中独立浮窗（搜索栏 + 可折叠分组 + 底栏快捷键）。  
-参考：Grok Build `crates/codegen/xai-grok-pager/src/views/modal_window.rs`（`ModalWindow` chrome）、`picker.rs`（` / to search`）、`extensions_modal.rs`（按来源分组）。不移植 Tab、vim、embedded 无边框、footer 可点。点窗外关窗见 §7。叶子列视觉参考 Codex 会话列表（未选中留空列、选中 `›`），选中色用主题紫而不是 Codex 暖黄。  
+参考：Grok Build `modal_window.rs`、`picker.rs`、`extensions_modal.rs`；Codex `codex-rs/tui/src/resume_picker.rs`（`render_expanded_session_details`、`Type to search`）。不移植 Tab、vim、embedded 无边框、footer 可点、Codex Filter/Status/Sort、Ctrl+E、全屏 picker。点窗外关窗见 §7。叶子列视觉参考 Codex 会话列表（未选中留空列、选中 `›`），选中色用主题紫而不是 Codex 暖黄。  
 修订：
 
-- `2026-09-11-tui-mcps-skills-overlay-design.md` 的**展示形态**（§4 卡片叠层、`allocate_screen` 占底卡槽、标题里塞快捷键）。斜杠解析、调用预检、Space 写盘、busy、回退表格、InputEvent 仍以那份为准。
-- `2026-09-11-tui-resume-picker-polish-design.md` 的**展示形态**（8 行底卡）。相对时间、只搜标题、`j`/`k` 不进查询、`d` 再 `y` 删除其它会话，仍以那份为准。
+- `2026-09-11-tui-mcps-skills-overlay-design.md` 的**展示形态**（§4 卡片叠层、`allocate_screen` 占底卡槽、标题里塞快捷键）。斜杠解析、调用预检、Space 写盘、busy、回退表格、InputEvent 仍以那份为准。资格徽章 `user/model` 的**展示**以本文件 §5.3 为准（覆盖 overlay spec §4.2 徽章表）。
+- `2026-09-11-tui-resume-picker-polish-design.md` 的**展示形态**（8 行底卡）。相对时间（折叠行右侧短串）、只搜标题、`j`/`k` 不进查询、`d` 再 `y` 删除其它会话，仍以那份为准。时间分组展示以本文件为准：不再画 Today / This week / Older。
 - `/help` 目前是同一套 8 行卡；本文件把它一并改成浮窗。命令列表来源仍是 `help_overlay_rows`。
 - 2026-09-14 审核后锁定：Skills 分组在 `session_ui` 快照写入组枚举（不在 TuiView 猜 `user_dir`）；列表必须有滚动偏移；`overlay.selected` 不再表示当前可见行；四窗 setter 互斥；Ctrl+C 关掉全部四张（含 `/mcps` `/skills`）。
 - 2026-09-14 方案 B：四窗共用 2 列符号槽（组头 `›`/`⌄`，不可折叠叶子未选中两个空格、选中 `›`）；选中叶子标题 `BRANCH` + `SELECT_BG`；点 `popup_area` 外关窗。不再画浮窗列表 `◆`。
 - 2026-09-15 方案 A：未选中叶子标题、未选中组头标题用 `FG` `#E6E6E6`（组头仍 bold）。`DIM` `#6A6A6A` 只留给右侧栏、开合符、搜索栏、底栏、边框。选中行不变。不新增色值。
+- 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。
 
 ## 1. 目标与非目标
 
 ### 目标
 
-- Skills、MCP、Resume、Help 各开一张**无 Tab** 的居中浮窗：圆角边框、标题、右上 `[X]`、搜索栏、可折叠分组、底栏快捷键。
+- Skills、MCP、Resume、Help 各开一张**无 Tab** 的居中浮窗：圆角边框、标题、右上 `[X]`、搜索栏、分割线、可折叠分组（Resume 除外）、底栏快捷键。
 - 会话 transcript 仍画在四周；这四张窗不再占用 `allocate_screen` 的底卡槽。
-- 打开后即可打字过滤。各组有区分度的桶（见 §5），不是 Grok 那种经常只剩一组的来源标签。
+- 打开后即可打字过滤。Skills / MCP / Help 仍按 §5.3 分桶；Resume **不平铺时间桶**，按 mtime 新→旧一条列表。
+- Resume 选中会话可用 `←`/`→` 展开/折叠，详情块对齐 Codex `render_expanded_session_details`（字段与 Conversation 预览），Enter 仍 resume。
 - 操作语义与今日相同：Enter / Space / `r` / Resume `d` `y`、busy、toast、写盘、回退表格。
 
 ### 非目标
 
 - 多 Tab 扩展中心、Hooks / Plugins / Marketplace / Workflows。
 - `/model`、`/copy`、`/rewind` 列表、`/status`、`/rename`、`/queue`、权限卡、`/delete`、slash / `@` 下拉：保持现有底卡或下拉。
-- 移植 Grok 的 vim 模式、footer 快捷键可点、embedded/minimal 无边框、`FoldInfo` 叶子详情展开。
-- Codex 式两行叶子（标题下一行时间 / git 分支）和 Codex 选中暖黄。时间 / 来源 / 状态仍在同一行右侧栏。
+- 移植 Grok 的 vim 模式、footer 快捷键可点、embedded/minimal 无边框、Grok `FoldInfo` 字段表。
+- Codex Filter `[Cwd]` / Status / Sort、Ctrl+E、Ctrl+T transcript overlay、Ctrl+O 密度、全屏 picker、nerd 分支图标 ``、Assistant markdown 渲染器。
+- Codex 式两行叶子（标题下一行时间 / git 分支）和 Codex 选中暖黄。折叠态时间 / 来源 / 状态仍在同一行右侧栏。
 - 改 `SetSkillEnabled`、写盘、斜杠解析、Skill 名规范化、MCP 连接、会话删除磁盘语义。
 - 持久化 MCP `enabled`、从 TUI 增删服务器、OAuth。
+- 用模型生成 Conversation 摘要。
 
 ## 2. 关键决策
 
@@ -38,13 +42,17 @@
 | 形态 | 共享 chrome + 共享分组列表，四份内容 | Grok 也是一份 `ModalWindow`、多份内容；四套边框会漂 |
 | Tab | 无 | 用户明确不要多 Tab；nanobuild 没有 Hooks/Plugins |
 | 范围 | 只改 Skills / MCP / Resume / Help | 目录型长列表才需要搜索+分组 |
-| 尺寸 | Skills/MCP/Help = Grok `large()`；Resume = Grok `medium()` | 对齐源码，而不是目测 65% |
+| 尺寸 | Skills/MCP/Help = Grok `large()`；Resume = Grok `medium()` | 对齐源码，而不是目测 65%；展开后在列表里滚 |
 | 关闭 `[X]` | ASCII `[X]`，点它关窗 | 用户截图是 `[X]`；不引入 Grok `✗` 在部分终端变 tofu |
 | 点窗外 | 关窗，点击不落到 scrollback | 用户明确要；MouseUp 仍走 `modal_pointer_capture` |
 | 叶子列 | 四窗同一套 2 列符号槽；不可折叠叶子未选中留空、选中 `›` + 紫标题 | 对齐 Codex 未选中缩进；选中用 `BRANCH` 而不是暖黄 |
-| 搜索 | 打开即过滤；动作键不进查询 | Resume 今日已是即输即滤；Skills Space 必须留给开关 |
-| 折叠键 | 组头上 `←`/`→`/`h`/`l`；叶子上 `h`/`l` 进查询 | 避免 Resume/Skills 把 `h` 既当折叠又当搜索 |
-| 分组 | Skills 来源；MCP 状态；Resume 滚动时间；Help 现成两段 | 三份列表不能都套 Grok 的 User/Project |
+| 搜索 | 打开即过滤；空态 `Type to search`；动作键不进查询 | 对齐 Codex 占位；Resume 今日已是即输即滤 |
+| 分割线 | 搜索栏下一行暗色 `─`，四窗共用 | 用户对照 Grok：搜索与列表之间要有线，不要空缝 |
+| 折叠键 | 组头上 `←`/`→`/`h`/`l`；叶子上 `h`/`l` 进查询；**Resume 叶子** `←`/`→` 展开详情 | `e` 必须进搜索（Type to search）；不移植 Ctrl+E |
+| 分组 | Skills 来源；MCP 状态；Resume **无组头**；Help 现成两段 | 用户认为 Today/7 day 分组奇怪 |
+| Skills 徽章 | 开着不画；关掉 `[disabled]` + `ACCENT_ERROR` | `user/model` 是调用入口，不是开关；Space 才是 enable |
+| Skills 右栏 | 跟在标题后空 2 格，不贴右 | 贴右会把路径+描述甩到窗口最右边 |
+| Resume 展开 | 同时一条；只在选中且展开时画详情；点行只选中 | 对齐 Codex `expanded_thread_id` + `is_selected` |
 | 选中 | 视图按 **name/path/group id** 保住；query 与折叠集只在 `TuiView` | 刷新不丢过滤；actor 仍只推数据快照 |
 | 底卡槽 | 这四张 `slash_rows` 计 0 | 背后会话铺满，窗叠在整帧上 |
 
@@ -53,22 +61,22 @@
 两层，不是四套窗。
 
 ```text
-tui/modal_window.rs   chrome：居中、Clear、圆角边框、标题、[X]、底栏
+tui/modal_window.rs   chrome：居中、Clear、圆角边框、标题、[X]、底栏、搜索栏、分割线、行 painter
 tui/modal_list.rs     查询、折叠、可见行、滚动偏移、选中钳位
-session_ui            数据快照；Skills 条目在此写入组枚举
-TuiView               持有 chrome + 一份列表视图状态；四窗 setter 互斥
-extensions_ui         纯函数：分组枚举、分类、组头文案（不依赖 ratatui）
+session_ui            数据快照；Skills 条目在此写入组枚举；Resume 条目带展开所需元数据
+TuiView               持有 chrome + 一份列表视图状态；四窗 setter 互斥；Resume 展开 id 与 Conversation 缓存
+extensions_ui         纯函数：分组枚举、分类、组头文案、skill 徽章、resume 详情行（不依赖 ratatui）
 ```
 
 **Chrome** 每帧根据配置画框，返回 content 矩形给列表。无 Tab 栏。不处理业务键。
 
-**列表** 把「组 + 行」画进 content：第一行搜索栏，其余是扁平可见行（组头 + 未折叠且命中过滤的叶子）。选中下标是可见行下标，不是数据下标。可见行数超过 content 高度时滚动，选中行始终落在窗口内；右侧画滚动条（与今日卡相同的 thumb/track，高度跟 content 而不是 8 行）。
+**列表** 把「组 + 行」画进 content：搜索栏 → 分割线 → 扁平可见行（组头 + 未折叠且命中过滤的叶子）。Resume 不画组头，可见行全是叶子。选中下标是可见行下标，不是数据下标。可见行数超过列表区高度时滚动，选中行始终落在窗口内；右侧画滚动条（与今日卡相同的 thumb/track）。Resume 展开的详情行算进绘制高度，但不进可见行、不可选。
 
 **快照 vs 视图状态：**
 
 | 在 session_ui 快照里 | 只在 TuiView 里 |
 | --- | --- |
-| Skill 行（含组枚举）/ 诊断、MCP 服务器与工具、resume 条目（含 mtime）、help 的 session id | `query`、折叠组集合、滚动偏移、选中身份（可见行） |
+| Skill 行（含组枚举）/ 诊断、MCP 服务器与工具、resume 条目（含 mtime 与展开元数据）、help 的 session id | `query`、折叠组集合、滚动偏移、选中身份（可见行）、Resume `expanded` path、Conversation 预览缓存 |
 
 `McpsOverlay.selected` / `SkillsOverlay.selected` / `HelpOverlay.selected` **不再表示当前可见行**。键盘、滚轮、绘制、Enter/Space/`r`/`d` 只读 `ModalListState`。快照里的 `selected` 可留着给旧测试编译，导航不得再 `move_list_selection(&mut overlay.selected, overlay.items.len())`。
 
@@ -117,21 +125,36 @@ extensions_ui         纯函数：分组枚举、分类、组头文案（不依�
 | Resume | `Resume session` | 武装删除时改成 `Delete this session?`（底栏改 `y confirm · n cancel`） |
 | Help | `Help` | content 里搜索栏**之上**一行 DIM `session {id}`，不进列表、不可选 |
 
+### 4.4 搜索栏与分割线
+
+content 垂直顺序（Help 多一行字幕）：
+
+```text
+[Help only] session {id}     1 行 DIM
+搜索栏                        1 行
+────────                       1 行 DIM `─`（U+2500），铺满 content 宽
+列表（含滚动条）               其余
+```
+
+分割线四窗都画，在搜索栏和列表之间，不要留空行冒充分割。对齐 Grok `picker.rs` `render_divider`。
+
+PageUp/PageDown 步长是**分割线之下**的列表可视行数。
+
 ## 5. 分组、搜索、键位
 
 ### 5.1 搜索（共用）
 
-搜索栏永远是 content 里列表上方那一行（Help 则在 session 字幕下面）。
+搜索栏永远是分割线之上那一行（Help 则在 session 字幕下面）。
 
-- 空查询且未聚焦：DIM 占位 ` / to search`（前导空格，对齐 Grok `picker.rs`）。
-- 聚焦或查询非空：` search: {query}`。光标（反色块）只在搜索栏聚焦时画在末尾（只追加 / Backspace，不在查询串里移动；`←`/`→` 留给折叠）。聚焦时同时把**终端光标**移到该格，IME 预编辑跟搜索栏而不是底部输入框。
+- 空查询且未聚焦：DIM 占位 ` Type to search`（前导空格，对齐今日 ` / to search` 的缩进；文案对齐 Codex `resume_picker.rs` `search_line`）。
+- 聚焦或查询非空：` search: {query}`。光标（反色块）只在搜索栏聚焦时画在末尾（只追加 / Backspace，不在查询串里移动；`←`/`→` 留给折叠或 Resume 展开）。聚焦时同时把**终端光标**移到该格，IME 预编辑跟搜索栏而不是底部输入框。
 - 空查询时按 `/`：聚焦搜索栏（query 仍空，占位换成 ` search: ` + 光标）。查询非空时 `/` 写入 query（路径类检索）。直接键入可打印字符同样聚焦并写入（打开即可过滤）。粘贴走同一 `push_query_char`，因此粘贴串若以 `/` 开头且当时 query 为空，会丢掉那一个前导 `/` 并只聚焦。
 - Esc：若搜索栏聚焦或 query 非空，先取消聚焦并清空 query（不关窗）；两者都空时关窗。
 - 匹配：大小写无关子串（不是模糊 / 子序列）。`code` 能命中 `code-review`；`cd` 或 `/code` 不能。
 - Backspace：删一个 Unicode 标量；已空则无操作（不关窗）。
 - 粘贴：写入 query（去掉控制字符），与今日 Resume 相同。
 - 查询变化后：选中钳到仍可见的同一身份。身份消失时：若该行的组头还在，选组头；否则选最近可见行。可见为空时 `selected = 0`，Enter / 动作键对叶子为空操作。
-- 清查询后折叠集恢复：若当前叶子所在组被折上，选中落到该组头（与「折叠掉当前叶子所在组」同一条规则）。
+- 清查询后折叠集恢复：若当前叶子所在组被折上，选中落到该组头（与「折叠掉当前叶子所在组」同一条规则）。Resume 无组头，清查询后选中仍按 path 钳叶子。
 
 **谁进查询、谁不进：**
 
@@ -139,64 +162,84 @@ extensions_ui         纯函数：分组枚举、分类、组头文案（不依�
 | --- | --- | --- |
 | 四窗共用 | 未列出的无修饰可打印字符、Backspace、粘贴 | `↑` `↓` PageUp/PageDown、`Enter`、`Esc`（先取消搜索聚焦/清查询）、组头上的 `←` `→` `h` `l`、空查询时的 `/`（聚焦搜索栏） |
 
-PageUp/PageDown 的步长是**当前列表可视行数**（content 里搜索栏/字幕之下的高度），不是旧卡的 8。
+PageUp/PageDown 的步长是**分割线之下**的列表可视行数，不是旧卡的 8。
 | Skills | `j` `k`（当叶子） | Space（开关）、`r`/`R`（重扫） |
 | MCP | `j` `k`、Space（吞掉，不进查询也不开关） | `r`/`R`（重连） |
-| Resume | Space（标题里有空格）、`h` `l`（当叶子） | `j` `k`（移动）、`d`、武装时的 `y` `n` |
+| Resume | Space（标题里有空格）、`h` `l`（当叶子） | `j` `k`（移动）、`d`、武装时的 `y` `n`、**叶子上的 `←`/`→`（展开/折叠详情）** |
 | Help | `j` `k`、Space（吞掉） | Enter（吞掉） |
 
-叶子上的 `h`/`l`：Skills / MCP / Help / Resume 都进查询。组头上的 `h`/`l` 只折叠。
+叶子上的 `h`/`l`：Skills / MCP / Help / Resume 都进查询。组头上的 `h`/`l` 只折叠。Resume 叶子上的方向键 `←`/`→` 不进查询。
 
-查询非空时：**忽略**折叠集，命中组全部展开；不清空折叠集。清查询后按原折叠集画。
+查询非空时：**忽略**折叠集，命中组全部展开；不清空折叠集。清查询后按原折叠集画。Resume 无折叠集。
 
-组头可见，当且仅当组内至少一行叶子可见。组标签本身也可匹配：查询命中组名时，该组**全部**叶子视为命中（例如 `today` 列出 Today 组所有会话）。
+组头可见，当且仅当组内至少一行叶子可见。组标签本身也可匹配：查询命中组名时，该组**全部**叶子视为命中（例如 Skills 搜 `user` 列出 User 组全部 skill）。Resume 无组标签。
 
 无命中：列表区只画 `No matches`，Enter 为空操作。
 
 ### 5.2 折叠与选中
 
-组头可选中。默认全部展开。折叠集按组 id 存。
+组头可选中。默认全部展开。折叠集按组 id 存。Resume 不画组头，没有折叠集。
 
 四窗（Skills / MCP / Resume / Help）共用同一套行 chrome，符号占**固定 2 列**（1 个字形 + 1 个空格）。组头和叶子的标题左缘对齐。浮窗列表**不再画 `◆`**。
 
 ```
-⌄ Today (2)
+⌄ User (2 skills)
+  presentations  ~/.agents/skills  Read, create or edit PowerPoint…
+› catchup [disabled]  ~/.agents/skills  Resume a previous session…
+```
+
+Resume（无组头）：
+
+```
   当前更改的代码修复了什么              2h ago
 › 当前代码更新了什么                    2h ago
-› Older (24)
 ```
+
+选中并展开后，标题行之下追加详情（见 §5.3），符号槽改为 `⌄`。
 
 | 行 | 符号槽（2 列） | 标题 | 选中时 |
 | --- | --- | --- | --- |
 | 组头，折叠 | `› `（U+203A），`DIM` | `{label} ({n} …)`，`FG` + bold | 符号仍 `DIM`；标题仍 `FG` + bold；整行 `SELECT_BG` |
 | 组头，展开 | `⌄ `（U+2304），`DIM` | 同上 | 同上 |
-| 不可折叠叶子，未选中 | 两个空格（与 `› ` 同宽，标题仍缩进） | `FG` `#E6E6E6` | — |
+| 不可折叠叶子，未选中 | 两个空格（与 `› ` 同宽，标题仍缩进） | `FG` `#E6E6E6`；Skills 关掉时名字 `DIM` | — |
 | 不可折叠叶子，选中 | `› ` | `BRANCH` `#C4B5FD` + bold | 整行 `SELECT_BG`；`›` 也是 `BRANCH`。不用 Codex 暖黄、不用 `WRITING` |
+| Resume 选中且展开 | `⌄ ` | 同上紫标题 | `SELECT_BG`；详情行见 §5.3，不进选中 |
 | 可折叠叶子（仅 MCP 服务器），折叠 | `› `，未选中 `DIM` | 未选中 `FG` | 选中：符号仍是开合符（不换成空槽）；`›`/`⌄` 与标题都用 `BRANCH` + bold；`SELECT_BG` |
 | 可折叠叶子（仅 MCP 服务器），展开 | `⌄ `，未选中 `DIM` | 同上 | 同上 |
 
-不可折叠叶子 = Resume 会话、Skills（含诊断）、Help 键位/命令。它们未选中也必须占符号槽，否则标题会顶到组头 `›`/`⌄` 那一列（Codex 未选中同样留空列）。
+不可折叠叶子 = Resume 会话（折叠态）、Skills（含诊断）、Help 键位/命令。它们未选中也必须占符号槽，否则标题会顶到组头 `›`/`⌄` 那一列。Resume **不要**做成 MCP 那种未选中也画开合符：未选中永远空槽，只有选中才 `›`/`⌄`（对齐 Codex `selection_marker`）。
 
-MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 列后画工具名，不进 `modal_row_hits`。↑↓ 仍跳过。
+MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 列后画工具名，不进 `modal_row_hits`。↑↓ 仍跳过。Resume 详情行同样不可选、不进 hits、↑↓ 跳过。
 
-- 右侧栏：Resume 相对时间、Skills 短路径/描述、MCP 状态与工具数、Help 说明；一律 `DIM`（选中行也不改成紫）。超宽时省略号截断。未选中标题不用 `DIM`：那是时间戳灰，对比度不够。
-- 搜索栏、底栏、边框、MCP 不可选工具行仍 `DIM`。不新增主题 token。
-- 点组头：选中并切换折叠。点叶子：只选中。
-- 搜索栏：未聚焦空查询占位 ` / to search`；按 `/`（或开始输入）聚焦后为 ` search: {query}` + 末尾反色块光标。
+**右侧栏对齐：**
+
+| 窗 | 右侧栏 | 对齐 |
+| --- | --- | --- |
+| Resume | 短相对时间（`2h ago`） | 贴右，`DIM` |
+| MCP | 状态与工具数 | 贴右，`DIM` |
+| Help | 说明 | 贴右，`DIM` |
+| Skills | 短路径 + 描述 | **标题块后空 2 格**接着画，不贴窗口右边，`DIM` |
+
+超宽时省略号截断。未选中标题不用 `DIM`（Skills 关掉的名字除外，见 §5.3）。
+
+- 搜索栏、底栏、边框、分割线、MCP 不可选工具行、Resume 详情标签与树线仍 `DIM`。不新增主题 token。`[disabled]` 用已有 `ACCENT_ERROR`。
+- 点组头：选中并切换折叠。点叶子：只选中（Resume **不**因此展开）。
+- 搜索栏：未聚焦空查询占位 ` Type to search`；按 `/`（或开始输入）聚焦后为 ` search: {query}` + 末尾反色块光标。
 - 这四张开着时，TUI 底栏不再重复旧卡的 `type to filter · …` hint。
 
 - 组头 `←` / `h`：已展开则折叠；已折叠则无操作。
 - 组头 `→` / `l`：已折叠则展开；已展开则无操作。
 - 组头 `Enter`：切换折叠。鼠标点组头同样切换折叠。
-- 组头 Space：Skills **不**批量开关；MCP / Help 仍吞掉；Resume 不武装删除。
+- 组头 Space：Skills **不**批量开关；MCP / Help 仍吞掉；Resume 无组头。
 - 组头 `d`（Resume）/ `r`（MCP）：空操作。Skills 的 `r` 仍重扫整个 catalog。
 - 折叠掉当前选中叶子所在组：选中落到该组头。
+- Resume 叶子 `→`：展开当前选中会话（已展开则无操作）。`←`：折叠（已折叠则无操作）。同时只记录一条 `expanded` path。换选中后，详情只画在「当前选中且 path == expanded」的那一行（对齐 Codex `is_selected && expanded_thread_id`）。`e` / Ctrl+E **不**展开。
 
-打开时选中**第一组的第一条叶子**（不是组头）。没有叶子则选中第一组头。
+打开时选中**第一组的第一条叶子**（不是组头）。没有叶子则选中第一组头。Resume 选中第一条会话。打开 Resume 时 `expanded = None`。
 
 组头文案：`{label} ({n} {noun})`。`n` 是过滤后可见叶子数（查询空则为组内总数）。空组不画。
 
-可见行顺序：按 §5.3 的组顺序，每组「组头 +（未折叠时）叶子」。MCP 展开的工具行紧跟所属服务器，仍不可选，↑↓ 跳过（与今日相同）。
+可见行顺序：按 §5.3 的组顺序，每组「组头 +（未折叠时）叶子」。MCP 展开的工具行紧跟所属服务器，仍不可选，↑↓ 跳过（与今日相同）。Resume 可见行 = 过滤后的会话叶子，mtime 新→旧。
 
 ### 5.3 四张窗
 
@@ -215,7 +258,21 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 
 `~/.nanobuild/skills` 是 User，不是 Project：必须先比 `user_dir`，不能只看末两段。
 
-叶子行布局、徽章、短路径、诊断 kind 文案、Enter 调用、Space 开关、`r` 重扫：仍按 overlay spec §4.2 / §5。诊断行 Enter/Space 仍为空操作。选中组头时 Space 为空操作（不批量开关），`r` 仍重扫整个 catalog。无 Plugin / Bundled。
+叶子行：`name`（关掉则后面跟徽章）+ 短来源（扫描根 `SkillInfo.source`）+ 截断 description。`inner_width < 40`：只画 name（和徽章，若有）。否则来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。路径+描述跟在标题块后空 2 格，**不要**走共用 painter 的贴右逻辑。
+
+徽章（覆盖 overlay spec §4.2）：
+
+| 状态 | 展示 |
+| --- | --- |
+| `enabled == true` | 不画徽章，不写 `enabled` / `user` / `model` / `user/model` / `none` |
+| `enabled == false` | 名字后一格 `[disabled]` |
+
+`[disabled]` 必须是独立 span，色 `ACCENT_ERROR` `#DC5A64`：
+
+- 未选中：名字 `DIM`，徽章 `ACCENT_ERROR`，符号槽两个空格。
+- 选中：`›` + `SELECT_BG` + 名字 `BRANCH` + bold；徽章仍 `ACCENT_ERROR`（不跟着重色变紫）。
+
+Space 仍写 `[skills].disabled`，语义仍按 overlay spec §5。诊断 kind 文案、Enter 调用、`r` 重扫仍按 overlay spec §4.2 / §5。诊断行 Enter/Space 仍为空操作。选中组头时 Space 为空操作（不批量开关），`r` 仍重扫整个 catalog。无 Plugin / Bundled。
 
 搜索字段：完整 name + 完整 description + 组标签（不是截断后的展示串）；诊断另加 kind 文案、message、父目录名。不搜徽章、不搜绝对路径。
 
@@ -237,21 +294,44 @@ Enter：组头切换折叠；服务器行切换工具展开（工具行不可选
 
 **Resume**
 
-组顺序（打开列表时用当时的 `now` 算一次，之后不跳桶，与 `format_time_ago` 同源）：
+无组头。`list_session_paths` 已按 mtime 新→旧；视图保持该顺序，过滤后仍新→旧。删除 `Today` / `This week` / `Older` 展示（`ResumeAgeGroup` 可从 UI 路径拿掉）。
 
-| 组 | 条件 |
+`SessionPickerEntry` 在现有 `path` / `title` / `detail` / `modified` 上增加展开所需字段（打开列表时扫 jsonl，与今日取 title 同一趟，不另开模型）：
+
+| 字段 | 来源 |
 | --- | --- |
-| `Today` | `now - mtime < 24h`（含时钟回拨 / `< 60s` 的 `just now`） |
-| `This week` | `< 7` 天且不是 Today |
-| `Older` | 其余 |
+| `id` | 会话文件名 UUID stem（`session_id` 解析失败则展开时 Session 值只画标题） |
+| `created_at` | 第一条非 environment-context 的 User `created_at`（RFC3339）；没有则文件创建时间；再没有则 `None`（画 `-`） |
+| `modified` | 文件 mtime（Updated 与右侧短时间都用它） |
+| `git_branch` | 会话里第一条 environment context 的 `<git_branch>`；没有则 `None`（画 `no branch`） |
+| cwd | 不写进每条也能画：会话按当前 handle cwd 存，Directory 用 `shorten_cwd(cwd, home)` |
 
-组标签：`Today (n)` / `This week (n)` / `Older (n)`，无名词。组内仍按 mtime 新→旧。
+折叠行右侧栏仍是短相对时间（`just now` / `Nm ago` / `Nh ago` / `Nd ago`），贴右，只搜标题，不搜 `ago`、不搜 uuid。无其它会话：不打开窗，仍 `no previous session to resume`。
 
-`SessionPickerEntry` 增加 `modified: SystemTime`（或等价年龄），供分组；`detail` 仍是 `just now` / `Nm ago` 等。
+Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其它会话，语义同 resume polish spec。列表仍不含当前会话。
 
-只搜标题 + 组标签，不搜 `ago`。无其它会话：不打开窗，仍 `no previous session to resume`。
+**展开块**对齐 Codex `render_expanded_session_details` + `render_transcript_preview_lines`（`codex-rs/tui/src/resume_picker.rs`）。画在选中标题行下面，前缀树线 `DIM`，标签 `DIM` 左对齐宽度 10，值 `FG`：
 
-Enter：组头折叠；叶子恢复并关窗。`d` 再 `y` 删除其它会话，语义同 resume polish spec。列表仍不含当前会话。
+```
+  │ Session:    {title} ({id})
+  │ Created:    17 minutes ago · 2026-05-02 14:31:08
+  │ Updated:    now · 2026-05-02 14:48:19
+  │ Directory:  ~/work/ossp/nanobuild
+  │ Branch:     main
+  │
+  │ Conversation:
+  │ {预览行}
+  └ {最后一行预览}
+```
+
+规则：
+
+- Session：有 title 与 id 则 `{title} ({id})`；缺一则画有的那个；都缺画 `-`。
+- Created / Updated：有时间戳则 `{long relative} · {YYYY-MM-DD HH:MM:SS}`。long relative 对齐 Codex `format_relative_time_long`（`now` / `1 minute ago` / `17 minutes ago` / `1 hour ago` / `2 hours ago` / `1 day ago` / `21 days ago`）。绝对时间按 UTC `Naive` 格式化（与 Codex 单测相同），不写时区后缀。缺时间画 `-`。Updated 用 `modified`，没有则回退 `created_at`。
+- Directory：`shorten_cwd`；cwd 不可用则 `-`。
+- Branch：有分支只写分支名（不移植 ``）；没有写 `no branch`（这一行始终在）。
+- Conversation：展开时同步读该 jsonl（不在打开列表时预加载全部）。从文件尾部收集 User / Assistant 的非空正文行，**跳过** environment-context User。最多 **6** 行，收集顺序与 Codex 相同：先拿到最新的，再反转成从上到下由旧到新。User 斜体 `FG`；Assistant 纯文本换行 `DIM`（不移植 `render_assistant` markdown）。空预览：`No transcript preview available`（斜体 DIM）。读失败：`Could not load transcript preview`。预览按 path 缓存在 TuiView，同一会话再展开不重读；列表 `Some → Some` 刷新时清掉已删除 path 的缓存。
+- 详情行不进 `modal_row_hits`，滚轮 / ↑↓ 仍按可见叶子走。展开后若详情把选中标题顶出窗口，滚动以标题行为准把它留在窗口内（详情可以向下溢出再滚）。
 
 **Help**
 
@@ -269,7 +349,7 @@ Enter：组头折叠；叶子恢复并关窗。`d` 再 `y` 删除其它会话，
 | --- | --- |
 | Skills | `↑/↓ nav` · `Enter run` · `space toggle` · `r reload` · `←/→ fold` · `Esc close` |
 | MCP | `↑/↓ nav` · `Enter tools` · `r reconnect` · `←/→ fold` · `Esc close` |
-| Resume | `↑/↓ nav` · `Enter select` · `d delete` · `←/→ fold` · `Esc close` |
+| Resume | `↑/↓ nav` · `Enter select` · `d delete` · `←/→ expand` · `Esc close` |
 | Help | `↑/↓ nav` · `←/→ fold` · `Esc close` |
 
 Resume 武装删除：`y confirm · n cancel`。查询非空时底栏不变（不把 query 写进标题；query 只在搜索栏）。
@@ -283,11 +363,11 @@ Resume 武装删除：`y confirm · n cancel`。查询非空时底栏不变（�
 | 点窗外 | 关窗 | 关窗（不先退搜索） | 关窗 |
 | Ctrl+C | 关窗，仍发 `CtrlC` | 同左 | 同左 |
 
-Esc 关窗只发生在 `TuiView`，不发 `InputEvent`（与今日叠层相同）。点窗外与 `[X]` 同档：直接关整窗，不走 Esc 的「先清查询」。
+Esc 关窗只发生在 `TuiView`，不发 `InputEvent`（与今日叠层相同）。点窗外与 `[X]` 同档：直接关整窗，不走 Esc 的「先清查询」。关窗时丢掉 Resume `expanded` 与 Conversation 缓存。
 
 ## 6. 刷新、busy、空态
 
-**打开：** `/skills` `/mcps` `/help` `/resume` 仍只读当前快照，不重连、不重扫。打开是一次新的视图状态：query 空、全部展开、选中第一片叶子。
+**打开：** `/skills` `/mcps` `/help` `/resume` 仍只读当前快照，不重连、不重扫。打开是一次新的视图状态：query 空、全部展开、选中第一片叶子、Resume `expanded = None`。
 
 **就地刷新（窗开着）：**
 
@@ -295,7 +375,7 @@ Esc 关窗只发生在 `TuiView`，不发 `InputEvent`（与今日叠层相同�
 | --- | --- |
 | Skills reload / toggle / catalog 更新 | 按 skill name / `d:{path}` 保住选中；query 与折叠集留在视图 |
 | MCP 状态变化 / reconnect 完成 | 按 server name 保住选中和工具展开集 |
-| Resume 列表内删除 | 重列；按 path 保住选中；删空则关窗，同一句 `no previous session to resume` |
+| Resume 列表内删除 | 重列；按 path 保住选中；若删的是 expanded 则 `expanded = None`；删空则关窗，同一句 `no previous session to resume` |
 | 选中项消失 | 钳到最近合法可见行 |
 
 busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 不动。turn / 队列 / compact / rewind / 进行中的 reload：Skills `r` / Space、MCP `r` toast `busy`，窗不关、不写盘。MCP initialize **不**挡 Space。
@@ -318,8 +398,9 @@ busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 �
 | --- | --- |
 | `[X]` | 关窗（§5.5） |
 | 可见组头 | 选中该行并切换折叠（与键盘 Enter 相同） |
-| 可见叶子 | 选中该行；不触发 Enter |
-| 窗内其它区域（搜索栏、底栏、内边距、边框） | 吞掉，不关 |
+| 可见叶子 | 选中该行；不触发 Enter；Resume **不**展开 |
+| Resume 详情行 / MCP 工具行 | 吞掉，不改选中 |
+| 窗内其它区域（搜索栏、分割线、底栏、内边距、边框） | 吞掉，不关 |
 | 窗外（`popup_area` 不含的格子） | **关窗**；这次按下设置 `modal_pointer_capture`，随后 MouseUp / Drag 不落到 scrollback / 输入框 / 工具标题 |
 | 滚轮 | 在可见行上移动选中，与今日叠层相同；不关窗 |
 | 底栏快捷键 | 不可点 |
@@ -329,19 +410,24 @@ busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 �
 ## 8. 数据与模块边界
 
 ```text
-modal_window.rs    几何、Clear、圆角框、标题、[X]、底栏；返回 content Rect
-modal_list.rs      查询、折叠、可见行、滚动偏移、选中钳位
-extensions_ui.rs   纯函数：skill 分组、mcp 分组、resume 时间桶、组文案
+modal_window.rs    几何、Clear、圆角框、标题、[X]、底栏、搜索栏、分割线、行 painter（含右栏对齐、可选徽章）
+modal_list.rs      查询、折叠、可见行、滚动偏移、选中钳位；Resume 可跳过组头
+extensions_ui.rs   纯函数：skill 分组、mcp 分组、组文案、`[disabled]` 判定、resume 详情字段格式化、Conversation 行抽取
 session_ui.rs      快照仍是 McpsOverlay / SkillsOverlay / SessionPickerEntry / HelpOverlay
-TuiView            四窗互斥、键鼠、把动作变成现有 InputEvent
+TuiView            四窗互斥、键鼠、Resume expanded/缓存、把动作变成现有 InputEvent
 card.rs            这四张不再贡献 slash_rows
 ```
 
 `SessionView` 方法签名保持：`set_mcps_overlay` / `set_skills_overlay` / `set_help_overlay` 返回 bool；`set_session_picker` 仍推 resume 列表。`TuiView` 返回 true 并画浮窗。假视图仍 false / 忽略。
 
-Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（诊断仍是 `Diagnostic(...)`，组固定 `Diagnostics`）。`build_skills_overlay(skills, diagnostics, selected_key, user_dir, home)` 调用 `classify_skill_source`。Resume 快照带 `modified`。MCP 组由 `McpServerStatus` 纯函数得出，不必改快照。
+Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（诊断仍是 `Diagnostic(...)`，组固定 `Diagnostics`）。`build_skills_overlay(skills, diagnostics, selected_key, user_dir, home)` 调用 `classify_skill_source`。Resume 快照带 `modified`、`id`、`created_at`、`git_branch`。MCP 组由 `McpServerStatus` 纯函数得出，不必改快照。
 
-`set_*` 刷新语义：`None → Some` 重置 `ModalListState`（空 query、全展开、`fresh`）；`Some → Some` 保留 query / 折叠 / 滚动，按 identity 保住选中（含 Resume 删除后的重列）。
+共用行 painter 增加：
+
+- 右栏模式：`Trailing`（贴右，Resume/MCP/Help）与 `FollowTitle`（标题后 2 格，Skills）。
+- 可选徽章 span（文本 + 色）。不要把 `[disabled]` 编进 label 再整段染色。
+
+`set_*` 刷新语义：`None → Some` 重置 `ModalListState`（空 query、全展开、`fresh`）并清 Resume expanded/缓存；`Some → Some` 保留 query / 折叠 / 滚动 / expanded（若 path 仍在），按 identity 保住选中（含 Resume 删除后的重列）。
 
 `InputEvent` 不新增：仍是 `SkillsReload`、`SkillsToggle { name }`、`McpsReconnect { server }`、`Line("/skills <name>")`、`ResumeSession`、`DeleteListedSession`、`CtrlC`。
 
@@ -351,7 +437,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | --- | --- | --- |
 | Skills | skill name 或 `d:{path}` | `project` / `user` / `config` / `diagnostics` |
 | MCP | server name | `ready` / `attention` / `disabled` |
-| Resume | path | `today` / `week` / `older` |
+| Resume | path | 无 |
 | Help | 稳定 label（`Esc`、`/skills`） | `keyboard` / `commands` |
 
 ## 9. 测试
@@ -366,6 +452,8 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - 宽 `< 20` 或高 `< 6` 不画，状态仍开
 - 权限卡开着不画浮窗
 - 可见行超过 content 时滚动，选中行始终在窗口内
+- 四窗空搜索占位为 `Type to search`，不再出现 ` / to search`
+- 搜索栏下一行是 `─`；Help 为字幕 → 搜索 → `─` → 列表
 
 **分组（纯函数）**
 
@@ -374,7 +462,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - `config.paths` 的其它根 → Config
 - 诊断 → Diagnostics；空组不出现
 - MCP：Ready+Connecting / Failed+AuthRequired / Disabled+Stopped
-- Resume：23h → Today，2d → This week，8d → Older；时钟回拨进 Today
+- Resume：打开后缓冲里没有 `Today` / `This week` / `Older`；第一条可见行是会话叶子
 - Help：Keyboard / Commands；session 行不在组里
 
 **搜索与折叠**
@@ -382,7 +470,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - 子串过滤；组标签命中则整组可见
 - Skills Space / `r`、MCP `r`、Resume `d`/`j`/`k` 不进查询
 - Resume 空格进查询；Skills 空格开关
-- 叶子 `h` 进查询；组头 `h` 折叠
+- 叶子 `h` 进查询；组头 `h` 折叠；Resume 叶子 `→` 不进查询
 - Esc：Resume 先解除删除 → 清查询 → 关窗
 - 查询非空时折叠被忽略；清查询后恢复；若当前叶子所在组被折上，选中落到该组头
 - 无命中画 `No matches`，Enter 无 `InputEvent`
@@ -391,18 +479,27 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 - Enter / Space / `r` / Resume `d` `y` 发出与今日相同的 `InputEvent`
 - 组头 Enter 不调用 Skill、不恢复会话、不展开 MCP 工具
-- 点 `[X]` 关窗无事件；点窗外关窗、不选中工具、MouseUp 不进 scrollback；点行只选中（MCP 工具行不可点选）
+- 点 `[X]` 关窗无事件；点窗外关窗、不选中工具、MouseUp 不进 scrollback；点行只选中（MCP 工具行不可点选；Resume 点叶子不展开）
 - 不可折叠叶子未选中符号槽为两个空格、标题 `FG`；选中为 `› ` + `BRANCH` + `SELECT_BG`；组头未选中标题 `FG` + bold，开合符仍 `DIM`；组头选中不把 `⌄` 换成选中 `›`
-- Skills / Help / Resume 叶子都不画 `◆`；MCP 服务器未选中仍用 `›`/`⌄` 开合
+- Skills / Help / Resume 折叠态叶子都不画 `◆`；MCP 服务器未选中仍用 `›`/`⌄` 开合
+- Resume：`→` 后缓冲含 `Session:` / `Created:` / `Updated:` / `Directory:` / `Branch:` / `Conversation:`；选中符号为 `⌄`；再 `←` 详情消失；Enter 仍 `ResumeSession` 并关窗
+- 缺时间/目录画 `-`；无预览画 `No transcript preview available`
 - Ctrl+C 关掉 help/mcps/skills/picker 并发 `CtrlC`
 - 打开 Skills 时 Resume 关掉（反向亦然）
 - `/new` 后浮窗关闭
+
+**Skills 徽章与右栏**
+
+- 开着的行缓冲不含 `enabled`、`user/model`、`user`、`model`、`none`、`[disabled]`
+- 关掉未选中：名字 `DIM`，`[disabled]` 为 `ACCENT_ERROR`
+- 关掉选中：`›` + `SELECT_BG` + 紫标题，`[disabled]` 仍 `ACCENT_ERROR`
+- 路径+描述的起始列紧跟标题块（中间 2 格），不贴 `width - 1`
 
 **刷新**
 
 - reload 后按 name 保住选中与 query
 - MCP reconnect 后保住 server name 与工具展开集
-- Resume 删除后 `Some → Some` 按 path 保住选中与 query；删光关窗
+- Resume 删除后 `Some → Some` 按 path 保住选中与 query；删光关窗；删掉 expanded 则折叠
 - `{user_dir}/skills` 的 Skill 出现在 User 组（`build_skills_overlay` 传入 user_dir，不是 TuiView 猜环境变量）
 
 **回退**
@@ -410,11 +507,11 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 - 假视图仍打印今日多行表格 / help `system` 行
 - TUI 开着浮窗时 transcript 无目录 dump
 
-现有 overlay / resume / help 卡测试里「8 行底卡、`card_layout`」的断言改为浮窗矩形；业务事件断言保持。
+现有 overlay / resume / help 卡测试里「8 行底卡、`card_layout`」的断言改为浮窗矩形；业务事件断言保持。把仍断言 ` / to search`、`Today (`、`user/model` 的测试改掉。
 
 ## 10. 文档
 
-`README.md` / `README.zh-CN.md`：`/skills` `/mcps` `/resume` `/help` 改为「居中浮窗，可搜索、按组折叠」；Space / `r` / `d` 语义不改。不写 Grok 的 Tab 名。
+`README.md` / `README.zh-CN.md`：`/skills` `/mcps` `/resume` `/help` 改为「居中浮窗，可搜索、按组折叠」；Resume 写「可展开会话详情」，不写时间分组。Space / `r` / `d` 语义不改。`/skills` 列表说明里的 user/model eligibility 改为 enabled/disabled（关掉显示 `[disabled]`）。不写 Grok 的 Tab 名。
 
 ## 11. 验收清单
 
@@ -422,10 +519,10 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | --- | --- |
 | W1 | `/skills` `/mcps` `/resume` `/help` 打开居中圆角浮窗；transcript 在四周；无底卡 |
 | W2 | 无 Tab；四窗互斥 |
-| W3 | 搜索栏空态 ` / to search`；打开即可过滤 |
+| W3 | 搜索栏空态 ` Type to search`；其下一行 `─`；打开即可过滤 |
 | W4 | Skills 按 Project/User/Config/Diagnostics；`~/.nanobuild/skills` 在 User |
 | W5 | MCP 按 Ready / Needs attention / Disabled |
-| W6 | Resume 按 Today / This week / Older |
+| W6 | Resume 无 Today / This week / Older；按 mtime 平铺 |
 | W7 | Help 按 Keyboard / Commands；session id 在字幕 |
 | W8 | 组头可折叠；查询中强制展开命中组 |
 | W9 | Skills Space 开关且不进查询；Resume 空格进查询 |
@@ -433,11 +530,13 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W11 | `[X]` 关窗；点窗外关窗且不点穿 transcript |
 | W12 | 窄于 20 列或矮于 6 行不画，Esc 仍关 |
 | W13 | 回退视图仍是表格；TUI 不 dump 目录 |
-| W14 | 列表超过 content 时滚动，选中行可见；Page 步长为可视行数 |
+| W14 | 列表超过 content 时滚动，选中行可见；Page 步长为分割线下可视行数 |
 | W15 | `{user_dir}/skills` 在 User 组（快照写入，不靠 TuiView 猜环境） |
 | W16 | 四窗不可折叠叶子：未选中无 `◆`、标题与选中行齐平、标题 `FG`；选中 `›` + `BRANCH` + `SELECT_BG`；右侧栏与开合符仍 `DIM` |
 | W18 | 未选中组头标题 `FG` + bold；MCP 未选中服务器标题 `FG`，开合符 `DIM`；不可选工具行仍 `DIM` |
 | W17 | MCP 服务器开合符不因选中而换成空列；工具行仍不可选 |
+| W19 | Resume `→` 展开 Codex 字段块 + Conversation 预览；`←` 折叠；Enter 仍 resume；点行不展开 |
+| W20 | Skills 开着无徽章；关掉 `[disabled]` + `ACCENT_ERROR`；路径+描述跟在标题后 |
 
 未验证：真实 MCP 登录、手工极窄终端观感（与既有 overlay spec 相同）。
 
@@ -448,20 +547,27 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | 四张都是 transcript 底 8 行卡 | 居中浮窗，会话围在四周 |
 | 快捷键写在卡片标题 | 短标题 + 底栏 |
 | Skills/MCP 无搜索 | 打开即过滤 |
-| 扁平列表 | 可折叠分组 |
+| 空搜索 ` / to search` | ` Type to search`；搜索下有 `─` |
+| 扁平列表 | Skills/MCP/Help 可折叠分组；Resume 平铺 |
+| Resume Today / This week / Older | 无组头，mtime 新→旧 |
+| Resume 会话不可展开 | `←`/`→` 展开 Codex 详情 |
 | Help 含可选中的 session 行与「Keyboard」标题行 | session 字幕；标题变组头 |
 | Resume 过滤写在标题 `“query”` | 过滤只在搜索栏 |
+| Skills 徽章 `user/model` | 开着无徽章；关掉 `[disabled]` |
+| Skills 路径+描述贴右 | 跟在标题后 |
 | 点窗外已吞掉（help） | 四张浮窗点窗外关窗；底卡仍吞掉不关 |
 | 叶子 `◆` + 选中只加灰底 | 未选中留 2 列空槽、标题 `FG`；选中 `›` + 紫标题 + `SELECT_BG` |
 
 ## 13. PR Plan
 
-浮窗主体与叶子列 chrome 已合入。本修订单 PR：
+浮窗主体、叶子列 chrome、未选中 `FG` 已合入。本修订一份 implementation plan，建议切成：
 
-- **标题：** `fix(tui): brighten unselected modal titles to FG`
-- **改动：** 只动 `modal_list_row_line` 未选中标题色（组头 / 叶子 / MCP 服务器）；单测把未选中标题从 `DIM` 改成 `FG`。
-- **验收：** W16/W18；`cargo test -p nanobuild --lib --offline`。
+1. 共用搜索占位 + 分割线（四窗测试一起改）
+2. Skills `[disabled]` + 右栏 FollowTitle
+3. Resume 去时间分组 + `←`/`→` 展开详情
+
+验收：W3、W6、W19、W20；`cargo test -p nanobuild --lib --offline`。
 
 ## 14. Open Questions
 
-无。未选中标题 `FG`、右侧栏仍 `DIM`、组头 `FG` + bold、开合符留 `DIM`，已在 2026-09-15 设计对话选定（方案 A）。
+无。2026-09-15 设计对话已锁定：方案 A；展开内容对齐 Codex 源码；展开手势 `←`/`→`；点行只选中；Skills 开着不画 enable、关掉 `[disabled]`；路径+描述左移。

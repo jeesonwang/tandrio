@@ -5,7 +5,7 @@
 范围：交互 TUI 中 `/mcps`、`/skills` 的展示与操作；斜杠命令命名；Skill 启用状态从叠层写回个人配置。  
 参考：Grok Build `/mcps` / `/skills` 扩展弹层（查看、刷新、Space 开关）；Codex `/mcp` 色标清单与 `/skills` 开关菜单。实现落在 nanobuild 已有的 `/resume` / `/rewind` 卡片叠层上，不移植 Grok pager 扩展 modal。  
 取代：`2026-09-08-mcp-skills-design.md` 中 M4 的 `/mcp` 列表展示、S4 的 `/skills` / `/skill` 斜杠表面，以及 README 里对应命令表。MCP 连接、Skill 发现/加载、busy、权限语义不改。  
-修订：2026-09-14，`/mcps` `/skills` 的**展示形态**改为居中浮窗（搜索栏 + 分组折叠），见 `2026-09-14-tui-modal-window-design.md`。本文 §3 斜杠解析、§3.4 调用预检、§5 Space 写盘、busy、回退表格、InputEvent 仍然有效；§4 底卡布局、标题里塞快捷键、字母键全部吞掉，以新规格为准。
+修订：2026-09-14，`/mcps` `/skills` 的**展示形态**改为居中浮窗（搜索栏 + 分组折叠），见 `2026-09-14-tui-modal-window-design.md`。本文 §3 斜杠解析、§3.4 调用预检、§5 Space 写盘、busy、回退表格、InputEvent 仍然有效；§4 底卡布局、标题里塞快捷键、字母键全部吞掉，以新规格为准。2026-09-15：浮窗 Skills 行不再画 `user/model` 资格徽章；开着无徽章，关掉画 `[disabled]`。本文 §4.2 徽章表只描述旧底卡，TUI 以 modal-window spec §5.3 为准。
 
 ## 1. 目标与非目标
 
@@ -185,7 +185,7 @@ TUI 叠层用 toast；回退视图用 `system` Error。打字 `/skills nosuch` �
 规则：
 
 - Skill 行：`name` + 资格徽章 + 短来源（扫描根 `SkillInfo.source`）+ 截断 description。`inner_width < 40`：只画 name + 徽章。否则来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。
-- 徽章：`enabled && user_invocable` → `user`；`enabled && !disable_model_invocation` → `model`；两者都有 → `user/model`；`!enabled` → `disabled`（不再写 `user/model`）；enabled 但两入口都关 → `none`。
+- 徽章（旧底卡）：`enabled && user_invocable` → `user`；`enabled && !disable_model_invocation` → `model`；两者都有 → `user/model`；`!enabled` → `disabled`（不再写 `user/model`）；enabled 但两入口都关 → `none`。居中浮窗覆盖：开着不画徽章；关掉为独立 span `[disabled]`（`ACCENT_ERROR`），见 modal-window spec §5.3。
 - `N ready` 计 `enabled == true` 的条数；disabled 仍列出。无诊断时标题省略 `· {d} diagnostic`。
 - 诊断是同一列表里的可选中行，排在全部 Skill 之后，**不**再单独画 `Diagnostics` 分区标题（避免不可选项把选中下标弄乱）。Enter / Space 为 no-op（不 toast）。kind 用小写短语，禁止 `{:?}`：
 
