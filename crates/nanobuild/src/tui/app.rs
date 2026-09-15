@@ -1787,21 +1787,25 @@ impl TuiView {
         let mut fold_changed = false;
         let event = match key.code {
             KeyCode::Up => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, -1);
                 ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::Down => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, 1);
                 ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::PageUp => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, -(list_view_rows.max(1) as i32));
                 ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
             }
             KeyCode::PageDown => {
+                self.modal_list.search_active = false;
                 move_selection(&mut self.modal_list, &old, list_view_rows.max(1) as i32);
                 ensure_visible(&mut self.modal_list, old.len(), list_view_rows);
                 None
@@ -1844,7 +1848,15 @@ impl TuiView {
                 Some(VisibleRow::Leaf { .. }) => self.skills_invoke_selected(),
                 None => None,
             },
-            KeyCode::Char(' ') => self.skills_toggle_selected(),
+            KeyCode::Char(' ') => {
+                if self.modal_list.search_active {
+                    push_query_char(&mut self.modal_list, ' ');
+                    query_changed = true;
+                    None
+                } else {
+                    self.skills_toggle_selected()
+                }
+            }
             KeyCode::Char('r' | 'R') => Some(InputEvent::SkillsReload),
             KeyCode::Backspace => {
                 backspace_query(&mut self.modal_list);
@@ -2180,6 +2192,7 @@ impl TuiView {
         let groups = skills_modal_groups(&prep);
         let rows = visible_rows(&groups, &self.modal_list);
         sync_selection(&mut self.modal_list, &rows);
+        self.modal_list.search_active = false;
         move_selection(&mut self.modal_list, &rows, delta);
         let list_view_rows = self.skills_list_view_rows();
         ensure_visible(&mut self.modal_list, rows.len(), list_view_rows);
@@ -2349,6 +2362,7 @@ impl TuiView {
                 .cloned()
             {
                 self.disarm_resume_delete();
+                self.modal_list.search_active = false;
                 self.modal_list.selected = idx;
                 self.modal_list.fresh = false;
                 if let Some(group_id) = group_id {
@@ -5726,7 +5740,7 @@ fn render_skills_modal(
     let start = list.scroll.min(rows.len().saturating_sub(1));
     let end = start.saturating_add(view_rows).min(rows.len());
     for (offset, row) in rows[start..end].iter().enumerate() {
-        let selected = start + offset == list.selected;
+        let selected = !list.search_active && start + offset == list.selected;
         let line = match row {
             VisibleRow::Header {
                 group_id,
@@ -15526,6 +15540,45 @@ Untracked files:
         assert!(v.handle_crossterm(key(' ')).is_some());
         assert!(v.skills.as_ref().is_some());
         assert!(v.modal_list.query.is_empty());
+    }
+
+    #[test]
+    fn skills_space_types_into_focused_search_instead_of_toggling() {
+        let mut v = TuiView::headless_for_test(80, 26);
+        let mut skill = overlay_skill(true, true);
+        skill.name = "codebase-memory".into();
+        skill.description = "graph".into();
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(skill, SkillModalGroup::User)],
+            selected: 0,
+        })));
+        for ch in "code".chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        assert_eq!(v.modal_list.query, "code");
+        assert!(v.modal_list.search_active);
+        let _ = v.draw();
+        let skill_y = find_row(&v, "codebase-memory").expect("skill row");
+        let buf = v.test_backend().buffer();
+        assert!(
+            (0..buf.area().width).all(|x| buf[(x, skill_y)].bg != rgb(SELECT_BG)),
+            "focused search must not keep the list selected\n{}",
+            v.test_backend()
+        );
+        assert!(
+            v.handle_crossterm(key(' ')).is_none(),
+            "space in the search box must not toggle the skill"
+        );
+        assert_eq!(v.modal_list.query, "code ");
+        assert!(v.handle_crossterm(key_code(KeyCode::Backspace)).is_none());
+        assert_eq!(v.modal_list.query, "code");
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(!v.modal_list.search_active);
+        assert!(matches!(
+            v.handle_crossterm(key(' ')),
+            Some(InputEvent::SkillsToggle { ref name }) if name == "codebase-memory"
+        ));
+        assert_eq!(v.modal_list.query, "code");
     }
 
     #[test]

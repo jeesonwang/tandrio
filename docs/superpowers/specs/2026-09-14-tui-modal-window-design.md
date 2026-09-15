@@ -15,6 +15,7 @@
 - 2026-09-15：空搜索提示改为 Codex `Type to search`；搜索栏与列表之间加暗色 `─`；Skills 开着不画徽章、关掉画 `[disabled]`；Skills 路径+描述跟在标题后，不贴右；Resume 去掉时间分组，选中会话 `←`/`→` 展开 Codex 详情块。同日补锁：展开按绘制高度命中/滚动、jsonl 尾扫 1 MiB、`metadata.created()` 失败画 `-`。
 - 2026-09-15（晚）：Resume 改为近全屏（四周 1 格），不再用 `medium()` / `large()`。详情不内滚，底边裁切。见 `2026-09-15-tui-resume-fullscreen-design.md`。同日更晚：展开就地打开，不把标题钉到列表顶。
 - 2026-09-15（对齐 Codex 源码）：Conversation 的「6」是非空源文本行，不是消息条数，也不是展开块视口高度。覆盖同日早先「6 条消息」的锁。
+- 2026-09-15：Skills 搜索栏聚焦时 Space 进查询、列表不画选中态；覆盖早先「Skills Space 一律开关且不进查询」。
 
 ## 1. 目标与非目标
 
@@ -166,7 +167,7 @@ PageUp/PageDown 步长是**分割线之下**的列表可视行数。
 | 四窗共用 | 未列出的无修饰可打印字符、Backspace、粘贴 | `↑` `↓` PageUp/PageDown、`Enter`、`Esc`（先取消搜索聚焦/清查询）、组头上的 `←` `→` `h` `l`、空查询时的 `/`（聚焦搜索栏） |
 
 PageUp/PageDown 的步长是**分割线之下**的列表可视行数，不是旧卡的 8。
-| Skills | `j` `k`（当叶子） | Space（开关）、`r`/`R`（重扫） |
+| Skills | `j` `k`（当叶子）；搜索聚焦时的 Space | 搜索未聚焦时的 Space（开关）、`r`/`R`（重扫） |
 | MCP | `j` `k`、Space（吞掉，不进查询也不开关） | `r`/`R`（重连） |
 | Resume | Space（标题里有空格）、`h` `l`（当叶子） | `j` `k`（移动）、`d`、武装时的 `y` `n`、**叶子上的 `←`/`→`（展开/折叠详情）** |
 | Help | `j` `k`、Space（吞掉） | Enter（吞掉） |
@@ -492,8 +493,8 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 **搜索与折叠**
 
 - 子串过滤；组标签命中则整组可见
-- Skills Space / `r`、MCP `r`、Resume `d`/`j`/`k` 不进查询
-- Resume 空格进查询；Skills 空格开关
+- Skills `r`、MCP `r`、Resume `d`/`j`/`k` 不进查询
+- Resume 空格进查询；Skills：搜索栏聚焦（`search:` 光标）时空格进查询，列表不画选中态；未聚焦时空格开关。↑↓ / Page / 点列表行取消搜索聚焦（不清查询），之后空格才开关
 - 叶子 `h` 进查询；组头 `h` 折叠；Resume 叶子 `→` 不进查询
 - Esc：Resume 先解除删除 → 清查询 → 关窗
 - 查询非空时折叠被忽略；清查询后恢复；若当前叶子所在组被折上，选中落到该组头
@@ -554,7 +555,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W6 | Resume 无 Today / This week / Older；按 mtime 平铺 |
 | W7 | Help 按 Keyboard / Commands；session id 在字幕 |
 | W8 | 组头可折叠；查询中强制展开命中组 |
-| W9 | Skills Space 开关且不进查询；Resume 空格进查询 |
+| W9 | Skills 搜索聚焦时空格进查询、列表不画选中；未聚焦时空格开关。Resume 空格进查询 |
 | W10 | Enter / `r` / `d` `y` / busy / 写盘与今日 overlay spec 一致 |
 | W11 | `[X]` 关窗；点窗外关窗且不点穿 transcript |
 | W12 | 窄于 20 列或矮于 6 行不画，Esc 仍关 |
