@@ -1535,7 +1535,7 @@ impl TuiView {
         } else {
             RESUME_MODAL_SHORTCUTS
         };
-        let sizing = ModalSizing::medium();
+        let sizing = ModalSizing::full();
         let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
         let (mw, mh) = compute_modal_dims(area, &sizing);
         if mw < 20 || mh < 6 {
@@ -6239,7 +6239,7 @@ fn render_resume_modal(
     let cfg = ModalWindowConfig {
         title,
         shortcuts,
-        sizing: ModalSizing::medium(),
+        sizing: ModalSizing::full(),
     };
     let area = frame.area();
     let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
@@ -14335,6 +14335,49 @@ Untracked files:
                 if path.as_path() == Path::new("/tmp/second.jsonl")
         ));
         assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn resume_modal_is_near_fullscreen_on_100x40() {
+        let mut v = TuiView::headless_for_test(100, 40);
+        v.set_session_picker(Some(&resume_entries()));
+        let _ = v.draw();
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert_eq!(popup, Rect::new(1, 1, 98, 38), "{}", v.test_backend());
+        assert!(v.handle_crossterm(mouse_down(0, 20)).is_none());
+        assert!(v.session_picker.is_none(), "gutter click closes");
+    }
+
+    #[test]
+    fn skills_modal_stays_large_centered_on_100x40() {
+        let mut v = TuiView::headless_for_test(100, 40);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project
+            )],
+            selected: 0,
+        })));
+        let _ = v.draw();
+        let popup = v.modal_chrome.popup_area.expect("popup");
+        assert_eq!(popup.width, 90, "{}", v.test_backend());
+        assert_eq!(popup.height, 26, "{}", v.test_backend());
+        assert_eq!(popup.x, 5);
+    }
+
+    #[test]
+    fn resume_page_down_uses_full_list_height_not_medium() {
+        let entries: Vec<SessionPickerEntry> = (0..28)
+            .map(|i| picker_entry(&format!("/tmp/p{i}.jsonl"), &format!("Page{i}"), "1h ago"))
+            .collect();
+        let mut v = TuiView::headless_for_test(100, 40);
+        v.set_session_picker(Some(&entries));
+        assert_eq!(v.modal_list.selected, 0);
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        assert_eq!(
+            v.modal_list.selected, 27,
+            "full() list height on 100x40 is > 25 (medium); one PageDown must reach the last of 28"
+        );
     }
 
     #[test]
