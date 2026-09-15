@@ -95,7 +95,7 @@ extensions_ui         纯函数：分组枚举、分类、组头文案、skill �
 
 | | Skills / MCP / Help（`large`） | Resume（`full`） |
 | --- | --- | --- |
-| 宽 | `0.9 * 屏宽`，夹在 `min(屏宽-4, 140)` 与 `min_width=60` 之间，最后再 `min(屏宽)` | `屏宽 - 2`（不要 `saturating_sub(4)`，不要 max 140） |
+| 宽 | `0.9 * 屏宽`，夹在 `min(屏宽-4, 140)` 与 `min_width=60` 之间，最后再 `min(屏宽)` | `屏宽 - 2`（不要 `saturating_sub(4)`，不要 max 140，不要 `.max(min_width)`） |
 | 高 | `屏高 - 2 * v_margin`，`v_margin=7` | `屏高 - 2`（`v_margin=1`） |
 | 位置 | 水平居中、垂直居中 | `(1, 1)` |
 | 内边距 | `h_pad=2`，内容上方 `v_pad=2`，底栏至少 2 行 | `v_pad=1`，其余同左 |
@@ -343,7 +343,7 @@ Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其�
 
 - 可见行仍只有可选中的叶子（Resume 无组头）。`selected` / `j` `k` / 滚轮 / PageUp/Down 按可见行下标换会话，到顶/底 clamp。
 - 绘制时：未展开叶子占 1 行；选中且 `path == expanded` 的那条占 `1 + 实际画出的详情行`。详情从标题下画到 `list_area` 底边，多的不画。
-- 只要当前选中且展开，每帧 `scroll = selected`（标题钉在列表顶）。折叠或换条后恢复普通 `ensure_visible`。
+- 只要当前选中且展开：只设 `scroll = selected`，不要再跑 `ensure_visible`。折叠或换条后才 `ensure_visible`。`resume_list_view_rows()` 按 `full()` 算。
 - 点击按**绘制 y** 命中：落在标题或已画出的详情上，都选中这条会话；点详情不切换展开、不 resume。落在其它叶子标题上则选中那条（不展开）。
 - 滚动条 thumb 按**会话条数**，不是标题+详情总行数。会话数不超过可视行时不画滚动条，即使详情在视觉上溢出。
 - PageUp/PageDown 步长仍是列表区高度能放下的可见叶子数（不要按详情行数翻页）。

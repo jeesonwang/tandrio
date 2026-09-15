@@ -54,11 +54,18 @@ popup = Rect {
 }
 ```
 
-`compute_modal_dims` 对 `full`：**不要**再 `area.width.saturating_sub(4)`，**不要** `max_width=140`，**不要** `width_pct=0.9`。宽高就是屏减 2。水平/垂直居中后恰好 `(1,1)`。
+`compute_modal_dims` 对 `full` 走**独立分支**：
+
+```text
+width  = area.width.saturating_sub(2)
+height = area.height.saturating_sub(2)
+```
+
+**不要**再 `area.width.saturating_sub(4)`，**不要** `max_width=140`，**不要** `width_pct=0.9`，**不要** `.max(min_width)`。`min_width=44` 是 medium 的，套到 full 会在 22–45 列把窗撑到贴边、`x=0`，1 格边没了。full 不够 20×6 就不画，不要用最小值去抬尺寸。水平/垂直居中后恰好 `(1,1)`。
 
 内边距：`h_pad=2`，`v_pad=1`（少占列表行）。底栏折行规则不变。
 
-`100×40`：Resume `popup` = `98×38`，`x=1` `y=1`。同屏 Skills 仍 `90×26` 居中。
+`100×40`：Resume `popup` = `98×38`，`x=1` `y=1`。同屏 Skills 仍 `90×26` 居中。`40×24`：full → `38×22` 于 `(1,1)`，不是 40 宽贴边。
 
 宽 `< 20` 或高 `< 6`（算出来的 popup）仍不画窗，状态开着，Esc / `[X]` / Ctrl+C 可关。
 
@@ -72,12 +79,12 @@ popup = Rect {
 
 - 可见行仍只有会话叶子。详情不进可见行、不可选、无 `SELECT_BG`。
 - 未展开叶子占 1 行。展开那条占 `1 + 已画出的详情行`。详情从标题下一格往下画，画到 `list_area.bottom()` 为止，多出来的不画、不提供内滚。
-- 只要当前选中且 `path == expanded`，每帧 `list.scroll = selected`（标题钉在列表第一行）。不是只在按下 `→` 的那一瞬。选中已不是这条（详情隐藏）或已折叠：恢复今日 `ensure_visible`（标题在窗口内即可，不强制置顶）。
+- 只要当前选中且 `path == expanded`：`list.scroll = selected`（标题钉在列表第一行），**不要**再跑 `ensure_visible`。`n_leaves <= view_rows` 时 `ensure_visible` 的 `max_scroll = 0`，会把 pin 打回 0，非首条展开就钉不住。不是只在按下 `→` 的那一瞬：键盘路径和绘制路径同一条规则。选中已不是这条（详情隐藏）或已折叠：才 `ensure_visible`（标题在窗口内即可，不强制置顶）。
 - 详情短：下面的会话标题照常出现。详情长：后面的会话被裁在底边外。这两种都合法，不要为了「露出下一条」再做限高。
 
-滚动条：`scrollbar_thumb(selected, n_leaves, view_rows)`。`n_leaves <= view_rows` 则不画，即使展开后详情在视觉上溢出。滑块位置只跟选中会话走。
+滚动条：`scrollbar_thumb(selected, n_leaves, view_rows)`。`n_leaves <= view_rows` 则不画，即使展开后详情在视觉上溢出。滑块位置只跟选中会话走。有无滚动条、列表是否让出 1 列 gutter，**只**看会话条数对可视行数；展开不得因为详情变长而突然出现滑块、把 Conversation 挤窄再多换行。
 
-`ensure_visible` 的对象仍是选中**标题**，不是详情最后一行。
+`ensure_visible` 的对象仍是选中**标题**，不是详情最后一行。PageUp/Down 步长来自 `resume_list_view_rows()`，必须按 `full()` 几何算，不能写死 `medium()`。
 
 不新增 `SessionPickerState.detail_scroll`。`expanded` 与 Conversation 缓存语义不变：过滤不清 expanded；`Some → Some` 且 path 仍在则保留；关窗丢掉。
 
@@ -106,24 +113,28 @@ popup = Rect {
 
 | 处 | 改什么 |
 | --- | --- |
-| `modal_window.rs` | `ModalSizing::full()` + `compute_modal_dims` 的 full 分支；Resume 详情 painter 不动 |
-| `app.rs` `render_resume_modal` | `sizing: full()`；展开时 `scroll = selected` |
+| `modal_window.rs` | `ModalSizing::full()` + `compute_modal_dims` 的 full 分支（屏减 2，不经过 min/max）；Resume 详情 painter 不动 |
+| `app.rs` `render_resume_modal` | `sizing: full()`；选中且展开时只 `scroll = selected` |
+| `app.rs` `resume_list_view_rows()` | 必须用 `full()`，不得写死 `medium()`。Page / 键盘 `ensure_visible` 和绘制共用 |
 | `app.rs` 滚动条 | Resume 用叶子条数，不用 `rows.len() + detail_lines.len()` |
+| `app.rs` 键盘 | `↑↓`/`j k`/Page/`→` 之后走同一条 pin / `ensure_visible` 规则 |
 | `modal_list.rs` | 不必为详情内滚加 API |
 | `session_ui` / `extensions_ui` / chat 预览 | 不改 |
 
-`medium()` 可以留着给几何对照单测，产品 Resume 路径不得再调用。
+`medium()` 可以留着给几何对照单测。产品 Resume 路径（`render_resume_modal`、`resume_list_view_rows`，以及任何其它算 Resume 窗高的函数）不得再调用。
 
 ## 7. 测试
 
 不把 PTY 当门槛。
 
 - `100×40`：`full()` → popup `98×38` 于 `(1,1)`；`large()` 仍 `90×26` 居中。Resume 绘制走 `full`，Skills 走 `large`。
+- `40×24`：`full()` → `38×22` 于 `(1,1)`，宽度不是 40。
 - 点 `(0, 20)` 关 Resume；点窗内详情不关、不 resume。
-- 展开非首条：列表第一行是该标题（`scroll == selected`），不是它上面的会话。
+- `resume_list_view_rows` 在 `100×40` 上大于 medium 几何（PageDown 一步能走到 medium 到不了的下标）。
+- 展开非首条：`scroll == selected`；列表第一行是该标题，不是它上面的会话。即使随后又走了绘制/`ensure_visible` 路径，scroll 仍不是 0。
 - 详情行数 > 剩余高度：底边裁切；`SessionPickerState` 无 `detail_scroll` 字段；`↑`/`↓`/滚轮只改 `selected`。
 - 短详情：下一条标题仍画在详情后面。
-- 3 条会话、展开后绘制行 > `view_rows`：不因详情而出现滚动条。
+- 3 条会话、展开后绘制行 > `view_rows`：不因详情而出现滚动条，列表右缘不让出 gutter。
 - 20 条会话：有滚动条，thumb 跟 `selected` 走；展开不把 thumb 算法换成详情行数。
 - 底栏在展开前后都是 `↑/↓ nav`，没有 `scroll`。
 - 既有：`→` 后有 `Session:` / `Created:` / `Conversation:`；`←` 消失；Enter `ResumeSession`；点详情 `group_id: None`；`e`/`h`/`l` 进查询；6 条消息；过滤不清 expanded。
