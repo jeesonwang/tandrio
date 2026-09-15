@@ -15254,6 +15254,47 @@ Untracked files:
     }
 
     #[test]
+    fn resume_expand_shows_last_six_source_lines_not_whole_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.jsonl");
+        let mut body = String::new();
+        for i in 1..=20 {
+            body.push_str(&format!("prompt-line-{i:02}\n"));
+        }
+        let mut out = b"{\"schema_version\":2}\n".to_vec();
+        out.extend(serde_json::to_vec(&protocol::ConversationItem::system("sys")).unwrap());
+        out.push(b'\n');
+        out.extend(serde_json::to_vec(&protocol::ConversationItem::user(body)).unwrap());
+        out.push(b'\n');
+        std::fs::write(&path, out).unwrap();
+
+        let long = picker_entry(path.to_str().unwrap(), "long prompt session", "1h ago");
+        let neighbor = picker_entry("/tmp/neighbor.jsonl", "Neighbor session", "2h ago");
+        let mut v = TuiView::headless_for_test(80, 28);
+        v.set_session_picker(Some(&[long, neighbor]));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "prompt-line-20"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "prompt-line-15"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "prompt-line-01"),
+            "must not dump the whole user prompt\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "prompt-line-14"),
+            "seventh oldest source line must be dropped\n{}",
+            v.test_backend()
+        );
+        assert!(
+            buffer_has(&v, "Neighbor session"),
+            "six source lines must leave the next session visible\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
     fn resume_key_e_types_query_and_does_not_expand() {
         let entry = picker_entry("/tmp/alpha.jsonl", "alpha session", "1h ago");
         let mut v = TuiView::headless_for_test(100, 32);
