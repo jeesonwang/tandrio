@@ -14876,6 +14876,25 @@ Untracked files:
     }
 
     #[test]
+    fn resume_picker_slash_refocuses_existing_query_after_list_navigation() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(v.handle_crossterm(key('a')).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(!v.modal_list.search_active);
+        assert_eq!(v.modal_list.query, "a");
+
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(v.modal_list.search_active);
+        assert_eq!(v.modal_list.query, "a", "refocusing must preserve the query");
+        assert!(v.handle_crossterm(key('b')).is_none());
+        assert_eq!(v.modal_list.query, "ab");
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert_eq!(v.modal_list.query, "ab/", "focused slash remains literal");
+    }
+
+    #[test]
     fn resume_picker_query_clamps_selection_instead_of_resetting() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
@@ -15043,6 +15062,7 @@ Untracked files:
             "long titles truncate with ellipsis\n{}",
             v.test_backend()
         );
+        assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key('a')).is_none());
         let _ = v.draw();
         let y = find_row(&v, "search: a").expect("search row");
@@ -15289,6 +15309,7 @@ Untracked files:
         assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
         let _ = v.draw();
         assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key('/')).is_none());
         for ch in "zzz".chars() {
             assert!(v.handle_crossterm(key(ch)).is_none());
         }

@@ -219,7 +219,7 @@ pub fn push_query_char(state: &mut ModalListState, ch: char) {
         return;
     }
     if !state.search_active {
-        if ch == '/' && state.query.is_empty() {
+        if ch == '/' {
             state.search_active = true;
         }
         return;
