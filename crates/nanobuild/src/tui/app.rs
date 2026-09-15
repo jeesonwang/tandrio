@@ -1577,11 +1577,7 @@ impl TuiView {
     }
 
     fn resume_sync_current_scroll(&mut self, rows: &[VisibleRow], view_rows: usize) {
-        let pin = self
-            .session_picker
-            .as_ref()
-            .is_some_and(|state| resume_pin_selected_title(state, rows, &self.modal_list));
-        resume_sync_scroll(&mut self.modal_list, rows.len(), view_rows, pin);
+        resume_sync_scroll(&mut self.modal_list, rows.len(), view_rows);
     }
 
     fn disarm_resume_delete(&mut self) {
@@ -6294,34 +6290,7 @@ fn resume_expanded_details(
     resume_expanded_detail_lines(entry, preview, width, cwd, home, now)
 }
 
-fn resume_pin_selected_title(
-    state: &SessionPickerState,
-    rows: &[VisibleRow],
-    list: &ModalListState,
-) -> bool {
-    match selected_row(rows, list) {
-        Some(VisibleRow::Leaf { item_id, .. }) => state
-            .expanded
-            .as_ref()
-            .is_some_and(|path| path.to_string_lossy() == *item_id),
-        _ => false,
-    }
-}
-
-fn resume_sync_scroll(
-    list: &mut ModalListState,
-    n_rows: usize,
-    view_rows: usize,
-    pin_selected_title: bool,
-) {
-    if pin_selected_title {
-        list.scroll = if n_rows == 0 {
-            0
-        } else {
-            list.selected.min(n_rows.saturating_sub(1))
-        };
-        return;
-    }
+fn resume_sync_scroll(list: &mut ModalListState, n_rows: usize, view_rows: usize) {
     ensure_visible(list, n_rows, view_rows);
 }
 
@@ -6364,12 +6333,7 @@ fn render_resume_modal(
     let rows = visible_rows_ex(&groups, list, false);
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
-    resume_sync_scroll(
-        list,
-        rows.len(),
-        view_rows,
-        resume_pin_selected_title(state, &rows, list),
-    );
+    resume_sync_scroll(list, rows.len(), view_rows);
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
@@ -14489,7 +14453,7 @@ Untracked files:
     }
 
     #[test]
-    fn resume_expand_pins_selected_title_to_top() {
+    fn resume_expand_keeps_sessions_above_selected() {
         let entries: Vec<SessionPickerEntry> = (0..5)
             .map(|i| picker_entry(&format!("/tmp/pin{i}.jsonl"), &format!("Pin{i}"), "1h ago"))
             .collect();
@@ -14498,16 +14462,20 @@ Untracked files:
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         assert_eq!(v.modal_list.selected, 2);
+        assert_eq!(v.modal_list.scroll, 0);
         assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
         let _ = v.draw();
         assert_eq!(
-            v.modal_list.scroll, 2,
-            "ensure_visible must not reset pin to 0"
+            v.modal_list.scroll, 0,
+            "expand must not pin by setting scroll = selected\n{}",
+            v.test_backend()
         );
+        assert_eq!(v.modal_list.selected, 2);
         assert!(buffer_has(&v, "Pin2"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
         assert!(
-            !buffer_has(&v, "Pin0"),
-            "sessions above the expanded title are scrolled away\n{}",
+            buffer_has(&v, "Pin0"),
+            "sessions above the expanded title must stay visible\n{}",
             v.test_backend()
         );
     }
