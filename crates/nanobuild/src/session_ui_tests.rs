@@ -1810,6 +1810,10 @@ async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     assert_eq!(entries[0].path, previous);
     assert_eq!(entries[0].title, "investigate picker layout");
     assert_eq!(entries[0].detail, "just now");
+    assert_eq!(
+        entries[0].id.as_deref(),
+        previous.file_stem().and_then(|s| s.to_str())
+    );
 
     let mut view = RecordingView::new();
     open_session_picker(&mut view, &current);

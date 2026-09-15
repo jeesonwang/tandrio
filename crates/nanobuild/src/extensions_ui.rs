@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
+use std::time::SystemTime;
 
 use mcp::{McpRuntimeSnapshot, McpServerInfo, McpServerStatus};
 use skills::{SkillDiagnostic, SkillDiagnosticKind, SkillInfo};
@@ -271,6 +272,47 @@ fn format_diagnostic_line(diagnostic: &SkillDiagnostic, cwd: &Path, home: Option
     parts.join("  ")
 }
 
+pub fn format_relative_time_long(ts: SystemTime, now: SystemTime) -> String {
+    let Ok(elapsed) = now.duration_since(ts) else {
+        return "now".into();
+    };
+    let secs = elapsed.as_secs();
+    if secs == 0 {
+        "now".into()
+    } else if secs < 60 {
+        counted_ago(secs, "second", "seconds")
+    } else if secs < 3_600 {
+        counted_ago(secs / 60, "minute", "minutes")
+    } else if secs < 86_400 {
+        counted_ago(secs / 3_600, "hour", "hours")
+    } else {
+        counted_ago(secs / 86_400, "day", "days")
+    }
+}
+
+pub fn format_session_timestamp(ts: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(ts)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+pub fn format_resume_session_value(title: &str, id: Option<&str>) -> String {
+    match (title.is_empty(), id) {
+        (true, None) => "-".into(),
+        (true, Some(id)) => id.to_string(),
+        (false, None) => title.to_string(),
+        (false, Some(id)) => format!("{title} ({id})"),
+    }
+}
+
+fn counted_ago(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one} ago")
+    } else {
+        format!("{n} {many} ago")
+    }
+}
+
 fn status_label(status: McpServerStatus) -> &'static str {
     match status {
         McpServerStatus::Disabled => "disabled",
@@ -284,6 +326,8 @@ fn status_label(status: McpServerStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use super::*;
 
     #[test]
@@ -524,5 +568,58 @@ mod tests {
             mcp_group_header(McpModalGroup::Ready, 2),
             "Ready (2 servers)"
         );
+    }
+
+    #[test]
+    fn format_relative_time_long_matches_codex_buckets() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(format_relative_time_long(now, now), "now");
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(17 * 60), now),
+            "17 minutes ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(2 * 3600), now),
+            "2 hours ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(21 * 86400), now),
+            "21 days ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now + Duration::from_secs(30), now),
+            "now"
+        ); // 时钟回拨
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(1), now),
+            "1 second ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(17), now),
+            "17 seconds ago"
+        );
+        assert_eq!(
+            format_relative_time_long(now - Duration::from_secs(60), now),
+            "1 minute ago"
+        );
+    }
+
+    #[test]
+    fn format_session_timestamp_is_utc() {
+        assert_eq!(
+            format_session_timestamp(UNIX_EPOCH + Duration::from_secs(1_777_732_268)),
+            "2026-05-02 14:31:08"
+        );
+    }
+
+    #[test]
+    fn format_resume_session_value_joins_title_and_id() {
+        assert_eq!(
+            format_resume_session_value("weekly", Some("abc")),
+            "weekly (abc)"
+        );
+        assert_eq!(format_resume_session_value("weekly", None), "weekly");
+        assert_eq!(format_resume_session_value("", Some("abc")), "abc");
+        assert_eq!(format_resume_session_value("", None), "-");
     }
 }

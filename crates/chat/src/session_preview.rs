@@ -1,11 +1,32 @@
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::SystemTime;
 
 use protocol::{ConversationItem, SessionMetaItem, UserItem};
 
 const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
 const SESSION_PREVIEW_MAX_LINES: usize = 64;
 pub const SESSION_PREVIEW_TITLE_CHARS: usize = 120;
+pub const TRANSCRIPT_PREVIEW_MAX_MESSAGES: usize = 6;
+pub const TRANSCRIPT_PREVIEW_SCAN_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptSpeaker {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptPreviewLine {
+    pub speaker: TranscriptSpeaker,
+    pub text: String,
+}
+
+pub struct SessionPickerMeta {
+    pub title: String,
+    pub created_at: Option<SystemTime>,
+    pub git_branch: Option<String>,
+}
 
 /// True when the conversation contains a User turn with non-whitespace text or images.
 pub fn conversation_has_user_turn(items: &[ConversationItem]) -> bool {
@@ -56,6 +77,139 @@ pub fn session_picker_title(path: &Path) -> Option<String> {
         Some(Some(title)) => Some(title),
         _ => Some(first_user),
     }
+}
+
+/// jsonl file stem, used as the resume-picker session id.
+pub fn session_file_id(path: &Path) -> Option<String> {
+    path.file_stem()?.to_str().map(str::to_string)
+}
+
+/// Resume-picker metadata in one scan: title, first non-env User `created_at`, first env git branch.
+pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
+    let mut first_user = None;
+    let mut last_meta_title: Option<Option<String>> = None;
+    let mut created_at_raw: Option<Option<String>> = None;
+    let mut git_branch: Option<String> = None;
+    let mut saw_env = false;
+    scan_conversation_items(path, None, |item| {
+        if item.is_environment_context() {
+            if !saw_env {
+                saw_env = true;
+                if let ConversationItem::User(user) = &item {
+                    git_branch = git_branch_from_env(&user.content);
+                }
+            }
+            return true;
+        }
+        if created_at_raw.is_none() {
+            if let ConversationItem::User(user) = &item {
+                created_at_raw = Some(user.created_at.clone());
+            }
+        }
+        if first_user.is_none() {
+            first_user = user_turn_title(&item);
+        }
+        if let ConversationItem::SessionMeta(meta) = item {
+            last_meta_title = Some(title_from_session_meta(&meta));
+        }
+        true
+    })?;
+    let first_user = first_user?;
+    let title = match last_meta_title {
+        Some(Some(title)) => title,
+        _ => first_user,
+    };
+    let created_at = created_at_raw
+        .flatten()
+        .as_deref()
+        .and_then(parse_rfc3339)
+        .or_else(|| std::fs::metadata(path).and_then(|m| m.created()).ok());
+    Some(SessionPickerMeta {
+        title,
+        created_at,
+        git_branch,
+    })
+}
+
+pub fn transcript_preview_from_tail(path: &Path) -> std::io::Result<Vec<TranscriptPreviewLine>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(TRANSCRIPT_PREVIEW_SCAN_BYTES as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = std::io::BufReader::new(file);
+    if start > 0 {
+        let mut skip = Vec::new();
+        reader.read_until(b'\n', &mut skip)?;
+    }
+    let mut items = Vec::new();
+    loop {
+        let mut bytes = Vec::new();
+        let n = Read::by_ref(&mut reader).read_until(b'\n', &mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+            bytes.pop();
+        }
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(item) = serde_json::from_str::<ConversationItem>(line.trim()) else {
+            continue;
+        };
+        items.push(item);
+    }
+    let mut preview = Vec::new();
+    for item in items.iter().rev() {
+        let line = match item {
+            ConversationItem::User(user) if !item.is_environment_context() => {
+                let text = user.content.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                TranscriptPreviewLine {
+                    speaker: TranscriptSpeaker::User,
+                    text: text.to_string(),
+                }
+            }
+            ConversationItem::Assistant(assistant) => {
+                let text = assistant.content.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                TranscriptPreviewLine {
+                    speaker: TranscriptSpeaker::Assistant,
+                    text: text.to_string(),
+                }
+            }
+            _ => continue,
+        };
+        preview.push(line);
+        if preview.len() == TRANSCRIPT_PREVIEW_MAX_MESSAGES {
+            break;
+        }
+    }
+    preview.reverse();
+    Ok(preview)
+}
+
+fn git_branch_from_env(content: &str) -> Option<String> {
+    const OPEN: &str = "<git_branch>";
+    const CLOSE: &str = "</git_branch>";
+    let start = content.find(OPEN)? + OPEN.len();
+    let end = content[start..].find(CLOSE)? + start;
+    let branch = content[start..end].trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_string())
+    }
+}
+
+fn parse_rfc3339(value: &str) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|dt| SystemTime::from(dt.with_timezone(&chrono::Utc)))
 }
 
 fn scan_conversation_items(
@@ -162,8 +316,8 @@ mod tests {
     use protocol::{ConversationItem, SessionMetaItem, UserItem};
 
     use super::{
-        conversation_has_user_turn, conversation_is_unused, first_user_preview,
-        session_picker_title,
+        conversation_has_user_turn, conversation_is_unused, first_user_preview, session_file_id,
+        session_picker_meta, session_picker_title, transcript_preview_from_tail, TranscriptSpeaker,
     };
 
     fn image_user() -> ConversationItem {
@@ -426,5 +580,104 @@ mod tests {
             ],
         );
         assert_eq!(session_picker_title(&path).as_deref(), Some("Renamed"));
+    }
+
+    fn env_user(branch: &str) -> ConversationItem {
+        ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n<git_branch>{branch}</git_branch>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ))
+    }
+
+    fn user_with_created(content: &str, created_at: &str) -> ConversationItem {
+        ConversationItem::User(protocol::UserItem {
+            content: content.into(),
+            images: Vec::new(),
+            prompt_index: Some(1),
+            skill_invocation: None,
+            created_at: Some(created_at.into()),
+        })
+    }
+
+    #[test]
+    fn session_picker_meta_reads_branch_and_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("01a03252-4641-7d62-bcf4-efa2700ba4b3.jsonl");
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(env_user("main")),
+                item_line(user_with_created("first prompt", "2026-05-02T14:31:08Z")),
+                item_line(ConversationItem::assistant("ack", Vec::new())),
+            ],
+        );
+        let meta = session_picker_meta(&path).expect("meta");
+        assert_eq!(meta.title, "first prompt");
+        assert_eq!(meta.git_branch.as_deref(), Some("main"));
+        let created = meta.created_at.expect("created_at");
+        let stamp = chrono::DateTime::<chrono::Utc>::from(created)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(stamp, "2026-05-02 14:31:08");
+        assert_eq!(
+            session_file_id(&path).as_deref(),
+            Some("01a03252-4641-7d62-bcf4-efa2700ba4b3")
+        );
+    }
+
+    #[test]
+    fn transcript_preview_from_tail_returns_last_six_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut lines = vec![
+            br#"{"schema_version":2}"#.to_vec(),
+            item_line(ConversationItem::system("sys")),
+            item_line(env_user("main")),
+            item_line(user_with_created("first prompt", "2026-05-02T14:31:08Z")),
+        ];
+        for i in 0..8 {
+            if i % 2 == 0 {
+                lines.push(item_line(ConversationItem::assistant(
+                    format!("assistant-{i}"),
+                    Vec::new(),
+                )));
+            } else {
+                lines.push(item_line(ConversationItem::user(format!("user-{i}"))));
+            }
+        }
+        write_preview_jsonl(&path, lines);
+        let preview = transcript_preview_from_tail(&path).expect("preview");
+        assert_eq!(preview.len(), 6, "{preview:?}");
+        assert!(
+            preview
+                .iter()
+                .all(|line| !line.text.contains("environment_context")
+                    && line.text != "first prompt"),
+            "{preview:?}"
+        );
+        assert_eq!(preview[5].text, "user-7");
+        assert_eq!(preview[5].speaker, TranscriptSpeaker::User);
+        assert_eq!(preview[0].text, "assistant-2");
+        assert_eq!(preview[0].speaker, TranscriptSpeaker::Assistant);
+    }
+
+    #[test]
+    fn transcript_preview_from_tail_blank_user_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.jsonl");
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("   ")),
+            ],
+        );
+        assert_eq!(transcript_preview_from_tail(&path).unwrap(), Vec::new());
     }
 }

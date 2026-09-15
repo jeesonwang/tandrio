@@ -77,6 +77,9 @@ pub struct SessionPickerEntry {
     pub title: String,
     pub detail: String,
     pub modified: SystemTime,
+    pub id: Option<String>,
+    pub created_at: Option<SystemTime>,
+    pub git_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2037,13 +2040,16 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
         .into_iter()
         .filter(|path| path != current)
         .filter_map(|path| {
-            let title = chat::session_picker_title(&path)?;
+            let meta = chat::session_picker_meta(&path)?;
             let modified = std::fs::metadata(&path)
                 .and_then(|meta| meta.modified())
                 .unwrap_or(now);
             Some(SessionPickerEntry {
+                id: chat::session_file_id(&path),
+                created_at: meta.created_at,
+                git_branch: meta.git_branch,
                 path,
-                title,
+                title: meta.title,
                 detail: chat::format_time_ago(modified, now),
                 modified,
             })
@@ -3504,6 +3510,9 @@ mod tests {
             title: "A".into(),
             detail: "now".into(),
             modified: SystemTime::UNIX_EPOCH,
+            id: None,
+            created_at: None,
+            git_branch: None,
         }]));
         apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
         assert!(v.handle_crossterm(a).is_none());

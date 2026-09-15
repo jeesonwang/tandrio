@@ -7156,6 +7156,9 @@ mod tests {
             title: title.into(),
             detail: detail.into(),
             modified: std::time::SystemTime::UNIX_EPOCH,
+            id: None,
+            created_at: None,
+            git_branch: None,
         }
     }
 
