@@ -4,39 +4,42 @@
 状态：待审核  
 范围：只改输入框里 `@token` 的绘制。buffer、删除芯片、下拉、提交附件不变。  
 参考：Grok `styled_file_ref` / `file_ref_display`（`@` muted、路径 `theme.path`、无背景；`:range` 冒号 muted、数字 gray_bright）。不移植 Codex 文件名优先、不移植紫底 pill。  
-修订：`2026-09-11-tui-file-mentions-design.md` §3.3 芯片视觉。该节原先规定 `INPUT_FOCUS` 底 + `FG` 字；本文件覆盖那一句。行号语法、芯片删除、附件编码仍以 09-11 为准。
+修订：`2026-09-11-tui-file-mentions-design.md` §3.3 芯片视觉。该节原先规定 `INPUT_FOCUS` 底 + `FG` 字；本文件覆盖那一句。行号语法、芯片删除、附件编码仍以 09-11 为准。同日晚：补 API、range 取最后一段 `:`、测试尺寸、打字中/半截 range、禁止 `Modifier::DIM`。
 
 ## 1. 目标与非目标
 
 ### 目标
 
-- 选中（以及任何已在 buffer 里的）`@rel/path` 看起来像 Grok 的 file-ref：完整相对路径留下，不要紫底色块。
-- `@` 用 `DIM`，路径用已有 `TOOL_PATH`（`#A7D7A0`）。
-- 合法 `:start` / `:start-end` 的 `:` 用 `DIM`，数字用 `TOOL_NUMBER`。
+- 输入框里的 `@rel/path` 看起来像 Grok 的 file-ref：完整相对路径留下，不要紫底色块。
+- `@` 用 `DIM`，路径用已有 `TOOL_PATH`（`#A7D7A0`，与工具输出路径同色，有意共用）。
+- 合法 `:start` / `:start-end` 的 `:` 用 `DIM`，数字（含中间 `-`）用 `TOOL_NUMBER`。
 
 ### 非目标
 
 - 不改 `@` 下拉（仍 `slash_row` + `SLASH_SEL`）。不做 Codex 文件名主列 / 目录次列。
 - 不缩短、不省略路径。不把芯片显示成文件名。
-- 不新增主题常量。不用琥珀/青，就用现成 `TOOL_PATH`。
+- 不新增主题常量。不用琥珀/青。
 - 不改 buffer / JSONL / 历史 / 队列 `e`。底层仍是字面 `@path`。
 - 不改 Backspace/Delete 一次删整颗已完成芯片。
 - 不改提交时读盘、`<attached_file>`、权限跳过 toast。
 - 不把芯片画进 transcript User 条。
 - 不引入 textarea element / display Line 与 buffer 分家。
+- 不合并 `shell::session::mentions` 里那份 `parse_range_suffix`（附件解析，本任务不动）。
 - 输入框聚焦描边仍是 `INPUT_FOCUS`。只是芯片不再用这个色当背景。
+- 不上色 `foo@bar`（token 必须以 `@` 起头）。
 
 ## 2. 关键决策
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 形态 | 完整 `@rel/path`，语法高亮，无背景 | 用户选 Grok 式；紫底和输入框描边同色，整行像一块大 pill |
-| 上色范围 | 所有空白分隔的 `@token`，与现有 `mention_chip_ranges` 一致 | 现有绘制已经对所有 `@token` 上色；这次只换配色，不改芯片寿命 |
-| 路径色 | `TOOL_PATH` | 工具输出里的路径已经是这个绿；不新增 token |
-| 行号 | 与 `file_mentions::mention_filter_needle` 同一套合法 range 才拆开画 | 非法 `:foo` / `:0-1` 当路径，和附件解析一致 |
-| 实现 | 只改 `layout_input` 的 span 分类 | 不改 `InputEvent`、不改 session mentions |
+| 形态 | 完整 `@rel/path`，语法高亮，无背景 | 紫底和输入框描边同色，整行像一块大 pill |
+| 上色范围 | 所有空白分隔的 `@token`，与现有 `mention_chip_ranges` 一致 | 现有绘制已经对所有 `@token` 上色；打字中的 `@src` 路径段也是 `TOOL_PATH`，不是等选中才变色 |
+| 路径色 | `TOOL_PATH` | 工具输出里的路径已经是这个绿 |
+| 行号 | 与 `mention_filter_needle` 同一套合法 range 才拆开画 | 非法 / 半截 `:foo` `:0-1` `:10-` 整段当路径 |
+| 颜色手段 | `Style::fg(rgb(...))`，不设 `bg`，不加 `Modifier::DIM` / bold / underline | 本 TUI 的 `DIM` 是 RGB `#6A6A6A`，不是 ANSI dim |
+| 实现 | `file_mentions` 导出拆分；`layout_input` 按 grapheme 上色 | 拆分跟过滤共用 range 函数；绘制仍只在 `layout_input` |
 
-否决：仅已完成芯片上色（方案 B，多传 completed range）；浅底 `SELECT_BG`（方案 C，仍是色块）。
+否决：仅已完成芯片上色（方案 B）；浅底 `SELECT_BG`（方案 C）。
 
 ## 3. 视觉
 
@@ -53,62 +56,99 @@
 › @src/main.rs:10-50
   ^ DIM ^^^^^^^^^^ TOOL_PATH
               ^ DIM
-               ^^^^^ TOOL_NUMBER
+               ^^^^^ TOOL_NUMBER（含中间的 `-`）
 ```
 
-| 片段 | fg | bg |
-| --- | --- | --- |
-| 前缀 `› ` / 续行 `  ` / 非 `@token` 正文 | `FG`（或 Paragraph 默认） | 无 |
-| token 的 `@` | `DIM` | 无 |
-| 路径（去掉合法 range 后） | `TOOL_PATH` | 无 |
-| 合法 range 的 `:` | `DIM` | 无 |
-| 合法 range 的 `10` / `10-50` | `TOOL_NUMBER` | 无 |
-| ghost 占位 | `DIM`（现有） | 无 |
+打字中（下拉还开着）同样上色：
+
+```text
+› @src
+  ^ DIM
+   ^^^ TOOL_PATH
+```
+
+| 片段 | fg | bg | modifier |
+| --- | --- | --- | --- |
+| 前缀 `› ` / 续行 `  ` / 非 `@token` 正文 | `FG`（或 Paragraph 默认） | 无 | 无 |
+| token 的 `@` | `rgb(DIM)` | 无 | 无 |
+| 路径（去掉合法 range 后） | `rgb(TOOL_PATH)` | 无 | 无 |
+| 合法 range 的 `:` | `rgb(DIM)` | 无 | 无 |
+| 合法 range 的 `10` / `10-50` | `rgb(TOOL_NUMBER)` | 无 | 无 |
+| ghost 占位 | `rgb(DIM)`（现有） | 无 | 无 |
 
 「无背景」= span 不设 `bg`。不要用 `BACKGROUND` 去盖。
 
-换行后各片段保持自己的色；不要因为折到第二行就整段变回 `FG`。
+换行后各片段保持自己的色；不要因为折到第二行就整段变回 `FG`。`› ` 宽 1+1；续行缩进仍是两空格。
 
 ## 4. 拆分规则
 
-token = `mention_chip_ranges` 给出的那段，含前导 `@`，中间无空白。
+token = `mention_chip_ranges` 给出的那段，含前导 `@`，中间无空白。换行也是空白：`@a.rs\n@b.rs` 是两颗。
 
-1. 第一个字符是 `@` → `At`。
-2. 其余调用与 `mention_filter_needle` 相同的 range 剥离：
-   - 合法 `:start` 或 `:start-end`（1-based，含端点；`start >= 1`；若有 `end` 则 `end >= start`；两端都是 ASCII 数字）→ 冒号前是 `Path`，`:` 是 `RangeSep`，冒号后是 `Range`。
-   - 否则整段其余都是 `Path`（包括 `@src/a.rs:foo`、`@src/a.rs:0-1`、`@src/a.rs:`、`@src/a.rs:10-`）。
-3. 仅 `@`：只有 `At`。
-4. 一个 buffer 里多颗 `@a.rs @b.rs`：各自拆，中间空格是普通正文。
+导出（`file_mentions.rs`）：
 
-`@src/a.rs:10` 的 `10` 整段 `TOOL_NUMBER`，不要把每位数字拆成独立语义（绘制上相邻同色 span 合并即可）。
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MentionChipPart {
+    At,
+    Path,
+    RangeSep,
+    Range,
+}
+
+/// `token` 须以 `@` 开头。否则返回空。
+pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)>
+```
+
+算法（禁止再写一套 rsplit）：
+
+1. 无前导 `@` → 空 vec。
+2. 推 `("@", At)`。若 token 只有 `@`，结束。
+3. `rest = &token[1..]`。`path = mention_filter_needle(token)`（已去掉 `@` 和合法尾 range）。
+4. 若 `path == rest`：推 `(rest, Path)`。覆盖非法 / 半截 range：`:foo`、`:0-1`、`:`、`:10-`、`:10-3`（end < start）。
+5. 否则 `rest` 必为 `{path}:{suffix}`，且 `suffix` 对现有 `parse_range_suffix` 合法。推 `(path, Path)`、`(":", RangeSep)`、`(suffix, Range)`。`suffix` 可以是 `10` 或 `10-50`；`-` 属于 `Range`，不是 `RangeSep`。
+
+合法 range 只认 **最后一个** `:` 后面那一段（`mention_filter_needle` 用 `rsplit_once`）。因此 `@foo:bar:2` → Path `foo:bar` + Range `2`；`@foo:bar:0` 非法 → Path `foo:bar:0`。这与 `shell` 附件解析一致，但本任务不改 shell。
+
+`foo@bar`：`mention_chip_ranges` 不会给出这段，不上色。
+
+`@@foo`：At `@` + Path `@foo`。
 
 ## 5. 实现边界
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/file_mentions.rs` | 导出拆分：给定 `@token`，得到 `At` / `Path` / 可选 `RangeSep`+`Range`。range 语法与现有私有 `parse_range_suffix` 同一函数，禁止复制一份。 |
-| `crates/nanobuild/src/tui/app.rs` `layout_input` | 按 grapheme 归属上色；相邻同色合并。`› ` 不是 chip。 |
-| `crates/nanobuild/src/tui/input_box.rs` `mention_chip_ranges` | 不动。仍提供 token 字节范围。 |
+| `crates/nanobuild/src/tui/file_mentions.rs` | 新增 `MentionChipPart`、`mention_chip_parts`。内部继续用现有私有 `parse_range_suffix` / `strip_trailing_range`，只通过 `mention_filter_needle` 暴露合法 path。不要 `pub` `parse_range_suffix`。 |
+| `crates/nanobuild/src/tui/app.rs` `layout_input` | 用 `mention_chip_ranges` 找 token，再用 `mention_chip_parts` 给 token 内 grapheme 分类。`push_input_span` 的 `bool` 改成 `Option<MentionChipPart>`，相邻同 part 合并。`› ` / 续行缩进 part=`None`。芯片 span 不得带 `INPUT_FOCUS`。 |
+| `crates/nanobuild/src/tui/input_box.rs` `mention_chip_ranges` | 不动。 |
 
-`layout_input` 里现在的 `in_chip: bool` + `FG`/`INPUT_FOCUS` 换成按片段分类。不要把 `INPUT_FOCUS` 留在芯片 span 上。
+`layout_input(buffer, cursor, inner_width, max_rows, ghost)` 的 `inner_width` 含前缀列。折行测试必须把 `max_rows` 设到够显示续行。
 
-单测放在 `file_mentions`（拆分）和 `app.rs` 现有 `input_layout_paints_mention_tokens`（绘制）。crate 名 `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+crate 名 `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
 
 ## 6. 测试
 
-拆分：
+拆分（`file_mentions.rs`）：
 
 - `@src/main.rs` → `("@", At)` + `("src/main.rs", Path)`
 - `@src/main.rs:10-50` → At / Path `src/main.rs` / RangeSep `:` / Range `10-50`
 - `@src/main.rs:10` → Range `10`
-- `@src/main.rs:foo`、`@src/main.rs:0-1`、`@src/main.rs:` → `@` + 其余整段 Path
+- `@src/main.rs:foo`、`:0-1`、`:`、`:10-`、`:10-3` → `@` + 其余整段 Path
+- `@foo:bar:2` → Path `foo:bar` + Range `2`
 - `@` → 只有 At
+- `src/main.rs`（无 `@`）→ 空
+- `mention_filter_needle("@src/a.rs:10-50")` 仍是 `src/a.rs`（回归，拆分不得改过滤）
 
-绘制（`layout_input`）：
+绘制（`app.rs` `layout_input`）。**不要**再断言存在一个 span 的 `content` 等于整段 `@src/main.rs`——现在是多 span。
 
-- `@src/main.rs`：含 `@` 的 span `fg=DIM`、`bg=None`；含 `src/main.rs` 的 span `fg=TOOL_PATH`、`bg=None`。不再出现 `INPUT_FOCUS` 背景。
-- 前缀 `› ` 不是 `TOOL_PATH`。
-- `@src/main.rs:2-3`：`:` 为 `DIM`，`2-3` 为 `TOOL_NUMBER`，皆无背景。
-- 窄宽折行后路径片段仍是 `TOOL_PATH`。
+- `@src/main.rs`、`inner_width=40`、`max_rows=1`：
+  - 含 `@` 的 span：`fg=Some(rgb(DIM))`，`bg=None`，无 BOLD / DIM modifier
+  - 含 `src/main.rs` 的 span：`fg=Some(rgb(TOOL_PATH))`，`bg=None`
+  - 任何 span 的 `bg` 都不是 `INPUT_FOCUS`
+  - 前缀 `› ` 的 `fg` 不是 `TOOL_PATH`
+- `see @src/a.rs x`：`see ` 与 ` x` 无路径色；只有中间 token 上色
+- `@a.rs @b.rs`：两颗都是 At+Path，中间空格 `FG`
+- `@src/main.rs:2-3`：`:` 为 `DIM`，`2-3` 为 `TOOL_NUMBER`，皆 `bg=None`
+- `@src/main.rs:10-`：冒号及之后整段 `TOOL_PATH`，没有 `TOOL_NUMBER`
+- 折行：`layout_input("@src/main.rs", …, inner_width=8, max_rows=2, "")`。前缀宽 2，内容宽 6 → 第一行 `@src/m`、第二行 `ain.rs`（续行缩进 `  `）。两行的路径片段都是 `TOOL_PATH`；`@` 仍 `DIM`。
 
-现有 `input_layout_paints_mention_tokens` 里 `FG` + `INPUT_FOCUS` 的断言改成上面两条。芯片删除、Tab 插入 `@rel/path` 的行为测试不改。
+现有 `input_layout_paints_mention_tokens` 按上面第一条改写。芯片删除、Tab 插入 `@rel/path` 的行为测试不改。
