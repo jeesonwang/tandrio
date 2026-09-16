@@ -34,9 +34,9 @@ use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTar
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, outer_hpad, outer_vpad,
     paint_overlay_scrollbar, permission_digit_index, permission_option_line, permission_title,
-    plain_selection_row, render_card, render_permission_card, scrollbar_thumb, selection_row,
-    slash_row, wrap_card_lines, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
-    MAX_BODY_ROWS, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    render_card, render_permission_card, scrollbar_thumb, slash_row, wrap_card_lines, CardLayout,
+    LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
+    PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{
@@ -45,10 +45,11 @@ use super::file_mentions::{
 use super::input_box::{input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
-    copy as copy_overlay, help as help_overlay, mcps as mcps_overlay, model as model_overlay,
-    overlay_blocks_modified_char, queue as queue_overlay, rename as rename_overlay,
-    resume as resume_overlay, skills as skills_overlay, status as status_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout,
+    copy as copy_overlay, delete as delete_overlay, help as help_overlay, mcps as mcps_overlay,
+    model as model_overlay, overlay_blocks_modified_char, queue as queue_overlay,
+    rename as rename_overlay, resume as resume_overlay, rewind as rewind_overlay,
+    skills as skills_overlay, status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout,
+    RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -596,9 +597,9 @@ impl TuiView {
             Some("y once · a session · w always · n/Esc deny")
         } else if self.overlays.delete.is_some() {
             Some("y delete · n/Esc cancel")
-        } else if matches!(self.overlays.rewind, Some(RewindOverlay::Picker { .. })) {
+        } else if matches!(self.overlays.rewind, Some(RewindState::Picker { .. })) {
             Some("↑/↓ · Enter · Esc")
-        } else if matches!(self.overlays.rewind, Some(RewindOverlay::Confirm { .. })) {
+        } else if matches!(self.overlays.rewind, Some(RewindState::Confirm { .. })) {
             Some("y rewind · n/Esc cancel")
         } else if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
@@ -716,13 +717,17 @@ impl TuiView {
             self.cancel_esc_arm();
             return self.handle_permission_key(key);
         }
-        if self.overlays.delete.is_some() {
+        if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
             self.cancel_esc_arm();
-            return self.handle_delete_key(key);
-        }
-        if self.overlays.rewind.is_some() {
-            self.cancel_esc_arm();
-            return self.handle_rewind_key(key);
+            let page_step = self.overlay_page_step();
+            let ctx = OverlayCtx {
+                width: self.width,
+                height: self.height,
+                page_step,
+                queued: &self.queued,
+                cwd: &self.cwd,
+            };
+            return self.overlays.handle_key(key, ctx);
         }
         if self.modal_is_open() && (self.width < 20 || self.height < 6) {
             if key.code == KeyCode::Esc {
@@ -926,161 +931,6 @@ impl TuiView {
         }
     }
 
-    fn handle_delete_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
-        if overlay_blocks_modified_char(&key) {
-            return None;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k' | 'K') => {
-                self.move_delete_selection(-1);
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j' | 'J') => {
-                self.move_delete_selection(1);
-                None
-            }
-            KeyCode::Esc => {
-                self.overlays.delete = None;
-                Some(InputEvent::DeleteCancel)
-            }
-            KeyCode::Enter => self.activate_delete(),
-            KeyCode::Char('y' | 'Y') => self.confirm_delete_yes(),
-            KeyCode::Char('n' | 'N') => self.confirm_delete_no(),
-            _ => None,
-        }
-    }
-
-    fn move_delete_selection(&mut self, delta: i32) {
-        if let Some(DeleteOverlay::Confirm { selected }) = self.overlays.delete.as_mut() {
-            *selected = (*selected as i32).saturating_add(delta).clamp(0, 1) as usize;
-        }
-    }
-
-    fn activate_delete(&mut self) -> Option<InputEvent> {
-        match self.overlays.delete.as_ref() {
-            Some(DeleteOverlay::Confirm { selected }) if *selected == 1 => {
-                self.overlays.delete = None;
-                Some(InputEvent::DeleteCancel)
-            }
-            Some(DeleteOverlay::Confirm { .. }) => {
-                self.overlays.delete = None;
-                Some(InputEvent::DeleteConfirm)
-            }
-            None => None,
-        }
-    }
-
-    fn confirm_delete_yes(&mut self) -> Option<InputEvent> {
-        if matches!(self.overlays.delete, Some(DeleteOverlay::Confirm { .. })) {
-            self.overlays.delete = None;
-            Some(InputEvent::DeleteConfirm)
-        } else {
-            None
-        }
-    }
-
-    fn confirm_delete_no(&mut self) -> Option<InputEvent> {
-        if matches!(self.overlays.delete, Some(DeleteOverlay::Confirm { .. })) {
-            self.overlays.delete = None;
-            Some(InputEvent::DeleteCancel)
-        } else {
-            None
-        }
-    }
-
-    fn handle_rewind_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
-        if overlay_blocks_modified_char(&key) {
-            return None;
-        }
-        match key.code {
-            KeyCode::PageUp => {
-                self.move_rewind_selection(-self.overlay_page_step());
-                None
-            }
-            KeyCode::PageDown => {
-                self.move_rewind_selection(self.overlay_page_step());
-                None
-            }
-            KeyCode::Up | KeyCode::Char('k' | 'K') => {
-                self.move_rewind_selection(-1);
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j' | 'J') => {
-                self.move_rewind_selection(1);
-                None
-            }
-            KeyCode::Esc => {
-                self.overlays.rewind = None;
-                Some(InputEvent::RewindCancel)
-            }
-            KeyCode::Enter => self.activate_rewind(),
-            KeyCode::Char('y' | 'Y') => self.confirm_rewind_yes(),
-            KeyCode::Char('n' | 'N') => self.confirm_rewind_no(),
-            _ => None,
-        }
-    }
-
-    fn move_rewind_selection(&mut self, delta: i32) {
-        match self.overlays.rewind.as_mut() {
-            Some(RewindOverlay::Picker { points, selected }) => {
-                if points.is_empty() {
-                    return;
-                }
-                let last = points.len().saturating_sub(1) as i32;
-                let next = (*selected as i32).saturating_add(delta).clamp(0, last);
-                *selected = next as usize;
-            }
-            Some(RewindOverlay::Confirm { selected, .. }) => {
-                let next = (*selected as i32).saturating_add(delta).clamp(0, 1);
-                *selected = next as usize;
-            }
-            None => {}
-        }
-    }
-
-    fn activate_rewind(&mut self) -> Option<InputEvent> {
-        match self.overlays.rewind.as_ref() {
-            Some(RewindOverlay::Picker { points, selected }) => {
-                let pick = points.get(*selected)?;
-                self.overlays.rewind = Some(RewindOverlay::confirm(
-                    pick.prompt_index,
-                    pick.preview.clone(),
-                ));
-                None
-            }
-            Some(RewindOverlay::Confirm { selected, .. }) if *selected == 1 => {
-                self.overlays.rewind = None;
-                Some(InputEvent::RewindCancel)
-            }
-            Some(RewindOverlay::Confirm { target, .. }) => {
-                let target = *target;
-                self.overlays.rewind = None;
-                Some(InputEvent::RewindConfirm { target })
-            }
-            None => None,
-        }
-    }
-
-    fn confirm_rewind_yes(&mut self) -> Option<InputEvent> {
-        match self.overlays.rewind.as_ref() {
-            Some(RewindOverlay::Confirm { target, .. }) => {
-                let target = *target;
-                self.overlays.rewind = None;
-                Some(InputEvent::RewindConfirm { target })
-            }
-            _ => None,
-        }
-    }
-
-    fn confirm_rewind_no(&mut self) -> Option<InputEvent> {
-        if matches!(self.overlays.rewind, Some(RewindOverlay::Confirm { .. })) {
-            self.overlays.rewind = None;
-            Some(InputEvent::RewindCancel)
-        } else {
-            None
-        }
-    }
-
     fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::PageUp => {
@@ -1178,6 +1028,15 @@ impl TuiView {
         self.input.dismiss_slash();
         self.input.dismiss_mention();
         self.sync_mention_list();
+    }
+
+    fn dismiss_rewind_delete_card_peers(&mut self) {
+        self.overlays.help = None;
+        self.overlays.copy = None;
+        self.overlays.status = None;
+        self.overlays.model = None;
+        self.overlays.rename = None;
+        self.overlays.queue = None;
     }
 
     fn apply_local_queue_reorder(&mut self, prompt_id: &str, delta: i32) {
@@ -1620,12 +1479,12 @@ impl TuiView {
             self.scroll_permission(dir.saturating_mul(3));
             return;
         }
-        if self.overlays.rewind.is_some() {
-            self.move_rewind_selection(dir);
+        if let Some(state) = self.overlays.rewind.as_mut() {
+            rewind_overlay::move_selection(state, dir);
             return;
         }
-        if self.overlays.delete.is_some() {
-            self.move_delete_selection(dir);
+        if let Some(state) = self.overlays.delete.as_mut() {
+            delete_overlay::move_selection(state, dir);
             return;
         }
         if self.slash_card_open() {
@@ -1953,9 +1812,9 @@ impl TuiView {
                 "Esc deny · y/a/w allow"
             } else if self.overlays.delete.is_some() {
                 "Esc cancel · y delete"
-            } else if matches!(self.overlays.rewind, Some(RewindOverlay::Picker { .. })) {
+            } else if matches!(self.overlays.rewind, Some(RewindState::Picker { .. })) {
                 "Esc cancel · Enter select"
-            } else if matches!(self.overlays.rewind, Some(RewindOverlay::Confirm { .. })) {
+            } else if matches!(self.overlays.rewind, Some(RewindState::Confirm { .. })) {
                 "Esc cancel · y rewind"
             } else if self.overlays.rename.is_some() {
                 "Enter save · Esc close"
@@ -1980,7 +1839,7 @@ impl TuiView {
                     compact.to_string()
                 } else if self.permission.is_some()
                     || self.overlays.delete.is_some()
-                    || matches!(self.overlays.rewind, Some(RewindOverlay::Confirm { .. }))
+                    || matches!(self.overlays.rewind, Some(RewindState::Confirm { .. }))
                 {
                     "y · Esc".to_string()
                 } else {
@@ -2116,11 +1975,9 @@ impl TuiView {
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
-            let selected = match overlay {
-                DeleteOverlay::Confirm { selected } => *selected,
-            };
-            card_title = "Delete this session permanently?".to_string();
-            card_body_lines = delete_card_rows(inner_w, selected);
+            let selected = overlay.selected;
+            card_title = delete_overlay::title().to_string();
+            card_body_lines = delete_overlay::render(overlay, inner_w);
             let vis = layout_card(screen.card, 0, card_body_lines.len(), 0, 0)
                 .body
                 .height as usize;
@@ -2139,18 +1996,12 @@ impl TuiView {
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
-            let selected = match overlay {
-                RewindOverlay::Picker { selected, .. }
-                | RewindOverlay::Confirm { selected, .. } => *selected,
-            };
-            let n = match overlay {
-                RewindOverlay::Picker { points, .. } => points.len(),
-                RewindOverlay::Confirm { .. } => 2,
-            };
+            let selected = overlay.selected();
+            let n = overlay.row_count();
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
-            card_title = rewind_card_title(overlay, inner_w);
-            card_body_lines = rewind_card_rows(overlay, content_w);
+            card_title = rewind_overlay::title(overlay, inner_w);
+            card_body_lines = rewind_overlay::render(overlay, content_w);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -2986,11 +2837,7 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        match overlay {
-                            DeleteOverlay::Confirm { selected } => {
-                                *selected = idx.min(1);
-                            }
-                        }
+                        overlay.selected = idx.min(1);
                         self.dirty = true;
                     }
                 } else if let Some(overlay) = self.overlays.rewind.as_mut() {
@@ -2998,10 +2845,10 @@ impl TuiView {
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
                         match overlay {
-                            RewindOverlay::Picker { points, selected } => {
+                            RewindState::Picker { points, selected } => {
                                 *selected = idx.min(points.len().saturating_sub(1));
                             }
-                            RewindOverlay::Confirm { selected, .. } => {
+                            RewindState::Confirm { selected, .. } => {
                                 *selected = idx.min(1);
                             }
                         }
@@ -3776,31 +3623,33 @@ impl SessionView for TuiView {
     }
 
     fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
-        self.cancel_esc_arm();
-        if overlay.is_some() {
-            self.overlays.help = None;
-            self.overlays.copy = None;
-            self.overlays.status = None;
-            self.overlays.model = None;
-            self.overlays.rename = None;
-            self.overlays.queue = None;
+        match overlay {
+            None => {
+                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Rewind));
+            }
+            Some(RewindOverlay::Picker { points, .. }) => {
+                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker { points }));
+            }
+            Some(RewindOverlay::Confirm {
+                target, preview, ..
+            }) => {
+                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+                    target,
+                    preview,
+                }));
+            }
         }
-        self.overlays.rewind = overlay;
-        self.dirty = true;
     }
 
     fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
-        self.cancel_esc_arm();
-        if overlay.is_some() {
-            self.overlays.help = None;
-            self.overlays.copy = None;
-            self.overlays.status = None;
-            self.overlays.model = None;
-            self.overlays.rename = None;
-            self.overlays.queue = None;
+        match overlay {
+            None => {
+                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Delete));
+            }
+            Some(DeleteOverlay::Confirm { .. }) => {
+                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Delete));
+            }
         }
-        self.overlays.delete = overlay;
-        self.dirty = true;
     }
 
     fn permission_resolved(&mut self, allowed: bool) {
@@ -4189,16 +4038,29 @@ impl SessionView for TuiView {
                     }
                 }
                 OverlayOpen::RewindPicker { points } => {
-                    self.set_rewind_overlay(RewindOverlay::picker(points));
-                    OverlayAck::Hosted
+                    self.cancel_esc_arm();
+                    if !points.is_empty() {
+                        self.dismiss_rewind_delete_card_peers();
+                    }
+                    let ack = self.overlays.open(OverlayOpen::RewindPicker { points });
+                    self.dirty = true;
+                    ack
                 }
                 OverlayOpen::RewindConfirm { target, preview } => {
-                    self.set_rewind_overlay(Some(RewindOverlay::confirm(target, preview)));
-                    OverlayAck::Hosted
+                    self.cancel_esc_arm();
+                    self.dismiss_rewind_delete_card_peers();
+                    let ack = self
+                        .overlays
+                        .open(OverlayOpen::RewindConfirm { target, preview });
+                    self.dirty = true;
+                    ack
                 }
                 OverlayOpen::Delete => {
-                    self.set_delete_overlay(Some(DeleteOverlay::confirm()));
-                    OverlayAck::Hosted
+                    self.cancel_esc_arm();
+                    self.dismiss_rewind_delete_card_peers();
+                    let ack = self.overlays.open(OverlayOpen::Delete);
+                    self.dirty = true;
+                    ack
                 }
             },
             OverlayCommand::Refresh(refresh) => {
@@ -4280,8 +4142,16 @@ impl SessionView for TuiView {
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }
-                    OverlayKind::Rewind => self.set_rewind_overlay(None),
-                    OverlayKind::Delete => self.set_delete_overlay(None),
+                    OverlayKind::Rewind => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Rewind);
+                        self.dirty = true;
+                    }
+                    OverlayKind::Delete => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Delete);
+                        self.dirty = true;
+                    }
                 }
                 OverlayAck::Hosted
             }
@@ -4471,54 +4341,6 @@ fn permission_key(key: KeyEvent) -> Option<InputEvent> {
             .map(|choice| InputEvent::Line(choice.submit.into())),
         _ => None,
     }
-}
-
-fn delete_card_rows(inner_width: usize, selected: usize) -> Vec<Line<'static>> {
-    vec![
-        selection_row(
-            "Delete",
-            "Remove history and return to shell",
-            selected == 0,
-            inner_width,
-            true,
-        ),
-        selection_row("Cancel", "", selected == 1, inner_width, false),
-    ]
-}
-
-fn rewind_card_title(overlay: &RewindOverlay, width: usize) -> String {
-    match overlay {
-        RewindOverlay::Picker { .. } => "Rewind to which turn?".into(),
-        RewindOverlay::Confirm { preview, .. } => rewind_confirm_title(preview, width),
-    }
-}
-
-fn rewind_card_rows(overlay: &RewindOverlay, inner_width: usize) -> Vec<Line<'static>> {
-    match overlay {
-        RewindOverlay::Picker { points, .. } => points
-            .iter()
-            .map(|pick| plain_selection_row(&pick.preview, inner_width))
-            .collect(),
-        RewindOverlay::Confirm { selected, .. } => vec![
-            selection_row("Yes", "", *selected == 0, inner_width, false),
-            selection_row("No", "", *selected == 1, inner_width, false),
-        ],
-    }
-}
-
-fn rewind_confirm_title(preview: &str, width: usize) -> String {
-    const LONG_PREFIX: &str = "Rewind conversation to \u{201C}";
-    const SHORT_PREFIX: &str = "Rewind to \u{201C}";
-    const SUFFIX: &str = "\u{201D}?";
-    let suffix_w = UnicodeWidthStr::width(SUFFIX);
-    let prefix = if UnicodeWidthStr::width(LONG_PREFIX) + suffix_w + 2 <= width {
-        LONG_PREFIX
-    } else {
-        SHORT_PREFIX
-    };
-    let chrome = UnicodeWidthStr::width(prefix) + suffix_w;
-    let preview_text = truncate_ellipsis(preview, width.saturating_sub(chrome));
-    format!("{prefix}{preview_text}{SUFFIX}")
 }
 
 fn rgb(c: (u8, u8, u8)) -> Color {
@@ -9329,26 +9151,17 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_rewind_overlay(RewindOverlay::picker(points));
         assert_eq!(
-            v.overlays.rewind.as_ref().map(|overlay| match overlay {
-                RewindOverlay::Picker { selected, .. } => *selected,
-                RewindOverlay::Confirm { selected, .. } => *selected,
-            }),
+            v.overlays.rewind.as_ref().map(RewindState::selected),
             Some(9)
         );
         assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
         assert_eq!(
-            v.overlays.rewind.as_ref().map(|overlay| match overlay {
-                RewindOverlay::Picker { selected, .. } => *selected,
-                RewindOverlay::Confirm { selected, .. } => *selected,
-            }),
+            v.overlays.rewind.as_ref().map(RewindState::selected),
             Some(1)
         );
         assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
         assert_eq!(
-            v.overlays.rewind.as_ref().map(|overlay| match overlay {
-                RewindOverlay::Picker { selected, .. } => *selected,
-                RewindOverlay::Confirm { selected, .. } => *selected,
-            }),
+            v.overlays.rewind.as_ref().map(RewindState::selected),
             Some(0)
         );
     }
@@ -16629,25 +16442,6 @@ Untracked files:
     }
 
     #[test]
-    fn rewind_picker_does_not_split_graphemes_when_narrow() {
-        let overlay = RewindOverlay::picker(vec![RewindPick {
-            prompt_index: 1,
-            preview: "a👨‍👩‍👧‍👦z".into(),
-        }])
-        .expect("rewind picker");
-
-        let rows = rewind_card_rows(&overlay, 3);
-        let text: String = rows[0]
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-
-        assert_eq!(text, "a👨‍👩‍👧‍👦");
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 3);
-    }
-
-    #[test]
     fn rewind_picker_up_then_enter_confirms_earlier_turn() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_rewind_overlay(RewindOverlay::picker(vec![
@@ -17572,18 +17366,6 @@ Untracked files:
             "toasts must paint above the resume overlay\n{}",
             v.test_backend()
         );
-    }
-
-    #[test]
-    fn rewind_confirm_title_truncates_by_display_width() {
-        let narrow = rewind_confirm_title("中文预览很长很长", 20);
-        assert!(UnicodeWidthStr::width(narrow.as_str()) <= 20, "{narrow}");
-        assert!(
-            narrow.contains('\u{201C}') && narrow.contains('?'),
-            "quotes and question mark must survive\n{narrow}"
-        );
-        let wide = rewind_confirm_title("hello", 80);
-        assert!(wide.contains("Rewind conversation to"), "{wide}");
     }
 
     #[test]

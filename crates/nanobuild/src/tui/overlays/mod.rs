@@ -1,10 +1,12 @@
 pub(crate) mod copy;
+pub(crate) mod delete;
 pub(crate) mod help;
 pub(crate) mod mcps;
 pub(crate) mod model;
 pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;
+pub(crate) mod rewind;
 pub(crate) mod skills;
 pub(crate) mod status;
 
@@ -22,17 +24,17 @@ use super::modal_window::{
 };
 use crate::session_ui::QueuedPromptView;
 use crate::tui::clipboard::CopyKind;
-use crate::ui::{
-    DeleteOverlay, InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh, RewindOverlay,
-};
+use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
 
 pub(crate) use copy::CopyState;
+pub(crate) use delete::DeleteState;
 pub(crate) use help::HelpState;
 pub(crate) use mcps::McpsState;
 pub(crate) use model::ModelState;
 pub(crate) use queue::QueueState;
 pub(crate) use rename::RenameState;
 pub(crate) use resume::ResumeState;
+pub(crate) use rewind::RewindState;
 pub(crate) use skills::SkillsState;
 pub(crate) use status::StatusState;
 
@@ -67,8 +69,8 @@ pub(crate) struct OverlayHost {
     pub model: Option<ModelState>,
     pub rename: Option<RenameState>,
     pub queue: Option<QueueState>,
-    pub rewind: Option<RewindOverlay>,
-    pub delete: Option<DeleteOverlay>,
+    pub rewind: Option<RewindState>,
+    pub delete: Option<DeleteState>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
     clipboard_copy: Option<(CopyKind, String)>,
@@ -164,15 +166,15 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::RewindPicker { points } => {
-                self.rewind = RewindOverlay::picker(points);
+                self.rewind = RewindState::picker(points);
                 OverlayAck::Hosted
             }
             OverlayOpen::RewindConfirm { target, preview } => {
-                self.rewind = Some(RewindOverlay::confirm(target, preview));
+                self.rewind = Some(RewindState::confirm(target, preview));
                 OverlayAck::Hosted
             }
             OverlayOpen::Delete => {
-                self.delete = Some(DeleteOverlay::confirm());
+                self.delete = Some(DeleteState::confirm());
                 OverlayAck::Hosted
             }
         }
@@ -272,6 +274,26 @@ impl OverlayHost {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
+        if self.delete.is_some() {
+            let event = delete::handle_key(self.delete.as_mut().unwrap(), key, ctx);
+            if matches!(
+                event,
+                Some(InputEvent::DeleteConfirm | InputEvent::DeleteCancel)
+            ) {
+                self.delete = None;
+            }
+            return event;
+        }
+        if self.rewind.is_some() {
+            let event = rewind::handle_key(self.rewind.as_mut().unwrap(), key, ctx);
+            if matches!(
+                event,
+                Some(InputEvent::RewindConfirm { .. } | InputEvent::RewindCancel)
+            ) {
+                self.rewind = None;
+            }
+            return event;
+        }
         if self.resume.is_some() {
             let esc_closes = matches!(key.code, KeyCode::Esc)
                 && !self.modal_list.search_active
@@ -486,11 +508,11 @@ impl OverlayHost {
                 .unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
             queue_rows: self.queue.as_ref().map(|_| queued_len.max(1)).unwrap_or(0),
-            rewind_rows: match &self.rewind {
-                Some(RewindOverlay::Picker { points, .. }) => points.len(),
-                Some(RewindOverlay::Confirm { .. }) => 2,
-                None => 0,
-            },
+            rewind_rows: self
+                .rewind
+                .as_ref()
+                .map(RewindState::row_count)
+                .unwrap_or(0),
             delete_rows: self.delete.as_ref().map(|_| 2).unwrap_or(0),
         }
     }
