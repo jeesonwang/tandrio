@@ -1,0 +1,562 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agent::AgentDefinition;
+use futures::StreamExt;
+use sampler::SamplerConfig;
+use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
+use tokio::sync::mpsc;
+
+use crate::config::load_model_catalog;
+use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
+use crate::ui::{InputEvent, PromptQueueView};
+
+use super::commands::send_prompt;
+use super::overlay_build::{
+    current_only_catalog, finish_skills_reload, mcp_tools_map, notify_user, refresh_mcps_overlay,
+    refresh_skills_overlay, show_rewind_report,
+};
+use super::runtime::{AfterCancel, McpsSkillsUi, SessionRuntime, StatusSnapshot};
+use super::session_ops::{
+    apply_after_cancel, cancellable_busy, clear_replace_ui, delete_pending, dismiss_delete_overlay,
+    finish_session_loop, handle_exit, host_session_factory, install_prepared_session,
+    maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
+    remember_exit_after_cancel, SessionFactory, SessionReplacePhase,
+};
+use super::TerminalEvents;
+
+/// `apply` ignores `TurnEnded`, so `running_prompt_id` is still the turn that just ended.
+pub(crate) fn should_begin_turn_after_ended(queue: &PromptQueueView) -> bool {
+    queue.queued_count() > 0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_loop(
+    handle: SessionHandle,
+    events: SessionEventReceiver,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    first_prompt: Option<String>,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    wiring: SessionWiring,
+) -> i32 {
+    let factory = host_session_factory(
+        handle.cwd(),
+        definition.clone(),
+        sampler.clone(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+    );
+    let mut view = NullView::default();
+    run_session_loop_with_factory(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        input_rx,
+        None,
+        first_prompt,
+        definition,
+        sampler,
+        wiring,
+        factory,
+        &mut view,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvents>(
+    handle: SessionHandle,
+    events: SessionEventReceiver,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+    first_prompt: Option<String>,
+    _definition: AgentDefinition,
+    sampler: SamplerConfig,
+    wiring: SessionWiring,
+    factory: SessionFactory,
+    view: &mut V,
+) -> i32 {
+    let branch = git_branch(&handle.cwd());
+    run_session_loop_with_max_turns(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        Some(input_rx),
+        term_rx,
+        first_prompt,
+        sampler,
+        branch,
+        factory,
+        None,
+        wiring.skill_user_dir,
+        wiring.skill_home,
+        view,
+    )
+    .await
+}
+
+pub(crate) fn spawn_crossterm_events() -> mpsc::UnboundedReceiver<crossterm::event::Event> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut stream = crossterm::event::EventStream::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(ev) => {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
+    handle: SessionHandle,
+    mut events: SessionEventReceiver,
+    permission: Arc<InteractivePermission>,
+    mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    mut input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    mut term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+    first_prompt: Option<String>,
+    sampler: SamplerConfig,
+    branch: Option<String>,
+    factory: SessionFactory,
+    config_path: Option<PathBuf>,
+    skill_user_dir: Option<PathBuf>,
+    skill_home: Option<PathBuf>,
+    view: &mut V,
+) -> i32 {
+    let mcp_cache = handle.mcp_status();
+    let skills_cache = handle.skills_status();
+    let catalog = match config_path.as_deref() {
+        Some(path) => load_model_catalog(path, &sampler.model)
+            .unwrap_or_else(|_| current_only_catalog(&sampler.model)),
+        None => current_only_catalog(&sampler.model),
+    };
+    let mut rt = SessionRuntime {
+        handle,
+        permission,
+        factory,
+        config_path,
+        skill_user_dir,
+        skill_home,
+        queue: PromptQueueView::default(),
+        active_ask: None,
+        cancel_ack: None,
+        compact_rx: None,
+        rewind_rx: None,
+        mcp_rx: None,
+        mcp_cache,
+        skills_rx: None,
+        skill_toggle_rx: None,
+        skills_cache,
+        overlays: McpsSkillsUi::default(),
+        delete_rx: None,
+        delete_overlay_open: false,
+        pending_rewind: None,
+        after_cancel: AfterCancel::None,
+        pending_line: None,
+        replace_phase: None,
+        status: StatusSnapshot {
+            model: sampler.model.clone(),
+            used_tokens: None,
+            context_window: sampler.context_window,
+            auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
+            base_url: sampler.base_url.clone(),
+        },
+        catalog,
+    };
+    // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
+    let mut ticks = tokio::time::interval(view.frame_interval());
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    view.set_model(&sampler.model);
+    view.set_header(branch.as_deref(), &rt.handle.cwd());
+    view.set_context_window(sampler.context_window);
+    view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
+    view.set_permission_mode(rt.permission.bypass(), rt.permission.accept_edits());
+    view.set_queue(&rt.queue);
+    view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
+
+    if let Some(text) = first_prompt {
+        if !text.is_empty() {
+            view.echo_user(&text);
+            view.begin_turn();
+            let prompt_id = send_prompt(&rt.handle, text);
+            rt.queue.mark_submitted(prompt_id);
+            view.set_queue(&rt.queue);
+        }
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            ask = asks_rx.recv() => if let Some(ask) = ask {
+                dismiss_delete_overlay(&mut rt.delete_overlay_open, view);
+                let name = ask.display_name();
+                if let Some(preview) = &ask.preview {
+                    view.set_permission_preview(&name, preview);
+                } else {
+                    view.set_permission_ask(Some((&name, &ask.summary)));
+                }
+                rt.active_ask = Some(ask);
+            },
+            event = events.recv(), if rt.delete_rx.is_none() => match event {
+                Some(event) => {
+                    view.apply_event(&event);
+                    if let SessionEvent::Usage { used_tokens } = &event {
+                        rt.status.used_tokens = Some(*used_tokens);
+                    }
+                    if let SessionEvent::McpServersUpdated {
+                        epoch,
+                        servers,
+                        ..
+                    } = &event
+                    {
+                        if *epoch == rt.handle.extension_snapshot().epoch {
+                            rt.mcp_cache = servers.clone();
+                            if rt.overlays.mcps_open {
+                                refresh_mcps_overlay(
+                                    view,
+                                    &rt.mcp_cache,
+                                    &mcp_tools_map(&rt.handle),
+                                    &mut rt.overlays,
+                                );
+                            }
+                        }
+                    }
+                    if matches!(event, SessionEvent::PromptQueueState { .. }) {
+                        rt.queue.apply(&event);
+                        view.set_queue(&rt.queue);
+                    }
+                    if let SessionEvent::SkillInvocationUpdated {
+                        prompt_id,
+                        error: Some(error),
+                        ..
+                    } = &event
+                    {
+                        view.system(
+                            &format!("skill {prompt_id}: {error}"),
+                            SystemKind::Error,
+                        );
+                    }
+                    if let SessionEvent::TurnEnded { .. } = &event {
+                        rt.cancel_ack = None;
+                        let replacing = matches!(
+                            rt.replace_phase,
+                            Some(SessionReplacePhase::Cancelling(_))
+                        );
+                        if !replacing && should_begin_turn_after_ended(&rt.queue) {
+                            view.begin_turn();
+                        }
+                        maybe_enter_creating_from_cancel(
+                            &mut rt.replace_phase,
+                            &rt.factory,
+                            view,
+                        );
+                        if let Some(code) = apply_after_cancel(
+                            &mut rt.after_cancel,
+                            &rt.handle,
+                            &mut rt.delete_rx,
+                        )
+                        .await
+                        {
+                            return finish_session_loop(view, rt.replace_phase, code);
+                        }
+                    }
+                }
+                None => {
+                    view.system("session actor exited unexpectedly", SystemKind::Error);
+                    return finish_session_loop(view, rt.replace_phase, 1);
+                }
+            },
+            _ack = async {
+                match rt.cancel_ack.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => None,
+                }
+            }, if rt.cancel_ack.is_some() => {
+                rt.cancel_ack = None;
+                maybe_enter_creating_from_cancel(&mut rt.replace_phase, &rt.factory, view);
+                if let Some(code) = apply_after_cancel(
+                    &mut rt.after_cancel,
+                    &rt.handle,
+                    &mut rt.delete_rx,
+                )
+                .await
+                {
+                    return finish_session_loop(view, rt.replace_phase, code);
+                }
+            },
+            compact = async {
+                match rt.compact_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.compact_rx.is_some() => {
+                rt.compact_rx = None;
+                match compact {
+                    Some(Ok(Ok(true))) => {}
+                    Some(Ok(Ok(false))) => view.system("nothing to compact", SystemKind::Info),
+                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
+                    Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
+                }
+            },
+            mcp = async {
+                match rt.mcp_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.mcp_rx.is_some() => {
+                rt.mcp_rx = None;
+                rt.mcp_cache = rt.handle.mcp_status();
+                match mcp {
+                    Some(Ok(Ok(()))) => notify_user(
+                        view,
+                        rt.overlays.mcps_open,
+                        "mcp reconnect completed",
+                        SystemKind::Info,
+                    ),
+                    Some(Ok(Err(err))) => notify_user(view, rt.overlays.mcps_open, &err, SystemKind::Error),
+                    Some(Err(_)) | None => notify_user(
+                        view,
+                        rt.overlays.mcps_open,
+                        "mcp reconnect failed",
+                        SystemKind::Error,
+                    ),
+                }
+                if rt.overlays.mcps_open {
+                    refresh_mcps_overlay(
+                        view,
+                        &rt.mcp_cache,
+                        &mcp_tools_map(&rt.handle),
+                        &mut rt.overlays,
+                    );
+                }
+            },
+            skills = async {
+                match rt.skills_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.skills_rx.is_some() => {
+                rt.skills_rx = None;
+                rt.skills_cache = rt.handle.skills_status();
+                view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
+                let result = match skills {
+                    Some(Ok(Ok(()))) => Ok(()),
+                    Some(Ok(Err(err))) => Err(err),
+                    Some(Err(_)) | None => Err("skills reload failed".into()),
+                };
+                finish_skills_reload(
+                    view,
+                    &rt.skills_cache,
+                    &rt.handle.skills_diagnostics(),
+                    &rt.handle.cwd(),
+                    dirs::home_dir().as_deref(),
+                    rt.skill_user_dir.as_deref(),
+                    rt.skill_home.as_deref(),
+                    &mut rt.overlays,
+                    result,
+                );
+            },
+            skill_toggle = async {
+                match rt.skill_toggle_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.skill_toggle_rx.is_some() => {
+                rt.skill_toggle_rx = None;
+                match skill_toggle {
+                    Some(Ok(Ok(()))) => {
+                        rt.skills_cache = rt.handle.skills_status();
+                        view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
+                        if rt.overlays.skills_open {
+                            refresh_skills_overlay(
+                                view,
+                                &rt.skills_cache,
+                                &rt.handle.skills_diagnostics(),
+                                rt.skill_user_dir.as_deref(),
+                                rt.skill_home.as_deref(),
+                                &mut rt.overlays,
+                            );
+                        }
+                    }
+                    Some(Ok(Err(err))) if err == "busy" => notify_user(
+                        view,
+                        rt.overlays.skills_open,
+                        "saved to config; press r to apply",
+                        SystemKind::Error,
+                    ),
+                    Some(Ok(Err(err))) => {
+                        notify_user(view, rt.overlays.skills_open, &err, SystemKind::Error)
+                    }
+                    Some(Err(_)) | None => notify_user(
+                        view,
+                        rt.overlays.skills_open,
+                        "skill toggle failed",
+                        SystemKind::Error,
+                    ),
+                }
+            },
+            deleted = async {
+                match rt.delete_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.delete_rx.is_some() => {
+                match deleted {
+                    Some(Ok(Ok(()))) => return finish_session_loop(view, rt.replace_phase, 0),
+                    Some(Ok(Err(err))) => {
+                        view.system(&format!("delete failed: {err}"), SystemKind::Error);
+                        return finish_session_loop(view, rt.replace_phase, 1);
+                    }
+                    Some(Err(_)) | None => {
+                        view.system("delete failed", SystemKind::Error);
+                        return finish_session_loop(view, rt.replace_phase, 1);
+                    }
+                }
+            },
+            rewind = async {
+                match rt.rewind_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.rewind_rx.is_some() => {
+                rt.rewind_rx = None;
+                match rewind {
+                    Some(Ok(report)) => {
+                        if report.message == "rewound" {
+                            rt.overlays.close(view);
+                            view.replace_items(&rt.handle.items().await.unwrap_or_default());
+                            if let Some(prompt) = report.prompt_text.as_deref() {
+                                view.set_input(prompt);
+                            }
+                        }
+                        show_rewind_report(view, &report);
+                    }
+                    Some(Err(_)) | None => view.system("rewind failed", SystemKind::Error),
+                }
+                if let Some(code) = apply_after_cancel(
+                    &mut rt.after_cancel,
+                    &rt.handle,
+                    &mut rt.delete_rx,
+                )
+                .await
+                {
+                    return finish_session_loop(view, rt.replace_phase, code);
+                }
+                let _ = maybe_enter_creating_from_waiting(&mut rt.replace_phase, &rt.factory, view);
+            },
+            prepared = async {
+                match rt.replace_phase.as_mut() {
+                    Some(SessionReplacePhase::Creating { future, request }) => {
+                        let abandon_path = request.abandon_path.clone();
+                        Some((future.as_mut().await, abandon_path))
+                    }
+                    _ => None,
+                }
+            }, if matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) => {
+                let Some((result, abandon_path)) = prepared else { continue };
+                rt.replace_phase = None;
+                match result {
+                    Ok(prepared) => {
+                        if abandon_path
+                            .as_ref()
+                            .is_some_and(|path| path == &rt.handle.session_path())
+                        {
+                            let _ = rt.handle.delete().await;
+                        }
+                        install_prepared_session(
+                            &mut rt.handle,
+                            &mut events,
+                            &mut asks_rx,
+                            &mut rt.queue,
+                            &mut rt.active_ask,
+                            &mut rt.cancel_ack,
+                            &mut rt.compact_rx,
+                            &mut rt.rewind_rx,
+                            &mut rt.mcp_rx,
+                            &mut rt.mcp_cache,
+                            &mut rt.skills_rx,
+                            &mut rt.skill_toggle_rx,
+                            &mut rt.skills_cache,
+                            &mut rt.overlays,
+                            &mut rt.delete_rx,
+                            &mut rt.pending_line,
+                            &mut rt.pending_rewind,
+                            &mut rt.after_cancel,
+                            view,
+                            prepared,
+                            branch.as_deref(),
+                        );
+                        rt.status.used_tokens = None;
+                    }
+                    Err(err) => {
+                        view.system(&err, SystemKind::Error);
+                        clear_replace_ui(view);
+                    }
+                }
+            },
+            input = async {
+                match input_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if input_rx.is_some() => match input {
+                Some(ev) => {
+                    if let Some(code) = rt.dispatch_input(ev, view).await {
+                        return finish_session_loop(view, rt.replace_phase, code);
+                    }
+                }
+                None => {
+                    input_rx = None;
+                    if rt.rewind_rx.is_some() {
+                        remember_exit_after_cancel(&mut rt.after_cancel, 0);
+                    } else if !delete_pending(&rt.delete_rx, &rt.after_cancel) {
+                        handle_exit(&rt.handle, cancellable_busy(&rt.queue, &rt.compact_rx)).await;
+                        return finish_session_loop(view, rt.replace_phase, 0);
+                    }
+                }
+            },
+            term = async {
+                match term_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if term_rx.is_some() => match term {
+                Some(ev) => {
+                    if let Some(input) = view.handle_terminal(ev) {
+                        if let Some(code) = rt.dispatch_input(input, view).await {
+                            return finish_session_loop(view, rt.replace_phase, code);
+                        }
+                    }
+                }
+                None => {
+                    term_rx = None;
+                    if rt.rewind_rx.is_some() {
+                        remember_exit_after_cancel(&mut rt.after_cancel, 0);
+                    } else if !delete_pending(&rt.delete_rx, &rt.after_cancel) {
+                        handle_exit(&rt.handle, cancellable_busy(&rt.queue, &rt.compact_rx)).await;
+                        return finish_session_loop(view, rt.replace_phase, 0);
+                    }
+                }
+            },
+            _ = ticks.tick(), if view.needs_frame() => view.tick(Instant::now()),
+        }
+    }
+}

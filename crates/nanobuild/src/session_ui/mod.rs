@@ -1,0 +1,1694 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use agent::AgentDefinition;
+use mcp::{McpServerInfo, McpServerStatus};
+use protocol::ConversationItem;
+use sampler::SamplerConfig;
+use shell::{AgentHost, RewindReport, SessionCommand, SessionEvent, SessionHandle, SessionWiring};
+use skills::SkillInfo;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::config::{load_model_catalog, ModelCatalogEntry, ModelCatalogLoad};
+use crate::extensions_ui::SkillModalGroup;
+use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::tui::{git_branch, NullView, SessionView, SystemKind, TuiView};
+
+mod commands;
+mod event_loop;
+mod input;
+mod overlay_build;
+mod runtime;
+mod session_ops;
+
+pub(crate) use crate::ui::UiOperation;
+#[allow(unused_imports)]
+pub use crate::ui::{
+    CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
+    PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, RewindPick, SessionPickerEntry,
+    SkillsOverlay, SkillsOverlayItem, StatusOverlay,
+};
+pub use shell::{QueuedKind, QueuedPromptView};
+
+pub use event_loop::run_session_loop;
+pub(crate) use event_loop::{
+    run_session_loop_with_factory, run_session_loop_with_max_turns, should_begin_turn_after_ended,
+    spawn_crossterm_events,
+};
+pub(crate) use overlay_build::{
+    build_skills_overlay, cached_skill, copy_overlay_from_items, finish_skills_reload,
+    handle_model_command, model_overlay_from, open_mcps_overlay, open_session_picker,
+    open_skills_overlay, preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay,
+    reload_model_catalog, rename_overlay_from, resume_picker_entries, status_overlay_from,
+    toggle_skill_enabled, try_invoke_skill, unknown_skill_parts,
+};
+pub use overlay_build::{rewind_picks_from_items, rewind_preview};
+#[allow(unused_imports)]
+pub(crate) use runtime::{AfterCancel, McpsSkillsUi, SessionRuntime, StatusSnapshot};
+#[allow(unused_imports)]
+pub(crate) use session_ops::{
+    advance_cancelling_to_creating, apply_replaced_session_to_view, host_session_factory,
+    install_prepared_session, reject_compact_message, session_busy, start_session_replace,
+    PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase,
+    SessionReplaceRequest, UninstalledHandleGuard,
+};
+pub use session_ops::{handle_clear, handle_exit};
+
+pub(crate) trait TerminalEvents {
+    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+        let _ = event;
+        None
+    }
+}
+
+impl TerminalEvents for NullView {}
+
+impl TerminalEvents for TuiView {
+    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+        let out = self.handle_crossterm(event);
+        self.draw_if_dirty();
+        out
+    }
+}
+
+pub struct SessionUiOptions {
+    pub resume_path: Option<PathBuf>,
+    pub first_prompt: Option<String>,
+    pub max_turns: Option<u32>,
+    pub wiring: SessionWiring,
+    pub config_path: Option<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_ui(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    resume_path: Option<PathBuf>,
+    first_prompt: Option<String>,
+    wiring: SessionWiring,
+) -> i32 {
+    run_session_ui_with_options(
+        cwd,
+        definition,
+        sampler,
+        permission,
+        asks_rx,
+        SessionUiOptions {
+            resume_path,
+            first_prompt,
+            max_turns: None,
+            wiring,
+            config_path: None,
+        },
+    )
+    .await
+}
+
+pub async fn run_session_ui_with_options(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    options: SessionUiOptions,
+) -> i32 {
+    run_session_ui_with_input_options(cwd, definition, sampler, permission, asks_rx, options, None)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_ui_with_input(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    resume_path: Option<PathBuf>,
+    first_prompt: Option<String>,
+    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    wiring: SessionWiring,
+) -> i32 {
+    run_session_ui_with_input_options(
+        cwd,
+        definition,
+        sampler,
+        permission,
+        asks_rx,
+        SessionUiOptions {
+            resume_path,
+            first_prompt,
+            max_turns: None,
+            wiring,
+            config_path: None,
+        },
+        input_rx,
+    )
+    .await
+}
+
+pub async fn run_session_ui_with_input_options(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    sampler: SamplerConfig,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    options: SessionUiOptions,
+    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+) -> i32 {
+    let SessionUiOptions {
+        resume_path,
+        first_prompt,
+        max_turns,
+        wiring,
+        config_path,
+    } = options;
+    let handle = match AgentHost::new_session_with_max_turns(
+        cwd,
+        definition.clone(),
+        sampler.clone(),
+        permission.clone(),
+        resume_path,
+        max_turns,
+        wiring.clone(),
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let events = match handle.subscribe() {
+        Ok(events) => events,
+        Err(err) => {
+            eprintln!("{err:?}");
+            return 2;
+        }
+    };
+    let items = handle.items().await.unwrap_or_default();
+    // spec §9: GetItems → git branch (500ms) → then alt-screen.
+    let branch = git_branch(&handle.cwd());
+    let factory = host_session_factory(
+        handle.cwd(),
+        definition.clone(),
+        sampler.clone(),
+        permission.clone(),
+        max_turns,
+        wiring.clone(),
+    );
+    if let Some(input_rx) = input_rx {
+        let mut view = NullView::default();
+        view.replace_items(&items);
+        view.reset_usage();
+        run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            Some(input_rx),
+            None,
+            first_prompt,
+            sampler,
+            branch,
+            factory,
+            config_path,
+            wiring.skill_user_dir,
+            wiring.skill_home,
+            &mut view,
+        )
+        .await
+    } else {
+        let cwd = handle.cwd();
+        let mut view = match TuiView::enter() {
+            Ok(view) => view,
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        };
+        view.set_header(branch.as_deref(), &cwd);
+        view.replace_items(&items);
+        view.reset_usage();
+        let term_rx = spawn_crossterm_events();
+        run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            None,
+            Some(term_rx),
+            first_prompt,
+            sampler,
+            branch,
+            factory,
+            config_path,
+            wiring.skill_user_dir,
+            wiring.skill_home,
+            &mut view,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        load_config, session_policy_from_app_config, ApiBackend, AuthScheme, Cli, EnvSnapshot,
+    };
+    use clap::Parser;
+    use protocol::ProviderScope;
+    use sampler::derive_provider_scope;
+    use shell::session_event_channel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::timeout;
+    use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
+
+    fn dummy_session_handle() -> (SessionHandle, mpsc::UnboundedReceiver<SessionCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = session_event_channel();
+        (
+            SessionHandle::from_parts(
+                cmd_tx,
+                event_rx,
+                "test".into(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/test.jsonl"),
+                Arc::new(AtomicPermission::deny_by_default()),
+            ),
+            cmd_rx,
+        )
+    }
+
+    fn counting_hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { std::future::pending().await })
+        })
+    }
+
+    /// `/exit` during SessionReplacePhase is toasted and ignored; retry until idle.
+    async fn exit_ui_after_session_replace(
+        input_tx: mpsc::UnboundedSender<InputEvent>,
+        ui: tokio::task::JoinHandle<i32>,
+    ) -> i32 {
+        timeout(Duration::from_secs(15), async move {
+            let mut ui = ui;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut ui => return res.expect("ui task"),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                        let _ = input_tx.send(InputEvent::Line("/exit".into()));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("session UI should finish after replacement")
+    }
+
+    fn sample_replace_request() -> SessionReplaceRequest {
+        SessionReplaceRequest {
+            operation: UiOperation::ClearingSession,
+            resume_path: None,
+            abandon_path: None,
+        }
+    }
+
+    #[test]
+    fn session_replace_idle_enters_creating() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: false,
+                compact: false,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(
+            matches!(phase, SessionReplacePhase::Creating { .. }),
+            "idle /clear|/resume must start Creating immediately"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_replace_turn_enters_cancelling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: true,
+                compact: false,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::Cancelling(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "busy turn must not create a session before cancel ack"
+        );
+    }
+
+    #[test]
+    fn session_replace_queue_enters_cancelling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: true,
+                compact: false,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::Cancelling(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn session_replace_compact_enters_cancelling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: false,
+                compact: true,
+                rewind: false,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::Cancelling(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn session_replace_rewind_enters_waiting_for_operation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let phase = start_session_replace(
+            sample_replace_request(),
+            ReplaceBusy {
+                queue: false,
+                compact: false,
+                rewind: true,
+            },
+            &factory,
+        );
+        assert!(matches!(phase, SessionReplacePhase::WaitingForOperation(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "rewind must not create a session or send work to the factory"
+        );
+    }
+
+    #[test]
+    fn session_replace_duplicate_cancel_ack_does_not_create_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let mut phase = Some(SessionReplacePhase::Cancelling(sample_replace_request()));
+        assert!(advance_cancelling_to_creating(&mut phase, &factory));
+        assert!(matches!(phase, Some(SessionReplacePhase::Creating { .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!advance_cancelling_to_creating(&mut phase, &factory));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_replace_duplicate_turn_ended_does_not_create_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_hanging_factory(calls.clone());
+        let mut phase = Some(SessionReplacePhase::Cancelling(sample_replace_request()));
+        assert!(advance_cancelling_to_creating(&mut phase, &factory));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !advance_cancelling_to_creating(&mut phase, &factory),
+            "matching TurnEnded after cancel ack must not start a second factory call"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn apply_replaced_session_to_view_clears_permission_overlay() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
+        let y = Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            v.handle_crossterm(y).is_none(),
+            "y after session replace must type into the box, not act as Allow"
+        );
+        assert!(!v.input_is_empty());
+    }
+
+    #[test]
+    fn apply_replaced_session_to_view_clears_help_and_picker() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess-1".into(),
+            selected: 0,
+        })));
+        apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
+        let a = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(v.handle_crossterm(a.clone()).is_none());
+        assert!(
+            !v.input_is_empty(),
+            "help must close on session replace so typing goes to the input"
+        );
+
+        v.clear_input();
+        v.set_session_picker(Some(&[SessionPickerEntry {
+            path: PathBuf::from("/tmp/a.jsonl"),
+            title: "A".into(),
+            detail: "now".into(),
+            modified: SystemTime::UNIX_EPOCH,
+            id: None,
+            created_at: None,
+            git_branch: None,
+        }]));
+        apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
+        assert!(v.handle_crossterm(a).is_none());
+        assert!(
+            !v.input_is_empty(),
+            "picker must close on session replace so typing goes to the input"
+        );
+    }
+
+    fn overlay_esc() -> crossterm::event::Event {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+    }
+
+    fn sample_mcp_server(status: McpServerStatus, tool_count: usize) -> McpServerInfo {
+        McpServerInfo {
+            name: "docs".into(),
+            status,
+            tool_count,
+            last_error: None,
+        }
+    }
+
+    fn sample_skill() -> SkillInfo {
+        SkillInfo {
+            name: "review".into(),
+            description: "Review the diff.".into(),
+            path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
+            base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
+            source: "/repo/.nanobuild/skills".into(),
+            hash: "h".into(),
+            enabled: true,
+            user_invocable: true,
+            disable_model_invocation: false,
+            argument_hint: None,
+        }
+    }
+
+    #[test]
+    fn build_skills_overlay_tags_user_dir_as_user_group() {
+        let mut skill = sample_skill();
+        skill.source = "/Users/me/.nanobuild/skills".into();
+        let overlay = build_skills_overlay(
+            &[skill],
+            &[],
+            None,
+            Some(Path::new("/Users/me/.nanobuild")),
+            Some(Path::new("/Users/me")),
+        );
+        match &overlay.items[0] {
+            SkillsOverlayItem::Skill { group, .. } => {
+                assert_eq!(*group, SkillModalGroup::User)
+            }
+            _ => panic!("expected skill"),
+        }
+    }
+
+    #[test]
+    fn preview_and_unknown_slash_normalize_skill_query() {
+        let mut skill = sample_skill();
+        skill.name = "presentations".into();
+        let skills = vec![skill];
+        assert_eq!(preview_skill_invoke(&skills, "Presentations"), Ok(()));
+        let (name, args) = unknown_skill_parts("/Presentations extra").unwrap();
+        assert_eq!(name, "Presentations");
+        assert_eq!(args, "extra");
+        assert!(
+            cached_skill(&skills, &name).is_some(),
+            "/Presentations must hit presentations in the cache"
+        );
+        assert!(cached_skill(&skills, "!!!").is_none());
+    }
+
+    #[test]
+    fn refresh_mcps_overlay_after_esc_does_not_reopen() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let servers = vec![sample_mcp_server(McpServerStatus::Connecting, 0)];
+        let tools = BTreeMap::new();
+        let mut overlays = McpsSkillsUi::default();
+        open_mcps_overlay(&mut view, &servers, &tools, &mut overlays);
+        assert!(overlays.mcps_open);
+        assert!(view.mcps_overlay_is_open());
+
+        let updated = vec![sample_mcp_server(McpServerStatus::Ready, 2)];
+        refresh_mcps_overlay(&mut view, &updated, &tools, &mut overlays);
+        assert!(view.mcps_overlay_is_open());
+        assert_eq!(
+            overlays.mcps.as_ref().unwrap().servers[0].status,
+            McpServerStatus::Ready
+        );
+
+        assert!(view.handle_crossterm(overlay_esc()).is_none());
+        assert!(!view.mcps_overlay_is_open());
+        refresh_mcps_overlay(&mut view, &updated, &tools, &mut overlays);
+        assert!(!view.mcps_overlay_is_open());
+        assert!(!overlays.mcps_open);
+        assert!(overlays.mcps.is_none());
+    }
+
+    #[test]
+    fn refresh_skills_overlay_after_esc_does_not_reopen() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let mut overlays = McpsSkillsUi::default();
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        assert!(overlays.skills_open);
+        assert!(view.skills_overlay_is_open());
+
+        assert!(view.handle_crossterm(overlay_esc()).is_none());
+        assert!(!view.skills_overlay_is_open());
+        refresh_skills_overlay(&mut view, &skills, &[], None, None, &mut overlays);
+        assert!(!view.skills_overlay_is_open());
+        assert!(!overlays.skills_open);
+        assert!(overlays.skills.is_none());
+    }
+
+    #[tokio::test]
+    async fn skills_overlay_try_invoke_closes_only_on_preview_success() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let mut overlays = McpsSkillsUi::default();
+        let mut disabled = sample_skill();
+        disabled.enabled = false;
+        open_skills_overlay(
+            &mut view,
+            &[disabled.clone()],
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        assert!(view.skills_overlay_is_open());
+
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut queue = PromptQueueView::default();
+        let rewind_rx = None;
+        try_invoke_skill(
+            &handle,
+            &mut queue,
+            &rewind_rx,
+            &[disabled],
+            &mut overlays,
+            &mut view,
+            "review".into(),
+            String::new(),
+            "/skills review".into(),
+        );
+        assert!(
+            view.skills_overlay_is_open(),
+            "preview failure must keep the overlay open"
+        );
+        assert!(overlays.skills_open);
+
+        let ready = sample_skill();
+        open_skills_overlay(
+            &mut view,
+            &[ready.clone()],
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        try_invoke_skill(
+            &handle,
+            &mut queue,
+            &rewind_rx,
+            &[ready],
+            &mut overlays,
+            &mut view,
+            "review".into(),
+            String::new(),
+            "/skills review".into(),
+        );
+        assert!(
+            !view.skills_overlay_is_open(),
+            "preview success must close the overlay"
+        );
+        assert!(!overlays.skills_open);
+        assert!(!overlays.mcps_open);
+    }
+
+    #[test]
+    fn finish_skills_reload_does_not_open_closed_tui_overlay() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let mut overlays = McpsSkillsUi::default();
+        finish_skills_reload(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+            Ok(()),
+        );
+        assert!(
+            !view.skills_overlay_is_open(),
+            "typed /skills reload must not open the TUI picker"
+        );
+        assert!(!overlays.skills_open);
+    }
+
+    #[test]
+    fn finish_skills_reload_does_not_steal_mcps_overlay() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let servers = vec![sample_mcp_server(McpServerStatus::Ready, 1)];
+        let tools = BTreeMap::new();
+        let mut overlays = McpsSkillsUi::default();
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        assert!(view.handle_crossterm(overlay_esc()).is_none());
+        open_mcps_overlay(&mut view, &servers, &tools, &mut overlays);
+        assert!(view.mcps_overlay_is_open());
+        assert!(!view.skills_overlay_is_open());
+
+        finish_skills_reload(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+            Ok(()),
+        );
+        assert!(
+            view.mcps_overlay_is_open(),
+            "reload completion must not replace an open MCP overlay"
+        );
+        assert!(!view.skills_overlay_is_open());
+    }
+
+    #[test]
+    fn finish_skills_reload_keeps_open_skills_overlay() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let skills = vec![sample_skill()];
+        let mut overlays = McpsSkillsUi::default();
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        finish_skills_reload(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+            Ok(()),
+        );
+        assert!(view.skills_overlay_is_open());
+        assert!(overlays.skills_open);
+    }
+
+    #[tokio::test]
+    async fn toggle_skill_enabled_optimistic_cache_blocks_invoke() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let mut overlays = McpsSkillsUi::default();
+        let mut skills = vec![sample_skill()];
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let queue = PromptQueueView::default();
+        let compact_rx = None;
+        let rewind_rx = None;
+        let skills_rx = None;
+        let mut skill_toggle_rx = None;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        toggle_skill_enabled(
+            &handle,
+            &queue,
+            &compact_rx,
+            &rewind_rx,
+            &skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills,
+            &mut overlays,
+            Some(config_path.as_path()),
+            None,
+            None,
+            &mut view,
+            "review".into(),
+        );
+
+        assert!(
+            !skills[0].enabled,
+            "disk write must flip the live catalog before the actor returns"
+        );
+        assert!(skill_toggle_rx.is_some());
+        match overlays
+            .skills
+            .as_ref()
+            .and_then(|overlay| overlay.items.first())
+        {
+            Some(SkillsOverlayItem::Skill { skill, .. }) => assert!(
+                !skill.enabled,
+                "open overlay must show the new badge before the actor returns"
+            ),
+            other => panic!("expected skill row, got {other:?}"),
+        }
+
+        let mut queue = PromptQueueView::default();
+        try_invoke_skill(
+            &handle,
+            &mut queue,
+            &rewind_rx,
+            &skills,
+            &mut overlays,
+            &mut view,
+            "review".into(),
+            String::new(),
+            "/skills review".into(),
+        );
+        assert!(
+            view.skills_overlay_is_open(),
+            "Enter after Space must see the disabled skill and keep the overlay"
+        );
+    }
+
+    #[test]
+    fn toggle_skill_enabled_in_flight_is_busy() {
+        let mut view = TuiView::headless_for_test(80, 24);
+        let mut overlays = McpsSkillsUi::default();
+        let mut skills = vec![sample_skill()];
+        open_skills_overlay(
+            &mut view,
+            &skills,
+            &[],
+            Path::new("/repo"),
+            None,
+            None,
+            None,
+            &mut overlays,
+        );
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let queue = PromptQueueView::default();
+        let compact_rx = None;
+        let rewind_rx = None;
+        let skills_rx = None;
+        let (tx, rx) = oneshot::channel();
+        let mut skill_toggle_rx = Some(rx);
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        toggle_skill_enabled(
+            &handle,
+            &queue,
+            &compact_rx,
+            &rewind_rx,
+            &skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills,
+            &mut overlays,
+            Some(config_path.as_path()),
+            None,
+            None,
+            &mut view,
+            "review".into(),
+        );
+
+        assert!(
+            tx.send(Ok(())).is_ok(),
+            "second Space must not drop the in-flight toggle oneshot"
+        );
+        assert!(
+            !config_path.exists(),
+            "busy toggle must not write the config"
+        );
+        assert!(
+            skills[0].enabled,
+            "busy toggle must not change the live catalog"
+        );
+    }
+
+    struct ModelProbe {
+        inner: NullView,
+        toasts: Vec<String>,
+        systems: Vec<String>,
+        overlay: Option<ModelOverlay>,
+        model: Option<String>,
+        context_window: Option<u64>,
+        hosted: bool,
+    }
+
+    impl ModelProbe {
+        fn hosted() -> Self {
+            Self {
+                inner: NullView::default(),
+                toasts: Vec::new(),
+                systems: Vec::new(),
+                overlay: None,
+                model: None,
+                context_window: None,
+                hosted: true,
+            }
+        }
+
+        fn null() -> Self {
+            Self {
+                hosted: false,
+                ..Self::hosted()
+            }
+        }
+    }
+
+    impl SessionView for ModelProbe {
+        fn echo_user(&mut self, text: &str) {
+            self.inner.echo_user(text);
+        }
+        fn begin_turn(&mut self) {
+            self.inner.begin_turn();
+        }
+        fn apply_event(&mut self, event: &SessionEvent) {
+            self.inner.apply_event(event);
+        }
+        fn system(&mut self, text: &str, kind: SystemKind) {
+            self.systems.push(text.to_string());
+            self.inner.system(text, kind);
+        }
+        fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+            self.inner.set_permission_ask(ask);
+        }
+        fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
+            self.inner.set_rewind_overlay(overlay);
+        }
+        fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
+            self.inner.set_delete_overlay(overlay);
+        }
+        fn permission_resolved(&mut self, allowed: bool) {
+            self.inner.permission_resolved(allowed);
+        }
+        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+            self.inner.set_permission_mode(bypass, accept_edits);
+        }
+        fn set_cancelling(&mut self) {
+            self.inner.set_cancelling();
+        }
+        fn set_queue(&mut self, queue: &PromptQueueView) {
+            self.inner.set_queue(queue);
+        }
+        fn set_model(&mut self, model: &str) {
+            self.model = Some(model.to_string());
+            self.inner.set_model(model);
+        }
+        fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
+            self.inner.set_header(branch, cwd);
+        }
+        fn set_context_window(&mut self, window: u64) {
+            self.context_window = Some(window);
+            self.inner.set_context_window(window);
+        }
+        fn replace_items(&mut self, items: &[ConversationItem]) {
+            self.inner.replace_items(items);
+        }
+        fn reset_usage(&mut self) {
+            self.inner.reset_usage();
+        }
+        fn tick(&mut self, now: Instant) {
+            self.inner.tick(now);
+        }
+        fn input_is_empty(&self) -> bool {
+            self.inner.input_is_empty()
+        }
+        fn clear_input(&mut self) {
+            self.inner.clear_input();
+        }
+        fn set_input(&mut self, text: &str) {
+            self.inner.set_input(text);
+        }
+        fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+            self.inner.set_ui_operation(operation);
+        }
+        fn set_session_replace_pending(&mut self, pending: bool) {
+            self.inner.set_session_replace_pending(pending);
+        }
+        fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
+            self.inner.set_session_picker(entries);
+        }
+        fn toast(&mut self, text: &str, duration: Duration) {
+            self.toasts.push(text.to_string());
+            self.inner.toast(text, duration);
+        }
+        fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
+            self.overlay = overlay;
+            self.hosted
+        }
+        fn hosts_extension_overlays(&self) -> bool {
+            self.hosted
+        }
+    }
+
+    fn fallback_catalog(current: &str) -> ModelCatalogLoad {
+        ModelCatalogLoad {
+            entries: vec![ModelCatalogEntry {
+                id: current.to_string(),
+                name: current.to_string(),
+                context_window: None,
+                max_completion_tokens: None,
+            }],
+            warnings: Vec::new(),
+        }
+    }
+
+    fn write_home_config(home: &Path, contents: &str) -> PathBuf {
+        let path = crate::config::config_path(home);
+        std::fs::create_dir_all(path.parent().expect("config dir")).expect("mkdir");
+        std::fs::write(&path, contents).expect("write config");
+        path
+    }
+
+    fn sample_status(model: &str) -> StatusSnapshot {
+        StatusSnapshot {
+            model: model.to_string(),
+            used_tokens: None,
+            context_window: 256_000,
+            auto_compact_threshold_percent: 85,
+            base_url: "https://api.example.com/v1".into(),
+        }
+    }
+
+    #[test]
+    fn model_catalog_reload_sees_new_toml_without_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+model = "grok-4"
+"#,
+        );
+        let mut catalog = load_model_catalog(&path, "grok-4").unwrap();
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].id, "grok-4");
+
+        std::fs::write(
+            &path,
+            r#"
+[[models]]
+id = "grok-4"
+name = "Grok 4"
+
+[[models]]
+id = "grok-3"
+name = "Grok 3"
+"#,
+        )
+        .unwrap();
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(
+            catalog
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["grok-4", "grok-3"]
+        );
+        assert!(
+            view.toasts.is_empty(),
+            "successful reload without duplicates must not toast: {:?}",
+            view.toasts
+        );
+    }
+
+    #[tokio::test]
+    async fn model_unknown_id_toasts_unknown_model() {
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut catalog = fallback_catalog("grok-4");
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("nope".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(view.toasts, vec!["unknown model".to_string()]);
+        assert_eq!(status.model, "grok-4");
+        assert!(view.model.is_none());
+    }
+
+    #[tokio::test]
+    async fn model_busy_toasts_busy() {
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut catalog = ModelCatalogLoad {
+            entries: vec![
+                ModelCatalogEntry {
+                    id: "grok-4".into(),
+                    name: "grok-4".into(),
+                    context_window: None,
+                    max_completion_tokens: None,
+                },
+                ModelCatalogEntry {
+                    id: "grok-3".into(),
+                    name: "grok-3".into(),
+                    context_window: None,
+                    max_completion_tokens: None,
+                },
+            ],
+            warnings: Vec::new(),
+        };
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        let queue = PromptQueueView {
+            running_prompt_id: Some("turn-1".into()),
+            queued: vec![],
+        };
+        handle_model_command(
+            &handle,
+            Some("grok-3".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(view.toasts, vec!["busy".to_string()]);
+        assert_eq!(status.model, "grok-4");
+        assert!(view.model.is_none());
+    }
+
+    #[test]
+    fn model_missing_catalog_is_current_only_no_toast() {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::config::config_path(home.path());
+        let mut catalog = fallback_catalog("grok-4");
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].id, "grok-4");
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[test]
+    fn model_bad_toml_keeps_last_catalog_and_toasts() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-3"
+"#,
+        );
+        let mut catalog = load_model_catalog(&path, "grok-4").unwrap();
+        assert_eq!(catalog.entries.len(), 2);
+        std::fs::write(&path, "[[[ not toml").unwrap();
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(
+            catalog.entries.len(),
+            2,
+            "bad toml must keep last good catalog"
+        );
+        assert_eq!(view.toasts, vec!["config.toml: invalid TOML".to_string()]);
+    }
+
+    #[test]
+    fn model_duplicate_warning_toasts_once() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-4"
+name = "Grok 4 last"
+"#,
+        );
+        let mut catalog = fallback_catalog("grok-4");
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].name, "Grok 4 last");
+        assert_eq!(view.toasts, vec!["duplicate model id: grok-4".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn model_switch_updates_status_snapshot_and_footer() {
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SetModel {
+                    model,
+                    context_window,
+                    max_completion_tokens,
+                    respond_to,
+                } = cmd
+                {
+                    assert_eq!(model, "grok-3");
+                    assert_eq!(context_window, Some(128_000));
+                    assert_eq!(max_completion_tokens, Some(4096));
+                    let _ = respond_to.send(Ok(()));
+                }
+            }
+        });
+        let mut catalog = ModelCatalogLoad {
+            entries: vec![
+                ModelCatalogEntry {
+                    id: "grok-4".into(),
+                    name: "Grok 4".into(),
+                    context_window: Some(256_000),
+                    max_completion_tokens: Some(8192),
+                },
+                ModelCatalogEntry {
+                    id: "grok-3".into(),
+                    name: "Grok 3".into(),
+                    context_window: Some(128_000),
+                    max_completion_tokens: Some(4096),
+                },
+            ],
+            warnings: Vec::new(),
+        };
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        view.overlay = Some(model_overlay_from(&catalog, "grok-4"));
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("grok-3".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(status.model, "grok-3");
+        assert_eq!(status.context_window, 128_000);
+        assert_eq!(view.model.as_deref(), Some("grok-3"));
+        assert_eq!(view.context_window, Some(128_000));
+        assert!(view.overlay.is_none(), "successful switch closes the card");
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[tokio::test]
+    async fn null_view_model_lists_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-3"
+"#,
+        );
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let mut catalog = fallback_catalog("grok-4");
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::null();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            Some(path.as_path()),
+            &mut catalog,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert!(
+            view.systems.iter().any(|line| line.contains("› grok-4")),
+            "{:?}",
+            view.systems
+        );
+        assert!(
+            view.systems.iter().any(|line| line.contains("grok-3")),
+            "{:?}",
+            view.systems
+        );
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[test]
+    fn rename_overlay_prefills_picker_title_or_first_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"schema_version":2}"#,
+                "\n",
+                r#"{"type":"system","content":"sys"}"#,
+                "\n",
+                r#"{"type":"user","content":"hello"}"#,
+                "\n",
+                r#"{"type":"session_meta","title":"Renamed","manual":true}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let overlay = rename_overlay_from(&path, &[]);
+        assert_eq!(overlay.buffer, "Renamed");
+        assert_eq!(overlay.cursor, "Renamed".len());
+
+        let missing = dir.path().join("missing.jsonl");
+        let overlay =
+            rename_overlay_from(&missing, &[ConversationItem::user("first user in memory")]);
+        assert_eq!(overlay.buffer, "first user in memory");
+        assert_eq!(overlay.cursor, "first user in memory".len());
+
+        let env = ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let overlay = rename_overlay_from(
+            &missing,
+            &[
+                ConversationItem::system("sys"),
+                env,
+                ConversationItem::user("real prompt"),
+            ],
+        );
+        assert_eq!(overlay.buffer, "real prompt");
+        assert_eq!(overlay.cursor, "real prompt".len());
+    }
+
+    #[test]
+    fn status_overlay_formats_used_tokens_and_always_approve() {
+        let overlay = status_overlay_from(
+            "grok-4",
+            true,
+            false,
+            Some(12_000),
+            256_000,
+            85,
+            "sess-uuid",
+            Path::new("/tmp/work"),
+            None,
+            "not a url https://user:secret@api.example.com/v1",
+        );
+        assert_eq!(overlay.lines[1].1, "always-approve");
+        assert_eq!(overlay.lines[2].1, "12K / 256K (compact 85%)");
+        assert_eq!(overlay.lines[5].1, "not a url https://api.example.com/v1");
+        let blob = overlay
+            .lines
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect::<String>();
+        assert!(!blob.contains("secret"), "{blob}");
+    }
+
+    #[test]
+    fn begin_next_turn_clock_only_when_prompts_are_queued() {
+        let stale = PromptQueueView {
+            running_prompt_id: Some("ended".into()),
+            queued: vec![],
+        };
+        assert!(!should_begin_turn_after_ended(&stale));
+        assert!(stale.busy());
+
+        let queued = PromptQueueView {
+            running_prompt_id: Some("ended".into()),
+            queued: vec![QueuedPromptView {
+                prompt_id: "next".into(),
+                preview: "next".into(),
+                text: "next".into(),
+                kind: QueuedKind::Prompt,
+            }],
+        };
+        assert!(should_begin_turn_after_ended(&queued));
+    }
+
+    #[test]
+    fn reject_compact_message_matches_actor() {
+        assert_eq!(reject_compact_message(true), "compact is already running");
+        assert_eq!(
+            reject_compact_message(false),
+            "a turn or queued prompt is already pending"
+        );
+    }
+
+    #[test]
+    fn session_busy_includes_in_flight_compact() {
+        let queue = PromptQueueView::default();
+        let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
+        let idle_rewind: Option<oneshot::Receiver<RewindReport>> = None;
+        assert!(!session_busy(&queue, &idle_compact, &idle_rewind));
+
+        let (_tx, rx) = oneshot::channel();
+        assert!(session_busy(&queue, &Some(rx), &idle_rewind));
+    }
+
+    #[test]
+    fn rewind_picks_skip_environment_context() {
+        let env = ConversationItem::user(format!(
+            "{}\n<cwd>/repo</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let items = vec![
+            ConversationItem::system("sys"),
+            env,
+            ConversationItem::indexed_user("first turn", 1),
+            ConversationItem::indexed_user("second turn", 2),
+        ];
+        assert_eq!(
+            rewind_picks_from_items(&items),
+            vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "second turn".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rewind_picks_skip_session_meta() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("first turn", 1),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Fix picker wrap".into()),
+                manual: true,
+            }),
+            ConversationItem::indexed_user("second turn", 2),
+        ];
+        assert_eq!(
+            rewind_picks_from_items(&items),
+            vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "second turn".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rewind_picks_use_indexed_user_previews_and_skip_unindexed() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("ignored"),
+            ConversationItem::indexed_user("first turn", 1),
+            ConversationItem::indexed_user("  \nlatest turn\nmore", 2),
+        ];
+        assert_eq!(
+            rewind_picks_from_items(&items),
+            vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "latest turn".into(),
+                },
+            ]
+        );
+        assert_eq!(rewind_preview(""), "(no preview)");
+        assert_eq!(rewind_preview("   \n  "), "(no preview)");
+        let long = "x".repeat(80);
+        let preview = rewind_preview(&long);
+        assert!(preview.ends_with('\u{2026}'));
+        assert_eq!(preview.chars().count(), 60);
+    }
+
+    #[test]
+    fn session_busy_includes_in_flight_rewind() {
+        let queue = PromptQueueView::default();
+        let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
+        let (_tx, rx) = oneshot::channel::<RewindReport>();
+        assert!(session_busy(&queue, &idle_compact, &Some(rx)));
+    }
+
+    fn unused_sampler_config() -> SamplerConfig {
+        SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: "grok-4".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            provider_scope: derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "grok-4",
+                "https://example.invalid/v1",
+            )
+            .unwrap(),
+        }
+    }
+
+    fn write_resume_jsonl(path: &Path) {
+        std::fs::write(path, "{\"type\":\"system\",\"content\":\"sys\"}\n").unwrap();
+    }
+
+    fn empty_config_wiring(cwd: &Path) -> SessionWiring {
+        let cfg = load_config(
+            &Cli::try_parse_from(["nanobuild"]).unwrap(),
+            &EnvSnapshot {
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let policy = session_policy_from_app_config(&cfg, cwd).unwrap();
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ))
+        .with_policy(policy)
+    }
+
+    fn assert_empty_config_policy(handle: &SessionHandle) {
+        let policy = handle.policy();
+        let cwd = handle.cwd();
+        assert!(policy.enforce_workspace_boundary);
+        assert!(policy.bash_verdict().is_none());
+        assert!(policy
+            .policy
+            .evaluate(&ToolAccess::Bash("echo hi".into()), &cwd)
+            .is_none());
+        assert!(matches!(
+            policy
+                .policy
+                .evaluate(&ToolAccess::Read(Some(cwd.join(".env"))), &cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn replace_session_keeps_empty_config_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let wiring = empty_config_wiring(dir.path());
+        let (permission, mut asks_rx) = InteractivePermission::pair();
+        let mut handle = AgentHost::new_session_with_max_turns(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission.clone(),
+            Some(resume),
+            None,
+            wiring.clone(),
+        )
+        .await
+        .unwrap();
+        let mut events = handle.subscribe().unwrap();
+        assert_empty_config_policy(&handle);
+
+        let next_resume = dir.path().join("cleared.jsonl");
+        write_resume_jsonl(&next_resume);
+        let factory = host_session_factory(
+            handle.cwd(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission.clone(),
+            None,
+            wiring.clone(),
+        );
+        let prepared = factory(Some(next_resume))
+            .await
+            .expect("prepare replacement");
+        let mut queue = PromptQueueView::default();
+        let mut active_ask = None;
+        let mut cancel_ack = None;
+        let mut compact_rx = None;
+        let mut rewind_rx = None;
+        let mut mcp_rx = None;
+        let mut mcp_cache = handle.mcp_status();
+        let mut skills_rx = None;
+        let mut skill_toggle_rx = None;
+        let mut skills_cache = handle.skills_status();
+        let mut overlays = McpsSkillsUi::default();
+        let mut delete_rx = None;
+        let mut pending_line = None;
+        let mut pending_rewind = None;
+        let mut after_cancel = AfterCancel::None;
+        let mut view = NullView::default();
+        install_prepared_session(
+            &mut handle,
+            &mut events,
+            &mut asks_rx,
+            &mut queue,
+            &mut active_ask,
+            &mut cancel_ack,
+            &mut compact_rx,
+            &mut rewind_rx,
+            &mut mcp_rx,
+            &mut mcp_cache,
+            &mut skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills_cache,
+            &mut overlays,
+            &mut delete_rx,
+            &mut pending_line,
+            &mut pending_rewind,
+            &mut after_cancel,
+            &mut view,
+            prepared,
+            None,
+        );
+        assert_empty_config_policy(&handle);
+        handle.send(SessionCommand::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn run_session_ui_with_input_threads_empty_config_wiring_through_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let wiring = empty_config_wiring(dir.path());
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+        let ui = tokio::spawn(run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission,
+            asks_rx,
+            Some(resume),
+            None,
+            Some(input_rx),
+            wiring,
+        ));
+        let code = exit_ui_after_session_replace(input_tx, ui).await;
+        assert_eq!(code, 0);
+    }
+}

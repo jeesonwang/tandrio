@@ -1,0 +1,315 @@
+use std::time::Duration;
+
+use crate::permission_ui::PermissionAsk;
+use crate::tui::SystemKind;
+use crate::ui::{InputEvent, SessionView};
+use shell::{SessionCommand, SessionHandle};
+use tokio::sync::oneshot;
+use tools::PermissionDecision;
+
+use super::overlay_build::{
+    open_session_picker, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
+};
+use super::runtime::{AfterCancel, SessionRuntime};
+use super::session_ops::{
+    cancellable_busy, delete_pending, dismiss_delete_overlay, handle_exit, reject_rewind_message,
+    remember_exit_after_cancel, request_cancel, request_session_replace, session_busy,
+    session_is_empty, start_delete, start_rewind, SessionReplacePhase, SessionReplaceRequest,
+};
+use super::UiOperation;
+
+pub(crate) fn handle_ctrl_c(
+    handle: &SessionHandle,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    turn_running: bool,
+) -> Option<i32> {
+    if cancel_ack.is_some() {
+        return Some(1);
+    }
+    let had_ask = if let Some(ask) = active_ask.take() {
+        let _ = ask.reply.send(PermissionDecision::Cancelled);
+        true
+    } else {
+        false
+    };
+    if had_ask || turn_running {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            respond_to: tx,
+        });
+        *cancel_ack = Some(rx);
+    }
+    None
+}
+
+impl SessionRuntime {
+    pub(crate) async fn dispatch_input(
+        &mut self,
+        input: InputEvent,
+        view: &mut dyn SessionView,
+    ) -> Option<i32> {
+        match input {
+            InputEvent::Line(line) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast("session operation in progress", Duration::from_secs(2));
+                    return None;
+                }
+                self.handle_line(line, view).await
+            }
+            InputEvent::RewindConfirm { target } => {
+                self.pending_rewind = None;
+                view.set_rewind_overlay(None);
+                if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
+                    view.system(
+                        reject_rewind_message(self.rewind_rx.is_some()),
+                        SystemKind::Error,
+                    );
+                    return None;
+                }
+                start_rewind(&self.handle, Some(target), &mut self.rewind_rx);
+                None
+            }
+            InputEvent::RewindCancel => {
+                self.pending_rewind = None;
+                view.set_rewind_overlay(None);
+                None
+            }
+            InputEvent::DeleteConfirm => {
+                self.delete_overlay_open = false;
+                view.set_delete_overlay(None);
+                self.overlays.close(view);
+                if self.rewind_rx.is_some() {
+                    view.system("cannot delete while rewind is running", SystemKind::Error);
+                    return None;
+                }
+                if self.delete_rx.is_some() {
+                    view.toast("delete already in progress", Duration::from_secs(2));
+                    return None;
+                }
+                if cancellable_busy(&self.queue, &self.compact_rx) {
+                    request_cancel(&self.handle, &mut self.cancel_ack);
+                    self.after_cancel = AfterCancel::Delete;
+                    if self.queue.busy() {
+                        view.set_cancelling();
+                    }
+                } else {
+                    start_delete(&self.handle, &mut self.delete_rx);
+                }
+                None
+            }
+            InputEvent::DeleteCancel => {
+                self.delete_overlay_open = false;
+                view.set_delete_overlay(None);
+                None
+            }
+            InputEvent::DeleteListedSession(path) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast("session operation in progress", Duration::from_secs(2));
+                    return None;
+                }
+                if path == self.handle.session_path() {
+                    view.toast("already on this session", Duration::from_secs(2));
+                    return None;
+                }
+                match chat::remove_session_artifacts(&path).await {
+                    Ok(()) => {
+                        view.toast("session deleted", Duration::from_secs(2));
+                        open_session_picker(view, &self.handle.session_path());
+                    }
+                    Err(err) => view.system(&err.to_string(), SystemKind::Error),
+                }
+                None
+            }
+            InputEvent::ResumeSession(path) => {
+                view.set_session_picker(None);
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast("session operation in progress", Duration::from_secs(2));
+                    return None;
+                }
+                if path == self.handle.session_path() {
+                    view.toast("already on this session", Duration::from_secs(2));
+                    return None;
+                }
+                let abandon_path = session_is_empty(&self.handle)
+                    .await
+                    .then(|| self.handle.session_path());
+                request_session_replace(
+                    SessionReplaceRequest {
+                        operation: UiOperation::LoadingSession,
+                        resume_path: Some(path),
+                        abandon_path,
+                    },
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &mut self.cancel_ack,
+                    &mut self.replace_phase,
+                    &self.factory,
+                    &mut self.overlays,
+                    view,
+                );
+                None
+            }
+            InputEvent::McpsReconnect { server } => {
+                start_mcp_reconnect(
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &mut self.mcp_rx,
+                    &self.overlays,
+                    view,
+                    server,
+                );
+                None
+            }
+            InputEvent::SkillsReload => {
+                start_skills_reload(
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &mut self.skills_rx,
+                    &self.overlays,
+                    view,
+                );
+                None
+            }
+            InputEvent::SkillsToggle { name } => {
+                toggle_skill_enabled(
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &self.skills_rx,
+                    &mut self.skill_toggle_rx,
+                    &mut self.skills_cache,
+                    &mut self.overlays,
+                    self.config_path.as_deref(),
+                    self.skill_user_dir.as_deref(),
+                    self.skill_home.as_deref(),
+                    view,
+                    name,
+                );
+                None
+            }
+            InputEvent::QueueRemove(prompt_id) => {
+                self.handle.queue_remove(prompt_id);
+                None
+            }
+            InputEvent::QueueReorder { prompt_id, delta } => {
+                self.handle.queue_reorder(prompt_id, delta);
+                None
+            }
+            InputEvent::QueueTake(prompt_id) => {
+                let had_draft = !view.input_is_empty();
+                if let Ok(Some(text)) = self.handle.queue_take(prompt_id).await {
+                    view.set_input(&text);
+                    if had_draft {
+                        view.toast("replaced draft", Duration::from_secs(2));
+                    }
+                    let _ = view.set_queue_pane(None);
+                }
+                None
+            }
+            InputEvent::QueueSendNow(prompt_id) => {
+                self.handle.queue_send_now(prompt_id);
+                let _ = view.set_queue_pane(None);
+                None
+            }
+            InputEvent::CtrlC => {
+                if self.pending_rewind.take().is_some() {
+                    view.set_rewind_overlay(None);
+                    return None;
+                }
+                if self.active_ask.is_some() {
+                    dismiss_delete_overlay(&mut self.delete_overlay_open, view);
+                } else if std::mem::take(&mut self.delete_overlay_open) {
+                    view.set_delete_overlay(None);
+                    return None;
+                }
+                if matches!(self.after_cancel, AfterCancel::Delete) {
+                    self.after_cancel = AfterCancel::None;
+                    return None;
+                }
+                if self.delete_rx.is_some() {
+                    return None;
+                }
+                if self.rewind_rx.is_some() {
+                    view.toast("rewind cannot be stopped", Duration::from_secs(2));
+                    return None;
+                }
+                if matches!(
+                    self.replace_phase,
+                    Some(SessionReplacePhase::Creating { .. })
+                ) {
+                    return None;
+                }
+                let had_ask = self.active_ask.is_some();
+                let connecting = self.handle.extension_snapshot().in_flight.is_some();
+                let extension_busy =
+                    connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
+                let busy =
+                    cancellable_busy(&self.queue, &self.compact_rx) || had_ask || extension_busy;
+                if !busy && !view.input_is_empty() {
+                    view.clear_input();
+                } else if let Some(code) = handle_ctrl_c(
+                    &self.handle,
+                    &mut self.active_ask,
+                    &mut self.cancel_ack,
+                    cancellable_busy(&self.queue, &self.compact_rx) || extension_busy,
+                ) {
+                    return Some(code);
+                } else {
+                    if had_ask {
+                        view.set_permission_ask(None);
+                    }
+                    if had_ask || self.queue.busy() {
+                        view.set_cancelling();
+                    }
+                }
+                None
+            }
+            InputEvent::Eof => {
+                if self.rewind_rx.is_some() {
+                    remember_exit_after_cancel(&mut self.after_cancel, 0);
+                    return None;
+                }
+                if delete_pending(&self.delete_rx, &self.after_cancel) {
+                    return None;
+                }
+                handle_exit(
+                    &self.handle,
+                    cancellable_busy(&self.queue, &self.compact_rx),
+                )
+                .await;
+                Some(0)
+            }
+            InputEvent::Error(message) => {
+                view.system(&message, SystemKind::Error);
+                if self.rewind_rx.is_some() {
+                    remember_exit_after_cancel(&mut self.after_cancel, 1);
+                    return None;
+                }
+                if delete_pending(&self.delete_rx, &self.after_cancel) {
+                    return None;
+                }
+                handle_exit(
+                    &self.handle,
+                    cancellable_busy(&self.queue, &self.compact_rx),
+                )
+                .await;
+                Some(1)
+            }
+        }
+    }
+}
