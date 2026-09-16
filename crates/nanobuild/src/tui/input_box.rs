@@ -99,6 +99,9 @@ impl InputBox {
         let ch_str = ch.to_string();
         if let Some(idx) = self.file_ref_grows_with_insert(at, &ch_str) {
             self.buffer.insert(at, ch);
+            // Shift later chips first while this one still has end == at, so T1's
+            // helper does not grow it; then extend the current FileRef.
+            shift_elements_insert(&mut self.elements, at, n);
             self.elements[idx].end += n;
         } else {
             self.buffer.insert(at, ch);
@@ -129,6 +132,9 @@ impl InputBox {
         let n = filtered.len();
         if let Some(idx) = self.file_ref_grows_with_insert(at, &filtered) {
             self.buffer.insert_str(at, &filtered);
+            // Shift later chips first while this one still has end == at, so T1's
+            // helper does not grow it; then extend the current FileRef.
+            shift_elements_insert(&mut self.elements, at, n);
             self.elements[idx].end += n;
         } else {
             self.buffer.insert_str(at, &filtered);
@@ -1582,6 +1588,29 @@ mod tests {
             box_.buffer(),
             "",
             "completed chip with range still deletes as one token"
+        );
+    }
+
+    #[test]
+    fn growing_range_on_first_file_ref_shifts_later_elements() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@a.rs");
+        box_.complete_mention("a.rs");
+        box_.insert(' ');
+        box_.insert_str("@b.rs");
+        box_.complete_mention("b.rs");
+        box_.move_home();
+        for _ in 0.."@a.rs".len() {
+            box_.move_right();
+        }
+        box_.insert_str(":2");
+        assert_eq!(box_.buffer(), "@a.rs:2 @b.rs");
+        assert_eq!(
+            box_.file_ref_ranges(),
+            vec![
+                (0, "@a.rs:2".len()),
+                ("@a.rs:2 ".len(), box_.buffer().len())
+            ]
         );
     }
 }
