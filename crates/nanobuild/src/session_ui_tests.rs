@@ -13,6 +13,7 @@ use crate::session_ui::{
     SessionPickerEntry, SkillsOverlay, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
+use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use mcp::{McpServerInfo, McpServerStatus};
@@ -153,8 +154,14 @@ impl SessionView for RecordingView {
         self.inner.set_rewind_overlay(overlay);
     }
     fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
-        *self.delete_overlay.lock().expect("delete_overlay") = overlay.clone();
-        self.inner.set_delete_overlay(overlay);
+        match overlay {
+            Some(_) => {
+                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Delete));
+            }
+            None => {
+                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Delete));
+            }
+        }
     }
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
@@ -234,6 +241,49 @@ impl SessionView for RecordingView {
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         self.inner.set_skill_slash_entries(entries);
+    }
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        match cmd {
+            OverlayCommand::Open(OverlayOpen::Delete) => {
+                *self.delete_overlay.lock().expect("delete_overlay") =
+                    Some(DeleteOverlay::confirm());
+                OverlayAck::Unhosted
+            }
+            OverlayCommand::Open(OverlayOpen::Resume { entries }) => {
+                self.session_pickers
+                    .lock()
+                    .expect("session_pickers")
+                    .push(Some(entries));
+                OverlayAck::Unhosted
+            }
+            OverlayCommand::Refresh(OverlayRefresh::Resume { entries }) => {
+                self.session_pickers
+                    .lock()
+                    .expect("session_pickers")
+                    .push(Some(entries));
+                OverlayAck::Hosted
+            }
+            OverlayCommand::Close(OverlayKind::Resume) => {
+                self.session_pickers
+                    .lock()
+                    .expect("session_pickers")
+                    .push(None);
+                OverlayAck::Hosted
+            }
+            OverlayCommand::Close(OverlayKind::Delete) => {
+                *self.delete_overlay.lock().expect("delete_overlay") = None;
+                OverlayAck::Unhosted
+            }
+            OverlayCommand::CloseAll => {
+                *self.delete_overlay.lock().expect("delete_overlay") = None;
+                self.session_pickers
+                    .lock()
+                    .expect("session_pickers")
+                    .push(None);
+                OverlayAck::Unhosted
+            }
+            other => self.inner.overlay(other),
+        }
     }
 }
 

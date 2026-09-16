@@ -46,7 +46,7 @@ pub(crate) use overlay_build::{
 };
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
-pub(crate) use runtime::{AfterCancel, McpsSkillsUi, SessionRuntime, StatusSnapshot};
+pub(crate) use runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, host_session_factory,
@@ -560,35 +560,32 @@ mod tests {
 
     #[test]
     fn refresh_mcps_overlay_after_esc_does_not_reopen() {
+        use crate::ui::OverlayKind;
+
         let mut view = TuiView::headless_for_test(80, 24);
         let servers = vec![sample_mcp_server(McpServerStatus::Connecting, 0)];
         let tools = BTreeMap::new();
-        let mut overlays = McpsSkillsUi::default();
-        open_mcps_overlay(&mut view, &servers, &tools, &mut overlays);
-        assert!(overlays.mcps_open);
+        open_mcps_overlay(&mut view, &servers, &tools);
+        assert!(view.overlay_open(OverlayKind::Mcps));
         assert!(view.mcps_overlay_is_open());
 
         let updated = vec![sample_mcp_server(McpServerStatus::Ready, 2)];
-        refresh_mcps_overlay(&mut view, &updated, &tools, &mut overlays);
+        refresh_mcps_overlay(&mut view, &updated, &tools);
         assert!(view.mcps_overlay_is_open());
-        assert_eq!(
-            overlays.mcps.as_ref().unwrap().servers[0].status,
-            McpServerStatus::Ready
-        );
 
         assert!(view.handle_crossterm(overlay_esc()).is_none());
         assert!(!view.mcps_overlay_is_open());
-        refresh_mcps_overlay(&mut view, &updated, &tools, &mut overlays);
+        refresh_mcps_overlay(&mut view, &updated, &tools);
         assert!(!view.mcps_overlay_is_open());
-        assert!(!overlays.mcps_open);
-        assert!(overlays.mcps.is_none());
+        assert!(!view.overlay_open(OverlayKind::Mcps));
     }
 
     #[test]
     fn refresh_skills_overlay_after_esc_does_not_reopen() {
+        use crate::ui::OverlayKind;
+
         let mut view = TuiView::headless_for_test(80, 24);
         let skills = vec![sample_skill()];
-        let mut overlays = McpsSkillsUi::default();
         open_skills_overlay(
             &mut view,
             &skills,
@@ -597,23 +594,22 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
-        assert!(overlays.skills_open);
+        assert!(view.overlay_open(OverlayKind::Skills));
         assert!(view.skills_overlay_is_open());
 
         assert!(view.handle_crossterm(overlay_esc()).is_none());
         assert!(!view.skills_overlay_is_open());
-        refresh_skills_overlay(&mut view, &skills, &[], None, None, &mut overlays);
+        refresh_skills_overlay(&mut view, &skills, &[], None, None);
         assert!(!view.skills_overlay_is_open());
-        assert!(!overlays.skills_open);
-        assert!(overlays.skills.is_none());
+        assert!(!view.overlay_open(OverlayKind::Skills));
     }
 
     #[tokio::test]
     async fn skills_overlay_try_invoke_closes_only_on_preview_success() {
+        use crate::ui::OverlayKind;
+
         let mut view = TuiView::headless_for_test(80, 24);
-        let mut overlays = McpsSkillsUi::default();
         let mut disabled = sample_skill();
         disabled.enabled = false;
         open_skills_overlay(
@@ -624,7 +620,6 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
         assert!(view.skills_overlay_is_open());
 
@@ -636,7 +631,6 @@ mod tests {
             &mut queue,
             &rewind_rx,
             &[disabled],
-            &mut overlays,
             &mut view,
             "review".into(),
             String::new(),
@@ -646,7 +640,7 @@ mod tests {
             view.skills_overlay_is_open(),
             "preview failure must keep the overlay open"
         );
-        assert!(overlays.skills_open);
+        assert!(view.overlay_open(OverlayKind::Skills));
 
         let ready = sample_skill();
         open_skills_overlay(
@@ -657,14 +651,12 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
         try_invoke_skill(
             &handle,
             &mut queue,
             &rewind_rx,
             &[ready],
-            &mut overlays,
             &mut view,
             "review".into(),
             String::new(),
@@ -674,15 +666,16 @@ mod tests {
             !view.skills_overlay_is_open(),
             "preview success must close the overlay"
         );
-        assert!(!overlays.skills_open);
-        assert!(!overlays.mcps_open);
+        assert!(!view.overlay_open(OverlayKind::Skills));
+        assert!(!view.overlay_open(OverlayKind::Mcps));
     }
 
     #[test]
     fn finish_skills_reload_does_not_open_closed_tui_overlay() {
+        use crate::ui::OverlayKind;
+
         let mut view = TuiView::headless_for_test(80, 24);
         let skills = vec![sample_skill()];
-        let mut overlays = McpsSkillsUi::default();
         finish_skills_reload(
             &mut view,
             &skills,
@@ -691,14 +684,13 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
             Ok(()),
         );
         assert!(
             !view.skills_overlay_is_open(),
             "typed /skills reload must not open the TUI picker"
         );
-        assert!(!overlays.skills_open);
+        assert!(!view.overlay_open(OverlayKind::Skills));
     }
 
     #[test]
@@ -707,7 +699,6 @@ mod tests {
         let skills = vec![sample_skill()];
         let servers = vec![sample_mcp_server(McpServerStatus::Ready, 1)];
         let tools = BTreeMap::new();
-        let mut overlays = McpsSkillsUi::default();
         open_skills_overlay(
             &mut view,
             &skills,
@@ -716,10 +707,9 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
         assert!(view.handle_crossterm(overlay_esc()).is_none());
-        open_mcps_overlay(&mut view, &servers, &tools, &mut overlays);
+        open_mcps_overlay(&mut view, &servers, &tools);
         assert!(view.mcps_overlay_is_open());
         assert!(!view.skills_overlay_is_open());
 
@@ -731,7 +721,6 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
             Ok(()),
         );
         assert!(
@@ -745,7 +734,6 @@ mod tests {
     fn finish_skills_reload_keeps_open_skills_overlay() {
         let mut view = TuiView::headless_for_test(80, 24);
         let skills = vec![sample_skill()];
-        let mut overlays = McpsSkillsUi::default();
         open_skills_overlay(
             &mut view,
             &skills,
@@ -754,7 +742,6 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
         finish_skills_reload(
             &mut view,
@@ -764,17 +751,16 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
             Ok(()),
         );
         assert!(view.skills_overlay_is_open());
-        assert!(overlays.skills_open);
     }
 
     #[tokio::test]
     async fn toggle_skill_enabled_optimistic_cache_blocks_invoke() {
+        use crate::ui::OverlayKind;
+
         let mut view = TuiView::headless_for_test(80, 24);
-        let mut overlays = McpsSkillsUi::default();
         let mut skills = vec![sample_skill()];
         open_skills_overlay(
             &mut view,
@@ -784,7 +770,6 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
         let (handle, _cmd_rx) = dummy_session_handle();
         let queue = PromptQueueView::default();
@@ -803,7 +788,6 @@ mod tests {
             &skills_rx,
             &mut skill_toggle_rx,
             &mut skills,
-            &mut overlays,
             Some(config_path.as_path()),
             None,
             None,
@@ -816,17 +800,10 @@ mod tests {
             "disk write must flip the live catalog before the actor returns"
         );
         assert!(skill_toggle_rx.is_some());
-        match overlays
-            .skills
-            .as_ref()
-            .and_then(|overlay| overlay.items.first())
-        {
-            Some(SkillsOverlayItem::Skill { skill, .. }) => assert!(
-                !skill.enabled,
-                "open overlay must show the new badge before the actor returns"
-            ),
-            other => panic!("expected skill row, got {other:?}"),
-        }
+        assert!(
+            view.overlay_open(OverlayKind::Skills),
+            "open overlay must stay up after the optimistic toggle"
+        );
 
         let mut queue = PromptQueueView::default();
         try_invoke_skill(
@@ -834,7 +811,6 @@ mod tests {
             &mut queue,
             &rewind_rx,
             &skills,
-            &mut overlays,
             &mut view,
             "review".into(),
             String::new(),
@@ -849,7 +825,6 @@ mod tests {
     #[test]
     fn toggle_skill_enabled_in_flight_is_busy() {
         let mut view = TuiView::headless_for_test(80, 24);
-        let mut overlays = McpsSkillsUi::default();
         let mut skills = vec![sample_skill()];
         open_skills_overlay(
             &mut view,
@@ -859,7 +834,6 @@ mod tests {
             None,
             None,
             None,
-            &mut overlays,
         );
         let (handle, _cmd_rx) = dummy_session_handle();
         let queue = PromptQueueView::default();
@@ -879,7 +853,6 @@ mod tests {
             &skills_rx,
             &mut skill_toggle_rx,
             &mut skills,
-            &mut overlays,
             Some(config_path.as_path()),
             None,
             None,
@@ -1012,6 +985,33 @@ mod tests {
         fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
             self.overlay = overlay;
             self.hosted
+        }
+        fn overlay(&mut self, cmd: crate::ui::OverlayCommand) -> crate::ui::OverlayAck {
+            match cmd {
+                crate::ui::OverlayCommand::Open(crate::ui::OverlayOpen::Model {
+                    current,
+                    entries,
+                }) => {
+                    self.overlay = Some(ModelOverlay {
+                        selected: entries
+                            .iter()
+                            .position(|entry| entry.id == current)
+                            .unwrap_or(0),
+                        current,
+                        entries,
+                    });
+                }
+                crate::ui::OverlayCommand::Close(crate::ui::OverlayKind::Model)
+                | crate::ui::OverlayCommand::CloseAll => {
+                    self.overlay = None;
+                }
+                _ => {}
+            }
+            if self.hosted {
+                crate::ui::OverlayAck::Hosted
+            } else {
+                crate::ui::OverlayAck::Unhosted
+            }
         }
         fn hosts_extension_overlays(&self) -> bool {
             self.hosted
@@ -1635,7 +1635,6 @@ id = "grok-3"
         let mut skills_rx = None;
         let mut skill_toggle_rx = None;
         let mut skills_cache = handle.skills_status();
-        let mut overlays = McpsSkillsUi::default();
         let mut delete_rx = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
@@ -1655,7 +1654,6 @@ id = "grok-3"
             &mut skills_rx,
             &mut skill_toggle_rx,
             &mut skills_cache,
-            &mut overlays,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,

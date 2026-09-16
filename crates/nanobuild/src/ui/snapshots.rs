@@ -84,6 +84,8 @@ pub struct McpsOverlayRow {
     pub tools: Vec<String>,
 }
 
+pub type McpsServerSnapshot = McpsOverlayRow;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpsOverlay {
     pub servers: Vec<McpsOverlayRow>,

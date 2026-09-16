@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -64,14 +64,14 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    fmt_tokens, help_modal_sections, render_footer, render_header,
-    shorten_cwd, slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint,
-    EntryId, Focus, HeaderPresentation, HelpRow, InputBox, LineStyle, PaintedLine, ScrollAnchor,
-    SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame,
-    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
-    ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
-    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK,
-    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    fmt_tokens, help_modal_sections, render_footer, render_header, shorten_cwd, slash_ghost,
+    slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
+    HeaderPresentation, HelpRow, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
+    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame, ToolLineBg,
+    ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR,
+    ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
+    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG,
+    TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -82,8 +82,9 @@ use crate::extensions_ui::{
 use crate::session_ui::{QueuedKind, QueuedPromptView};
 use crate::ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
-    PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay,
-    SkillsOverlayItem, StatusOverlay, UiOperation,
+    OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh, PromptQueueView,
+    QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay, SkillsOverlayItem,
+    StatusOverlay, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -4931,6 +4932,15 @@ impl TuiView {
     }
 }
 
+fn overlay_skills_item_key(item: &SkillsOverlayItem) -> String {
+    match item {
+        SkillsOverlayItem::Skill { skill, .. } => format!("s:{}", skill.name),
+        SkillsOverlayItem::Diagnostic(diagnostic) => {
+            format!("d:{}", diagnostic.path.display())
+        }
+    }
+}
+
 impl SessionView for TuiView {
     fn echo_user(&mut self, text: &str) {
         self.return_to_bottom();
@@ -5516,6 +5526,214 @@ impl SessionView for TuiView {
 
     fn hosts_extension_overlays(&self) -> bool {
         true
+    }
+
+    fn hosts_overlays(&self) -> bool {
+        true
+    }
+
+    fn overlay_open(&self, kind: OverlayKind) -> bool {
+        match kind {
+            OverlayKind::Help => self.help.is_some(),
+            OverlayKind::Resume => self.session_picker.is_some(),
+            OverlayKind::Mcps => self.mcps.is_some(),
+            OverlayKind::Skills => self.skills.is_some(),
+            OverlayKind::Copy => self.copy.is_some(),
+            OverlayKind::Status => self.status.is_some(),
+            OverlayKind::Model => self.model_overlay.is_some(),
+            OverlayKind::Rename => self.rename.is_some(),
+            OverlayKind::Queue => self.queue_pane.is_some(),
+            OverlayKind::Rewind => self.rewind.is_some(),
+            OverlayKind::Delete => self.delete.is_some(),
+        }
+    }
+
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        match cmd {
+            OverlayCommand::Open(open) => match open {
+                OverlayOpen::Help { session_id } => {
+                    self.set_help_overlay(Some(HelpOverlay {
+                        session_id,
+                        selected: 0,
+                    }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Resume { entries } => {
+                    self.set_session_picker(Some(&entries));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Mcps { servers } => {
+                    self.set_mcps_overlay(Some(McpsOverlay {
+                        servers,
+                        selected: 0,
+                        expanded: BTreeSet::new(),
+                    }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Skills { items } => {
+                    self.set_skills_overlay(Some(SkillsOverlay { items, selected: 0 }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Copy { items } => {
+                    self.set_copy_overlay(Some(CopyOverlay { selected: 0, items }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Status { lines } => {
+                    self.set_status_overlay(Some(StatusOverlay { selected: 0, lines }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Model { current, entries } => {
+                    let selected = entries
+                        .iter()
+                        .position(|entry| entry.id == current)
+                        .unwrap_or(0);
+                    self.set_model_overlay(Some(ModelOverlay {
+                        selected,
+                        current,
+                        entries,
+                    }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Rename { initial } => {
+                    let cursor = initial.len();
+                    self.set_rename_overlay(Some(RenameOverlay {
+                        buffer: initial,
+                        cursor,
+                    }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Queue => {
+                    self.set_queue_pane(Some(QueuePane { selected: 0 }));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::RewindPicker { points } => {
+                    self.set_rewind_overlay(RewindOverlay::picker(points));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::RewindConfirm { target, preview } => {
+                    self.set_rewind_overlay(Some(RewindOverlay::confirm(target, preview)));
+                    OverlayAck::Hosted
+                }
+                OverlayOpen::Delete => {
+                    self.set_delete_overlay(Some(DeleteOverlay::confirm()));
+                    OverlayAck::Hosted
+                }
+            },
+            OverlayCommand::Refresh(refresh) => match refresh {
+                OverlayRefresh::Mcps { servers } => {
+                    if self.mcps.is_none() {
+                        return OverlayAck::Hosted;
+                    }
+                    let selected_name = self.mcps.as_ref().and_then(|overlay| {
+                        overlay
+                            .servers
+                            .get(overlay.selected)
+                            .map(|row| row.name.clone())
+                    });
+                    let expanded = self
+                        .mcps
+                        .as_ref()
+                        .map(|overlay| overlay.expanded.clone())
+                        .unwrap_or_default();
+                    let selected = selected_name
+                        .and_then(|name| servers.iter().position(|row| row.name == name))
+                        .unwrap_or(0);
+                    let selected = if servers.is_empty() {
+                        0
+                    } else {
+                        selected.min(servers.len() - 1)
+                    };
+                    let expanded = expanded
+                        .into_iter()
+                        .filter(|name| servers.iter().any(|row| &row.name == name))
+                        .collect();
+                    self.set_mcps_overlay(Some(McpsOverlay {
+                        servers,
+                        selected,
+                        expanded,
+                    }));
+                    OverlayAck::Hosted
+                }
+                OverlayRefresh::Skills { items } => {
+                    if self.skills.is_none() {
+                        return OverlayAck::Hosted;
+                    }
+                    let selected_key = self.skills.as_ref().and_then(|overlay| {
+                        overlay
+                            .items
+                            .get(overlay.selected)
+                            .map(overlay_skills_item_key)
+                    });
+                    let selected = selected_key
+                        .and_then(|key| {
+                            items
+                                .iter()
+                                .position(|item| overlay_skills_item_key(item) == key)
+                        })
+                        .unwrap_or(0);
+                    let selected = if items.is_empty() {
+                        0
+                    } else {
+                        selected.min(items.len() - 1)
+                    };
+                    self.set_skills_overlay(Some(SkillsOverlay { items, selected }));
+                    OverlayAck::Hosted
+                }
+                OverlayRefresh::Resume { entries } => {
+                    if self.session_picker.is_none() {
+                        return OverlayAck::Hosted;
+                    }
+                    self.set_session_picker(Some(&entries));
+                    OverlayAck::Hosted
+                }
+            },
+            OverlayCommand::Close(kind) => {
+                match kind {
+                    OverlayKind::Help => {
+                        let _ = self.set_help_overlay(None);
+                    }
+                    OverlayKind::Resume => self.set_session_picker(None),
+                    OverlayKind::Mcps => {
+                        let _ = self.set_mcps_overlay(None);
+                    }
+                    OverlayKind::Skills => {
+                        let _ = self.set_skills_overlay(None);
+                    }
+                    OverlayKind::Copy => {
+                        let _ = self.set_copy_overlay(None);
+                    }
+                    OverlayKind::Status => {
+                        let _ = self.set_status_overlay(None);
+                    }
+                    OverlayKind::Model => {
+                        let _ = self.set_model_overlay(None);
+                    }
+                    OverlayKind::Rename => {
+                        let _ = self.set_rename_overlay(None);
+                    }
+                    OverlayKind::Queue => {
+                        let _ = self.set_queue_pane(None);
+                    }
+                    OverlayKind::Rewind => self.set_rewind_overlay(None),
+                    OverlayKind::Delete => self.set_delete_overlay(None),
+                }
+                OverlayAck::Hosted
+            }
+            OverlayCommand::CloseAll => {
+                let _ = self.set_help_overlay(None);
+                self.set_session_picker(None);
+                let _ = self.set_mcps_overlay(None);
+                let _ = self.set_skills_overlay(None);
+                let _ = self.set_copy_overlay(None);
+                let _ = self.set_status_overlay(None);
+                let _ = self.set_model_overlay(None);
+                let _ = self.set_rename_overlay(None);
+                let _ = self.set_queue_pane(None);
+                self.set_rewind_overlay(None);
+                self.set_delete_overlay(None);
+                OverlayAck::Hosted
+            }
+        }
     }
 
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
@@ -7738,10 +7956,10 @@ mod tests {
     use crate::session_ui::{
         copy_overlay_from_items, model_overlay_from, status_overlay_from, QueuedKind,
     };
+    use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crate::ui::{
         CopyOverlay, ModelOverlay, QueuePane, RenameOverlay, RewindPick, StatusOverlay,
     };
-    use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -7766,6 +7984,26 @@ mod tests {
             created_at: None,
             git_branch: None,
         }
+    }
+
+    #[test]
+    fn tui_view_hosts_help_overlay_command() {
+        use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen};
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.hosts_overlays());
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "s".into()
+            })),
+            OverlayAck::Hosted
+        );
+        assert!(v.overlay_open(OverlayKind::Help));
+        assert_eq!(
+            v.overlay(OverlayCommand::Close(OverlayKind::Help)),
+            OverlayAck::Hosted
+        );
+        assert!(!v.overlay_open(OverlayKind::Help));
     }
 
     #[test]

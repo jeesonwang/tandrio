@@ -11,14 +11,14 @@ use tokio::sync::mpsc;
 use crate::config::load_model_catalog;
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
-use crate::ui::{InputEvent, PromptQueueView};
+use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, finish_skills_reload, mcp_tools_map, notify_user, refresh_mcps_overlay,
     refresh_skills_overlay, show_rewind_report,
 };
-use super::runtime::{AfterCancel, McpsSkillsUi, SessionRuntime, StatusSnapshot};
+use super::runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
 use super::session_ops::{
     apply_after_cancel, cancellable_busy, clear_replace_ui, delete_pending, dismiss_delete_overlay,
     finish_session_loop, handle_exit, host_session_factory, install_prepared_session,
@@ -164,9 +164,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         skills_rx: None,
         skill_toggle_rx: None,
         skills_cache,
-        overlays: McpsSkillsUi::default(),
         delete_rx: None,
-        delete_overlay_open: false,
+        pending_delete: false,
         pending_rewind: None,
         after_cancel: AfterCancel::None,
         pending_line: None,
@@ -206,7 +205,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
-                dismiss_delete_overlay(&mut rt.delete_overlay_open, view);
+                dismiss_delete_overlay(&mut rt.pending_delete, view);
                 let name = ask.display_name();
                 if let Some(preview) = &ask.preview {
                     view.set_permission_preview(&name, preview);
@@ -229,12 +228,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     {
                         if *epoch == rt.handle.extension_snapshot().epoch {
                             rt.mcp_cache = servers.clone();
-                            if rt.overlays.mcps_open {
+                            if view.overlay_open(OverlayKind::Mcps) {
                                 refresh_mcps_overlay(
                                     view,
                                     &rt.mcp_cache,
                                     &mcp_tools_map(&rt.handle),
-                                    &mut rt.overlays,
                                 );
                             }
                         }
@@ -324,27 +322,27 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if rt.mcp_rx.is_some() => {
                 rt.mcp_rx = None;
                 rt.mcp_cache = rt.handle.mcp_status();
+                let mcps_open = view.overlay_open(OverlayKind::Mcps);
                 match mcp {
                     Some(Ok(Ok(()))) => notify_user(
                         view,
-                        rt.overlays.mcps_open,
+                        mcps_open,
                         "mcp reconnect completed",
                         SystemKind::Info,
                     ),
-                    Some(Ok(Err(err))) => notify_user(view, rt.overlays.mcps_open, &err, SystemKind::Error),
+                    Some(Ok(Err(err))) => notify_user(view, mcps_open, &err, SystemKind::Error),
                     Some(Err(_)) | None => notify_user(
                         view,
-                        rt.overlays.mcps_open,
+                        mcps_open,
                         "mcp reconnect failed",
                         SystemKind::Error,
                     ),
                 }
-                if rt.overlays.mcps_open {
+                if mcps_open {
                     refresh_mcps_overlay(
                         view,
                         &rt.mcp_cache,
                         &mcp_tools_map(&rt.handle),
-                        &mut rt.overlays,
                     );
                 }
             },
@@ -370,7 +368,6 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     dirs::home_dir().as_deref(),
                     rt.skill_user_dir.as_deref(),
                     rt.skill_home.as_deref(),
-                    &mut rt.overlays,
                     result,
                 );
             },
@@ -385,32 +382,33 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     Some(Ok(Ok(()))) => {
                         rt.skills_cache = rt.handle.skills_status();
                         view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
-                        if rt.overlays.skills_open {
+                        if view.overlay_open(OverlayKind::Skills) {
                             refresh_skills_overlay(
                                 view,
                                 &rt.skills_cache,
                                 &rt.handle.skills_diagnostics(),
                                 rt.skill_user_dir.as_deref(),
                                 rt.skill_home.as_deref(),
-                                &mut rt.overlays,
                             );
                         }
                     }
-                    Some(Ok(Err(err))) if err == "busy" => notify_user(
-                        view,
-                        rt.overlays.skills_open,
-                        "saved to config; press r to apply",
-                        SystemKind::Error,
-                    ),
-                    Some(Ok(Err(err))) => {
-                        notify_user(view, rt.overlays.skills_open, &err, SystemKind::Error)
+                    Some(Ok(Err(err))) if err == "busy" => {
+                        let skills_open = view.overlay_open(OverlayKind::Skills);
+                        notify_user(
+                            view,
+                            skills_open,
+                            "saved to config; press r to apply",
+                            SystemKind::Error,
+                        )
                     }
-                    Some(Err(_)) | None => notify_user(
-                        view,
-                        rt.overlays.skills_open,
-                        "skill toggle failed",
-                        SystemKind::Error,
-                    ),
+                    Some(Ok(Err(err))) => {
+                        let skills_open = view.overlay_open(OverlayKind::Skills);
+                        notify_user(view, skills_open, &err, SystemKind::Error)
+                    }
+                    Some(Err(_)) | None => {
+                        let skills_open = view.overlay_open(OverlayKind::Skills);
+                        notify_user(view, skills_open, "skill toggle failed", SystemKind::Error)
+                    }
                 }
             },
             deleted = async {
@@ -441,7 +439,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 match rewind {
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
-                            rt.overlays.close(view);
+                            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+                            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                             view.replace_items(&rt.handle.items().await.unwrap_or_default());
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
@@ -495,7 +494,6 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             &mut rt.skills_rx,
                             &mut rt.skill_toggle_rx,
                             &mut rt.skills_cache,
-                            &mut rt.overlays,
                             &mut rt.delete_rx,
                             &mut rt.pending_line,
                             &mut rt.pending_rewind,

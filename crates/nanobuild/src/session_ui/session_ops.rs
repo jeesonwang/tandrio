@@ -16,9 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
-use crate::ui::{PromptQueueView, SessionView};
+use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
-use super::runtime::{AfterCancel, McpsSkillsUi};
+use super::runtime::AfterCancel;
 use super::UiOperation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,7 +201,7 @@ pub(crate) fn delete_pending(
 
 pub(crate) fn dismiss_delete_overlay(open: &mut bool, view: &mut dyn SessionView) {
     *open = false;
-    view.set_delete_overlay(None);
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
 }
 
 pub(crate) fn maybe_enter_creating_from_cancel(
@@ -254,10 +254,10 @@ pub(crate) fn request_session_replace(
     cancel_ack: &mut Option<oneshot::Receiver<()>>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
-    overlays: &mut McpsSkillsUi,
     view: &mut dyn SessionView,
 ) {
-    overlays.close(view);
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
     let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx);
     if (busy.queue || busy.compact) && !busy.rewind {
         request_cancel(handle, cancel_ack);
@@ -282,7 +282,6 @@ pub(crate) fn install_prepared_session(
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &mut Vec<SkillInfo>,
-    overlays: &mut McpsSkillsUi,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<u64>,
@@ -309,7 +308,6 @@ pub(crate) fn install_prepared_session(
     *skills_rx = None;
     *skill_toggle_rx = None;
     *skills_cache = handle.skills_status();
-    overlays.close(view);
     *delete_rx = None;
     *pending_line = None;
     *pending_rewind = None;
@@ -474,17 +472,7 @@ pub(crate) fn apply_replaced_session_to_view(
 ) {
     view.set_queue(queue);
     view.set_permission_ask(None);
-    view.set_rewind_overlay(None);
-    view.set_delete_overlay(None);
-    let _ = view.set_mcps_overlay(None);
-    let _ = view.set_skills_overlay(None);
-    let _ = view.set_help_overlay(None);
-    view.set_session_picker(None);
-    let _ = view.set_copy_overlay(None);
-    let _ = view.set_status_overlay(None);
-    let _ = view.set_model_overlay(None);
-    let _ = view.set_rename_overlay(None);
-    let _ = view.set_queue_pane(None);
+    let _ = view.overlay(OverlayCommand::CloseAll);
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);

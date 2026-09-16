@@ -4,7 +4,6 @@ mod app;
 mod card;
 mod clipboard;
 mod file_mentions;
-mod text_element;
 mod git_header;
 mod input_box;
 mod markdown;
@@ -15,6 +14,7 @@ mod scrollback;
 mod slash;
 mod syntax_highlight;
 mod terminal_output;
+mod text_element;
 mod text_selection;
 mod theme;
 mod tool_display;
@@ -40,11 +40,12 @@ use chrono::Local;
 use protocol::ConversationItem;
 use shell::SessionEvent;
 
-pub use crate::ui::{SessionView, SystemKind};
 use crate::ui::{
-    CopyOverlay, DeleteOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,
-    RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
+    CopyOverlay, DeleteOverlay, McpsOverlay, ModelOverlay, OverlayAck, OverlayCommand,
+    PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay,
+    StatusOverlay, UiOperation,
 };
+pub use crate::ui::{SessionView, SystemKind};
 
 pub(crate) fn copy_text_best_effort(text: String) {
     clipboard::spawn_best_effort_copy(text);
@@ -171,6 +172,13 @@ impl SessionView for NullView {
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }
+
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        match cmd {
+            OverlayCommand::Open(_) => OverlayAck::Unhosted,
+            _ => OverlayAck::Hosted,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +222,32 @@ mod tests {
     fn null_view_queue_pane_is_not_hosted() {
         let mut v = NullView::default();
         assert!(!v.set_queue_pane(Some(crate::session_ui::QueuePane { selected: 0 })));
+    }
+
+    #[test]
+    fn null_view_open_is_unhosted_refresh_is_hosted() {
+        use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
+
+        let mut v = NullView::default();
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "s".into()
+            })),
+            OverlayAck::Unhosted
+        );
+        v.system("dumped", SystemKind::Info);
+        assert_eq!(
+            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
+                entries: Vec::new()
+            })),
+            OverlayAck::Hosted
+        );
+        assert_eq!(
+            v.overlay(OverlayCommand::Close(OverlayKind::Help)),
+            OverlayAck::Hosted
+        );
+        assert!(!v.overlay_open(OverlayKind::Help));
+        assert!(!v.hosts_overlays());
     }
 
     #[test]

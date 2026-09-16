@@ -5,9 +5,9 @@ use protocol::ConversationItem;
 use shell::SessionEvent;
 
 use crate::ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, PromptQueueView, QueuePane,
-    RenameOverlay, RewindOverlay, SessionPickerEntry, SkillSlashEntry, SkillsOverlay, StatusOverlay,
-    SystemKind, UiOperation,
+    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, OverlayAck, OverlayCommand,
+    OverlayKind, PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry,
+    SkillSlashEntry, SkillsOverlay, StatusOverlay, SystemKind, UiOperation,
 };
 
 pub trait SessionView: Send {
@@ -94,5 +94,16 @@ pub trait SessionView: Send {
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
+    }
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        let _ = cmd;
+        OverlayAck::Unhosted
+    }
+    fn overlay_open(&self, kind: OverlayKind) -> bool {
+        let _ = kind;
+        false
+    }
+    fn hosts_overlays(&self) -> bool {
+        self.hosts_extension_overlays()
     }
 }

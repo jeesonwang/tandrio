@@ -1,0 +1,78 @@
+use crate::config::ModelCatalogEntry;
+
+use super::snapshots::{McpsServerSnapshot, RewindPick, SessionPickerEntry, SkillsOverlayItem};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayCommand {
+    Open(OverlayOpen),
+    Refresh(OverlayRefresh),
+    Close(OverlayKind),
+    CloseAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum OverlayKind {
+    Help,
+    Resume,
+    Mcps,
+    Skills,
+    Copy,
+    Status,
+    Model,
+    Rename,
+    Queue,
+    Rewind,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAck {
+    Hosted,
+    Unhosted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayOpen {
+    Help {
+        session_id: String,
+    },
+    Resume {
+        entries: Vec<SessionPickerEntry>,
+    },
+    Mcps {
+        servers: Vec<McpsServerSnapshot>,
+    },
+    Skills {
+        items: Vec<SkillsOverlayItem>,
+    },
+    Copy {
+        items: Vec<String>,
+    },
+    Status {
+        lines: Vec<(String, String)>,
+    },
+    Model {
+        current: String,
+        entries: Vec<ModelCatalogEntry>,
+    },
+    Rename {
+        initial: String,
+    },
+    Queue,
+    RewindPicker {
+        points: Vec<RewindPick>,
+    },
+    RewindConfirm {
+        target: u64,
+        preview: String,
+    },
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayRefresh {
+    Mcps { servers: Vec<McpsServerSnapshot> },
+    Skills { items: Vec<SkillsOverlayItem> },
+    Resume { entries: Vec<SessionPickerEntry> },
+}

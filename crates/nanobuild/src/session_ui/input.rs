@@ -2,14 +2,12 @@ use std::time::Duration;
 
 use crate::permission_ui::PermissionAsk;
 use crate::tui::SystemKind;
-use crate::ui::{InputEvent, SessionView};
+use crate::ui::{InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, SessionView};
 use shell::{SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 use tools::PermissionDecision;
 
-use super::overlay_build::{
-    open_session_picker, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
-};
+use super::overlay_build::{start_mcp_reconnect, start_skills_reload, toggle_skill_enabled};
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
     cancellable_busy, delete_pending, dismiss_delete_overlay, handle_exit, reject_rewind_message,
@@ -62,7 +60,7 @@ impl SessionRuntime {
             }
             InputEvent::RewindConfirm { target } => {
                 self.pending_rewind = None;
-                view.set_rewind_overlay(None);
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
                     view.system(
                         reject_rewind_message(self.rewind_rx.is_some()),
@@ -75,13 +73,14 @@ impl SessionRuntime {
             }
             InputEvent::RewindCancel => {
                 self.pending_rewind = None;
-                view.set_rewind_overlay(None);
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                 None
             }
             InputEvent::DeleteConfirm => {
-                self.delete_overlay_open = false;
-                view.set_delete_overlay(None);
-                self.overlays.close(view);
+                self.pending_delete = false;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                 if self.rewind_rx.is_some() {
                     view.system("cannot delete while rewind is running", SystemKind::Error);
                     return None;
@@ -102,8 +101,8 @@ impl SessionRuntime {
                 None
             }
             InputEvent::DeleteCancel => {
-                self.delete_overlay_open = false;
-                view.set_delete_overlay(None);
+                self.pending_delete = false;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
                 None
             }
             InputEvent::DeleteListedSession(path) => {
@@ -120,14 +119,28 @@ impl SessionRuntime {
                 match chat::remove_session_artifacts(&path).await {
                     Ok(()) => {
                         view.toast("session deleted", Duration::from_secs(2));
-                        open_session_picker(view, &self.handle.session_path());
+                        match super::overlay_build::resume_picker_entries(
+                            &self.handle.session_path(),
+                        ) {
+                            Ok(entries) if entries.is_empty() => {
+                                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
+                                view.system("no previous session to resume", SystemKind::Info);
+                            }
+                            Ok(entries) => {
+                                let _ =
+                                    view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
+                                        entries,
+                                    }));
+                            }
+                            Err(err) => view.system(&err, SystemKind::Error),
+                        }
                     }
                     Err(err) => view.system(&err.to_string(), SystemKind::Error),
                 }
                 None
             }
             InputEvent::ResumeSession(path) => {
-                view.set_session_picker(None);
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
@@ -154,7 +167,6 @@ impl SessionRuntime {
                     &mut self.cancel_ack,
                     &mut self.replace_phase,
                     &self.factory,
-                    &mut self.overlays,
                     view,
                 );
                 None
@@ -166,7 +178,6 @@ impl SessionRuntime {
                     &self.compact_rx,
                     &self.rewind_rx,
                     &mut self.mcp_rx,
-                    &self.overlays,
                     view,
                     server,
                 );
@@ -179,7 +190,6 @@ impl SessionRuntime {
                     &self.compact_rx,
                     &self.rewind_rx,
                     &mut self.skills_rx,
-                    &self.overlays,
                     view,
                 );
                 None
@@ -193,7 +203,6 @@ impl SessionRuntime {
                     &self.skills_rx,
                     &mut self.skill_toggle_rx,
                     &mut self.skills_cache,
-                    &mut self.overlays,
                     self.config_path.as_deref(),
                     self.skill_user_dir.as_deref(),
                     self.skill_home.as_deref(),
@@ -217,24 +226,24 @@ impl SessionRuntime {
                     if had_draft {
                         view.toast("replaced draft", Duration::from_secs(2));
                     }
-                    let _ = view.set_queue_pane(None);
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
                 }
                 None
             }
             InputEvent::QueueSendNow(prompt_id) => {
                 self.handle.queue_send_now(prompt_id);
-                let _ = view.set_queue_pane(None);
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
                 None
             }
             InputEvent::CtrlC => {
                 if self.pending_rewind.take().is_some() {
-                    view.set_rewind_overlay(None);
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                     return None;
                 }
                 if self.active_ask.is_some() {
-                    dismiss_delete_overlay(&mut self.delete_overlay_open, view);
-                } else if std::mem::take(&mut self.delete_overlay_open) {
-                    view.set_delete_overlay(None);
+                    dismiss_delete_overlay(&mut self.pending_delete, view);
+                } else if std::mem::take(&mut self.pending_delete) {
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
                     return None;
                 }
                 if matches!(self.after_cancel, AfterCancel::Delete) {

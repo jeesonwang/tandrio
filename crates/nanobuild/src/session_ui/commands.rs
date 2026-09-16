@@ -3,7 +3,7 @@ use tokio::sync::oneshot;
 
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::tui::SystemKind;
-use crate::ui::{DeleteOverlay, RewindOverlay, SessionView};
+use crate::ui::{OverlayCommand, OverlayKind, OverlayOpen, SessionView};
 use tools::PermissionDecision;
 
 use super::overlay_build::{
@@ -44,12 +44,12 @@ impl SessionRuntime {
             match line.trim() {
                 "y" | "Y" => {
                     self.pending_rewind = None;
-                    view.set_rewind_overlay(None);
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                     start_rewind(&self.handle, Some(target), &mut self.rewind_rx);
                 }
                 "n" | "N" => {
                     self.pending_rewind = None;
-                    view.set_rewind_overlay(None);
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                 }
                 _ => {}
             }
@@ -57,7 +57,7 @@ impl SessionRuntime {
         }
 
         if self.active_ask.is_some() {
-            dismiss_delete_overlay(&mut self.delete_overlay_open, view);
+            dismiss_delete_overlay(&mut self.pending_delete, view);
             let grant = self.active_ask.as_ref().and_then(|ask| ask.grant.clone());
             let decision = match line.trim() {
                 "y" | "Y" => PermissionDecision::Allow,
@@ -188,7 +188,9 @@ impl SessionRuntime {
                     None => {
                         let last = picks.last().expect("non-empty rewind picks").prompt_index;
                         self.pending_rewind = Some(last);
-                        view.set_rewind_overlay(RewindOverlay::picker(picks));
+                        let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+                            points: picks,
+                        }));
                     }
                     Some(target) => {
                         let Some(pick) = picks.iter().find(|pick| pick.prompt_index == target)
@@ -200,10 +202,10 @@ impl SessionRuntime {
                             return None;
                         };
                         self.pending_rewind = Some(target);
-                        view.set_rewind_overlay(Some(RewindOverlay::confirm(
+                        let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
                             target,
-                            pick.preview.clone(),
-                        )));
+                            preview: pick.preview.clone(),
+                        }));
                     }
                 }
             }
@@ -224,7 +226,6 @@ impl SessionRuntime {
                     &mut self.cancel_ack,
                     &mut self.replace_phase,
                     &self.factory,
-                    &mut self.overlays,
                     view,
                 );
             }
@@ -232,8 +233,8 @@ impl SessionRuntime {
                 if self.rewind_rx.is_some() {
                     view.system("cannot delete while rewind is running", SystemKind::Error);
                 } else {
-                    self.delete_overlay_open = true;
-                    view.set_delete_overlay(Some(DeleteOverlay::confirm()));
+                    self.pending_delete = true;
+                    let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Delete));
                 }
             }
             ParsedInput::Slash(SlashCommand::Exit) => {
@@ -251,12 +252,7 @@ impl SessionRuntime {
                 }
             }
             ParsedInput::Slash(SlashCommand::McpList) => {
-                open_mcps_overlay(
-                    view,
-                    &self.mcp_cache,
-                    &mcp_tools_map(&self.handle),
-                    &mut self.overlays,
-                );
+                open_mcps_overlay(view, &self.mcp_cache, &mcp_tools_map(&self.handle));
             }
             ParsedInput::Slash(SlashCommand::McpReconnect(server)) => {
                 start_mcp_reconnect(
@@ -265,7 +261,6 @@ impl SessionRuntime {
                     &self.compact_rx,
                     &self.rewind_rx,
                     &mut self.mcp_rx,
-                    &self.overlays,
                     view,
                     server,
                 );
@@ -279,7 +274,6 @@ impl SessionRuntime {
                     dirs::home_dir().as_deref(),
                     self.skill_user_dir.as_deref(),
                     self.skill_home.as_deref(),
-                    &mut self.overlays,
                 );
             }
             ParsedInput::Slash(SlashCommand::SkillsReload) => {
@@ -289,7 +283,6 @@ impl SessionRuntime {
                     &self.compact_rx,
                     &self.rewind_rx,
                     &mut self.skills_rx,
-                    &self.overlays,
                     view,
                 );
             }
@@ -299,7 +292,6 @@ impl SessionRuntime {
                     &mut self.queue,
                     &self.rewind_rx,
                     &self.skills_cache,
-                    &mut self.overlays,
                     view,
                     name,
                     args,
@@ -351,7 +343,6 @@ impl SessionRuntime {
                             &mut self.queue,
                             &self.rewind_rx,
                             &self.skills_cache,
-                            &mut self.overlays,
                             view,
                             name,
                             args,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,12 +19,12 @@ use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
 };
 use crate::ui::{
-    CopyOverlay, HelpOverlay, McpsOverlay, McpsOverlayRow, ModelOverlay, PromptQueueView,
-    QueuePane, RenameOverlay, RewindPick, SessionPickerEntry, SessionView, SkillsOverlay,
-    SkillsOverlayItem, StatusOverlay,
+    CopyOverlay, McpsOverlayRow, McpsServerSnapshot, ModelOverlay, OverlayAck, OverlayCommand,
+    OverlayKind, OverlayOpen, OverlayRefresh, PromptQueueView, RenameOverlay, RewindPick,
+    SessionPickerEntry, SessionView, SkillsOverlay, SkillsOverlayItem, StatusOverlay,
 };
 
-use super::runtime::{McpsSkillsUi, StatusSnapshot};
+use super::runtime::StatusSnapshot;
 use super::session_ops::{reject_rewind_message, session_busy};
 
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> RenameOverlay {
@@ -202,16 +202,19 @@ pub(crate) async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn S
     let items = handle.items().await.unwrap_or_default();
     match copy_overlay_from_items(&items) {
         None => {
-            if !view.set_copy_overlay(Some(CopyOverlay {
-                selected: 0,
+            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
                 items: Vec::new(),
-            })) {
+            })) == OverlayAck::Unhosted
+            {
                 view.system("no assistant reply to copy", SystemKind::Info);
             }
         }
         Some(overlay) => {
             let newest = overlay.items[0].clone();
-            if !view.set_copy_overlay(Some(overlay)) {
+            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
+                items: overlay.items,
+            })) == OverlayAck::Unhosted
+            {
                 crate::tui::copy_text_best_effort(newest);
             }
         }
@@ -236,7 +239,10 @@ pub(crate) fn handle_status_command(
         dirs::home_dir().as_deref(),
         &snapshot.base_url,
     );
-    if !view.set_status_overlay(Some(overlay.clone())) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
+        lines: overlay.lines.clone(),
+    })) == OverlayAck::Unhosted
+    {
         for (label, value) in &overlay.lines {
             view.system(&format!("{label}  {value}"), SystemKind::Info);
         }
@@ -256,7 +262,7 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ModelCatalogLoad {
 }
 
 pub(crate) fn model_notice(view: &mut dyn SessionView, text: &str) {
-    if view.hosts_extension_overlays() {
+    if view.hosts_overlays() {
         view.toast(text, Duration::from_secs(2));
     } else {
         view.system(text, SystemKind::Error);
@@ -317,7 +323,11 @@ pub(crate) async fn handle_model_command(
         None => {
             reload_model_catalog(config_path, &status.model, catalog, view);
             let overlay = model_overlay_from(catalog, &status.model);
-            if !view.set_model_overlay(Some(overlay.clone())) {
+            if view.overlay(OverlayCommand::Open(OverlayOpen::Model {
+                current: overlay.current.clone(),
+                entries: overlay.entries.clone(),
+            })) == OverlayAck::Unhosted
+            {
                 dump_model_catalog(view, &overlay);
             }
         }
@@ -343,7 +353,7 @@ pub(crate) async fn apply_model_id(
     view: &mut dyn SessionView,
 ) {
     if id == status.model {
-        let _ = view.set_model_overlay(None);
+        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
         return;
     }
     let Some(entry) = catalog.entries.iter().find(|entry| entry.id == id).cloned() else {
@@ -369,8 +379,8 @@ pub(crate) async fn apply_model_id(
                 status.context_window = window;
                 view.set_context_window(window);
             }
-            let _ = view.set_model_overlay(None);
-            if !view.hosts_extension_overlays() {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+            if !view.hosts_overlays() {
                 view.system(&format!("model {}", entry.id), SystemKind::Info);
             }
         }
@@ -396,13 +406,16 @@ pub(crate) async fn handle_rename_command(
             view,
         )
         .await;
-        let _ = view.set_rename_overlay(None);
+        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
         return;
     }
     let Some(title) = title.filter(|title| !title.is_empty()) else {
         let items = handle.items().await.unwrap_or_default();
         let overlay = rename_overlay_from(&handle.session_path(), &items);
-        if !view.set_rename_overlay(Some(overlay.clone())) {
+        if view.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+            initial: overlay.buffer.clone(),
+        })) == OverlayAck::Unhosted
+        {
             view.system(&format!("title: {}", overlay.buffer), SystemKind::Info);
             view.system(
                 &format!("usage: {}", crate::input::RENAME_USAGE),
@@ -425,19 +438,19 @@ pub(crate) async fn handle_rename_command(
         view,
     )
     .await;
-    let _ = view.set_rename_overlay(None);
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
 }
 
 pub(crate) fn handle_queue_command(queue: &PromptQueueView, view: &mut dyn SessionView) {
     if queue.queued.is_empty() {
-        if view.hosts_extension_overlays() {
+        if view.hosts_overlays() {
             view.toast("queue empty", Duration::from_secs(2));
         } else {
             view.system("queue empty", SystemKind::Info);
         }
         return;
     }
-    if !view.set_queue_pane(Some(QueuePane { selected: 0 })) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Queue)) == OverlayAck::Unhosted {
         for (index, item) in queue.queued.iter().enumerate() {
             view.system(
                 &format!("{}. {}", index + 1, item.preview),
@@ -460,10 +473,10 @@ pub(crate) async fn persist_session_meta(
 }
 
 pub(crate) fn show_help(view: &mut dyn SessionView, session_id: &str) {
-    if view.set_help_overlay(Some(HelpOverlay {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Help {
         session_id: session_id.to_string(),
-        selected: 0,
-    })) {
+    })) == OverlayAck::Hosted
+    {
         return;
     }
     view.system(&format!("session {session_id}"), SystemKind::Info);
@@ -540,10 +553,12 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
 pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
     match resume_picker_entries(current) {
         Ok(entries) if entries.is_empty() => {
-            view.set_session_picker(None);
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
             view.system("no previous session to resume", SystemKind::Info);
         }
-        Ok(entries) => view.set_session_picker(Some(&entries)),
+        Ok(entries) => {
+            let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }));
+        }
         Err(err) => view.system(&err, SystemKind::Error),
     }
 }
@@ -663,13 +678,11 @@ pub(crate) fn clamp_selected(len: usize, selected: usize) -> usize {
     }
 }
 
-pub(crate) fn build_mcps_overlay(
+pub(crate) fn mcps_server_snapshots(
     servers: &[McpServerInfo],
     tools_by_server: &BTreeMap<String, Vec<String>>,
-    selected_name: Option<&str>,
-    expanded: BTreeSet<String>,
-) -> McpsOverlay {
-    let servers: Vec<McpsOverlayRow> = servers
+) -> Vec<McpsServerSnapshot> {
+    servers
         .iter()
         .map(|server| McpsOverlayRow {
             name: server.name.clone(),
@@ -681,19 +694,7 @@ pub(crate) fn build_mcps_overlay(
                 .cloned()
                 .unwrap_or_default(),
         })
-        .collect();
-    let selected = selected_name
-        .and_then(|name| servers.iter().position(|row| row.name == name))
-        .unwrap_or(0);
-    let expanded = expanded
-        .into_iter()
-        .filter(|name| servers.iter().any(|row| &row.name == name))
-        .collect();
-    McpsOverlay {
-        selected: clamp_selected(servers.len(), selected),
-        expanded,
-        servers,
-    }
+        .collect()
 }
 
 pub(crate) fn skills_item_key(item: &SkillsOverlayItem) -> String {
@@ -705,14 +706,13 @@ pub(crate) fn skills_item_key(item: &SkillsOverlayItem) -> String {
     }
 }
 
-pub(crate) fn build_skills_overlay(
+pub(crate) fn skills_overlay_items(
     skills: &[SkillInfo],
     diagnostics: &[SkillDiagnostic],
-    selected_key: Option<&str>,
     user_dir: Option<&Path>,
     home: Option<&Path>,
-) -> SkillsOverlay {
-    let items: Vec<SkillsOverlayItem> = skills
+) -> Vec<SkillsOverlayItem> {
+    skills
         .iter()
         .cloned()
         .map(|skill| {
@@ -725,7 +725,17 @@ pub(crate) fn build_skills_overlay(
                 .cloned()
                 .map(SkillsOverlayItem::Diagnostic),
         )
-        .collect();
+        .collect()
+}
+
+pub(crate) fn build_skills_overlay(
+    skills: &[SkillInfo],
+    diagnostics: &[SkillDiagnostic],
+    selected_key: Option<&str>,
+    user_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> SkillsOverlay {
+    let items = skills_overlay_items(skills, diagnostics, user_dir, home);
     let selected = selected_key
         .and_then(|key| items.iter().position(|item| skills_item_key(item) == key))
         .unwrap_or(0);
@@ -739,19 +749,11 @@ pub(crate) fn open_mcps_overlay(
     view: &mut dyn SessionView,
     servers: &[McpServerInfo],
     tools_by_server: &BTreeMap<String, Vec<String>>,
-    overlays: &mut McpsSkillsUi,
 ) {
-    let overlay = build_mcps_overlay(servers, tools_by_server, None, BTreeSet::new());
-    let hosted = view.set_mcps_overlay(Some(overlay.clone()));
-    let _ = view.set_skills_overlay(None);
-    overlays.skills = None;
-    overlays.skills_open = false;
-    if hosted {
-        overlays.mcps = Some(overlay);
-        overlays.mcps_open = true;
-    } else {
-        overlays.mcps = None;
-        overlays.mcps_open = false;
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+        servers: mcps_server_snapshots(servers, tools_by_server),
+    })) == OverlayAck::Unhosted
+    {
         for line in format_mcp_status(servers) {
             view.system(&line, SystemKind::Info);
         }
@@ -762,29 +764,10 @@ pub(crate) fn refresh_mcps_overlay(
     view: &mut dyn SessionView,
     servers: &[McpServerInfo],
     tools_by_server: &BTreeMap<String, Vec<String>>,
-    overlays: &mut McpsSkillsUi,
 ) {
-    overlays.sync_from_view(view);
-    if !overlays.mcps_open {
-        return;
-    }
-    let (selected_name, expanded) = overlays
-        .mcps
-        .as_ref()
-        .map(|overlay| {
-            (
-                overlay
-                    .servers
-                    .get(overlay.selected)
-                    .map(|row| row.name.clone()),
-                overlay.expanded.clone(),
-            )
-        })
-        .unwrap_or((None, BTreeSet::new()));
-    let overlay = build_mcps_overlay(servers, tools_by_server, selected_name.as_deref(), expanded);
-    let hosted = view.set_mcps_overlay(Some(overlay.clone()));
-    overlays.mcps_open = hosted;
-    overlays.mcps = hosted.then_some(overlay);
+    let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Mcps {
+        servers: mcps_server_snapshots(servers, tools_by_server),
+    }));
 }
 
 pub(crate) fn open_skills_overlay(
@@ -795,19 +778,11 @@ pub(crate) fn open_skills_overlay(
     home: Option<&Path>,
     user_dir: Option<&Path>,
     skill_home: Option<&Path>,
-    overlays: &mut McpsSkillsUi,
 ) {
-    let overlay = build_skills_overlay(skills, diagnostics, None, user_dir, skill_home);
-    let hosted = view.set_skills_overlay(Some(overlay.clone()));
-    let _ = view.set_mcps_overlay(None);
-    overlays.mcps = None;
-    overlays.mcps_open = false;
-    if hosted {
-        overlays.skills = Some(overlay);
-        overlays.skills_open = true;
-    } else {
-        overlays.skills = None;
-        overlays.skills_open = false;
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: skills_overlay_items(skills, diagnostics, user_dir, skill_home),
+    })) == OverlayAck::Unhosted
+    {
         for line in format_skills_status(skills, diagnostics, cwd, home) {
             view.system(&line, SystemKind::Info);
         }
@@ -820,26 +795,10 @@ pub(crate) fn refresh_skills_overlay(
     diagnostics: &[SkillDiagnostic],
     user_dir: Option<&Path>,
     skill_home: Option<&Path>,
-    overlays: &mut McpsSkillsUi,
 ) {
-    overlays.sync_from_view(view);
-    if !overlays.skills_open {
-        return;
-    }
-    let selected_key = overlays
-        .skills
-        .as_ref()
-        .and_then(|overlay| overlay.items.get(overlay.selected).map(skills_item_key));
-    let overlay = build_skills_overlay(
-        skills,
-        diagnostics,
-        selected_key.as_deref(),
-        user_dir,
-        skill_home,
-    );
-    let hosted = view.set_skills_overlay(Some(overlay.clone()));
-    overlays.skills_open = hosted;
-    overlays.skills = hosted.then_some(overlay);
+    let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Skills {
+        items: skills_overlay_items(skills, diagnostics, user_dir, skill_home),
+    }));
 }
 
 pub(crate) fn start_mcp_reconnect(
@@ -848,22 +807,22 @@ pub(crate) fn start_mcp_reconnect(
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    overlays: &McpsSkillsUi,
     view: &mut dyn SessionView,
     server: String,
 ) {
+    let overlay_open = view.overlay_open(OverlayKind::Mcps);
     if session_busy(queue, compact_rx, rewind_rx)
         || handle.extension_snapshot().in_flight.is_some()
         || mcp_rx.is_some()
     {
-        notify_user(view, overlays.mcps_open, "busy", SystemKind::Error);
+        notify_user(view, overlay_open, "busy", SystemKind::Error);
         return;
     }
     let submitted = handle.submit_mcp_reconnect(server.clone());
     *mcp_rx = Some(submitted.completion);
     notify_user(
         view,
-        overlays.mcps_open,
+        overlay_open,
         &format!("reconnecting {server}"),
         SystemKind::Info,
     );
@@ -877,25 +836,24 @@ pub(crate) fn finish_skills_reload(
     home: Option<&Path>,
     user_dir: Option<&Path>,
     skill_home: Option<&Path>,
-    overlays: &mut McpsSkillsUi,
     result: Result<(), String>,
 ) {
-    overlays.sync_from_view(view);
+    let overlay_open = view.overlay_open(OverlayKind::Skills);
     match result {
         Ok(()) => {
-            if overlays.skills_open {
+            if overlay_open {
                 notify_user(view, true, "skills reloaded", SystemKind::Info);
-                refresh_skills_overlay(view, skills, diagnostics, user_dir, skill_home, overlays);
+                refresh_skills_overlay(view, skills, diagnostics, user_dir, skill_home);
             } else {
                 notify_user(view, false, "skills reloaded", SystemKind::Info);
-                if !view.hosts_extension_overlays() {
+                if !view.hosts_overlays() {
                     for line in format_skills_status(skills, diagnostics, cwd, home) {
                         view.system(&line, SystemKind::Info);
                     }
                 }
             }
         }
-        Err(err) => notify_user(view, overlays.skills_open, &err, SystemKind::Error),
+        Err(err) => notify_user(view, overlay_open, &err, SystemKind::Error),
     }
 }
 
@@ -905,24 +863,19 @@ pub(crate) fn start_skills_reload(
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    overlays: &McpsSkillsUi,
     view: &mut dyn SessionView,
 ) {
+    let overlay_open = view.overlay_open(OverlayKind::Skills);
     if session_busy(queue, compact_rx, rewind_rx)
         || handle.extension_snapshot().in_flight.is_some()
         || skills_rx.is_some()
     {
-        notify_user(view, overlays.skills_open, "busy", SystemKind::Error);
+        notify_user(view, overlay_open, "busy", SystemKind::Error);
         return;
     }
     let submitted = handle.submit_skills_reload();
     *skills_rx = Some(submitted.completion);
-    notify_user(
-        view,
-        overlays.skills_open,
-        "reloading skills",
-        SystemKind::Info,
-    );
+    notify_user(view, overlay_open, "reloading skills", SystemKind::Info);
 }
 
 pub(crate) fn try_invoke_skill(
@@ -930,7 +883,6 @@ pub(crate) fn try_invoke_skill(
     queue: &mut PromptQueueView,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_cache: &[SkillInfo],
-    overlays: &mut McpsSkillsUi,
     view: &mut dyn SessionView,
     name: String,
     args: String,
@@ -942,7 +894,8 @@ pub(crate) fn try_invoke_skill(
     }
     match preview_skill_invoke(skills_cache, &name) {
         Ok(()) => {
-            overlays.close(view);
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
             let canonical = skills::normalize_skill_name(&name);
             let invoke_name = if canonical.is_empty() {
                 name
@@ -951,7 +904,10 @@ pub(crate) fn try_invoke_skill(
             };
             submit_skill_turn(handle, queue, view, invoke_name, args, original_input);
         }
-        Err(err) => report_skill_preview_error(view, overlays.skills_open, &name, err),
+        Err(err) => {
+            let overlay_open = view.overlay_open(OverlayKind::Skills);
+            report_skill_preview_error(view, overlay_open, &name, err);
+        }
     }
 }
 
@@ -963,27 +919,22 @@ pub(crate) fn toggle_skill_enabled(
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &mut [SkillInfo],
-    overlays: &mut McpsSkillsUi,
     config_path: Option<&Path>,
     user_dir: Option<&Path>,
     skill_home: Option<&Path>,
     view: &mut dyn SessionView,
     name: String,
 ) {
+    let overlay_open = view.overlay_open(OverlayKind::Skills);
     if session_busy(queue, compact_rx, rewind_rx)
         || skills_rx.is_some()
         || skill_toggle_rx.is_some()
     {
-        notify_user(view, overlays.skills_open, "busy", SystemKind::Error);
+        notify_user(view, overlay_open, "busy", SystemKind::Error);
         return;
     }
     let Some(path) = config_path else {
-        notify_user(
-            view,
-            overlays.skills_open,
-            "no user config path",
-            SystemKind::Error,
-        );
+        notify_user(view, overlay_open, "no user config path", SystemKind::Error);
         return;
     };
     let canonical = {
@@ -998,26 +949,20 @@ pub(crate) fn toggle_skill_enabled(
         .map(|skill| skill.enabled)
         .unwrap_or(true);
     if let Err(err) = write_skills_disabled(path, &canonical, !enabled) {
-        notify_user(
-            view,
-            overlays.skills_open,
-            &err.to_string(),
-            SystemKind::Error,
-        );
+        notify_user(view, overlay_open, &err.to_string(), SystemKind::Error);
         return;
     }
     if let Some(skill) = cached_skill_mut(skills_cache, &canonical) {
         skill.enabled = !enabled;
     }
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
-    if overlays.skills_open {
+    if overlay_open {
         refresh_skills_overlay(
             view,
             skills_cache,
             &handle.skills_diagnostics(),
             user_dir,
             skill_home,
-            overlays,
         );
     }
     let submitted = handle.submit_set_skill_enabled(canonical.clone(), !enabled);
