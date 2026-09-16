@@ -4,8 +4,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use super::text_element::{
-    element_on_cursor, shift_elements_delete, shift_elements_insert, snap_cursor_left,
-    snap_cursor_right, InputElement, InputElementKind,
+    element_on_cursor, expand_range_to_elements, shift_elements_delete, shift_elements_insert,
+    snap_cursor_left, snap_cursor_right, InputElement, InputElementKind,
 };
 use super::{is_slash_prefix, slash_matches_with, SkillSlashEntry, SlashEntryView};
 use crate::input::split_continuation;
@@ -252,8 +252,10 @@ impl InputBox {
         if start == self.cursor {
             return;
         }
+        let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
         self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(start..self.cursor, "");
+        self.buffer.replace_range(start..end, "");
+        shift_elements_delete(&mut self.elements, start, end);
         self.cursor = start;
         self.post_mutate();
     }
@@ -263,8 +265,11 @@ impl InputBox {
         if end == self.cursor {
             return;
         }
+        let (start, end) = expand_range_to_elements(&self.elements, self.cursor, end);
         self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(self.cursor..end, "");
+        self.buffer.replace_range(start..end, "");
+        shift_elements_delete(&mut self.elements, start, end);
+        self.cursor = start;
         self.post_mutate();
     }
 
@@ -289,8 +294,10 @@ impl InputBox {
         } else {
             return;
         };
+        let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
         self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(start..self.cursor, "");
+        self.buffer.replace_range(start..end, "");
+        shift_elements_delete(&mut self.elements, start, end);
         self.cursor = start;
         self.post_mutate();
     }
@@ -306,8 +313,11 @@ impl InputBox {
         } else {
             return;
         };
+        let (start, end) = expand_range_to_elements(&self.elements, self.cursor, end);
         self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(self.cursor..end, "");
+        self.buffer.replace_range(start..end, "");
+        shift_elements_delete(&mut self.elements, start, end);
+        self.cursor = start;
         self.post_mutate();
     }
 
@@ -1605,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn mention_chip_delete_clears_after_further_edits() {
+    fn mention_chip_stays_atomic_after_trailing_space() {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
@@ -1613,6 +1623,33 @@ mod tests {
         box_.backspace();
         box_.backspace();
         assert_eq!(box_.buffer(), "");
+        assert!(box_.file_ref_ranges().is_empty());
+    }
+
+    #[test]
+    fn typing_after_file_ref_without_range_is_plain_text() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        let chip = "@src/main.rs".len();
+        box_.insert('x');
+        assert_eq!(box_.buffer(), "@src/main.rsx");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, chip)]);
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@src/main.rs");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, chip)]);
+    }
+
+    #[test]
+    fn kill_to_line_start_swallows_file_ref() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("see ");
+        box_.insert_str("@src");
+        box_.complete_mention("src/a.rs");
+        box_.insert(' ');
+        box_.kill_to_line_start();
+        assert_eq!(box_.buffer(), "");
+        assert!(box_.file_ref_ranges().is_empty());
     }
 
     #[test]
