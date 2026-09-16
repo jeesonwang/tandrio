@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use super::text_element::{
-    element_on_cursor, shift_elements_delete, shift_elements_insert, InputElement, InputElementKind,
+    element_on_cursor, shift_elements_delete, shift_elements_insert, snap_cursor_left,
+    snap_cursor_right, InputElement, InputElementKind,
 };
 use super::{is_slash_prefix, slash_matches_with, SkillSlashEntry, SlashEntryView};
 use crate::input::split_continuation;
@@ -198,28 +200,51 @@ impl InputBox {
         self.post_mutate();
     }
 
+    fn eject_if_strictly_inside(&mut self, to_start: bool) {
+        let Some(e) = self
+            .elements
+            .iter()
+            .find(|e| self.cursor > e.start && self.cursor < e.end)
+        else {
+            return;
+        };
+        self.cursor = if to_start { e.start } else { e.end };
+    }
+
     pub fn move_left(&mut self) {
         if self.cursor == 0 {
             return;
         }
+        let snapped = snap_cursor_left(&self.elements, self.cursor);
+        if snapped != self.cursor {
+            self.cursor = snapped;
+            return;
+        }
         let prev = self.buffer[..self.cursor]
-            .chars()
+            .graphemes(true)
             .next_back()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         self.cursor -= prev;
+        self.eject_if_strictly_inside(true);
     }
 
     pub fn move_right(&mut self) {
         if self.cursor >= self.buffer.len() {
             return;
         }
+        let snapped = snap_cursor_right(&self.elements, self.cursor);
+        if snapped != self.cursor {
+            self.cursor = snapped;
+            return;
+        }
         let next = self.buffer[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         self.cursor += next;
+        self.eject_if_strictly_inside(false);
     }
 
     pub fn delete_word_backward(&mut self, style: WordStyle) {
@@ -245,10 +270,12 @@ impl InputBox {
 
     pub fn move_word_left(&mut self, style: WordStyle) {
         self.cursor = self.word_boundary_left(style);
+        self.eject_if_strictly_inside(true);
     }
 
     pub fn move_word_right(&mut self, style: WordStyle) {
         self.cursor = self.word_boundary_right(style);
+        self.eject_if_strictly_inside(false);
     }
 
     pub fn kill_to_line_start(&mut self) {
@@ -336,12 +363,14 @@ impl InputBox {
         self.cursor = self.buffer[..self.cursor]
             .rfind('\n')
             .map_or(0, |index| index + 1);
+        self.eject_if_strictly_inside(true);
     }
 
     pub fn move_end(&mut self) {
         self.cursor = self.buffer[self.cursor..]
             .find('\n')
             .map_or(self.buffer.len(), |index| self.cursor + index);
+        self.eject_if_strictly_inside(false);
     }
 
     pub fn move_vertical(&mut self, delta: i32) {
@@ -375,6 +404,7 @@ impl InputBox {
         };
         self.cursor =
             target_start + byte_at_display_col(&self.buffer[target_start..target_end], target_col);
+        self.eject_if_strictly_inside(delta < 0);
     }
 
     pub fn tab_complete(&mut self) {
@@ -1461,6 +1491,39 @@ mod tests {
         assert_eq!(box_.cursor(), 0);
     }
 
+    fn assert_cursor_on_file_ref_boundary(box_: &InputBox) {
+        for &(s, e) in &box_.file_ref_ranges() {
+            assert!(
+                box_.cursor() <= s || box_.cursor() >= e,
+                "cursor {} inside {s}..{e}",
+                box_.cursor()
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_skips_whole_file_ref() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        let end = box_.buffer().len();
+        assert_eq!(box_.cursor(), end);
+        box_.move_left();
+        assert_eq!(box_.cursor(), 0);
+        assert_cursor_on_file_ref_boundary(&box_);
+        box_.move_right();
+        assert_eq!(box_.cursor(), end);
+        box_.insert(' ');
+        box_.move_left();
+        assert_eq!(box_.cursor(), end);
+        box_.move_left();
+        assert_eq!(box_.cursor(), 0);
+        box_.move_end();
+        assert_cursor_on_file_ref_boundary(&box_);
+        box_.move_home();
+        assert_cursor_on_file_ref_boundary(&box_);
+    }
+
     #[test]
     fn complete_mention_registers_file_ref_that_survives_space() {
         let mut box_ = InputBox::default();
@@ -1600,9 +1663,7 @@ mod tests {
         box_.insert_str("@b.rs");
         box_.complete_mention("b.rs");
         box_.move_home();
-        for _ in 0.."@a.rs".len() {
-            box_.move_right();
-        }
+        box_.move_right();
         box_.insert_str(":2");
         assert_eq!(box_.buffer(), "@a.rs:2 @b.rs");
         assert_eq!(
