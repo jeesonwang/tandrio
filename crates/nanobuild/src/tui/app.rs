@@ -62,7 +62,7 @@ use super::text_selection::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    fmt_tokens, help_modal_sections, mention_chip_ranges, render_footer, render_header,
+    fmt_tokens, help_modal_sections, render_footer, render_header,
     shorten_cwd, slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint,
     EntryId, Focus, HeaderPresentation, HelpRow, InputBox, LineStyle, PaintedLine, ScrollAnchor,
     SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToolFrame,
@@ -121,6 +121,7 @@ enum TuiTerminal {
     Test(Terminal<TestBackend>),
 }
 
+#[derive(Debug)]
 struct InputLayout {
     lines: Vec<Line<'static>>,
     cursor_row: u16,
@@ -2976,7 +2977,14 @@ impl TuiView {
         } else {
             String::new()
         };
-        let estimated = layout_input(&buffer, cursor, width.saturating_sub(2), 6, &ghost);
+        let estimated = layout_input(
+            &buffer,
+            cursor,
+            width.saturating_sub(2),
+            6,
+            &ghost,
+            &self.input.file_ref_ranges(),
+        );
         let status_line = self.turn_status.line(now, width, self.used_tokens);
         let cue_active = !self.follow
             && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0 || self.new_output);
@@ -3072,7 +3080,14 @@ impl TuiView {
         } else {
             screen.input.width.max(1) as usize
         };
-        let input_layout = layout_input(&buffer, cursor, input_inner, max_input_rows, &ghost);
+        let input_layout = layout_input(
+            &buffer,
+            cursor,
+            input_inner,
+            max_input_rows,
+            &ghost,
+            &self.input.file_ref_ranges(),
+        );
         let follow = self.follow;
         let scroll = self.scroll;
         let page = screen.transcript.height;
@@ -5297,6 +5312,7 @@ fn layout_input(
     inner_width: usize,
     max_rows: usize,
     ghost: &str,
+    file_refs: &[(usize, usize)],
 ) -> InputLayout {
     let inner_width = inner_width.max(1);
     let max_rows = max_rows.max(1);
@@ -5305,7 +5321,7 @@ fn layout_input(
     let prefix_width = UnicodeWidthStr::width(prefix);
     let content_width = inner_width.saturating_sub(prefix_width).max(1);
     let cursor = cursor.min(buffer.len());
-    let chips = mention_chip_ranges(buffer);
+    let chips = file_refs;
 
     let mut rows: Vec<Vec<(String, Option<MentionChipPart>)>> = vec![Vec::new()];
     push_input_span(&mut rows[0], prefix, None);
@@ -9876,6 +9892,15 @@ mod tests {
         }
     }
 
+    fn layout_with_refs(
+        buf: &str,
+        inner: usize,
+        rows: usize,
+        refs: &[(usize, usize)],
+    ) -> InputLayout {
+        layout_input(buf, buf.len(), inner, rows, "", refs)
+    }
+
     fn line_text(line: &Line<'_>) -> String {
         line.spans
             .iter()
@@ -9884,8 +9909,25 @@ mod tests {
     }
 
     #[test]
+    fn input_layout_does_not_paint_unselected_at_tokens() {
+        for buf in ["@对吧", "@src/main.rs", "see @src"] {
+            let layout = layout_with_refs(buf, 40, 1, &[]);
+            assert!(
+                layout
+                    .lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+                "{buf} {layout:?}"
+            );
+            assert_no_input_focus_bg(&layout);
+        }
+    }
+
+    #[test]
     fn input_layout_paints_mention_tokens() {
-        let layout = layout_input("@src/main.rs", "@src/main.rs".len(), 40, 1, "");
+        let buf = "@src/main.rs";
+        let layout = layout_with_refs(buf, 40, 1, &[(0, buf.len())]);
         let line = &layout.lines[0];
         assert_fg_only(span_containing(line, "@"), DIM);
         assert_fg_only(span_containing(line, "src/main.rs"), TOOL_PATH);
@@ -9901,7 +9943,8 @@ mod tests {
     #[test]
     fn input_layout_paints_mention_surrounded_by_plain_text() {
         let buf = "see @src/a.rs x";
-        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let refs = [(4, 4 + "@src/a.rs".len())];
+        let layout = layout_with_refs(buf, 40, 1, &refs);
         let line = &layout.lines[0];
         let see = span_containing(line, "see");
         assert_ne!(see.style.fg, Some(rgb(TOOL_PATH)), "{see:?}");
@@ -9916,7 +9959,7 @@ mod tests {
     #[test]
     fn input_layout_paints_two_mention_chips() {
         let buf = "@a.rs @b.rs";
-        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let layout = layout_with_refs(buf, 40, 1, &[(0, 5), (6, 11)]);
         let line = &layout.lines[0];
         assert_fg_only(span_containing(line, "a.rs"), TOOL_PATH);
         assert_fg_only(span_containing(line, "b.rs"), TOOL_PATH);
@@ -9932,7 +9975,7 @@ mod tests {
     #[test]
     fn input_layout_paints_mention_line_range() {
         let buf = "@src/main.rs:2-3";
-        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let layout = layout_with_refs(buf, 40, 1, &[(0, buf.len())]);
         let line = &layout.lines[0];
         assert_fg_only(span_containing(line, "@"), DIM);
         assert_fg_only(span_containing(line, "src/main.rs"), TOOL_PATH);
@@ -9944,7 +9987,7 @@ mod tests {
     #[test]
     fn input_layout_keeps_partial_range_as_path() {
         let buf = "@src/main.rs:10-";
-        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let layout = layout_with_refs(buf, 40, 1, &[(0, buf.len())]);
         let line = &layout.lines[0];
         assert_fg_only(span_containing(line, "src/main.rs:10-"), TOOL_PATH);
         assert!(
@@ -9959,7 +10002,7 @@ mod tests {
     #[test]
     fn input_layout_keeps_mention_path_color_when_wrapped() {
         let buf = "@src/main.rs";
-        let layout = layout_input(buf, buf.len(), 8, 2, "");
+        let layout = layout_with_refs(buf, 8, 3, &[(0, buf.len())]);
         assert_eq!(line_text(&layout.lines[0]), "› @src/m");
         assert_eq!(line_text(&layout.lines[1]), "  ain.rs");
         assert_fg_only(span_containing(&layout.lines[0], "@"), DIM);
@@ -9971,7 +10014,7 @@ mod tests {
     #[test]
     fn input_layout_does_not_paint_embedded_at() {
         let buf = "foo@bar";
-        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let layout = layout_with_refs(buf, 40, 1, &[]);
         let line = &layout.lines[0];
         assert!(
             line.spans
@@ -9980,6 +10023,29 @@ mod tests {
             "{line:?}"
         );
         assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
+    fn input_layout_paints_completed_file_ref_from_input_box() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        let buf = box_.buffer().to_string();
+        let refs = box_.file_ref_ranges();
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs);
+        assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
+        box_.clear();
+        box_.insert_str("@对吧");
+        let buf = box_.buffer().to_string();
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &box_.file_ref_ranges());
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+            "{layout:?}"
+        );
     }
 
     #[test]
@@ -12054,7 +12120,7 @@ mod tests {
 
     #[test]
     fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
-        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "");
+        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "", &[]);
         let lines: Vec<String> = layout
             .lines
             .iter()
