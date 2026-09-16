@@ -5,7 +5,6 @@ use std::time::SystemTime;
 use mcp::McpServerStatus;
 use shell::{QueuedPromptView, SessionEvent};
 use skills::{SkillDiagnostic, SkillInfo};
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::config::ModelCatalogEntry;
 use crate::extensions_ui::SkillModalGroup;
@@ -131,108 +130,6 @@ pub struct ModelOverlay {
 pub struct RenameOverlay {
     pub buffer: String,
     pub cursor: usize,
-}
-
-impl RenameOverlay {
-    pub(crate) fn clamp_cursor(&mut self) {
-        if self.cursor > self.buffer.len() {
-            self.cursor = self.buffer.len();
-        }
-        if self.cursor < self.buffer.len() {
-            self.cursor = self
-                .buffer
-                .grapheme_indices(true)
-                .map(|(i, _)| i)
-                .take_while(|i| *i <= self.cursor)
-                .last()
-                .unwrap_or(0);
-        }
-    }
-
-    pub(crate) fn insert_str(&mut self, s: &str) {
-        let filtered: String = s
-            .chars()
-            .filter(|c| *c == '\t' || !c.is_control())
-            .collect();
-        if filtered.is_empty() {
-            return;
-        }
-        self.clamp_cursor();
-        self.buffer.insert_str(self.cursor, &filtered);
-        self.cursor += filtered.len();
-    }
-
-    pub(crate) fn insert_char(&mut self, c: char) {
-        if c.is_control() && c != '\t' {
-            return;
-        }
-        self.clamp_cursor();
-        self.buffer.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-    }
-
-    pub(crate) fn backspace(&mut self) {
-        self.clamp_cursor();
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.buffer[..self.cursor]
-            .graphemes(true)
-            .next_back()
-            .map(str::len)
-            .unwrap_or(0);
-        let start = self.cursor - prev;
-        self.buffer.replace_range(start..self.cursor, "");
-        self.cursor = start;
-    }
-
-    pub(crate) fn delete(&mut self) {
-        self.clamp_cursor();
-        if self.cursor >= self.buffer.len() {
-            return;
-        }
-        let next = self.buffer[self.cursor..]
-            .graphemes(true)
-            .next()
-            .map(str::len)
-            .unwrap_or(0);
-        self.buffer
-            .replace_range(self.cursor..self.cursor + next, "");
-    }
-
-    pub(crate) fn move_left(&mut self) {
-        self.clamp_cursor();
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.buffer[..self.cursor]
-            .graphemes(true)
-            .next_back()
-            .map(str::len)
-            .unwrap_or(0);
-        self.cursor -= prev;
-    }
-
-    pub(crate) fn move_right(&mut self) {
-        self.clamp_cursor();
-        if self.cursor >= self.buffer.len() {
-            return;
-        }
-        let next = self.buffer[self.cursor..]
-            .graphemes(true)
-            .next()
-            .map(str::len)
-            .unwrap_or(0);
-        self.cursor += next;
-    }
-
-    pub(crate) fn move_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub(crate) fn move_end(&mut self) {
-        self.cursor = self.buffer.len();
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

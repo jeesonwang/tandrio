@@ -1,7 +1,12 @@
+pub(crate) mod copy;
 pub(crate) mod help;
 pub(crate) mod mcps;
+pub(crate) mod model;
+pub(crate) mod queue;
+pub(crate) mod rename;
 pub(crate) mod resume;
 pub(crate) mod skills;
+pub(crate) mod status;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -16,15 +21,20 @@ use super::modal_window::{
     ModalListRowKind, ModalWindowState,
 };
 use crate::session_ui::QueuedPromptView;
+use crate::tui::clipboard::CopyKind;
 use crate::ui::{
-    CopyOverlay, DeleteOverlay, InputEvent, ModelOverlay, OverlayAck, OverlayKind, OverlayOpen,
-    OverlayRefresh, QueuePane, RenameOverlay, RewindOverlay, StatusOverlay,
+    DeleteOverlay, InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh, RewindOverlay,
 };
 
+pub(crate) use copy::CopyState;
 pub(crate) use help::HelpState;
 pub(crate) use mcps::McpsState;
+pub(crate) use model::ModelState;
+pub(crate) use queue::QueueState;
+pub(crate) use rename::RenameState;
 pub(crate) use resume::ResumeState;
 pub(crate) use skills::SkillsState;
+pub(crate) use status::StatusState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 
@@ -52,15 +62,16 @@ pub(crate) struct OverlayHost {
     pub resume: Option<ResumeState>,
     pub mcps: Option<McpsState>,
     pub skills: Option<SkillsState>,
-    pub copy: Option<CopyOverlay>,
-    pub status: Option<StatusOverlay>,
-    pub model: Option<ModelOverlay>,
-    pub rename: Option<RenameOverlay>,
-    pub queue: Option<QueuePane>,
+    pub copy: Option<CopyState>,
+    pub status: Option<StatusState>,
+    pub model: Option<ModelState>,
+    pub rename: Option<RenameState>,
+    pub queue: Option<QueueState>,
     pub rewind: Option<RewindOverlay>,
     pub delete: Option<DeleteOverlay>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
+    clipboard_copy: Option<(CopyKind, String)>,
 }
 
 impl Default for OverlayHost {
@@ -79,6 +90,7 @@ impl Default for OverlayHost {
             delete: None,
             modal_list: ModalListState::new(),
             modal_chrome: ModalWindowState::new(),
+            clipboard_copy: None,
         }
     }
 }
@@ -117,12 +129,12 @@ impl OverlayHost {
                 self.copy = if items.is_empty() {
                     None
                 } else {
-                    Some(CopyOverlay { selected: 0, items })
+                    Some(CopyState { items, selected: 0 })
                 };
                 OverlayAck::Hosted
             }
             OverlayOpen::Status { lines } => {
-                self.status = Some(StatusOverlay { selected: 0, lines });
+                self.status = Some(StatusState { lines, selected: 0 });
                 OverlayAck::Hosted
             }
             OverlayOpen::Model { current, entries } => {
@@ -130,23 +142,25 @@ impl OverlayHost {
                     .iter()
                     .position(|entry| entry.id == current)
                     .unwrap_or(0);
-                self.model = Some(ModelOverlay {
-                    selected,
+                self.model = Some(ModelState {
                     current,
                     entries,
+                    selected,
                 });
                 OverlayAck::Hosted
             }
             OverlayOpen::Rename { initial } => {
                 let cursor = initial.len();
-                self.rename = Some(RenameOverlay {
+                let mut state = RenameState {
                     buffer: initial,
                     cursor,
-                });
+                };
+                state.clamp_cursor();
+                self.rename = Some(state);
                 OverlayAck::Hosted
             }
             OverlayOpen::Queue => {
-                self.queue = Some(QueuePane { selected: 0 });
+                self.queue = Some(QueueState { selected: 0 });
                 OverlayAck::Hosted
             }
             OverlayOpen::RewindPicker { points } => {
@@ -326,7 +340,69 @@ impl OverlayHost {
             }
             return event;
         }
+        if self.copy.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
+            let event = copy::handle_key(
+                self.copy.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.clipboard_copy,
+            );
+            if close {
+                self.copy = None;
+            }
+            return event;
+        }
+        if self.status.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let event = status::handle_key(
+                self.status.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.clipboard_copy,
+            );
+            if !blocked && matches!(key.code, KeyCode::Esc) {
+                self.status = None;
+            }
+            return event;
+        }
+        if self.model.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close_current = !blocked
+                && matches!(key.code, KeyCode::Enter)
+                && self.model.as_ref().is_some_and(model::is_current);
+            let event = model::handle_key(self.model.as_mut().unwrap(), key, ctx);
+            if (!blocked && matches!(key.code, KeyCode::Esc)) || close_current {
+                self.model = None;
+            }
+            return event;
+        }
+        if self.rename.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
+            let event = rename::handle_key(self.rename.as_mut().unwrap(), key, ctx);
+            if close {
+                self.rename = None;
+            }
+            return event;
+        }
+        if self.queue.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let event = queue::handle_key(self.queue.as_mut().unwrap(), key, ctx);
+            if !blocked
+                && (matches!(key.code, KeyCode::Esc)
+                    || matches!(event, Some(InputEvent::QueueSendNow(_))))
+            {
+                self.queue = None;
+            }
+            return event;
+        }
         None
+    }
+
+    pub fn take_clipboard_copy(&mut self) -> Option<(CopyKind, String)> {
+        self.clipboard_copy.take()
     }
 
     pub fn push_query_chars(&mut self, chars: impl IntoIterator<Item = char>, ctx: OverlayCtx<'_>) {
@@ -350,6 +426,14 @@ impl OverlayHost {
             mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.skills.as_ref() {
             skills::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.copy.as_mut() {
+            copy::move_selection(state, delta);
+        } else if let Some(state) = self.status.as_mut() {
+            status::move_selection(state, delta);
+        } else if let Some(state) = self.model.as_mut() {
+            model::move_selection(state, delta);
+        } else if let Some(state) = self.queue.as_mut() {
+            queue::move_selection(state, delta, ctx.queued.len());
         }
     }
 
