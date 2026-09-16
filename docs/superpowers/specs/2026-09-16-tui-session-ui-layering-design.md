@@ -1,7 +1,7 @@
 # TUI / session_ui 分层
 
 日期：2026-09-16  
-状态：待审核  
+状态：已确认  
 范围：`crates/nanobuild` 内把会话循环、overlay 协议、TUI 表面拆开。行为不变。  
 参考：Grok pager 的 `views/` 按面板切；Codex 的 `chatwidget` / `bottom_pane` / `resume_picker`。不移植 Grok Action / Effect / dispatch，不抽独立 TUI crate。  
 不取代任何既有 overlay 功能规格（modal window、resume fullscreen、queue pane、copy/status/model 等）。那些文档仍管**画什么、键做什么**；本文件只管**代码住哪、谁拥有状态**。
