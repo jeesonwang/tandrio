@@ -4,6 +4,7 @@ mod app;
 mod card;
 mod clipboard;
 mod file_mentions;
+mod text_element;
 mod git_header;
 mod input_box;
 mod markdown;
