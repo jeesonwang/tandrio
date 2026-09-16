@@ -40,7 +40,9 @@ use super::card::{
     PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
-use super::file_mentions::{filter_mention_files, list_mention_files};
+use super::file_mentions::{
+    filter_mention_files, list_mention_files, mention_chip_parts, MentionChipPart,
+};
 use super::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
     push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
@@ -5261,6 +5263,34 @@ impl Drop for TuiView {
     }
 }
 
+fn mention_part_at(
+    buffer: &str,
+    chips: &[(usize, usize)],
+    index: usize,
+) -> Option<MentionChipPart> {
+    let &(start, end) = chips.iter().find(|&&(s, e)| index >= s && index < e)?;
+    let token = &buffer[start..end];
+    let rel = index - start;
+    let mut off = 0;
+    for (piece, part) in mention_chip_parts(token) {
+        let next = off + piece.len();
+        if rel < next {
+            return Some(part);
+        }
+        off = next;
+    }
+    None
+}
+
+fn mention_span_style(part: Option<MentionChipPart>) -> Style {
+    match part {
+        None => Style::default(),
+        Some(MentionChipPart::At | MentionChipPart::RangeSep) => Style::default().fg(rgb(DIM)),
+        Some(MentionChipPart::Path) => Style::default().fg(rgb(TOOL_PATH)),
+        Some(MentionChipPart::Range) => Style::default().fg(rgb(TOOL_NUMBER)),
+    }
+}
+
 fn layout_input(
     buffer: &str,
     cursor: usize,
@@ -5276,14 +5306,9 @@ fn layout_input(
     let content_width = inner_width.saturating_sub(prefix_width).max(1);
     let cursor = cursor.min(buffer.len());
     let chips = mention_chip_ranges(buffer);
-    let in_chip = |index: usize| {
-        chips
-            .iter()
-            .any(|&(start, end)| index >= start && index < end)
-    };
 
-    let mut rows: Vec<Vec<(String, bool)>> = vec![Vec::new()];
-    push_input_span(&mut rows[0], prefix, false);
+    let mut rows: Vec<Vec<(String, Option<MentionChipPart>)>> = vec![Vec::new()];
+    push_input_span(&mut rows[0], prefix, None);
     let mut row = 0usize;
     let mut col = 0usize;
     let mut cursor_pos = None;
@@ -5298,7 +5323,7 @@ fn layout_input(
             rows.push(Vec::new());
             row += 1;
             col = 0;
-            push_input_span(&mut rows[row], continuation, false);
+            push_input_span(&mut rows[row], continuation, None);
         }
         if index == cursor {
             cursor_pos = Some((row, prefix_width + col));
@@ -5307,12 +5332,20 @@ fn layout_input(
             rows.push(Vec::new());
             row += 1;
             col = 0;
-            push_input_span(&mut rows[row], continuation, false);
+            push_input_span(&mut rows[row], continuation, None);
         } else if ch == '\t' {
-            push_input_span(&mut rows[row], " ".repeat(char_width), in_chip(index));
+            push_input_span(
+                &mut rows[row],
+                " ".repeat(char_width),
+                mention_part_at(buffer, &chips, index),
+            );
             col += char_width;
         } else {
-            push_input_span(&mut rows[row], ch.to_string(), in_chip(index));
+            push_input_span(
+                &mut rows[row],
+                ch.to_string(),
+                mention_part_at(buffer, &chips, index),
+            );
             col += char_width;
         }
     }
@@ -5329,15 +5362,9 @@ fn layout_input(
             let mut line_spans: Vec<Span> = spans
                 .iter()
                 .filter(|(text, _)| !text.is_empty())
-                .map(|(text, chip)| {
-                    if *chip {
-                        Span::styled(
-                            text.clone(),
-                            Style::default().fg(rgb(FG)).bg(rgb(INPUT_FOCUS)),
-                        )
-                    } else {
-                        Span::raw(text.clone())
-                    }
+                .map(|(text, part)| match part {
+                    None => Span::raw(text.clone()),
+                    Some(_) => Span::styled(text.clone(), mention_span_style(*part)),
                 })
                 .collect();
             if show_ghost && abs_row == last_row {
@@ -5368,18 +5395,22 @@ fn layout_input(
     }
 }
 
-fn push_input_span(spans: &mut Vec<(String, bool)>, text: impl Into<String>, chip: bool) {
+fn push_input_span(
+    spans: &mut Vec<(String, Option<MentionChipPart>)>,
+    text: impl Into<String>,
+    part: Option<MentionChipPart>,
+) {
     let text = text.into();
     if text.is_empty() {
         return;
     }
-    if let Some((existing, existing_chip)) = spans.last_mut() {
-        if *existing_chip == chip {
+    if let Some((existing, existing_part)) = spans.last_mut() {
+        if *existing_part == part {
             existing.push_str(&text);
             return;
         }
     }
-    spans.push((text, chip));
+    spans.push((text, part));
 }
 
 fn is_copy_chord(key: &KeyEvent) -> bool {
@@ -9816,16 +9847,139 @@ mod tests {
         assert!(!v.slash_card_open());
     }
 
+    fn span_containing<'a>(line: &'a Line<'static>, needle: &str) -> &'a Span<'static> {
+        line.spans
+            .iter()
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in {line:?}"))
+    }
+
+    fn assert_fg_only(span: &Span<'_>, color: (u8, u8, u8)) {
+        assert_eq!(span.style.fg, Some(rgb(color)), "{span:?}");
+        assert_eq!(span.style.bg, None, "{span:?}");
+        assert!(
+            !span.style.add_modifier.contains(Modifier::BOLD),
+            "{span:?}"
+        );
+        assert!(!span.style.add_modifier.contains(Modifier::DIM), "{span:?}");
+        assert!(
+            !span.style.add_modifier.contains(Modifier::UNDERLINED),
+            "{span:?}"
+        );
+    }
+
+    fn assert_no_input_focus_bg(layout: &InputLayout) {
+        for (i, line) in layout.lines.iter().enumerate() {
+            for span in &line.spans {
+                assert_ne!(span.style.bg, Some(rgb(INPUT_FOCUS)), "line {i} {span:?}");
+            }
+        }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
     #[test]
     fn input_layout_paints_mention_tokens() {
         let layout = layout_input("@src/main.rs", "@src/main.rs".len(), 40, 1, "");
-        let chip = layout.lines[0]
+        let line = &layout.lines[0];
+        assert_fg_only(span_containing(line, "@"), DIM);
+        assert_fg_only(span_containing(line, "src/main.rs"), TOOL_PATH);
+        assert_no_input_focus_bg(&layout);
+        let prefix = line
             .spans
             .iter()
-            .find(|span| span.content.contains("@src/main.rs"))
-            .expect("mention token span");
-        assert_eq!(chip.style.bg, Some(rgb(INPUT_FOCUS)));
-        assert_eq!(chip.style.fg, Some(rgb(FG)));
+            .find(|span| span.content.contains('›'))
+            .expect("prefix");
+        assert_ne!(prefix.style.fg, Some(rgb(TOOL_PATH)), "{prefix:?}");
+    }
+
+    #[test]
+    fn input_layout_paints_mention_surrounded_by_plain_text() {
+        let buf = "see @src/a.rs x";
+        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let line = &layout.lines[0];
+        let see = span_containing(line, "see");
+        assert_ne!(see.style.fg, Some(rgb(TOOL_PATH)), "{see:?}");
+        assert_ne!(see.style.fg, Some(rgb(DIM)), "{see:?}");
+        assert_fg_only(span_containing(line, "@"), DIM);
+        assert_fg_only(span_containing(line, "src/a.rs"), TOOL_PATH);
+        let tail = span_containing(line, " x");
+        assert_ne!(tail.style.fg, Some(rgb(TOOL_PATH)), "{tail:?}");
+        assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
+    fn input_layout_paints_two_mention_chips() {
+        let buf = "@a.rs @b.rs";
+        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let line = &layout.lines[0];
+        assert_fg_only(span_containing(line, "a.rs"), TOOL_PATH);
+        assert_fg_only(span_containing(line, "b.rs"), TOOL_PATH);
+        let gap = line
+            .spans
+            .iter()
+            .find(|span| span.content == " ")
+            .expect("space between chips");
+        assert_ne!(gap.style.fg, Some(rgb(TOOL_PATH)), "{gap:?}");
+        assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
+    fn input_layout_paints_mention_line_range() {
+        let buf = "@src/main.rs:2-3";
+        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let line = &layout.lines[0];
+        assert_fg_only(span_containing(line, "@"), DIM);
+        assert_fg_only(span_containing(line, "src/main.rs"), TOOL_PATH);
+        assert_fg_only(span_containing(line, ":"), DIM);
+        assert_fg_only(span_containing(line, "2-3"), TOOL_NUMBER);
+        assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
+    fn input_layout_keeps_partial_range_as_path() {
+        let buf = "@src/main.rs:10-";
+        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let line = &layout.lines[0];
+        assert_fg_only(span_containing(line, "src/main.rs:10-"), TOOL_PATH);
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.fg != Some(rgb(TOOL_NUMBER))),
+            "{line:?}"
+        );
+        assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
+    fn input_layout_keeps_mention_path_color_when_wrapped() {
+        let buf = "@src/main.rs";
+        let layout = layout_input(buf, buf.len(), 8, 2, "");
+        assert_eq!(line_text(&layout.lines[0]), "› @src/m");
+        assert_eq!(line_text(&layout.lines[1]), "  ain.rs");
+        assert_fg_only(span_containing(&layout.lines[0], "@"), DIM);
+        assert_fg_only(span_containing(&layout.lines[0], "src/m"), TOOL_PATH);
+        assert_fg_only(span_containing(&layout.lines[1], "ain.rs"), TOOL_PATH);
+        assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
+    fn input_layout_does_not_paint_embedded_at() {
+        let buf = "foo@bar";
+        let layout = layout_input(buf, buf.len(), 40, 1, "");
+        let line = &layout.lines[0];
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+            "{line:?}"
+        );
+        assert_no_input_focus_bg(&layout);
     }
 
     #[test]
