@@ -3,6 +3,7 @@ pub(crate) mod delete;
 pub(crate) mod help;
 pub(crate) mod mcps;
 pub(crate) mod model;
+pub(crate) mod permission;
 pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;

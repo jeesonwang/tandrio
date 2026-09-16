@@ -33,10 +33,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, outer_hpad, outer_vpad,
-    paint_overlay_scrollbar, permission_digit_index, permission_option_line, permission_title,
-    render_card, render_permission_card, scrollbar_thumb, slash_row, wrap_card_lines, CardLayout,
-    LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
-    PERMISSION_DOUBLE_CLICK_MS,
+    paint_overlay_scrollbar, permission_title, render_card, render_permission_card,
+    scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
+    MAX_BODY_ROWS, PERMISSION_CHOICES,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{
@@ -46,16 +45,13 @@ use super::input_box::{input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
     copy as copy_overlay, delete as delete_overlay, help as help_overlay, mcps as mcps_overlay,
-    model as model_overlay, overlay_blocks_modified_char, queue as queue_overlay,
-    rename as rename_overlay, resume as resume_overlay, rewind as rewind_overlay,
-    skills as skills_overlay, status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    RewindState,
+    model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
+    queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
+    rewind as rewind_overlay, skills as skills_overlay, status as status_overlay, OverlayCtx,
+    OverlayHost, OverlayLayout, RewindState,
 };
 use super::scrollback::ScrollbackCache;
-use super::text_selection::{
-    point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
-    TextPoint, TextSelection,
-};
+use super::text_selection::{SelectionJoiner, TextPoint, TextSelection};
 use super::turn_status::TurnStatus;
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches_with,
@@ -83,7 +79,6 @@ const NEW_MESSAGES_CUE: &str = "↓ New messages";
 const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
 const ESC_CLEAR_HINT: &str = "press again to clear";
-type SelectionHighlights = Vec<(usize, std::ops::Range<usize>)>;
 
 enum TuiTerminal {
     Crossterm(Terminal<CrosstermBackend<Stdout>>),
@@ -92,13 +87,13 @@ enum TuiTerminal {
 }
 
 #[derive(Debug)]
-struct InputLayout {
-    lines: Vec<Line<'static>>,
+pub(crate) struct InputLayout {
+    pub(crate) lines: Vec<Line<'static>>,
     cursor_row: u16,
     cursor_col: u16,
 }
 
-struct Toast {
+pub(crate) struct Toast {
     text: String,
     until: Instant,
 }
@@ -124,14 +119,6 @@ struct TextSelectionState {
     selection: TextSelection,
     dragging: bool,
     generation: u64,
-}
-
-#[derive(Clone, Debug)]
-struct PermissionTextSelectionState {
-    selection: TextSelection,
-    dragging: bool,
-    area: Rect,
-    lines: Vec<Option<SelectableLine>>,
 }
 
 impl TuiTerminal {
@@ -173,8 +160,8 @@ pub struct TuiView {
     terminal: TuiTerminal,
     entered: bool,
     transcript: TranscriptModel,
-    input: InputBox,
-    used_tokens: Option<u64>,
+    pub(crate) input: InputBox,
+    pub(crate) used_tokens: Option<u64>,
     context_window: u64,
     auto_compact_threshold_percent: u8,
     model: String,
@@ -184,14 +171,14 @@ pub struct TuiView {
     bypass: bool,
     accept_edits: bool,
     queued: Vec<QueuedPromptView>,
-    permission: Option<PermissionCardState>,
-    overlays: OverlayHost,
+    pub(crate) permission: Option<PermissionCardState>,
+    pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
     mention_truncation_toasted: bool,
     #[cfg(test)]
     mention_list_stub: Option<(Vec<String>, bool)>,
-    follow: bool,
+    pub(crate) follow: bool,
     scroll: usize,
     focus: Focus,
     selection: Option<InteractionTarget>,
@@ -200,15 +187,15 @@ pub struct TuiView {
     session_epoch: u64,
     anchor: Option<ScrollAnchor>,
     seen_revision: u64,
-    new_output: bool,
-    width: u16,
-    height: u16,
-    page: u16,
-    last_total: usize,
+    pub(crate) new_output: bool,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) page: u16,
+    pub(crate) last_total: usize,
     dirty: bool,
     animation_tick: u64,
     last_animation_frame: Instant,
-    turn_status: TurnStatus,
+    pub(crate) turn_status: TurnStatus,
     scrollback: ScrollbackCache,
     header_hits: Vec<(InteractionTarget, Rect)>,
     body_hits: Vec<(InteractionTarget, Rect)>,
@@ -216,11 +203,11 @@ pub struct TuiView {
     input_area: Rect,
     confirmation_area: Rect,
     cue_area: Rect,
-    card_layout: Option<CardLayout>,
+    pub(crate) card_layout: Option<CardLayout>,
     modal_row_hits: Vec<(usize, Rect, Option<String>)>,
-    last_permission_click: Option<(Instant, usize)>,
-    permission_press: Option<usize>,
-    toast: Option<Toast>,
+    pub(crate) last_permission_click: Option<(Instant, usize)>,
+    pub(crate) permission_press: Option<usize>,
+    pub(crate) toast: Option<Toast>,
     pending_esc: Option<PendingEsc>,
     replace_pending: bool,
     clipboard: Arc<dyn Clipboard>,
@@ -228,7 +215,7 @@ pub struct TuiView {
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
     text_selection: Option<TextSelectionState>,
-    permission_text_selection: Option<PermissionTextSelectionState>,
+    pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
     modal_pointer_capture: bool,
     #[cfg(test)]
@@ -366,7 +353,7 @@ impl TuiView {
         }
         self.dirty = true;
         match event {
-            Event::Key(key) if self.copy_permission_selection_if_requested(&key) => None,
+            Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
                 if let Some(state) = self.permission.as_mut() {
                     state.expanded = !state.expanded;
@@ -715,7 +702,7 @@ impl TuiView {
         self.overlays.modal_list.detail_scroll = 0;
         if self.permission.is_some() {
             self.cancel_esc_arm();
-            return self.handle_permission_key(key);
+            return permission_overlay::handle_key(self, key);
         }
         if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
             self.cancel_esc_arm();
@@ -817,118 +804,6 @@ impl TuiView {
             return self.handle_mention_key(key);
         }
         self.handle_key(key)
-    }
-
-    fn permission_context_visible(&self) -> bool {
-        let Some(state) = self.permission.as_ref() else {
-            return false;
-        };
-        if self.width < 20 || self.height < 7 {
-            return false;
-        }
-        let width = self.content_cols();
-        let input = layout_input(
-            self.input.buffer(),
-            self.input.cursor(),
-            width.saturating_sub(2),
-            6,
-            "",
-            &self.input.file_ref_ranges(),
-        );
-        let body = permission_body_rows(state, width.saturating_sub(3));
-        let screen = allocate_screen(LayoutRequest {
-            width: self.width,
-            height: self.height,
-            permission: true,
-            permission_body_lines: body.len(),
-            permission_footer_lines: PERMISSION_CHOICES.len() as u16,
-            slash_rows: 0,
-            confirmation: false,
-            cue: !self.follow
-                && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0
-                    || self.new_output),
-            toast: self.toast.is_some(),
-            status: self
-                .turn_status
-                .line(Instant::now(), width, self.used_tokens)
-                .is_some(),
-            input_content_rows: input.lines.len() as u16,
-        });
-        let layout = layout_permission_card(
-            screen.card,
-            2,
-            body.len(),
-            PERMISSION_CHOICES.len() as u16,
-            state.body_scroll,
-            state.selected,
-        );
-        layout.body.height > 0
-    }
-
-    fn handle_permission_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
-        if !self.permission_context_visible()
-            && matches!(
-                key.code,
-                KeyCode::Char('y' | 'Y' | 'a' | 'A' | 'w' | 'W' | '1' | '2' | '3')
-            )
-        {
-            self.toast(
-                "Resize to review command · Esc cancel",
-                Duration::from_secs(3),
-            );
-            return None;
-        }
-        if overlay_blocks_modified_char(&key) {
-            return None;
-        }
-        match key.code {
-            KeyCode::PageUp | KeyCode::PageDown if self.overlays.rewind.is_some() => None,
-            KeyCode::PageUp if self.permission.as_ref().is_some_and(|s| s.edit_preview) => {
-                self.scroll_by(-(self.page.max(1) as i32));
-                None
-            }
-            KeyCode::PageDown if self.permission.as_ref().is_some_and(|s| s.edit_preview) => {
-                self.scroll_by(self.page.max(1) as i32);
-                None
-            }
-            KeyCode::Up | KeyCode::Char('k' | 'K')
-                if self.permission.as_ref().is_some_and(|s| s.edit_preview) =>
-            {
-                self.scroll_by(-1);
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j' | 'J')
-                if self.permission.as_ref().is_some_and(|s| s.edit_preview) =>
-            {
-                self.scroll_by(1);
-                None
-            }
-            KeyCode::PageUp => {
-                self.scroll_permission(-(self.permission_page() as i32));
-                None
-            }
-            KeyCode::PageDown => {
-                self.scroll_permission(self.permission_page() as i32);
-                None
-            }
-            KeyCode::Up | KeyCode::Char('k' | 'K') => {
-                self.move_permission_selection(-1);
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j' | 'J') => {
-                self.move_permission_selection(1);
-                None
-            }
-            KeyCode::Enter => self.submit_permission_selection(),
-            KeyCode::Esc => Some(InputEvent::Line("n".into())),
-            KeyCode::Char(ch) => {
-                if let Some(idx) = permission_digit_index(ch) {
-                    return self.submit_permission_index(idx);
-                }
-                permission_key(key)
-            }
-            _ => None,
-        }
     }
 
     fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
@@ -1065,7 +940,7 @@ impl TuiView {
                 None
             }
             MouseEventKind::Moved => {
-                self.handle_permission_hover(mouse.column, mouse.row);
+                permission_overlay::handle_hover(self, mouse.column, mouse.row);
                 None
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1130,8 +1005,10 @@ impl TuiView {
                     }
                     None
                 } else {
-                    let permission =
-                        self.handle_permission_release(Position::new(mouse.column, mouse.row));
+                    let permission = permission_overlay::handle_release(
+                        self,
+                        Position::new(mouse.column, mouse.row),
+                    );
                     if permission.is_some() {
                         permission
                     } else {
@@ -1202,7 +1079,7 @@ impl TuiView {
                     .as_ref()
                     .is_some_and(|layout| row < layout.outer.y))
         {
-            self.begin_permission_text_selection(column, row);
+            permission_overlay::begin_text_selection(self, column, row);
             return;
         }
         if self.overlays.delete.is_some()
@@ -1238,7 +1115,7 @@ impl TuiView {
 
     fn update_text_selection(&mut self, column: u16, row: u16) {
         if self.permission_text_selection.is_some() {
-            self.update_permission_text_selection(column, row);
+            permission_overlay::update_text_selection(self, column, row);
             return;
         }
         self.sync_scrollback();
@@ -1278,154 +1155,6 @@ impl TuiView {
             return;
         }
         self.spawn_copy(CopyKind::Selection, text);
-    }
-
-    fn begin_permission_text_selection(&mut self, column: u16, row: u16) {
-        let Some((area, lines)) = self.permission_selectable_lines() else {
-            return;
-        };
-        if !area.contains(Position::new(column, row)) {
-            return;
-        }
-        let Some(point) = permission_text_point_at(&area, &lines, column, row, false, None) else {
-            return;
-        };
-        self.permission_text_selection = Some(PermissionTextSelectionState {
-            selection: TextSelection {
-                anchor: point,
-                head: point,
-            },
-            dragging: false,
-            area,
-            lines,
-        });
-    }
-
-    fn copy_permission_selection_if_requested(&mut self, key: &KeyEvent) -> bool {
-        if !is_copy_chord(key) {
-            return false;
-        }
-        self.copy_permission_selection()
-    }
-
-    fn copy_permission_selection(&mut self) -> bool {
-        let Some(state) = self.permission_text_selection.as_ref() else {
-            return false;
-        };
-        if !state.dragging {
-            return false;
-        }
-        let selection = state.selection;
-        let lines = state.lines.clone();
-        let Some(text) = selected_text(selection, |line| {
-            lines.get(line).and_then(|line| line.clone())
-        }) else {
-            return false;
-        };
-        if text.is_empty() {
-            return false;
-        }
-        self.spawn_copy(CopyKind::Selection, text);
-        true
-    }
-
-    fn update_permission_text_selection(&mut self, column: u16, row: u16) {
-        let Some(state) = self.permission_text_selection.as_ref() else {
-            return;
-        };
-        let Some(point) = permission_text_point_at(
-            &state.area,
-            &state.lines,
-            column,
-            row,
-            false,
-            Some(state.selection.anchor),
-        ) else {
-            return;
-        };
-        if let Some(state) = self.permission_text_selection.as_mut() {
-            state.selection.head = point;
-            state.dragging = !state.selection.is_empty();
-            if state.dragging {
-                self.permission_press = None;
-                self.last_permission_click = None;
-            }
-        }
-    }
-
-    fn permission_selectable_lines(&self) -> Option<(Rect, Vec<Option<SelectableLine>>)> {
-        let state = self.permission.as_ref()?;
-        let layout = self.card_layout.as_ref()?;
-        if layout.outer.width == 0 || layout.outer.height == 0 {
-            return None;
-        }
-        let area = layout.outer;
-        let mut lines = vec![None; area.height as usize];
-        let mut insert = |rect: Rect, row: usize, text: String, joiner: SelectionJoiner| {
-            let y = rect.y.saturating_add(row as u16);
-            let Some(index) = y.checked_sub(area.y).map(usize::from) else {
-                return;
-            };
-            if index >= lines.len() {
-                return;
-            }
-            lines[index] = Some(SelectableLine {
-                text: text.trim_end().to_string(),
-                display_start: rect.x.saturating_sub(area.x) as usize,
-                joiner,
-            });
-        };
-
-        if layout.header.height > 0 {
-            insert(
-                layout.header,
-                0,
-                truncate_cols(permission_title(area.width), layout.header.width as usize),
-                SelectionJoiner::Newline,
-            );
-        }
-        if layout.header.height > 1 {
-            insert(
-                layout.header,
-                1,
-                truncate_cols(tool_label(&state.tool_name), layout.header.width as usize),
-                SelectionJoiner::Newline,
-            );
-        }
-
-        let body_lines = permission_body_rows_with_joiners(state, layout.body.width as usize);
-        for row in 0..layout.body.height as usize {
-            let text = body_lines
-                .get(layout.visible_body.start.saturating_add(row))
-                .map(|(line, _)| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
-            let joiner = body_lines
-                .get(layout.visible_body.start.saturating_add(row))
-                .map(|(_, joiner)| *joiner)
-                .unwrap_or(SelectionJoiner::Newline);
-            insert(layout.body, row, text, joiner);
-        }
-
-        for (row, (idx, _)) in layout.row_hits.iter().enumerate() {
-            let line = permission_option_line(
-                *idx,
-                state.selected == *idx,
-                state.hovered == Some(*idx),
-                layout.footer.width as usize,
-            );
-            let text = line
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>();
-            insert(layout.footer, row, text, SelectionJoiner::Newline);
-        }
-        Some((area, lines))
     }
 
     fn text_point_at(
@@ -1476,7 +1205,7 @@ impl TuiView {
             return;
         }
         if self.permission.is_some() {
-            self.scroll_permission(dir.saturating_mul(3));
+            permission_overlay::scroll(self, dir.saturating_mul(3));
             return;
         }
         if let Some(state) = self.overlays.rewind.as_mut() {
@@ -1523,149 +1252,6 @@ impl TuiView {
         self.scroll_by(dir.saturating_mul(3));
     }
 
-    fn permission_page(&self) -> usize {
-        self.card_layout
-            .as_ref()
-            .map(|layout| (layout.body.height as usize).max(1))
-            .unwrap_or(1)
-    }
-
-    fn move_permission_selection(&mut self, delta: i32) {
-        self.permission_text_selection = None;
-        if let Some(state) = self.permission.as_mut() {
-            state.move_selection(delta);
-            self.last_permission_click = None;
-            self.permission_press = None;
-        }
-    }
-
-    fn submit_permission_selection(&mut self) -> Option<InputEvent> {
-        let idx = self.permission.as_ref().map(|state| state.selected)?;
-        self.submit_permission_index(idx)
-    }
-
-    fn submit_permission_index(&mut self, idx: usize) -> Option<InputEvent> {
-        if idx != 3 && !self.permission_context_visible() {
-            self.toast(
-                "Resize to review command · Esc cancel",
-                Duration::from_secs(3),
-            );
-            return None;
-        }
-        let state = self.permission.as_mut()?;
-        state.select(idx);
-        self.last_permission_click = None;
-        self.permission_press = None;
-        Some(InputEvent::Line(state.submit_key().into()))
-    }
-
-    fn handle_permission_hover(&mut self, col: u16, row: u16) {
-        if self.permission.is_none() {
-            return;
-        }
-        let pos = Position::new(col, row);
-        let hovered = self.card_layout.as_ref().and_then(|layout| {
-            layout
-                .row_hits
-                .iter()
-                .find(|(_, rect)| rect.contains(pos))
-                .map(|(idx, _)| *idx)
-        });
-        if let Some(state) = self.permission.as_mut() {
-            if state.hovered != hovered {
-                state.hovered = hovered;
-            }
-        }
-    }
-
-    fn handle_permission_click(&mut self, pos: Position) -> Option<InputEvent> {
-        let idx = self.card_layout.as_ref().and_then(|layout| {
-            layout
-                .row_hits
-                .iter()
-                .find(|(_, rect)| rect.contains(pos))
-                .map(|(idx, _)| *idx)
-        });
-        let Some(idx) = idx else {
-            self.permission_press = None;
-            self.last_permission_click = None;
-            return None;
-        };
-        let state = self.permission.as_mut()?;
-        state.select(idx);
-        state.hovered = Some(idx);
-        self.permission_press = Some(idx);
-        None
-    }
-
-    fn handle_permission_release(&mut self, pos: Position) -> Option<InputEvent> {
-        let pressed = self.permission_press.take()?;
-        let idx = self.card_layout.as_ref().and_then(|layout| {
-            layout
-                .row_hits
-                .iter()
-                .find(|(_, rect)| rect.contains(pos))
-                .map(|(idx, _)| *idx)
-        })?;
-        if idx != pressed {
-            self.last_permission_click = None;
-            return None;
-        }
-        let now = Instant::now();
-        let is_double = self
-            .last_permission_click
-            .is_some_and(|(prev_at, prev_idx)| {
-                prev_idx == idx
-                    && now.duration_since(prev_at).as_millis() < PERMISSION_DOUBLE_CLICK_MS
-            });
-        if is_double {
-            self.last_permission_click = None;
-            let state = self.permission.as_ref()?;
-            return Some(InputEvent::Line(state.submit_key().into()));
-        }
-        self.last_permission_click = Some((now, idx));
-        None
-    }
-
-    fn scroll_permission(&mut self, delta: i32) {
-        self.permission_text_selection = None;
-        self.permission_press = None;
-        self.last_permission_click = None;
-        let fallback_inner = self.content_cols().saturating_sub(3);
-        let Some(state) = self.permission.as_mut() else {
-            return;
-        };
-        let visible = self
-            .card_layout
-            .as_ref()
-            .map(|layout| layout.body.height as usize)
-            .unwrap_or(1)
-            .max(1);
-        let inner = self
-            .card_layout
-            .as_ref()
-            .map(|layout| layout.body.width as usize)
-            .unwrap_or(fallback_inner);
-        if !state.expanded {
-            let collapsed_len = permission_body_rows(state, inner).len();
-            state.expanded = true;
-            let expanded_len = permission_body_rows(state, inner).len();
-            if collapsed_len < expanded_len {
-                state.body_scroll = 0;
-                return;
-            }
-        }
-        let body_len = permission_body_rows(state, inner).len();
-        state.scroll_by(delta, visible, body_len);
-    }
-
-    fn clear_permission_state(&mut self) {
-        self.permission = None;
-        self.permission_text_selection = None;
-        self.permission_press = None;
-        self.last_permission_click = None;
-    }
-
     pub fn draw(&mut self) -> io::Result<()> {
         self.draw_at(Instant::now())
     }
@@ -1676,7 +1262,7 @@ impl TuiView {
         }
     }
 
-    fn content_cols(&self) -> usize {
+    pub(crate) fn content_cols(&self) -> usize {
         let pad = outer_hpad(self.width);
         self.width.saturating_sub(pad.saturating_mul(2)).max(1) as usize
     }
@@ -1732,7 +1318,7 @@ impl TuiView {
         let permission_body_lines = self
             .permission
             .as_ref()
-            .map(|state| permission_body_rows(state, width.saturating_sub(3)).len())
+            .map(|state| permission_overlay::body_rows(state, width.saturating_sub(3)).len())
             .unwrap_or(0);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
@@ -1929,7 +1515,7 @@ impl TuiView {
             transcript_lines.push(pad_line_to_width(Line::default(), width));
         }
         let selection_highlights = self.selection_highlights(offset, page as usize);
-        let permission_selection_highlights = self.permission_selection_highlights();
+        let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
         let mut card_layout = None;
         let mut card_title = String::new();
@@ -1948,7 +1534,7 @@ impl TuiView {
                 .map(|state| {
                     card_title = permission_title(screen.card.width).to_string();
                     card_header_lines = vec![tool_label(&state.tool_name).to_string()];
-                    card_body_lines = permission_body_rows(state, perm_inner);
+                    card_body_lines = permission_overlay::body_rows(state, perm_inner);
                     card_selected = Some(state.selected);
                     card_hovered = state.hovered;
                     state.body_scroll
@@ -2238,7 +1824,7 @@ impl TuiView {
         let cursor_col = input_layout.cursor_col;
         debug_assert!(screen.heights_sum() <= self.height);
         let permission_resize_needed =
-            self.permission.is_some() && !self.permission_context_visible();
+            self.permission.is_some() && !permission_overlay::context_visible(self);
         let draw_card = card_layout.clone();
         let rename_cursor_col = self.overlays.rename.as_ref().map(|overlay| {
             let width = draw_card
@@ -2685,22 +2271,6 @@ impl TuiView {
             .collect()
     }
 
-    fn permission_selection_highlights(&self) -> Option<(Rect, SelectionHighlights)> {
-        let state = self
-            .permission_text_selection
-            .as_ref()
-            .filter(|state| state.dragging)?;
-        let highlights = state
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(row, line)| {
-                selected_cell_range(state.selection, row, line.as_ref()?).map(|cells| (row, cells))
-            })
-            .collect();
-        Some((state.area, highlights))
-    }
-
     fn rebuild_hits(&mut self, offset: usize, height: usize) {
         self.header_hits.clear();
         self.body_hits.clear();
@@ -2831,7 +2401,7 @@ impl TuiView {
         if let Some(layout) = &self.card_layout {
             if layout.outer.contains(pos) {
                 if self.permission.is_some() {
-                    return self.handle_permission_click(pos);
+                    return permission_overlay::handle_click(self, pos);
                 }
                 if let Some(overlay) = self.overlays.delete.as_mut() {
                     if let Some(&(idx, _)) =
@@ -3288,7 +2858,7 @@ impl TuiView {
         self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
-    fn spawn_copy(&mut self, kind: CopyKind, text: String) {
+    pub(crate) fn spawn_copy(&mut self, kind: CopyKind, text: String) {
         self.copy_in_flight = self.copy_in_flight.saturating_add(1);
         clipboard::spawn_copy(
             Arc::clone(&self.clipboard),
@@ -3469,7 +3039,7 @@ impl TuiView {
         }
     }
 
-    fn scroll_by(&mut self, delta: i32) {
+    pub(crate) fn scroll_by(&mut self, delta: i32) {
         self.sync_scrollback();
         let max = self.last_total.saturating_sub(self.page.max(1) as usize);
         if delta < 0 {
@@ -3543,7 +3113,7 @@ impl SessionView for TuiView {
             SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
         ) && self.permission.is_some()
         {
-            self.clear_permission_state();
+            permission_overlay::clear_state(self);
             self.transcript.permission_resolved(false);
         }
         self.turn_status.apply_event(event, now);
@@ -3572,7 +3142,7 @@ impl SessionView for TuiView {
             self.overlays.rename = None;
             self.overlays.queue = None;
         }
-        self.clear_permission_state();
+        permission_overlay::clear_state(self);
         match ask {
             Some((name, summary)) => {
                 self.transcript.set_permission_ask(name, summary);
@@ -3598,7 +3168,7 @@ impl SessionView for TuiView {
         self.overlays.model = None;
         self.overlays.rename = None;
         self.overlays.queue = None;
-        self.clear_permission_state();
+        permission_overlay::clear_state(self);
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
         state.command = match &preview.display {
@@ -3655,7 +3225,7 @@ impl SessionView for TuiView {
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
         self.note_new_output();
-        self.clear_permission_state();
+        permission_overlay::clear_state(self);
         self.turn_status
             .set_permission_waiting(false, Instant::now());
         self.dirty = true;
@@ -4210,7 +3780,7 @@ fn mention_span_style(part: Option<MentionChipPart>) -> Style {
     }
 }
 
-fn layout_input(
+pub(crate) fn layout_input(
     buffer: &str,
     cursor: usize,
     inner_width: usize,
@@ -4315,13 +3885,6 @@ fn push_input_span(
     spans.push((text, part));
 }
 
-fn is_copy_chord(key: &KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('c' | 'C'))
-        && key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
-}
-
 fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
     matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&expected))
         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4331,16 +3894,6 @@ fn has_edit_modifier(key: &KeyEvent) -> bool {
     key.modifiers.intersects(
         KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
     )
-}
-
-fn permission_key(key: KeyEvent) -> Option<InputEvent> {
-    match key.code {
-        KeyCode::Char(ch) => PERMISSION_CHOICES
-            .iter()
-            .find(|choice| choice.key == ch.to_ascii_lowercase())
-            .map(|choice| InputEvent::Line(choice.submit.into())),
-        _ => None,
-    }
 }
 
 fn rgb(c: (u8, u8, u8)) -> Color {
@@ -4413,94 +3966,7 @@ fn paint_header(
     Line::from(spans)
 }
 
-fn permission_body_rows(state: &PermissionCardState, width: usize) -> Vec<Line<'static>> {
-    permission_body_rows_with_joiners(state, width)
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect()
-}
-
-fn permission_plain_rows(text: &str, width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
-    wrap_card_lines(text, width)
-        .into_iter()
-        .map(|text| {
-            (
-                Line::from(Span::styled(text, Style::default().fg(rgb(FG)))),
-                SelectionJoiner::Newline,
-            )
-        })
-        .collect()
-}
-
-fn permission_expand_hint(width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
-    wrap_card_lines("… Ctrl-F to expand", width)
-        .into_iter()
-        .map(|text| {
-            (
-                Line::from(Span::styled(text, Style::default().fg(rgb(BRANCH)))),
-                SelectionJoiner::Newline,
-            )
-        })
-        .collect()
-}
-
-fn permission_body_rows_with_joiners(
-    state: &PermissionCardState,
-    width: usize,
-) -> Vec<(Line<'static>, SelectionJoiner)> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let Some(command) = &state.command else {
-        return permission_plain_rows(&state.summary, width);
-    };
-    let command_rows = {
-        let logical = super::tool_renderers::command_line(command);
-        super::render::wrap_logical_line(&logical, width)
-            .into_iter()
-            .map(|row| {
-                (
-                    Line::from(
-                        row.spans
-                            .into_iter()
-                            .map(|span| {
-                                Span::styled(
-                                    span.text,
-                                    compose_style(LineStyle::ToolOutput, &span.style, None, false),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    row.joiner,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let description_rows = if !state.summary.is_empty() && command != &state.summary {
-        permission_plain_rows(&state.summary, width)
-    } else {
-        Vec::new()
-    };
-    const COLLAPSED_BODY: usize = 4;
-    if !state.expanded && description_rows.len() + command_rows.len() > COLLAPSED_BODY + 1 {
-        let command_keep = command_rows.len().min(COLLAPSED_BODY);
-        let desc_keep = COLLAPSED_BODY
-            .saturating_sub(command_keep)
-            .min(description_rows.len());
-        let mut rows = description_rows
-            .into_iter()
-            .take(desc_keep)
-            .collect::<Vec<_>>();
-        rows.extend(command_rows.into_iter().take(command_keep));
-        rows.extend(permission_expand_hint(width));
-        return rows;
-    }
-    let mut rows = description_rows;
-    rows.extend(command_rows);
-    rows
-}
-
-fn compose_style(
+pub(crate) fn compose_style(
     line: LineStyle,
     span: &SpanStyle,
     header: Option<HeaderPresentation>,
@@ -4831,55 +4297,6 @@ fn render_text_selection(
     }
 }
 
-fn permission_text_point_at(
-    area: &Rect,
-    lines: &[Option<SelectableLine>],
-    column: u16,
-    row: u16,
-    exact: bool,
-    anchor: Option<TextPoint>,
-) -> Option<TextPoint> {
-    if area.width == 0 || area.height == 0 {
-        return None;
-    }
-    let position = Position::new(column, row);
-    if exact && !area.contains(position) {
-        return None;
-    }
-    let local_row = row
-        .clamp(area.y, area.bottom().saturating_sub(1))
-        .saturating_sub(area.y) as usize;
-    let local_column = column
-        .clamp(area.x, area.right().saturating_sub(1))
-        .saturating_sub(area.x) as usize;
-    if exact {
-        return point_for_column(
-            lines.get(local_row)?.as_ref()?,
-            local_row,
-            local_column,
-            true,
-        );
-    }
-
-    let prefer_later = anchor.is_some_and(|anchor| local_row >= anchor.line);
-    let row = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.as_ref().is_some_and(|line| !line.text.is_empty()))
-        .min_by_key(|(line, _)| {
-            (
-                line.abs_diff(local_row),
-                if prefer_later {
-                    usize::MAX.saturating_sub(*line)
-                } else {
-                    *line
-                },
-            )
-        })?
-        .0;
-    point_for_column(lines.get(row)?.as_ref()?, row, local_column, false)
-}
-
 #[allow(dead_code)]
 fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
     let color = running_wave_color(animation_tick);
@@ -5009,7 +4426,7 @@ fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> 
     Line::from(spans)
 }
 
-fn truncate_cols(text: &str, max_cols: usize) -> String {
+pub(crate) fn truncate_cols(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut cols = 0usize;
     for c in text.chars() {
@@ -6744,7 +6161,7 @@ mod tests {
         v.set_permission_ask(Some(("bash", "echo abcdefghijklmnopqrstuvwxyz")));
         v.draw().unwrap();
         let layout = v.card_layout.as_ref().unwrap();
-        let (area, lines) = v.permission_selectable_lines().unwrap();
+        let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
         let row = (layout.body.y + 1 - area.y) as usize;
         assert!(matches!(
             lines[row].as_ref().unwrap().joiner,
@@ -17807,7 +17224,7 @@ Untracked files:
                 assert!(v.handle_crossterm(key(c)).is_none());
             }
             assert!(v.handle_crossterm(key_enter()).is_none());
-            assert!(v.submit_permission_index(0).is_none());
+            assert!(permission_overlay::submit_index(&mut v, 0).is_none());
             assert!(
                 matches!(v.handle_crossterm(key_code(KeyCode::Esc)),Some(InputEvent::Line(ref s)) if s=="n")
             );
