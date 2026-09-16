@@ -9,11 +9,14 @@ mod input_box;
 mod markdown;
 mod modal_list;
 mod modal_window;
+mod overlays;
 mod render;
 mod scrollback;
 mod slash;
 mod syntax_highlight;
 mod terminal_output;
+#[cfg(test)]
+mod test_support;
 mod text_element;
 mod text_selection;
 mod theme;
