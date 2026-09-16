@@ -1,9 +1,11 @@
 pub(crate) mod help;
+pub(crate) mod mcps;
+pub(crate) mod resume;
+pub(crate) mod skills;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 
-use chat::{transcript_preview_from_tail, TranscriptPreviewLine};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -15,12 +17,14 @@ use super::modal_window::{
 };
 use crate::session_ui::QueuedPromptView;
 use crate::ui::{
-    CopyOverlay, DeleteOverlay, InputEvent, McpsOverlay, ModelOverlay, OverlayAck, OverlayKind,
-    OverlayOpen, OverlayRefresh, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry,
-    SkillsOverlay, StatusOverlay,
+    CopyOverlay, DeleteOverlay, InputEvent, ModelOverlay, OverlayAck, OverlayKind, OverlayOpen,
+    OverlayRefresh, QueuePane, RenameOverlay, RewindOverlay, StatusOverlay,
 };
 
 pub(crate) use help::HelpState;
+pub(crate) use mcps::McpsState;
+pub(crate) use resume::ResumeState;
+pub(crate) use skills::SkillsState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 
@@ -45,9 +49,9 @@ pub(crate) struct OverlayLayout {
 
 pub(crate) struct OverlayHost {
     pub help: Option<HelpState>,
-    pub resume: Option<SessionPickerState>,
-    pub mcps: Option<McpsOverlay>,
-    pub skills: Option<SkillsOverlay>,
+    pub resume: Option<ResumeState>,
+    pub mcps: Option<McpsState>,
+    pub skills: Option<SkillsState>,
     pub copy: Option<CopyOverlay>,
     pub status: Option<StatusOverlay>,
     pub model: Option<ModelOverlay>,
@@ -57,35 +61,6 @@ pub(crate) struct OverlayHost {
     pub delete: Option<DeleteOverlay>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
-}
-
-#[derive(Clone)]
-pub(crate) struct SessionPickerState {
-    pub entries: Vec<SessionPickerEntry>,
-    pub pending_delete: bool,
-    pub expanded: Option<PathBuf>,
-    pub transcript_cache: BTreeMap<PathBuf, Result<Vec<TranscriptPreviewLine>, String>>,
-}
-
-impl SessionPickerState {
-    pub(crate) fn new(entries: &[SessionPickerEntry]) -> Option<Self> {
-        (!entries.is_empty()).then(|| Self {
-            entries: entries.to_vec(),
-            pending_delete: false,
-            expanded: None,
-            transcript_cache: BTreeMap::new(),
-        })
-    }
-
-    pub(crate) fn load_transcript(&mut self, path: &Path) {
-        if self.transcript_cache.contains_key(path) {
-            return;
-        }
-        self.transcript_cache.insert(
-            path.to_path_buf(),
-            transcript_preview_from_tail(path).map_err(|err| err.to_string()),
-        );
-    }
 }
 
 impl Default for OverlayHost {
@@ -118,15 +93,14 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Resume { entries } => {
-                self.resume = SessionPickerState::new(&entries);
+                self.resume = ResumeState::new(&entries);
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
             OverlayOpen::Mcps { servers } => {
-                self.mcps = Some(McpsOverlay {
+                self.mcps = Some(McpsState {
                     servers,
-                    selected: 0,
                     expanded: BTreeSet::new(),
                 });
                 self.modal_list = ModalListState::new();
@@ -134,7 +108,7 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Skills { items } => {
-                self.skills = Some(SkillsOverlay { items, selected: 0 });
+                self.skills = Some(SkillsState { items });
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
@@ -190,45 +164,38 @@ impl OverlayHost {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn refresh(&mut self, cmd: OverlayRefresh) -> OverlayAck {
+    pub fn refresh(&mut self, cmd: OverlayRefresh, ctx: OverlayCtx<'_>) -> OverlayAck {
         match cmd {
             OverlayRefresh::Mcps { servers } => {
-                if let Some(overlay) = self.mcps.as_mut() {
-                    overlay
-                        .expanded
-                        .retain(|name| servers.iter().any(|row| &row.name == name));
-                    let selected_name = overlay
-                        .servers
-                        .get(overlay.selected)
-                        .map(|row| row.name.clone());
-                    let selected = selected_name
-                        .and_then(|name| servers.iter().position(|row| row.name == name))
-                        .unwrap_or(0);
-                    overlay.selected = if servers.is_empty() {
-                        0
-                    } else {
-                        selected.min(servers.len() - 1)
-                    };
-                    overlay.servers = servers;
-                }
+                mcps::refresh(
+                    &mut self.mcps,
+                    &mut self.modal_list,
+                    servers,
+                    ctx.width,
+                    ctx.height,
+                );
                 OverlayAck::Hosted
             }
             OverlayRefresh::Skills { items } => {
-                if let Some(overlay) = self.skills.as_mut() {
-                    overlay.items = items;
-                }
+                skills::refresh(
+                    &mut self.skills,
+                    &mut self.modal_list,
+                    items,
+                    ctx.width,
+                    ctx.height,
+                );
                 OverlayAck::Hosted
             }
             OverlayRefresh::Resume { entries } => {
-                if let Some(state) = self.resume.as_mut() {
-                    if let Some(path) = state.expanded.as_ref() {
-                        if !entries.iter().any(|entry| &entry.path == path) {
-                            state.expanded = None;
-                        }
-                    }
-                    state.entries = entries;
-                    state.pending_delete = false;
+                resume::refresh(
+                    &mut self.resume,
+                    &mut self.modal_list,
+                    entries,
+                    ctx.width,
+                    ctx.height,
+                );
+                if self.resume.is_none() {
+                    self.modal_chrome = ModalWindowState::new();
                 }
                 OverlayAck::Hosted
             }
@@ -291,6 +258,26 @@ impl OverlayHost {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
+        if self.resume.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty()
+                && !self
+                    .resume
+                    .as_ref()
+                    .is_some_and(|state| state.pending_delete);
+            let event = resume::handle_key(
+                self.resume.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Resume);
+            }
+            return event;
+        }
         if self.help.is_some() {
             let esc_closes = matches!(key.code, KeyCode::Esc)
                 && !self.modal_list.search_active
@@ -307,7 +294,93 @@ impl OverlayHost {
             }
             return event;
         }
+        if self.mcps.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = mcps::handle_key(
+                self.mcps.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Mcps);
+            }
+            return event;
+        }
+        if self.skills.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = skills::handle_key(
+                self.skills.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Skills);
+            }
+            return event;
+        }
         None
+    }
+
+    pub fn push_query_chars(&mut self, chars: impl IntoIterator<Item = char>, ctx: OverlayCtx<'_>) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.help.as_mut() {
+            help::push_help_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.skills.as_mut() {
+            skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.mcps.as_mut() {
+            mcps::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32, ctx: OverlayCtx<'_>) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.help.as_mut() {
+            help::move_help_selection(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.mcps.as_ref() {
+            mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.skills.as_ref() {
+            skills::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        }
+    }
+
+    pub fn scroll_details(&mut self, delta: i32, ctx: OverlayCtx<'_>) -> bool {
+        if let Some(state) = self.resume.as_ref() {
+            let consumed = resume::scroll_details(state, &mut self.modal_list, delta, ctx);
+            if consumed {
+                if let Some(state) = self.resume.as_mut() {
+                    resume::disarm_delete(state);
+                }
+            }
+            consumed
+        } else if let Some(state) = self.mcps.as_ref() {
+            mcps::scroll_details(state, &mut self.modal_list, delta, ctx)
+        } else {
+            false
+        }
+    }
+
+    pub fn disarm_resume_delete(&mut self) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::disarm_delete(state);
+        }
+    }
+
+    pub fn details_view_rows(&self, width: u16, height: u16) -> usize {
+        if let Some(state) = self.resume.as_ref() {
+            resume::list_view_rows(width, height, state, self.modal_list.search_active)
+        } else {
+            mcps::list_view_rows(width, height, self.modal_list.search_active)
+        }
     }
 
     pub fn layout(&self, queued_len: usize) -> OverlayLayout {
