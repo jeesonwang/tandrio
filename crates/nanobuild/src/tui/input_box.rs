@@ -835,11 +835,11 @@ impl InputBox {
     }
 
     fn file_ref_grows_with_insert(&self, at: usize, insert: &str) -> Option<usize> {
-        let (idx, elem) = self
-            .elements
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.kind == InputElementKind::FileRef && at == e.end)?;
+        let (idx, elem) = self.elements.iter().enumerate().find(|(_, e)| {
+            e.kind == InputElementKind::FileRef
+                && at == e.end
+                && !self.elements.iter().any(|other| other.start == at)
+        })?;
         let mut token = self.buffer[elem.start..elem.end].to_string();
         token.push_str(insert);
         if token.chars().any(char::is_whitespace) {
@@ -1708,6 +1708,33 @@ mod tests {
             vec![
                 (0, "@a.rs:2".len()),
                 ("@a.rs:2 ".len(), box_.buffer().len())
+            ]
+        );
+    }
+
+    #[test]
+    fn colon_at_shared_file_ref_boundary_does_not_grow_previous() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@a.rs");
+        box_.complete_mention("a.rs");
+        box_.insert(' ');
+        box_.insert_str("@b.rs");
+        box_.complete_mention("b.rs");
+        box_.move_left();
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@a.rs@b.rs");
+        assert_eq!(
+            box_.file_ref_ranges(),
+            vec![(0, "@a.rs".len()), ("@a.rs".len(), box_.buffer().len())]
+        );
+        assert_eq!(box_.cursor(), "@a.rs".len());
+        box_.insert(':');
+        assert_eq!(box_.buffer(), "@a.rs:@b.rs");
+        assert_eq!(
+            box_.file_ref_ranges(),
+            vec![
+                (0, "@a.rs".len()),
+                ("@a.rs:".len(), box_.buffer().len())
             ]
         );
     }
