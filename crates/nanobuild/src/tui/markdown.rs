@@ -259,6 +259,22 @@ fn parse_inline(s: &str, base: usize, inherited: SpanStyle) -> Vec<MdSpan> {
                     span.style.role = SpanRole::Link;
                 }
                 spans.extend(inner);
+                // Keep the destination visible and selectable even without terminal hyperlinks.
+                spans.push(MdSpan {
+                    text: " (".into(),
+                    style: inherited,
+                    source_range: None,
+                });
+                spans.push(MdSpan {
+                    text: s[label_end + 2..end - 1].to_string(),
+                    style: inherited,
+                    source_range: Some(byte_range(base + label_end + 2, base + end - 1)),
+                });
+                spans.push(MdSpan {
+                    text: ")".into(),
+                    style: inherited,
+                    source_range: None,
+                });
                 i = end;
                 plain_start = i;
                 continue;
@@ -484,10 +500,10 @@ mod tests {
     }
 
     #[test]
-    fn link_hides_url_and_is_the_only_underline_role() {
+    fn link_keeps_destination_visible_and_selectable() {
         let src = "[label](http://example.com)";
         let rows = parse_markdown(src);
-        assert_eq!(texts(&rows[0]), ["label"]);
+        assert_eq!(texts(&rows[0]), ["label", " (", "http://example.com", ")"]);
         assert_eq!(rows[0][0].style.role, SpanRole::Link);
         assert!(!rows[0][0].style.bold);
         assert_eq!(src_slice(src, &rows[0][0]), "label");
@@ -500,14 +516,14 @@ mod tests {
     fn heading_link_and_bold_link_keep_nested_modifiers() {
         let heading_src = "# [label](url)";
         let heading = parse_markdown(heading_src);
-        assert_eq!(texts(&heading[0]), ["label"]);
+        assert_eq!(texts(&heading[0]), ["label", " (", "url", ")"]);
         assert_eq!(heading[0][0].style.role, SpanRole::Link);
         assert!(heading[0][0].style.bold);
         assert_eq!(src_slice(heading_src, &heading[0][0]), "label");
 
         let bold_src = "**[label](url)**";
         let bold = parse_markdown(bold_src);
-        assert_eq!(texts(&bold[0]), ["label"]);
+        assert_eq!(texts(&bold[0]), ["label", " (", "url", ")"]);
         assert_eq!(bold[0][0].style.role, SpanRole::Link);
         assert!(bold[0][0].style.bold);
         assert!(!bold[0][0].style.italic);

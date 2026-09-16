@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use super::text_element::{
     element_on_cursor, expand_range_to_elements, shift_elements_delete, shift_elements_insert,
@@ -82,6 +82,7 @@ pub struct InputBox {
     mention_dismissed: bool,
     elements: Vec<InputElement>,
     hist_draft: Option<String>,
+    preferred_col: Option<usize>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
     #[cfg(test)]
@@ -164,9 +165,9 @@ impl InputBox {
         }
         self.pre_mutate(MutationKind::Delete);
         let prev = self.buffer[..self.cursor]
-            .chars()
+            .graphemes(true)
             .next_back()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         let start = self.cursor - prev;
         self.buffer.replace_range(start..self.cursor, "");
@@ -190,9 +191,9 @@ impl InputBox {
         }
         self.pre_mutate(MutationKind::Delete);
         let next = self.buffer[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         let end = self.cursor + next;
         self.buffer.replace_range(self.cursor..end, "");
@@ -212,6 +213,7 @@ impl InputBox {
     }
 
     pub fn move_left(&mut self) {
+        self.preferred_col = None;
         if self.cursor == 0 {
             return;
         }
@@ -230,6 +232,7 @@ impl InputBox {
     }
 
     pub fn move_right(&mut self) {
+        self.preferred_col = None;
         if self.cursor >= self.buffer.len() {
             return;
         }
@@ -274,11 +277,13 @@ impl InputBox {
     }
 
     pub fn move_word_left(&mut self, style: WordStyle) {
+        self.preferred_col = None;
         self.cursor = self.word_boundary_left(style);
         self.eject_if_strictly_inside(true);
     }
 
     pub fn move_word_right(&mut self, style: WordStyle) {
+        self.preferred_col = None;
         self.cursor = self.word_boundary_right(style);
         self.eject_if_strictly_inside(false);
     }
@@ -370,6 +375,7 @@ impl InputBox {
     }
 
     pub fn move_home(&mut self) {
+        self.preferred_col = None;
         self.cursor = self.buffer[..self.cursor]
             .rfind('\n')
             .map_or(0, |index| index + 1);
@@ -377,44 +383,36 @@ impl InputBox {
     }
 
     pub fn move_end(&mut self) {
+        self.preferred_col = None;
         self.cursor = self.buffer[self.cursor..]
             .find('\n')
             .map_or(self.buffer.len(), |index| self.cursor + index);
         self.eject_if_strictly_inside(false);
     }
 
-    pub fn move_vertical(&mut self, delta: i32) {
-        if delta == 0 || !self.is_multiline() {
-            return;
+    /// Move by displayed rows; false means history navigation is appropriate.
+    pub(crate) fn move_visual_vertical(&mut self, delta: i32, width: usize) -> bool {
+        let stops = input_cursor_stops(&self.buffer, width);
+        let (_, row, col) = stops
+            .iter()
+            .rev()
+            .find(|(byte, _, _)| *byte <= self.cursor)
+            .copied()
+            .unwrap_or((0, 0, 0));
+        let last = stops.last().map(|s| s.1).unwrap_or(0);
+        let target = (row as i32 + delta).clamp(0, last as i32) as usize;
+        if target == row {
+            return false;
         }
-        let line_start = self.buffer[..self.cursor]
-            .rfind('\n')
-            .map_or(0, |index| index + 1);
-        let line_end = self.buffer[self.cursor..]
-            .find('\n')
-            .map_or(self.buffer.len(), |index| self.cursor + index);
-        let target_col = display_width(&self.buffer[line_start..self.cursor]);
-
-        let (target_start, target_end) = if delta < 0 {
-            if line_start == 0 {
-                return;
-            }
-            let end = line_start - 1;
-            let start = self.buffer[..end].rfind('\n').map_or(0, |index| index + 1);
-            (start, end)
-        } else {
-            if line_end == self.buffer.len() {
-                return;
-            }
-            let start = line_end + 1;
-            let end = self.buffer[start..]
-                .find('\n')
-                .map_or(self.buffer.len(), |index| start + index);
-            (start, end)
-        };
-        self.cursor =
-            target_start + byte_at_display_col(&self.buffer[target_start..target_end], target_col);
+        let col = *self.preferred_col.get_or_insert(col);
+        self.cursor = stops
+            .iter()
+            .filter(|(_, r, _)| *r == target)
+            .min_by_key(|(_, _, c)| c.abs_diff(col))
+            .map(|s| s.0)
+            .unwrap_or(self.cursor);
         self.eject_if_strictly_inside(delta < 0);
+        true
     }
 
     pub fn tab_complete(&mut self) {
@@ -654,6 +652,7 @@ impl InputBox {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.preferred_col = None;
         let Some(entry) = self.undo.stack.pop() else {
             return false;
         };
@@ -664,6 +663,7 @@ impl InputBox {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.preferred_col = None;
         let Some(entry) = self.undo.redo.pop() else {
             return false;
         };
@@ -698,10 +698,6 @@ impl InputBox {
     #[cfg(test)]
     pub fn history_len(&self) -> usize {
         self.history.len()
-    }
-
-    pub fn is_multiline(&self) -> bool {
-        self.buffer.contains('\n')
     }
 
     pub fn slash_index(&self) -> usize {
@@ -795,6 +791,7 @@ impl InputBox {
     }
 
     fn pre_mutate(&mut self, kind: MutationKind) {
+        self.preferred_col = None;
         self.edit_live();
         let should_push = match self.undo.last_kind {
             None => true,
@@ -935,32 +932,76 @@ pub(crate) fn mention_chip_ranges(buffer: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn display_width(text: &str) -> usize {
-    let mut col = 0usize;
-    for ch in text.chars() {
-        col += if ch == '\t' {
-            4 - (col % 4)
+/// Byte positions and display coordinates share one wrapping rule with the painter.
+pub(crate) fn input_cursor_stops(text: &str, width: usize) -> Vec<(usize, usize, usize)> {
+    let width = width.max(1);
+    let (mut row, mut col) = (0, 0);
+    let mut stops = Vec::new();
+    for (byte, grapheme) in text.grapheme_indices(true) {
+        let mut w = input_grapheme_width(grapheme, col);
+        if grapheme != "\n" && w > 0 && col + w > width && col > 0 {
+            row += 1;
+            col = 0;
+            w = input_grapheme_width(grapheme, col);
+        }
+        stops.push((byte, row, col));
+        if grapheme == "\n" {
+            row += 1;
+            col = 0;
         } else {
-            UnicodeWidthChar::width(ch).unwrap_or(0)
-        };
+            col += w.min(width);
+        }
     }
-    col
+    if col >= width {
+        row += 1;
+        col = 0;
+    }
+    stops.push((text.len(), row, col));
+    stops
 }
 
-fn byte_at_display_col(text: &str, target: usize) -> usize {
-    let mut col = 0usize;
-    for (index, ch) in text.char_indices() {
-        let width = if ch == '\t' {
-            4 - (col % 4)
-        } else {
-            UnicodeWidthChar::width(ch).unwrap_or(0)
-        };
-        if col + width > target {
-            return index;
-        }
-        col += width;
+pub(crate) fn input_grapheme_width(grapheme: &str, col: usize) -> usize {
+    if grapheme == "\t" {
+        4 - col % 4
+    } else {
+        UnicodeWidthStr::width(grapheme)
     }
-    text.len()
+}
+
+/// A single-line editor viewport, keeping a whole-grapheme cursor visible.
+pub(crate) fn edit_window(text: &str, cursor: usize, width: usize) -> (String, usize) {
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    let cursor = text
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .take_while(|i| *i <= cursor)
+        .last()
+        .unwrap_or(0);
+    let budget = width - 1;
+    let mut start = cursor;
+    let mut col = 0;
+    for (byte, g) in text[..cursor].grapheme_indices(true).rev() {
+        let w = UnicodeWidthStr::width(g);
+        if col + w > budget {
+            break;
+        }
+        col += w;
+        start = byte;
+    }
+    let mut shown = String::new();
+    let mut used = 0;
+    for g in text[start..].graphemes(true) {
+        let w = UnicodeWidthStr::width(g);
+        if used + w > width {
+            break;
+        }
+        shown.push_str(g);
+        used += w;
+    }
+    (shown, col)
 }
 
 #[cfg(test)]
@@ -1150,9 +1191,9 @@ mod tests {
         box_.insert_str("ab你\nx\nyz界");
         box_.move_home();
         assert_eq!(&box_.buffer()[box_.cursor()..], "yz界");
-        box_.move_vertical(-1);
+        box_.move_visual_vertical(-1, 80);
         assert_eq!(&box_.buffer()[box_.cursor()..], "x\nyz界");
-        box_.move_vertical(-1);
+        box_.move_visual_vertical(-1, 80);
         assert_eq!(&box_.buffer()[box_.cursor()..], "ab你\nx\nyz界");
         box_.move_end();
         assert_eq!(&box_.buffer()[box_.cursor()..], "\nx\nyz界");
@@ -1216,7 +1257,7 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("aaa\nbb\nccc");
         box_.move_home();
-        box_.move_vertical(-1);
+        box_.move_visual_vertical(-1, 80);
         box_.move_right();
         box_.move_right();
         assert_eq!(&box_.buffer()[..box_.cursor()], "aaa\nbb");

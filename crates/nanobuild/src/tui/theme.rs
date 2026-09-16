@@ -1,5 +1,6 @@
-/// Terminal default background (ratatui `Color::Reset`).
-pub const BG_RESET: Option<(u8, u8, u8)> = None;
+/// Opaque background paired with the dark palette, independent of terminal theme.
+pub const BACKGROUND: (u8, u8, u8) = (0x03, 0x03, 0x04);
+pub const BG_RESET: Option<(u8, u8, u8)> = Some(BACKGROUND);
 
 /// User row background `#2A2F38`.
 pub const USER_BG: (u8, u8, u8) = (0x2A, 0x2F, 0x38);

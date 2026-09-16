@@ -28,21 +28,23 @@ use ratatui::{Frame, Terminal};
 use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
 use shell::SessionEvent;
 use skills::{SkillDiagnostic, SkillInfo};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, outer_hpad, outer_vpad,
-    overlay_inner_width, paint_overlay_scrollbar, permission_digit_index, permission_option_line,
-    permission_title, plain_selection_row, plain_selection_row_with_detail, render_card,
-    render_permission_card, scrollbar_thumb, selection_row, slash_row, wrap_card_lines, CardLayout,
-    LayoutMode, LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
+    paint_overlay_scrollbar, permission_digit_index, permission_option_line, permission_title,
+    plain_selection_row, plain_selection_row_with_detail, render_card, render_permission_card,
+    scrollbar_thumb, selection_row, slash_row, wrap_card_lines, CardLayout, LayoutMode,
+    LayoutRequest, PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
     PERMISSION_DOUBLE_CLICK_MS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{
     filter_mention_files, list_mention_files, mention_chip_parts, MentionChipPart,
 };
+use super::input_box::{edit_window, input_cursor_stops, input_grapheme_width};
 use super::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
     push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
@@ -50,10 +52,10 @@ use super::modal_list::{
     ModalListState, VisibleRow,
 };
 use super::modal_window::{
-    compute_modal_dims, modal_list_row_line, modal_list_row_line_with, modal_search_stack,
+    modal_list_row_line, modal_list_row_line_with, modal_regions, modal_search_stack,
     paint_search_bar, paint_search_divider, render_modal_window, resume_expanded_detail_lines,
-    shortcuts_rows_needed, ModalListBadge, ModalListRightAlign, ModalListRowKind, ModalSizing,
-    ModalWindowConfig, ModalWindowState,
+    ModalListBadge, ModalListRightAlign, ModalListRowKind, ModalSizing, ModalWindowConfig,
+    ModalWindowState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{
@@ -89,6 +91,7 @@ const NEW_MESSAGES_CUE: &str = "↓ New messages";
 const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
 const ESC_CLEAR_HINT: &str = "press again to clear";
+const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ fold", "Esc close"];
 const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ nav",
@@ -101,6 +104,7 @@ const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
 const MCPS_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ nav",
     "Enter tools",
+    "PgUp/PgDn details",
     "r reconnect",
     "←/→ fold",
     "Esc close",
@@ -109,6 +113,7 @@ const RESUME_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ nav",
     "Enter select",
     "d delete",
+    "PgUp/PgDn details",
     "←/→ expand",
     "Esc close",
 ];
@@ -661,7 +666,11 @@ impl TuiView {
     }
 
     fn overlay_page_step(&self) -> i32 {
-        MAX_BODY_ROWS.max(1) as i32
+        self.card_layout
+            .as_ref()
+            .map(|c| c.body.height as i32)
+            .unwrap_or(MAX_BODY_ROWS as i32)
+            .max(1)
     }
 
     fn footer_context_hint(&self, slash_open: bool) -> Option<&'static str> {
@@ -682,7 +691,7 @@ impl TuiView {
         } else if self.copy.is_some() {
             Some("↑/↓ · Enter · Esc")
         } else if self.status.is_some() {
-            Some("↑/↓ · Esc")
+            Some("↑/↓ · Enter copy value · Esc")
         } else if self.model_overlay.is_some() {
             Some("↑/↓ · Enter · Esc")
         } else if self.rename.is_some() {
@@ -772,7 +781,23 @@ impl TuiView {
         EscPolicy::Handled(None)
     }
 
-    fn dispatch_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+    fn dispatch_key(&mut self, mut key: KeyEvent) -> Option<InputEvent> {
+        if self.permission.is_none() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = if self.session_picker.is_some() {
+                self.resume_list_view_rows()
+            } else {
+                self.mcps_list_view_rows()
+            }
+            .max(1) as i32;
+            if self.scroll_modal_details(if key.code == KeyCode::PageUp {
+                -page
+            } else {
+                page
+            }) {
+                return None;
+            }
+        }
+        self.modal_list.detail_scroll = 0;
         if self.permission.is_some() {
             self.cancel_esc_arm();
             return self.handle_permission_key(key);
@@ -784,6 +809,32 @@ impl TuiView {
         if self.rewind.is_some() {
             self.cancel_esc_arm();
             return self.handle_rewind_key(key);
+        }
+        if self.modal_is_open() && (self.width < 20 || self.height < 6) {
+            if key.code == KeyCode::Esc {
+                self.close_modal();
+            }
+            return None;
+        }
+        if self.modal_is_open() && self.modal_list.search_active {
+            match key.code {
+                KeyCode::Char(ch) if !ch.is_control() && !overlay_blocks_modified_char(&key) => {
+                    let chars = std::iter::once(ch);
+                    if self.session_picker.is_some() {
+                        self.push_resume_query_chars(chars);
+                    } else if self.help.is_some() {
+                        self.push_help_query_chars(chars);
+                    } else if self.skills.is_some() {
+                        self.push_skills_query_chars(chars);
+                    } else if self.mcps.is_some() {
+                        self.push_mcps_query_chars(chars);
+                    }
+                    return None;
+                }
+                KeyCode::Enter => key.code = KeyCode::Down,
+                KeyCode::Left | KeyCode::Right => return None,
+                _ => {}
+            }
         }
         if self.session_picker.is_some() {
             self.cancel_esc_arm();
@@ -843,7 +894,65 @@ impl TuiView {
         self.handle_key(key)
     }
 
+    fn permission_context_visible(&self) -> bool {
+        let Some(state) = self.permission.as_ref() else {
+            return false;
+        };
+        if self.width < 20 || self.height < 7 {
+            return false;
+        }
+        let width = self.content_cols();
+        let input = layout_input(
+            self.input.buffer(),
+            self.input.cursor(),
+            width.saturating_sub(2),
+            6,
+            "",
+            &self.input.file_ref_ranges(),
+        );
+        let body = permission_body_rows(state, width.saturating_sub(3));
+        let screen = allocate_screen(LayoutRequest {
+            width: self.width,
+            height: self.height,
+            permission: true,
+            permission_body_lines: body.len(),
+            permission_footer_lines: PERMISSION_CHOICES.len() as u16,
+            slash_rows: 0,
+            confirmation: false,
+            cue: !self.follow
+                && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0
+                    || self.new_output),
+            toast: self.toast.is_some(),
+            status: self
+                .turn_status
+                .line(Instant::now(), width, self.used_tokens)
+                .is_some(),
+            input_content_rows: input.lines.len() as u16,
+        });
+        let layout = layout_permission_card(
+            screen.card,
+            2,
+            body.len(),
+            PERMISSION_CHOICES.len() as u16,
+            state.body_scroll,
+            state.selected,
+        );
+        layout.body.height > 0
+    }
+
     fn handle_permission_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        if !self.permission_context_visible()
+            && matches!(
+                key.code,
+                KeyCode::Char('y' | 'Y' | 'a' | 'A' | 'w' | 'W' | '1' | '2' | '3')
+            )
+        {
+            self.toast(
+                "Resize to review command · Esc cancel",
+                Duration::from_secs(3),
+            );
+            return None;
+        }
         if overlay_blocks_modified_char(&key) {
             return None;
         }
@@ -1214,6 +1323,7 @@ impl TuiView {
                     return None;
                 }
             }
+            KeyCode::Enter if pending => None,
             KeyCode::Enter if self.replace_pending => {
                 self.toast("session operation in progress", Duration::from_secs(2));
                 None
@@ -1472,39 +1582,35 @@ impl TuiView {
     }
 
     fn help_list_view_rows(&self) -> usize {
-        const SHORTCUTS: &[&str] = HELP_MODAL_SHORTCUTS;
-        let sizing = ModalSizing::large();
-        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
-        let (mw, mh) = compute_modal_dims(area, &sizing);
-        if mw < 20 || mh < 6 {
-            return 1;
-        }
-        let inner_h = mh.saturating_sub(2);
-        let inner_w = mw.saturating_sub(2);
-        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
-        let footer_lines = sizing
-            .footer_lines
-            .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
-        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(3).max(1) as usize
+        let (_, content, _) = modal_regions(
+            Rect::new(0, 0, self.width, self.height),
+            &ModalSizing::large(),
+            if self.modal_list.search_active {
+                SEARCH_MODAL_SHORTCUTS
+            } else {
+                HELP_MODAL_SHORTCUTS
+            },
+        );
+        let extra = if content.height >= 5 { 1 } else { 0 };
+        modal_search_stack(content, extra)
+            .map(|(_, _, list)| list.height as usize)
+            .unwrap_or(1)
     }
 
     fn skills_list_view_rows(&self) -> usize {
-        const SHORTCUTS: &[&str] = SKILLS_MODAL_SHORTCUTS;
-        let sizing = ModalSizing::large();
-        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
-        let (mw, mh) = compute_modal_dims(area, &sizing);
-        if mw < 20 || mh < 6 {
-            return 1;
-        }
-        let inner_h = mh.saturating_sub(2);
-        let inner_w = mw.saturating_sub(2);
-        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
-        let footer_lines = sizing
-            .footer_lines
-            .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
-        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(2).max(1) as usize
+        let (_, content, _) = modal_regions(
+            Rect::new(0, 0, self.width, self.height),
+            &ModalSizing::large(),
+            if self.modal_list.search_active {
+                SEARCH_MODAL_SHORTCUTS
+            } else {
+                SKILLS_MODAL_SHORTCUTS
+            },
+        );
+        let extra = 0;
+        modal_search_stack(content, extra)
+            .map(|(_, _, list)| list.height as usize)
+            .unwrap_or(1)
     }
 
     fn push_skills_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
@@ -1522,24 +1628,23 @@ impl TuiView {
     }
 
     fn mcps_list_view_rows(&self) -> usize {
-        const SHORTCUTS: &[&str] = MCPS_MODAL_SHORTCUTS;
-        let sizing = ModalSizing::large();
-        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
-        let (mw, mh) = compute_modal_dims(area, &sizing);
-        if mw < 20 || mh < 6 {
-            return 1;
-        }
-        let inner_h = mh.saturating_sub(2);
-        let inner_w = mw.saturating_sub(2);
-        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
-        let footer_lines = sizing
-            .footer_lines
-            .max(shortcuts_rows_needed(SHORTCUTS, footer_width));
-        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(2).max(1) as usize
+        let (_, content, _) = modal_regions(
+            Rect::new(0, 0, self.width, self.height),
+            &ModalSizing::large(),
+            if self.modal_list.search_active {
+                SEARCH_MODAL_SHORTCUTS
+            } else {
+                MCPS_MODAL_SHORTCUTS
+            },
+        );
+        let extra = 0;
+        modal_search_stack(content, extra)
+            .map(|(_, _, list)| list.height as usize)
+            .unwrap_or(1)
     }
 
     fn push_mcps_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
+        self.modal_list.detail_scroll = 0;
         let Some(overlay) = self.mcps.clone() else {
             return;
         };
@@ -1554,29 +1659,29 @@ impl TuiView {
     }
 
     fn resume_list_view_rows(&self) -> usize {
+        self.resume_list_area().height.max(1) as usize
+    }
+
+    fn resume_list_area(&self) -> Rect {
         let shortcuts = if self
             .session_picker
             .as_ref()
-            .is_some_and(|state| state.pending_delete)
+            .is_some_and(|s| s.pending_delete)
         {
             RESUME_DELETE_SHORTCUTS
+        } else if self.modal_list.search_active {
+            SEARCH_MODAL_SHORTCUTS
         } else {
             RESUME_MODAL_SHORTCUTS
         };
-        let sizing = ModalSizing::full();
-        let area = Rect::new(0, 0, self.width.max(1), self.height.max(1));
-        let (mw, mh) = compute_modal_dims(area, &sizing);
-        if mw < 20 || mh < 6 {
-            return 1;
-        }
-        let inner_h = mh.saturating_sub(2);
-        let inner_w = mw.saturating_sub(2);
-        let footer_width = inner_w.saturating_sub(sizing.h_pad.saturating_mul(2));
-        let footer_lines = sizing
-            .footer_lines
-            .max(shortcuts_rows_needed(shortcuts, footer_width));
-        let content_h = inner_h.saturating_sub(sizing.v_pad.saturating_add(footer_lines));
-        content_h.saturating_sub(2).max(1) as usize
+        let (_, content, _) = modal_regions(
+            Rect::new(0, 0, self.width, self.height),
+            &ModalSizing::full(),
+            shortcuts,
+        );
+        modal_search_stack(content, 0)
+            .map(|(_, _, list)| list)
+            .unwrap_or(Rect::new(0, 0, 1, 1))
     }
 
     fn resume_sync_current_scroll(&mut self, rows: &[VisibleRow], view_rows: usize) {
@@ -1645,6 +1750,7 @@ impl TuiView {
     }
 
     fn push_resume_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
+        self.modal_list.detail_scroll = 0;
         let Some(state) = self.session_picker.clone() else {
             return;
         };
@@ -1971,6 +2077,17 @@ impl TuiView {
             }
             KeyCode::PageDown => {
                 self.move_status_selection(self.overlay_page_step());
+                None
+            }
+            KeyCode::Enter | KeyCode::Char('c') => {
+                if let Some(value) = self
+                    .status
+                    .as_ref()
+                    .and_then(|o| o.lines.get(o.selected))
+                    .map(|(_, v)| v.clone())
+                {
+                    self.spawn_copy(CopyKind::Selection, value);
+                }
                 None
             }
             KeyCode::Esc => {
@@ -2376,6 +2493,7 @@ impl TuiView {
     }
 
     fn handle_modal_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {
+        self.modal_list.detail_scroll = 0;
         self.modal_pointer_capture = true;
         let pos = Position::new(col, row);
         if self
@@ -2682,7 +2800,48 @@ impl TuiView {
         }
     }
 
+    fn scroll_modal_details(&mut self, delta: i32) -> bool {
+        if self.modal_list.search_active {
+            return false;
+        }
+        let (total, view) = if let Some(state) = self.session_picker.as_ref() {
+            let area = self.resume_list_area();
+            let content = resume_visible_content(
+                state,
+                &self.modal_list,
+                area,
+                &self.cwd,
+                dirs::home_dir().as_deref(),
+                SystemTime::now(),
+            );
+            (content.details.len(), area.height as usize)
+        } else if let Some(overlay) = self.mcps.as_ref() {
+            let prep = prepare_mcps_modal(overlay);
+            let groups = mcps_modal_groups(&prep);
+            let rows = visible_rows(&groups, &self.modal_list);
+            let total = selected_row(&rows, &self.modal_list)
+                .map(|r| mcp_row_visual_height(r, overlay).saturating_sub(1))
+                .unwrap_or(0);
+            (total, self.mcps_list_view_rows())
+        } else {
+            return false;
+        };
+        let max = total.saturating_sub(view.saturating_sub(1));
+        let old = self.modal_list.detail_scroll.min(max);
+        let next = (old as i64 + delta as i64).clamp(0, max as i64) as usize;
+        self.modal_list.detail_scroll = next;
+        if max > 0 {
+            self.disarm_resume_delete();
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_wheel(&mut self, dir: i32) {
+        if self.modal_is_open() && (self.width < 20 || self.height < 6) {
+            return;
+        }
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
             self.scroll_by(dir.saturating_mul(3));
             return;
@@ -2707,6 +2866,10 @@ impl TuiView {
             self.move_mention_selection(dir);
             return;
         }
+        if self.scroll_modal_details(dir.saturating_mul(3)) {
+            return;
+        }
+        self.modal_list.detail_scroll = 0;
         if self.session_picker.is_some() {
             self.move_resume_selection(dir);
             return;
@@ -2767,6 +2930,13 @@ impl TuiView {
     }
 
     fn submit_permission_index(&mut self, idx: usize) -> Option<InputEvent> {
+        if idx != 3 && !self.permission_context_visible() {
+            self.toast(
+                "Resize to review command · Esc cancel",
+                Duration::from_secs(3),
+            );
+            return None;
+        }
         let state = self.permission.as_mut()?;
         state.select(idx);
         self.last_permission_click = None;
@@ -3038,6 +3208,60 @@ impl TuiView {
         } else if self.focus == Focus::Scrollback {
             footer = format!("↑/↓ select · ←/→ fold · Tab/Esc input · {footer}");
         }
+        if UnicodeWidthStr::width(footer.as_str()) > width {
+            let compact = if self.queue_pane.is_some() {
+                "Enter send · Esc close · ↑↓ · j/k · e · d"
+            } else if self.permission.is_some() {
+                "Esc deny · y/a/w allow"
+            } else if self.delete.is_some() {
+                "Esc cancel · y delete"
+            } else if matches!(self.rewind, Some(RewindOverlay::Picker { .. })) {
+                "Esc cancel · Enter select"
+            } else if matches!(self.rewind, Some(RewindOverlay::Confirm { .. })) {
+                "Esc cancel · y rewind"
+            } else if self.rename.is_some() {
+                "Enter save · Esc close"
+            } else if self.copy.is_some() {
+                "Enter copy · Esc close"
+            } else if self.status.is_some() {
+                "Enter copy · Esc"
+            } else if self.model_overlay.is_some() {
+                "Enter select · Esc close"
+            } else if slash_open || mention_open {
+                "Enter · Esc · Tab · ↑↓"
+            } else {
+                ""
+            };
+            if let Some(hint) = self
+                .footer_context_hint(slash_open)
+                .filter(|hint| UnicodeWidthStr::width(*hint) <= width)
+            {
+                footer = hint.to_string();
+            } else if !compact.is_empty() {
+                footer = if UnicodeWidthStr::width(compact) <= width {
+                    compact.to_string()
+                } else if self.permission.is_some()
+                    || self.delete.is_some()
+                    || matches!(self.rewind, Some(RewindOverlay::Confirm { .. }))
+                {
+                    "y · Esc".to_string()
+                } else {
+                    "Enter · Esc".to_string()
+                };
+            }
+        }
+        let mode = super::permission_label(self.bypass, self.accept_edits);
+        if UnicodeWidthStr::width(footer.as_str()) > width
+            || ((self.bypass || self.accept_edits) && !footer.contains(mode))
+        {
+            let budget = width.saturating_sub(UnicodeWidthStr::width(mode) + 3);
+            let prefix = footer.split(" · ").next().unwrap_or("");
+            footer = if budget > 0 {
+                format!("{} · {mode}", truncate_ellipsis(prefix, budget))
+            } else {
+                truncate_ellipsis(mode, width)
+            };
+        }
         let header_line = paint_header(
             &header,
             self.branch.as_deref(),
@@ -3154,7 +3378,17 @@ impl TuiView {
             };
             card_title = "Delete this session permanently?".to_string();
             card_body_lines = delete_card_rows(inner_w, selected);
-            card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
+            let vis = layout_card(screen.card, 0, card_body_lines.len(), 0, 0)
+                .body
+                .height as usize;
+            let scroll = selected.saturating_add(1).saturating_sub(vis.max(1));
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
             card_selected = Some(selected);
         } else if let Some(overlay) = self.rewind.as_ref().filter(|_| screen.card.height > 0) {
             let selected = match overlay {
@@ -3165,10 +3399,10 @@ impl TuiView {
                 RewindOverlay::Picker { points, .. } => points.len(),
                 RewindOverlay::Confirm { .. } => 2,
             };
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = rewind_card_title(overlay, inner_w);
             card_body_lines = rewind_card_rows(overlay, content_w);
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -3176,6 +3410,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3187,14 +3422,14 @@ impl TuiView {
         } else if let Some(overlay) = self.copy.as_ref().filter(|_| screen.card.height > 0) {
             let selected = overlay.selected;
             let n = overlay.items.len();
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Copy".to_string();
             card_body_lines = overlay
                 .items
                 .iter()
                 .map(|item| plain_selection_row(&copy_overlay_preview(item), content_w))
                 .collect();
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -3202,6 +3437,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3213,14 +3449,14 @@ impl TuiView {
         } else if let Some(overlay) = self.status.as_ref().filter(|_| screen.card.height > 0) {
             let selected = overlay.selected;
             let n = overlay.lines.len();
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Status".to_string();
             card_body_lines = overlay
                 .lines
                 .iter()
                 .map(|(label, value)| status_overlay_row(label, value, content_w))
                 .collect();
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -3228,6 +3464,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3243,7 +3480,8 @@ impl TuiView {
         {
             let selected = overlay.selected;
             let n = overlay.entries.len();
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Model".to_string();
             card_body_lines = overlay
                 .entries
@@ -3264,7 +3502,6 @@ impl TuiView {
                     )
                 })
                 .collect();
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -3272,6 +3509,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3282,9 +3520,11 @@ impl TuiView {
             card_selected = (!overlay.entries.is_empty()).then_some(selected);
         } else if let Some(overlay) = self.rename.as_ref().filter(|_| screen.card.height > 0) {
             let n = 1;
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Rename".to_string();
-            card_body_lines = vec![plain_selection_row(&overlay.buffer, content_w)];
+            let (shown, _) = edit_window(&overlay.buffer, overlay.cursor, content_w);
+            card_body_lines = vec![plain_selection_row(&shown, content_w)];
             card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
             card_selected = Some(0);
         } else if let Some(overlay) = self.queue_pane.as_ref().filter(|_| screen.card.height > 0) {
@@ -3294,7 +3534,8 @@ impl TuiView {
             } else {
                 overlay.selected.min(n - 1)
             };
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Queue".to_string();
             card_body_lines = self
                 .queued
@@ -3309,7 +3550,6 @@ impl TuiView {
                     )
                 })
                 .collect();
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && n > 0 && selected >= vis {
@@ -3317,6 +3557,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3326,8 +3567,11 @@ impl TuiView {
             ));
             card_selected = (n > 0).then_some(selected);
         } else if slash_open && screen.card.height > 0 {
+            let n = slash_entries.len();
             let selected = self.input.slash_index();
             let show_help = screen.mode != LayoutMode::SlashTiny;
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Commands".to_string();
             card_body_lines = slash_entries
                 .iter()
@@ -3337,7 +3581,7 @@ impl TuiView {
                         entry.command(),
                         entry.help(),
                         i == selected,
-                        inner_w,
+                        content_w,
                         show_help,
                     )
                 })
@@ -3349,6 +3593,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3360,7 +3605,8 @@ impl TuiView {
         } else if mention_open && screen.card.height > 0 {
             let n = mention_hits.len();
             let selected = self.input.mention_index(n);
-            let content_w = overlay_inner_width(inner_w, n);
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Files".to_string();
             card_body_lines = if mention_hits.is_empty() {
                 vec![Line::from(Span::styled(
@@ -3374,7 +3620,6 @@ impl TuiView {
                     .map(|(i, path)| slash_row(path, "", i == selected, content_w, false))
                     .collect()
             };
-            card_scrollbar = scrollbar_thumb(selected, n, MAX_BODY_ROWS);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && n > 0 && selected >= vis {
@@ -3382,6 +3627,7 @@ impl TuiView {
             } else {
                 0
             };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
                 0,
@@ -3410,13 +3656,15 @@ impl TuiView {
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
         debug_assert!(screen.heights_sum() <= self.height);
+        let permission_resize_needed =
+            self.permission.is_some() && !self.permission_context_visible();
         let draw_card = card_layout.clone();
         let rename_cursor_col = self.rename.as_ref().map(|overlay| {
-            let mut cursor = overlay.cursor.min(overlay.buffer.len());
-            while cursor > 0 && !overlay.buffer.is_char_boundary(cursor) {
-                cursor -= 1;
-            }
-            UnicodeWidthStr::width(&overlay.buffer[..cursor]) as u16
+            let width = draw_card
+                .as_ref()
+                .map(|c| c.body.width as usize)
+                .unwrap_or(0);
+            edit_window(&overlay.buffer, overlay.cursor, width).1 as u16
         });
         let draw_scrollbar = card_scrollbar;
         let draw_status = if screen.status.height > 0 {
@@ -3495,9 +3743,6 @@ impl TuiView {
                 if let Some(cue_line) = cue_line {
                     f.render_widget(Paragraph::new(cue_line), cue_a);
                 }
-                if let Some(toast_line) = draw_toast {
-                    f.render_widget(Paragraph::new(toast_line), toast_a);
-                }
                 if let Some(status_line) = draw_status {
                     let status_row = Rect {
                         x: status_a.x,
@@ -3557,6 +3802,14 @@ impl TuiView {
                             card_selected.unwrap_or(0),
                             card_hovered,
                         );
+                        if permission_resize_needed {
+                            f.render_widget(
+                                Paragraph::new("Resize · Esc cancel").style(
+                                    Style::default().fg(rgb(FG)).bg(rgb(super::PERMISSION_BG)),
+                                ),
+                                Rect::new(layout.outer.x, layout.outer.y, layout.outer.width, 1),
+                            );
+                        }
                     } else {
                         render_card(
                             f,
@@ -3621,6 +3874,9 @@ impl TuiView {
                             resume_now,
                         );
                     }
+                }
+                if let Some(toast_line) = draw_toast {
+                    f.render_widget(Paragraph::new(toast_line), toast_a);
                 }
             }
         });
@@ -4285,10 +4541,11 @@ impl TuiView {
             self.input.move_slash(delta);
         } else if self.mention_card_open() {
             self.move_mention_selection(delta);
-        } else if self.input.is_multiline() {
-            self.input.move_vertical(delta);
         } else {
-            self.input.history(delta);
+            let width = self.content_cols().saturating_sub(4).max(1);
+            if !self.input.move_visual_vertical(delta, width) {
+                self.input.history(delta);
+            }
         }
     }
 
@@ -4335,7 +4592,7 @@ impl TuiView {
                 None
             }
             KeyCode::Char(c)
-                if (c.is_ascii_alphabetic() || c == '/')
+                if !c.is_control()
                     && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
             {
                 self.focus = Focus::Input;
@@ -5005,7 +5262,6 @@ impl SessionView for TuiView {
                 self.resume_sync_current_scroll(&new_rows, list_view_rows);
             }
         }
-        self.input.clear();
         self.focus = Focus::Input;
         self.dirty = true;
     }
@@ -5323,49 +5579,31 @@ fn layout_input(
     let cursor = cursor.min(buffer.len());
     let chips = file_refs;
 
-    let mut rows: Vec<Vec<(String, Option<MentionChipPart>)>> = vec![Vec::new()];
-    push_input_span(&mut rows[0], prefix, None);
-    let mut row = 0usize;
-    let mut col = 0usize;
-    let mut cursor_pos = None;
-
-    for (index, ch) in buffer.char_indices() {
-        let char_width = if ch == '\t' {
-            4 - (col % 4)
+    let stops = input_cursor_stops(buffer, content_width);
+    let &(.., row, _) = stops.last().expect("end cursor position");
+    let mut rows: Vec<Vec<(String, Option<MentionChipPart>)>> = (0..=row)
+        .map(|r| vec![(if r == 0 { prefix } else { continuation }.to_string(), None)])
+        .collect();
+    for ((index, grapheme), &(_, row, col)) in buffer.grapheme_indices(true).zip(&stops) {
+        if grapheme == "\n" {
+            continue;
+        }
+        let text = if grapheme == "\t" {
+            " ".repeat(input_grapheme_width(grapheme, col).min(content_width))
+        } else if UnicodeWidthStr::width(grapheme) > content_width {
+            "�".to_string()
         } else {
-            UnicodeWidthChar::width(ch).unwrap_or(0)
+            grapheme.to_string()
         };
-        if ch != '\n' && char_width > 0 && col + char_width > content_width {
-            rows.push(Vec::new());
-            row += 1;
-            col = 0;
-            push_input_span(&mut rows[row], continuation, None);
-        }
-        if index == cursor {
-            cursor_pos = Some((row, prefix_width + col));
-        }
-        if ch == '\n' {
-            rows.push(Vec::new());
-            row += 1;
-            col = 0;
-            push_input_span(&mut rows[row], continuation, None);
-        } else if ch == '\t' {
-            push_input_span(
-                &mut rows[row],
-                " ".repeat(char_width),
-                mention_part_at(buffer, &chips, index),
-            );
-            col += char_width;
-        } else {
-            push_input_span(
-                &mut rows[row],
-                ch.to_string(),
-                mention_part_at(buffer, &chips, index),
-            );
-            col += char_width;
-        }
+        push_input_span(&mut rows[row], text, mention_part_at(buffer, &chips, index));
     }
-    let (cursor_row, cursor_col) = cursor_pos.unwrap_or((row, prefix_width.saturating_add(col)));
+    let (_, cursor_row, col) = stops
+        .iter()
+        .rev()
+        .find(|(byte, _, _)| *byte <= cursor)
+        .copied()
+        .unwrap_or((0, 0, 0));
+    let cursor_col = prefix_width + col;
     let start = cursor_row.saturating_sub(max_rows - 1);
     let end = (start + max_rows).min(rows.len());
     let show_ghost = !ghost.is_empty() && cursor == buffer.len();
@@ -5546,7 +5784,11 @@ fn render_help_modal(
 ) {
     let cfg = ModalWindowConfig {
         title: "Help",
-        shortcuts: HELP_MODAL_SHORTCUTS,
+        shortcuts: if list.search_active {
+            SEARCH_MODAL_SHORTCUTS
+        } else {
+            HELP_MODAL_SHORTCUTS
+        },
         sizing: ModalSizing::large(),
     };
     let area = frame.area();
@@ -5570,11 +5812,14 @@ fn render_help_modal(
         width: content.width,
         height: content.height.min(1),
     };
-    frame.render_widget(
-        Paragraph::new(Span::styled(session, Style::default().fg(rgb(DIM)))),
-        subtitle,
-    );
-    let Some((search, divider, list_area)) = modal_search_stack(content, 1) else {
+    let extra = u16::from(content.height >= 5);
+    if extra > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(session, Style::default().fg(rgb(DIM)))),
+            subtitle,
+        );
+    }
+    let Some((search, divider, list_area)) = modal_search_stack(content, extra) else {
         return;
     };
     chrome.search_bar_rect = Some(search);
@@ -5582,7 +5827,7 @@ fn render_help_modal(
     paint_search_divider(frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     ensure_visible(list, rows.len(), view_rows);
-    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    let thumb = scrollbar_thumb(list.scroll, rows.len(), view_rows);
     let inner_w = if thumb.is_some() {
         list_area.width.saturating_sub(1) as usize
     } else {
@@ -5770,7 +6015,11 @@ fn render_skills_modal(
 ) {
     let cfg = ModalWindowConfig {
         title: "Skills",
-        shortcuts: SKILLS_MODAL_SHORTCUTS,
+        shortcuts: if list.search_active {
+            SEARCH_MODAL_SHORTCUTS
+        } else {
+            SKILLS_MODAL_SHORTCUTS
+        },
         sizing: ModalSizing::large(),
     };
     let area = frame.area();
@@ -5815,7 +6064,7 @@ fn render_skills_modal(
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     ensure_visible(list, rows.len(), view_rows);
-    let thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
+    let thumb = scrollbar_thumb(list.scroll, rows.len(), view_rows);
     let inner_w = if thumb.is_some() {
         list_area.width.saturating_sub(1) as usize
     } else {
@@ -6083,7 +6332,11 @@ fn render_mcps_modal(
 ) {
     let cfg = ModalWindowConfig {
         title: "MCP servers",
-        shortcuts: MCPS_MODAL_SHORTCUTS,
+        shortcuts: if list.search_active {
+            SEARCH_MODAL_SHORTCUTS
+        } else {
+            MCPS_MODAL_SHORTCUTS
+        },
         sizing: ModalSizing::large(),
     };
     let area = frame.area();
@@ -6128,9 +6381,16 @@ fn render_mcps_modal(
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     ensure_mcps_visible(list, &rows, overlay, view_rows);
+    let detail_max = selected_row(&rows, list)
+        .map(|r| mcp_row_visual_height(r, overlay).saturating_sub(view_rows.max(1)))
+        .unwrap_or(0);
+    list.detail_scroll = list.detail_scroll.min(detail_max);
     let visual_n = mcp_visual_offset(&rows, overlay, 0, rows.len());
-    let visual_selected = mcp_visual_offset(&rows, overlay, 0, list.selected);
-    let thumb = scrollbar_thumb(visual_selected, visual_n, view_rows);
+    let thumb = scrollbar_thumb(
+        mcp_visual_offset(&rows, overlay, 0, list.scroll) + list.detail_scroll,
+        visual_n,
+        view_rows,
+    );
     let inner_w = if thumb.is_some() {
         list_area.width.saturating_sub(1) as usize
     } else {
@@ -6196,9 +6456,11 @@ fn render_mcps_modal(
             width: list_area.width,
             height: 1,
         };
-        hits.push(modal_hit(idx, row_rect, row));
-        frame.render_widget(Paragraph::new(line), row_rect);
-        visual = visual.saturating_add(1);
+        if !(view_rows == 1 && idx == list.selected && list.detail_scroll > 0) {
+            hits.push(modal_hit(idx, row_rect, row));
+            frame.render_widget(Paragraph::new(line), row_rect);
+            visual = visual.saturating_add(1);
+        }
         if let VisibleRow::Leaf { item_id, .. } = row {
             if overlay.expanded.contains(item_id) {
                 if let Some(server) = overlay
@@ -6215,7 +6477,15 @@ fn render_mcps_modal(
                             .map(|tool| format!("    {tool}"))
                             .collect()
                     };
-                    for text in extras {
+                    for text in extras.into_iter().skip(if idx == list.selected {
+                        if view_rows == 1 {
+                            list.detail_scroll.saturating_sub(1)
+                        } else {
+                            list.detail_scroll
+                        }
+                    } else {
+                        0
+                    }) {
                         if visual >= view_rows {
                             break;
                         }
@@ -6337,8 +6607,65 @@ fn resume_expanded_details(
     resume_expanded_detail_lines(entry, preview, width, cwd, home, now)
 }
 
+struct ResumeVisibleContent {
+    rows: Vec<VisibleRow>,
+    details: Vec<Line<'static>>,
+    inner_w: usize,
+}
+
+fn resume_visible_content(
+    state: &SessionPickerState,
+    list: &ModalListState,
+    list_area: Rect,
+    cwd: &Path,
+    home: Option<&Path>,
+    now: SystemTime,
+) -> ResumeVisibleContent {
+    let view_rows = list_area.height as usize;
+    let prep = prepare_resume_modal(state);
+    let groups = resume_modal_groups(&prep);
+    let rows = visible_rows_ex(&groups, list, false);
+    let inner_w = if rows.len() > view_rows || state.expanded.is_some() {
+        list_area.width.saturating_sub(1) as usize
+    } else {
+        list_area.width as usize
+    };
+    let details = if rows.is_empty() || list.search_active {
+        Vec::new()
+    } else {
+        resume_expanded_details(state, &rows, list, inner_w, cwd, home, now)
+    };
+    ResumeVisibleContent {
+        rows,
+        details,
+        inner_w,
+    }
+}
+
 fn resume_sync_scroll(list: &mut ModalListState, n_rows: usize, view_rows: usize) {
     ensure_visible(list, n_rows, view_rows);
+}
+
+fn resume_scroll_to_reveal_details(
+    list: &mut ModalListState,
+    detail_rows: usize,
+    view_rows: usize,
+) {
+    if detail_rows == 0 || view_rows <= 1 {
+        return;
+    }
+    let title_offset = list.selected.saturating_sub(list.scroll);
+    let space_below = view_rows.saturating_sub(title_offset.saturating_add(1));
+    if detail_rows <= space_below {
+        return;
+    }
+    let want = detail_rows.min(view_rows.saturating_sub(1));
+    let min_scroll = list
+        .selected
+        .saturating_add(1)
+        .saturating_add(want)
+        .saturating_sub(view_rows);
+    list.scroll = min_scroll.min(list.selected);
 }
 
 fn render_resume_modal(
@@ -6353,6 +6680,8 @@ fn render_resume_modal(
 ) {
     let (title, shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
+    } else if list.search_active {
+        ("Resume session", SEARCH_MODAL_SHORTCUTS)
     } else {
         ("Resume session", RESUME_MODAL_SHORTCUTS)
     };
@@ -6375,12 +6704,12 @@ fn render_resume_modal(
     chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let rows = visible_rows_ex(&groups, list, false);
+    let content = resume_visible_content(state, list, list_area, cwd, home, now);
+    let rows = content.rows;
+    let details = content.details;
+    let inner_w = content.inner_w;
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
-    resume_sync_scroll(list, rows.len(), view_rows);
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
@@ -6388,21 +6717,18 @@ fn render_resume_modal(
         );
         return;
     }
-    let mut inner_w = list_area.width as usize;
-    let mut detail_lines = resume_expanded_details(state, &rows, list, inner_w, cwd, home, now);
-    let mut thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
-    if thumb.is_some() {
-        inner_w = list_area.width.saturating_sub(1) as usize;
-        detail_lines = resume_expanded_details(state, &rows, list, inner_w, cwd, home, now);
-        thumb = scrollbar_thumb(list.selected, rows.len(), view_rows);
-    }
-    let start = list.scroll.min(rows.len().saturating_sub(1));
-    let mut y = list_area.y;
-    for (offset, row) in rows[start..].iter().enumerate() {
-        if y >= list_area.bottom() {
-            break;
-        }
-        let idx = start + offset;
+    ensure_visible(list, rows.len(), view_rows);
+    resume_scroll_to_reveal_details(list, details.len(), view_rows);
+    list.detail_scroll = list
+        .detail_scroll
+        .min(details.len().saturating_sub(view_rows.saturating_sub(1)));
+    let thumb = scrollbar_thumb(
+        list.scroll + list.detail_scroll,
+        rows.len() + details.len(),
+        view_rows,
+    );
+    let mut visual_rows = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
         let selected = !list.search_active && idx == list.selected;
         let line = match row {
             VisibleRow::Header {
@@ -6412,68 +6738,47 @@ fn render_resume_modal(
             } => paint_modal_header(group_id, *collapsed, selected, inner_w),
             VisibleRow::Leaf { item_id, .. } => {
                 let entry = resume_entry_for_id(state, item_id);
-                let collapsed = entry.and_then(|entry| {
-                    (selected && state.expanded.as_ref() == Some(&entry.path)).then_some(false)
-                });
-                entry
-                    .map(|entry| {
-                        paint_modal_leaf(
-                            &entry.title,
-                            &entry.detail,
-                            selected,
-                            inner_w,
-                            collapsed,
-                            ModalListRightAlign::Trailing,
-                            None,
-                            false,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        paint_modal_leaf(
-                            item_id,
-                            "",
-                            selected,
-                            inner_w,
-                            collapsed,
-                            ModalListRightAlign::Trailing,
-                            None,
-                            false,
-                        )
-                    })
+                let expanded = selected && !details.is_empty();
+                paint_modal_leaf(
+                    entry.map(|e| e.title.as_str()).unwrap_or(item_id),
+                    entry.map(|e| e.detail.as_str()).unwrap_or(""),
+                    selected,
+                    inner_w,
+                    expanded.then_some(false),
+                    ModalListRightAlign::Trailing,
+                    None,
+                    false,
+                )
             }
         };
-        let row_rect = Rect {
-            x: list_area.x,
-            y,
-            width: list_area.width,
-            height: 1,
-        };
-        hits.push(modal_hit(idx, row_rect, row));
-        frame.render_widget(Paragraph::new(line), row_rect);
-        y = y.saturating_add(1);
-        let show_details = match row {
-            VisibleRow::Leaf { item_id, .. } if selected => state
-                .expanded
-                .as_ref()
-                .is_some_and(|path| path.to_string_lossy() == *item_id),
-            _ => false,
-        };
-        if show_details {
-            for detail in &detail_lines {
-                if y >= list_area.bottom() {
-                    break;
-                }
-                let detail_rect = Rect {
-                    x: list_area.x,
-                    y,
-                    width: list_area.width,
-                    height: 1,
-                };
-                hits.push((idx, detail_rect, None));
-                frame.render_widget(Paragraph::new(detail.clone()), detail_rect);
-                y = y.saturating_add(1);
-            }
+        visual_rows.push((idx, line, false));
+        if selected {
+            visual_rows.extend(
+                details
+                    .iter()
+                    .skip(if view_rows == 1 {
+                        list.detail_scroll.saturating_sub(1)
+                    } else {
+                        list.detail_scroll
+                    })
+                    .cloned()
+                    .map(|line| (idx, line, true)),
+            );
         }
+    }
+    for (offset, (idx, line, detail)) in visual_rows
+        .into_iter()
+        .skip(list.scroll + usize::from(view_rows == 1 && list.detail_scroll > 0))
+        .take(view_rows)
+        .enumerate()
+    {
+        let rect = Rect::new(list_area.x, list_area.y + offset as u16, list_area.width, 1);
+        hits.push(if detail {
+            (idx, rect, None)
+        } else {
+            modal_hit(idx, rect, &rows[idx])
+        });
+        frame.render_widget(Paragraph::new(line), rect);
     }
     if let Some(thumb) = thumb {
         paint_overlay_scrollbar(frame, list_area, thumb);
@@ -6649,20 +6954,18 @@ fn skills_diagnostic_columns(
 }
 
 fn rewind_confirm_title(preview: &str, width: usize) -> String {
-    let prefix = "Rewind conversation to \u{201C}";
-    let suffix = "\u{201D}?";
-    let chrome = prefix.chars().count() + suffix.chars().count();
-    let max_preview = width.saturating_sub(chrome.saturating_add(1));
-    let preview_text = if preview.chars().count() > max_preview {
-        let truncated: String = preview
-            .chars()
-            .take(max_preview.saturating_sub(1))
-            .collect();
-        format!("{truncated}\u{2026}")
+    const LONG_PREFIX: &str = "Rewind conversation to \u{201C}";
+    const SHORT_PREFIX: &str = "Rewind to \u{201C}";
+    const SUFFIX: &str = "\u{201D}?";
+    let suffix_w = UnicodeWidthStr::width(SUFFIX);
+    let prefix = if UnicodeWidthStr::width(LONG_PREFIX) + suffix_w + 2 <= width {
+        LONG_PREFIX
     } else {
-        preview.to_string()
+        SHORT_PREFIX
     };
-    format!("{prefix}{preview_text}{suffix}")
+    let chrome = UnicodeWidthStr::width(prefix) + suffix_w;
+    let preview_text = truncate_ellipsis(preview, width.saturating_sub(chrome));
+    format!("{prefix}{preview_text}{SUFFIX}")
 }
 
 fn rgb(c: (u8, u8, u8)) -> Color {
@@ -9799,6 +10102,55 @@ mod tests {
     }
 
     #[test]
+    fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
+        let entries: Vec<SkillSlashEntry> = (0..9)
+            .map(|i| SkillSlashEntry {
+                command: format!("/zzzz{i:02}"),
+                help: "x".into(),
+                tab: format!("/zzzz{i:02}"),
+            })
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_skill_slash_entries(&entries);
+        type_chars(&mut v, "/zzzz");
+        v.draw().unwrap();
+        let body = v.card_layout.as_ref().expect("slash card").body;
+        assert!(
+            (body.height as usize) < entries.len(),
+            "need n > vis so the thumb has a gutter\n{}",
+            v.test_backend()
+        );
+        let marker_cmd = format!("› {}", entries[0].command);
+        let used = UnicodeWidthStr::width(marker_cmd.as_str());
+        let budget = (body.width as usize).saturating_sub(used.saturating_add(1));
+        let help = format!("{}中", "A".repeat(budget.saturating_sub(2)));
+        let entries: Vec<SkillSlashEntry> = (0..9)
+            .map(|i| SkillSlashEntry {
+                command: format!("/zzzz{i:02}"),
+                help: help.clone(),
+                tab: format!("/zzzz{i:02}"),
+            })
+            .collect();
+        v.set_skill_slash_entries(&entries);
+        v.draw().unwrap();
+        let body = v.card_layout.as_ref().expect("slash card").body;
+        let gutter = card_body_gutter_cells(&v);
+        assert!(
+            gutter.iter().all(|(sym, _)| sym == "█" || sym == "│"),
+            "slash card must paint a scrollbar gutter when n > vis\n{}",
+            v.test_backend()
+        );
+        let y = find_row(&v, "/zzzz00").expect("slash row");
+        let buf = v.test_backend().buffer();
+        assert_ne!(
+            buf[(body.right() - 2, y)].symbol(),
+            "中",
+            "scrollbar must not overwrite the last content column\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
     fn mention_scrollbar_when_more_than_eight_files() {
         let files: Vec<(String, String)> =
             (0..9).map(|i| (format!("f{i}.rs"), "x\n".into())).collect();
@@ -10002,6 +10354,8 @@ mod tests {
     #[test]
     fn input_layout_keeps_mention_path_color_when_wrapped() {
         let buf = "@src/main.rs";
+        // Grapheme wrap reserves a caret row when the last content row is full,
+        // so max_rows must be 3 to keep both wrapped lines in the viewport.
         let layout = layout_with_refs(buf, 8, 3, &[(0, buf.len())]);
         assert_eq!(line_text(&layout.lines[0]), "› @src/m");
         assert_eq!(line_text(&layout.lines[1]), "  ain.rs");
@@ -10385,7 +10739,7 @@ mod tests {
 
     #[test]
     fn help_modal_click_outside_closes_without_selecting_scrollback() {
-        let mut v = TuiView::headless_for_test(80, 24);
+        let mut v = TuiView::headless_for_test(80, 40);
         seed_clickable_bash(&mut v);
         assert!(v.set_help_overlay(Some(HelpOverlay {
             session_id: "sess-1".into(),
@@ -10471,7 +10825,7 @@ mod tests {
 
     #[test]
     fn modal_close_button_mouse_up_does_not_steal_focus() {
-        let mut v = TuiView::headless_for_test(80, 24);
+        let mut v = TuiView::headless_for_test(80, 40);
         seed_clickable_bash(&mut v);
         // Pack extra collapsed bash headers so one shares the modal top-border
         // row with [X]. rebuild_hits still records those rects under the popup.
@@ -10547,6 +10901,26 @@ mod tests {
             selected: 0,
         })));
         assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn resume_picker_preserves_composer_draft() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        assert!(v.handle_crossterm(key('h')).is_none());
+        assert!(v.handle_crossterm(key('i')).is_none());
+        assert_eq!(v.input.buffer(), "hi");
+        v.set_session_picker(Some(&resume_entries()));
+        assert_eq!(
+            v.input.buffer(),
+            "hi",
+            "opening resume must not wipe a draft"
+        );
+        v.set_session_picker(None);
+        assert_eq!(
+            v.input.buffer(),
+            "hi",
+            "closing resume must not wipe a draft"
+        );
     }
 
     #[test]
@@ -10782,9 +11156,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn status_overlay_enter_is_swallowed() {
+    #[tokio::test]
+    async fn status_overlay_enter_copies_without_closing() {
         let mut v = TuiView::headless_for_test(80, 24);
+        v.set_clipboard(MemoryClipboard::new());
         assert!(v.set_status_overlay(Some(sample_status_overlay())));
         assert!(v.handle_crossterm(key_enter()).is_none());
         assert!(
@@ -13537,27 +13912,27 @@ Untracked files:
         let insert_x = (0..buf.area().width)
             .find(|&x| buf[(x, insert_y)].symbol() == "+")
             .expect("insert plus");
-        assert_eq!(buf[(insert_x, insert_y)].bg, Color::Reset);
+        assert_eq!(buf[(insert_x, insert_y)].bg, reset_bg());
         assert_ne!(buf[(insert_x, insert_y)].bg, rgb(DIFF_INSERT_BG));
         assert_eq!(buf[(insert_x, insert_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(insert_x, insert_y)].fg, rgb(DIFF_INSERT));
         let delete_x = (0..buf.area().width)
             .find(|&x| buf[(x, delete_y)].symbol() == "-")
             .expect("delete minus");
-        assert_eq!(buf[(delete_x, delete_y)].bg, Color::Reset);
+        assert_eq!(buf[(delete_x, delete_y)].bg, reset_bg());
         assert_ne!(buf[(delete_x, delete_y)].bg, rgb(DIFF_DELETE_BG));
         assert_eq!(buf[(delete_x, delete_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(delete_x, delete_y)].fg, rgb(DIFF_DELETE));
         let meta_x = (0..buf.area().width)
             .find(|&x| buf[(x, meta_y)].symbol() == "d")
             .expect("diff meta");
-        assert_eq!(buf[(meta_x, meta_y)].bg, Color::Reset);
+        assert_eq!(buf[(meta_x, meta_y)].bg, reset_bg());
         assert_eq!(buf[(meta_x, meta_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(meta_x, meta_y)].fg, rgb(DIFF_META));
         let hunk_x = (0..buf.area().width)
             .find(|&x| buf[(x, hunk_y)].symbol() == "@")
             .expect("hunk mark");
-        assert_eq!(buf[(hunk_x, hunk_y)].bg, Color::Reset);
+        assert_eq!(buf[(hunk_x, hunk_y)].bg, reset_bg());
         assert_eq!(buf[(hunk_x, hunk_y)].fg, rgb(TOOL_OUTPUT));
         assert_ne!(buf[(hunk_x, hunk_y)].fg, rgb(DIFF_HUNK));
         let context_x = (0..buf.area().width)
@@ -14686,7 +15061,8 @@ Untracked files:
         assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
         let _ = v.draw();
         assert_eq!(
-            v.modal_list.scroll, 0,
+            v.modal_list.scroll,
+            0,
             "expand must not pin by setting scroll = selected\n{}",
             v.test_backend()
         );
@@ -14701,14 +15077,114 @@ Untracked files:
     }
 
     #[test]
-    fn resume_expand_does_not_add_scrollbar_gutter_for_three_sessions() {
+    fn resume_expand_last_visible_row_scrolls_up_enough_for_details() {
+        let entries: Vec<SessionPickerEntry> = (0..30)
+            .map(|i| {
+                picker_entry(
+                    &format!("/tmp/tail{i:02}.jsonl"),
+                    &format!("Tail{i:02}"),
+                    "1h ago",
+                )
+            })
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&entries));
+        for _ in 0..40 {
+            assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        }
+        let _ = v.draw();
+        assert_eq!(v.modal_list.selected, 29);
+        let scroll_before = v.modal_list.scroll;
+        assert!(scroll_before > 0, "last row is below the first page");
+        assert!(buffer_has(&v, "Tail29"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, &format!("Tail{scroll_before:02}")),
+            "top of the window before expand\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Session:"),
+            "Codex scrolls up just enough so the last-row details are visible\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "Tail29"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "Tail28"),
+            "sessions immediately above the last row stay\n{}",
+            v.test_backend()
+        );
+        assert!(
+            v.modal_list.scroll > scroll_before,
+            "must eat rows above to reveal details, scroll {} -> {}\n{}",
+            scroll_before,
+            v.modal_list.scroll,
+            v.test_backend()
+        );
+        assert!(
+            v.modal_list.scroll < v.modal_list.selected,
+            "must not pin the title to the top of the list\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, &format!("Tail{scroll_before:02}")),
+            "the old top row should leave to make room for details\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_wheel_moves_selection_when_expanded_details_fit() {
+        let entries: Vec<SessionPickerEntry> = (0..5)
+            .map(|i| picker_entry(&format!("/tmp/pin{i}.jsonl"), &format!("Pin{i}"), "1h ago"))
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&entries));
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        v.draw().unwrap();
+        assert_eq!(v.modal_list.selected, 2);
+        assert_eq!(v.modal_list.scroll, 0);
+        v.handle_wheel(1);
+        assert_eq!(
+            v.modal_list.selected,
+            3,
+            "wheel must move to the next session when details already fit\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_page_down_leaves_details_when_they_cannot_scroll() {
         let entries = [
             picker_entry("/tmp/a.jsonl", "Alpha session title", "1h ago"),
             picker_entry("/tmp/b.jsonl", "Beta session title", "2h ago"),
             picker_entry("/tmp/c.jsonl", "Gamma session title", "3h ago"),
         ];
-        // 80×16 + full() → list view_rows ≈ 7. 3 titles + ~8 empty-preview
-        // detail lines ≈ 11 > 7, so painted_total would show a thumb.
+        let mut v = TuiView::headless_for_test(80, 16);
+        v.set_session_picker(Some(&entries));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        v.draw().unwrap();
+        assert_eq!(v.modal_list.selected, 0);
+        for _ in 0..6 {
+            assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        }
+        assert!(
+            v.modal_list.selected > 0,
+            "PageDown past the last detail row must change sessions\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn resume_expand_adds_scrollbar_when_details_overflow() {
+        let entries = [
+            picker_entry("/tmp/a.jsonl", "Alpha session title", "1h ago"),
+            picker_entry("/tmp/b.jsonl", "Beta session title", "2h ago"),
+            picker_entry("/tmp/c.jsonl", "Gamma session title", "3h ago"),
+        ];
         let mut v = TuiView::headless_for_test(80, 16);
         v.set_session_picker(Some(&entries));
         let _ = v.draw();
@@ -14721,8 +15197,8 @@ Untracked files:
         let _ = v.draw();
         assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
         assert!(
-            !buffer_has(&v, "█"),
-            "details must not create a scrollbar thumb\n{}",
+            buffer_has(&v, "█"),
+            "expanded content must show its overflow\n{}",
             v.test_backend()
         );
     }
@@ -14994,6 +15470,30 @@ Untracked files:
     }
 
     #[test]
+    fn resume_delete_confirm_enter_does_not_resume() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        assert!(v.handle_crossterm(key('d')).is_none());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Delete this session?"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "Enter on delete confirm must not resume"
+        );
+        assert!(v.session_picker.is_some(), "picker stays open");
+        assert!(
+            v.session_picker
+                .as_ref()
+                .is_some_and(|state| state.pending_delete),
+            "Enter must not leave the y/n confirm"
+        );
+    }
+
+    #[test]
     fn resume_picker_d_then_n_cancels_delete_and_keeps_list() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_session_picker(Some(&resume_entries()));
@@ -15075,7 +15575,10 @@ Untracked files:
 
         assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.modal_list.search_active);
-        assert_eq!(v.modal_list.query, "a", "refocusing must preserve the query");
+        assert_eq!(
+            v.modal_list.query, "a",
+            "refocusing must preserve the query"
+        );
         assert!(v.handle_crossterm(key('b')).is_none());
         assert_eq!(v.modal_list.query, "ab");
         assert!(v.handle_crossterm(key('/')).is_none());
@@ -16336,8 +16839,8 @@ Untracked files:
         perm.set_permission_ask(Some(("bash", "cargo test --workspace")));
         let _ = perm.draw();
         assert!(
-            buffer_has(&perm, "Permission"),
-            "tiny permission title\n{}",
+            buffer_has(&perm, "Resize"),
+            "tiny permission resize guidance\n{}",
             perm.test_backend()
         );
         assert!(buffer_has(&perm, "Run"));
@@ -16395,7 +16898,7 @@ Untracked files:
         mid.set_permission_ask(Some(("bash", "cargo test")));
         mid.begin_turn();
         let _ = mid.draw();
-        assert!(buffer_has(&mid, "Permission"));
+        assert!(buffer_has(&mid, "Resize"));
         assert!(
             buffer_has(&mid, "Run") || buffer_has(&mid, "(●) 1. Allow") || buffer_has(&mid, "(●)")
         );
@@ -18088,8 +18591,8 @@ Untracked files:
         assert!(blob.contains("你好"), "CJK missing\n{}", v.test_backend());
         assert!(blob.contains("👨‍👩‍👧‍👦"), "emoji missing\n{}", v.test_backend());
         assert!(
-            !blob.contains("http://example.com"),
-            "link URL must stay hidden\n{}",
+            blob.contains("http://example.com"),
+            "link URL must be visible\n{}",
             v.test_backend()
         );
 
@@ -18709,8 +19212,8 @@ Untracked files:
         let _ = tiny.draw();
         assert_no_horizontal_overflow(&tiny);
         assert!(
-            buffer_has(&tiny, "Permission"),
-            "20x6 permission title\n{}",
+            buffer_has(&tiny, "Resize"),
+            "20x6 permission resize guidance\n{}",
             tiny.test_backend()
         );
         assert!(
@@ -19139,5 +19642,666 @@ Untracked files:
         assert!(skill.contains("review"), "{skill}");
         assert!(!skill.contains("已加载"), "{skill}");
         assert!(!user.contains("body"), "{user}");
+    }
+
+    #[test]
+    fn help_compact_footer_does_not_advertise_enter() {
+        let mut v = TuiView::headless_for_test(40, 12);
+        assert!(v.set_help_overlay(Some(HelpOverlay {
+            session_id: "sess".into(),
+            selected: 0,
+        })));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "Enter select"),
+            "Help Enter is a no-op; compact footer must not name it\n{}",
+            v.test_backend()
+        );
+        assert!(!buffer_has(&v, "Enter · Esc"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn skills_compact_footer_says_run_not_select() {
+        let mut v = TuiView::headless_for_test(40, 12);
+        assert!(v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project,
+            )],
+            selected: 0,
+        })));
+        v.draw().unwrap();
+        assert!(
+            !buffer_has(&v, "Enter select"),
+            "Skills Enter runs a skill\n{}",
+            v.test_backend()
+        );
+        assert!(
+            buffer_has(&v, "Enter run") || buffer_has(&v, "Enter · Esc"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn toast_is_visible_over_resume_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        v.toast("session operation in progress", Duration::from_secs(2));
+        v.draw().unwrap();
+        assert!(
+            buffer_has(&v, "session operation in progress"),
+            "toasts must paint above the resume overlay\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn rewind_confirm_title_truncates_by_display_width() {
+        let narrow = rewind_confirm_title("中文预览很长很长", 20);
+        assert!(UnicodeWidthStr::width(narrow.as_str()) <= 20, "{narrow}");
+        assert!(
+            narrow.contains('\u{201C}') && narrow.contains('?'),
+            "quotes and question mark must survive\n{narrow}"
+        );
+        let wide = rewind_confirm_title("hello", 80);
+        assert!(wide.contains("Rewind conversation to"), "{wide}");
+    }
+
+    #[test]
+    fn modal_small_screen_keeps_content_and_exit_visible() {
+        for (w, h) in [
+            (20, 6),
+            (40, 10),
+            (40, 11),
+            (40, 12),
+            (80, 19),
+            (80, 22),
+            (80, 24),
+            (100, 40),
+        ] {
+            for kind in 0..4 {
+                let mut v = TuiView::headless_for_test(w, h);
+                match kind {
+                    0 => {
+                        v.set_help_overlay(Some(HelpOverlay {
+                            session_id: "audit".into(),
+                            selected: 0,
+                        }));
+                    }
+                    1 => {
+                        v.set_skills_overlay(Some(SkillsOverlay {
+                            items: vec![overlay_item(
+                                overlay_skill(true, true),
+                                SkillModalGroup::Project,
+                            )],
+                            selected: 0,
+                        }));
+                    }
+                    2 => {
+                        v.set_mcps_overlay(Some(McpsOverlay {
+                            servers: vec![],
+                            selected: 0,
+                            expanded: Default::default(),
+                        }));
+                    }
+                    _ => v.set_session_picker(Some(&resume_entries())),
+                }
+                v.draw().unwrap();
+                assert!(
+                    v.modal_chrome.search_bar_rect.is_some(),
+                    "{kind} {w}x{h}\n{}",
+                    v.test_backend()
+                );
+                assert!(
+                    buffer_has(&v, "Esc"),
+                    "{kind} {w}x{h}\n{}",
+                    v.test_backend()
+                );
+                if kind != 2 {
+                    assert!(!v.modal_row_hits.is_empty(), "{kind} {w}x{h}");
+                }
+                if kind == 0 && h == 24 {
+                    assert!(v.modal_row_hits.len() >= 8);
+                }
+                if let (Some(popup), Some(search)) =
+                    (v.modal_chrome.popup_area, v.modal_chrome.search_bar_rect)
+                {
+                    for (_, rect, _) in &v.modal_row_hits {
+                        assert!(
+                            rect.y >= search.bottom(),
+                            "list overlaps search {kind} {w}x{h} search={search:?} row={rect:?}\n{}",
+                            v.test_backend()
+                        );
+                        assert!(
+                            rect.bottom() < popup.bottom(),
+                            "list overlaps footer/border {kind} {w}x{h} popup={popup:?} row={rect:?}\n{}",
+                            v.test_backend()
+                        );
+                    }
+                }
+                v.handle_crossterm(key_code(KeyCode::Esc));
+                assert!(!v.modal_is_open());
+            }
+        }
+    }
+
+    #[test]
+    fn invisible_modal_blocks_actions_and_can_be_closed() {
+        let mut v = TuiView::headless_for_test(19, 10);
+        v.set_session_picker(Some(&resume_entries()));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Esc"));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.session_picker.is_none());
+    }
+
+    #[test]
+    fn tiny_modal_swallows_wheel() {
+        let mut v = TuiView::headless_for_test(19, 10);
+        v.set_session_picker(Some(&resume_entries()));
+        v.draw().unwrap();
+        assert_eq!(v.modal_list.selected, 0);
+        v.handle_wheel(1);
+        assert_eq!(
+            v.modal_list.selected,
+            0,
+            "fallback Esc/Resize overlay must ignore wheel\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn search_focus_owns_letters_and_enter_only_selects_results() {
+        for kind in 0..3 {
+            let mut v = TuiView::headless_for_test(100, 40);
+            match kind {
+                0 => {
+                    v.set_help_overlay(Some(HelpOverlay {
+                        session_id: "audit".into(),
+                        selected: 0,
+                    }));
+                }
+                1 => {
+                    v.set_skills_overlay(Some(SkillsOverlay {
+                        items: vec![overlay_item(
+                            overlay_skill(true, true),
+                            SkillModalGroup::Project,
+                        )],
+                        selected: 0,
+                    }));
+                }
+                _ => {
+                    v.set_mcps_overlay(Some(McpsOverlay {
+                        servers: vec![],
+                        selected: 0,
+                        expanded: Default::default(),
+                    }));
+                }
+            }
+            v.draw().unwrap();
+            v.handle_crossterm(key_code(KeyCode::Up));
+            if !v.modal_list.search_active {
+                v.handle_crossterm(key('/'));
+            }
+            for ch in "hljr ".chars() {
+                v.handle_crossterm(key(ch));
+            }
+            assert_eq!(v.modal_list.query, "hljr ");
+            assert!(v.modal_list.collapsed.is_empty());
+            assert!(v.handle_crossterm(key_enter()).is_none());
+            assert!(!v.modal_list.search_active);
+        }
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        v.handle_crossterm(key('/'));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.session_picker.is_some());
+        assert!(!v.modal_list.search_active);
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ResumeSession(_))
+        ));
+        v.set_skills_overlay(Some(SkillsOverlay {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project,
+            )],
+            selected: 0,
+        }));
+        v.handle_crossterm(key('/'));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.skills.is_some());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(_))
+        ));
+    }
+
+    #[test]
+    fn long_search_and_rename_follow_edit_position() {
+        let mut v = TuiView::headless_for_test(40, 24);
+        v.set_session_picker(Some(&resume_entries()));
+        v.handle_crossterm(Event::Paste("中".repeat(100)));
+        v.handle_crossterm(key('Z'));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Z"));
+        v.set_session_picker(None);
+        v.set_rename_overlay(Some(sample_rename_overlay(&"中".repeat(100))));
+        v.handle_crossterm(key('Z'));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Z"));
+        v.handle_crossterm(key_code(KeyCode::Home));
+        v.handle_crossterm(key('A'));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "A"));
+        assert!(!buffer_blob(&v).contains("Z"), "{}", v.test_backend());
+        assert!(v.rename.as_ref().unwrap().buffer.ends_with('Z'));
+    }
+
+    #[test]
+    fn wrapped_input_arrows_move_cursor_before_history() {
+        let mut v = TuiView::headless_for_test(40, 24);
+        v.set_input("old prompt");
+        v.handle_crossterm(key_enter());
+        let draft = "中文 👩‍💻 text ".repeat(10);
+        v.set_input(&draft);
+        v.draw().unwrap();
+        let end = v.input.cursor();
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), draft);
+        assert!(v.input.cursor() < end);
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(v.input.cursor(), end);
+        v.handle_crossterm(key_code(KeyCode::Home));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), "old prompt");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(v.input.buffer(), draft);
+    }
+
+    #[test]
+    fn wrapped_input_down_from_last_row_loads_next_history() {
+        let mut v = TuiView::headless_for_test(40, 24);
+        let wrapped = "中文 👩‍💻 text ".repeat(10);
+        v.set_input(&wrapped);
+        v.handle_crossterm(key_enter());
+        v.set_input("live draft");
+        v.draw().unwrap();
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.buffer(), wrapped);
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(
+            v.input.buffer(),
+            "live draft",
+            "Down on the last visual row must leave the buffer for newer history\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn emoji_cursor_and_wrap_share_grapheme_widths() {
+        for value in ["👩‍💻", "e\u{301}", "🇨🇳", "👍🏽", "中👩‍💻文"] {
+            let layout = layout_input(value, value.len(), 40, 6, "", &[]);
+            assert_eq!(
+                layout.cursor_col as usize,
+                layout.lines[0].width(),
+                "{value}"
+            );
+            let mut input = InputBox::default();
+            input.set_text(value);
+            input.move_left();
+            assert!(value
+                .grapheme_indices(true)
+                .any(|(i, _)| i == input.cursor()));
+            input.move_right();
+            assert_eq!(input.cursor(), value.len());
+        }
+        let value = "👩‍💻👩‍💻";
+        let layout = layout_input(value, value.len(), 6, 6, "", &[]);
+        assert_eq!(layout.lines.len(), 2, "full row reserves next-row caret");
+        assert_eq!(layout.cursor_col, 2);
+        assert_eq!(layout.cursor_row, 1);
+    }
+
+    #[test]
+    fn resume_bottom_expand_clips_details_instead_of_inner_scroll() {
+        let entries: Vec<_> = (0..30)
+            .map(|i| picker_entry(&format!("/tmp/audit-{i}.jsonl"), &format!("Audit{i}"), "1h"))
+            .collect();
+        let mut v = TuiView::headless_for_test(80, 16);
+        v.set_session_picker(Some(&entries));
+        for _ in 0..40 {
+            v.handle_crossterm(key_code(KeyCode::Down));
+        }
+        v.handle_crossterm(key_code(KeyCode::Right));
+        v.draw().unwrap();
+        assert_eq!(v.modal_list.selected, 29);
+        assert!(buffer_has(&v, "Audit29"), "{}", v.test_backend());
+        assert!(
+            buffer_has(&v, "█"),
+            "many leaves still have a thumb\n{}",
+            v.test_backend()
+        );
+        let selected = v.modal_list.selected;
+        v.handle_wheel(1);
+        v.draw().unwrap();
+        assert_eq!(
+            v.modal_list.selected,
+            selected,
+            "wheel at the last session must not inner-scroll details\n{}",
+            v.test_backend()
+        );
+        v.handle_crossterm(key_code(KeyCode::Left));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Audit29"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn short_model_card_pages_and_thumb_use_visible_height() {
+        let mut overlay = sample_model_overlay();
+        overlay.entries = (0..20)
+            .map(|i| {
+                let mut e = overlay.entries[0].clone();
+                e.id = format!("model-{i}");
+                e
+            })
+            .collect();
+        let mut v = TuiView::headless_for_test(40, 10);
+        v.set_model_overlay(Some(overlay));
+        v.draw().unwrap();
+        let height = v.card_layout.as_ref().unwrap().body.height;
+        assert_eq!(v.overlay_page_step(), height as i32);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert_eq!(v.model_overlay.as_ref().unwrap().selected, height as usize);
+        for _ in 0..30 {
+            v.handle_crossterm(key_code(KeyCode::Down));
+        }
+        v.draw().unwrap();
+        let body = v.card_layout.as_ref().unwrap().body;
+        assert_eq!(
+            v.test_backend().buffer()[(body.right() - 1, body.bottom() - 1)].symbol(),
+            "█"
+        );
+    }
+
+    #[test]
+    fn narrow_queue_keeps_confirm_and_cancel_hints() {
+        for width in [20, 40, 80] {
+            let mut v = TuiView::headless_for_test(width, 24);
+            seed_two_queued(&mut v);
+            v.set_queue_pane(Some(QueuePane { selected: 0 }));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "Enter"), "{}", v.test_backend());
+            assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
+        }
+    }
+
+    fn footer_row(v: &TuiView) -> String {
+        buffer_row(
+            v,
+            v.height
+                .saturating_sub(1)
+                .saturating_sub(outer_vpad(v.height)),
+        )
+    }
+
+    fn assert_narrow_yn_footer(v: &TuiView, label: &str) {
+        let footer = footer_row(v);
+        assert!(
+            footer.contains('y') && footer.contains("Esc"),
+            "{label} width-20 footer must keep y/Esc, got {footer:?}\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !footer.contains("Enter"),
+            "{label} width-20 footer must not advertise Enter, got {footer:?}\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn narrow_confirm_overlays_keep_y_not_enter() {
+        let mut v = TuiView::headless_for_test(20, 24);
+        v.set_permission_ask(Some(("bash", "echo hi")));
+        v.draw().unwrap();
+        assert_narrow_yn_footer(&v, "permission");
+
+        let mut v = TuiView::headless_for_test(20, 24);
+        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        v.draw().unwrap();
+        assert_narrow_yn_footer(&v, "delete");
+
+        let mut v = TuiView::headless_for_test(20, 24);
+        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.draw().unwrap();
+        assert_narrow_yn_footer(&v, "rewind");
+    }
+
+    #[test]
+    fn dark_palette_background_covers_screen_modal_and_card() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.draw().unwrap();
+        assert_eq!(
+            v.test_backend().buffer()[(0, 0)].bg,
+            rgb(super::super::BACKGROUND)
+        );
+        v.set_help_overlay(Some(HelpOverlay {
+            session_id: "audit".into(),
+            selected: 0,
+        }));
+        v.draw().unwrap();
+        let popup = v.modal_chrome.popup_area.unwrap();
+        assert_eq!(
+            v.test_backend().buffer()[(popup.x + 1, popup.y + 1)].bg,
+            rgb(super::super::BACKGROUND)
+        );
+        v.set_help_overlay(None);
+        v.set_rename_overlay(Some(sample_rename_overlay("name")));
+        v.draw().unwrap();
+        let card = v.card_layout.as_ref().unwrap();
+        assert_eq!(
+            v.test_backend().buffer()[(card.outer.x, card.outer.y)].bg,
+            rgb(super::super::BACKGROUND)
+        );
+        v.set_rename_overlay(None);
+        v.draw().unwrap();
+        let input = v.input_area;
+        assert!(input.width > 0 && input.height > 0);
+        assert_eq!(
+            v.test_backend().buffer()[(input.x, input.y)].bg,
+            rgb(super::super::BACKGROUND),
+            "input chrome must use the dark background\n{}",
+            v.test_backend()
+        );
+        let footer_y = v
+            .height
+            .saturating_sub(1)
+            .saturating_sub(outer_vpad(v.height));
+        assert_eq!(
+            v.test_backend().buffer()[(input.x, footer_y)].bg,
+            rgb(super::super::BACKGROUND),
+            "footer must use the dark background\n{}",
+            v.test_backend()
+        );
+    }
+    #[test]
+    fn ux_fix_permission_requires_visible_context() {
+        for h in 1..=6 {
+            let mut v = TuiView::headless_for_test(40, h);
+            v.set_permission_ask(Some(("bash", "critical command context")));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "Resize"));
+            for c in ['y', 'a', 'w', '1', '2', '3'] {
+                assert!(v.handle_crossterm(key(c)).is_none());
+            }
+            assert!(v.handle_crossterm(key_enter()).is_none());
+            assert!(v.submit_permission_index(0).is_none());
+            assert!(
+                matches!(v.handle_crossterm(key_code(KeyCode::Esc)),Some(InputEvent::Line(ref s)) if s=="n")
+            );
+            v.test_backend_mut().resize(80, 24);
+            v.handle_crossterm(Event::Resize(80, 24));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "critical command context"));
+            assert!(
+                matches!(v.handle_crossterm(key_enter()),Some(InputEvent::Line(ref s)) if s=="y")
+            );
+        }
+    }
+    #[test]
+    fn ux_fix_delete_reveals_selected_cancel() {
+        let mut v = TuiView::headless_for_test(40, 9);
+        v.set_delete_overlay(Some(DeleteOverlay::Confirm { selected: 0 }));
+        v.draw().unwrap();
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Cancel"));
+        assert!(v
+            .card_layout
+            .as_ref()
+            .unwrap()
+            .row_hits
+            .iter()
+            .any(|(i, _)| *i == 1));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::DeleteCancel)
+        ));
+    }
+    #[test]
+    fn ux_fix_mcp_details_reach_last_tool_and_return() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_mcps_overlay(Some(McpsOverlay {
+            servers: vec![McpsOverlayRow {
+                name: "server".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 80,
+                last_error: None,
+                tools: (0..80).map(|i| format!("tool-{i:02}")).collect(),
+            }],
+            selected: 0,
+            expanded: BTreeSet::new(),
+        }));
+        v.handle_crossterm(key_enter());
+        v.draw().unwrap();
+        for _ in 0..100 {
+            v.handle_wheel(1);
+            v.draw().unwrap();
+        }
+        assert!(buffer_has(&v, "tool-79"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "server"));
+        for _ in 0..100 {
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+            v.draw().unwrap();
+        }
+        assert!(buffer_has(&v, "tool-00"));
+        v.test_backend_mut().resize(20, 6);
+        v.handle_crossterm(Event::Resize(20, 6));
+        v.draw().unwrap();
+        for _ in 0..100 {
+            v.handle_wheel(1);
+            v.draw().unwrap();
+        }
+        assert!(buffer_has(&v, "tool-79"), "{}", v.test_backend());
+    }
+    #[test]
+    fn ux_fix_resume_details_reach_last_line() {
+        let mut e = picker_entry("/tmp/ux-missing.jsonl", "session", "1h");
+        e.id = Some("LONGSESSION".repeat(20));
+        let mut v = TuiView::headless_for_test(40, 10);
+        v.set_session_picker(Some(&[e]));
+        v.handle_crossterm(key_code(KeyCode::Right));
+        v.draw().unwrap();
+        for _ in 0..100 {
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            v.draw().unwrap();
+        }
+        assert!(v.modal_list.detail_scroll > 0);
+        assert!(buffer_has(&v, "preview"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "session"));
+        for _ in 0..100 {
+            v.handle_wheel(-1);
+            v.draw().unwrap();
+        }
+        assert_eq!(v.modal_list.detail_scroll, 0);
+        v.test_backend_mut().resize(20, 6);
+        v.handle_crossterm(Event::Resize(20, 6));
+        v.draw().unwrap();
+        for _ in 0..100 {
+            v.handle_wheel(1);
+            v.draw().unwrap();
+        }
+        assert!(buffer_has(&v, "preview"), "{}", v.test_backend());
+    }
+    #[test]
+    fn ux_fix_scrollback_accepts_unicode_and_digits() {
+        for text in ["你好123", "123", "👩‍💻"] {
+            let mut v = TuiView::headless_for_test(80, 24);
+            v.echo_user("previous");
+            v.draw().unwrap();
+            v.handle_crossterm(key_code(KeyCode::Tab));
+            for c in text.chars() {
+                v.handle_crossterm(key(c));
+            }
+            assert_eq!(v.input.buffer(), text);
+            assert_eq!(v.focus, Focus::Input);
+        }
+    }
+    #[test]
+    fn ux_fix_rename_moves_and_deletes_whole_graphemes() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_rename_overlay(Some(sample_rename_overlay("A👩‍💻B")));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        assert_eq!(v.rename.as_ref().unwrap().cursor, 1);
+        v.handle_crossterm(key('X'));
+        assert_eq!(v.rename.as_ref().unwrap().buffer, "AX👩‍💻B");
+        v.handle_crossterm(key_code(KeyCode::Delete));
+        assert_eq!(v.rename.as_ref().unwrap().buffer, "AXB");
+    }
+    #[tokio::test]
+    async fn ux_fix_status_copies_untruncated_value() {
+        let value = format!("{}TAIL-ID", "prefix/".repeat(30));
+        let mut v = TuiView::headless_for_test(40, 24);
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        v.set_status_overlay(Some(StatusOverlay {
+            lines: vec![("Session".into(), value.clone())],
+            selected: 0,
+        }));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "TAIL-ID"));
+        v.handle_crossterm(key_enter());
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), vec![value]);
+        assert!(v.status.is_some());
+    }
+    #[test]
+    fn ux_fix_footer_preserves_approval_mode() {
+        let mut v = TuiView::headless_for_test(40, 24);
+        v.set_model(&"model-name-".repeat(8));
+        v.set_permission_mode(true, false);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "always-approve"));
+        v.set_permission_mode(false, true);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "accept-edits"));
+    }
+    #[test]
+    fn ux_fix_vertical_motion_keeps_desired_column() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_input("abcdefgh\nx\nabcdefgh");
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.input.cursor(), 8);
+        v.handle_crossterm(key_code(KeyCode::Left));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert_eq!(v.input.cursor(), 18);
     }
 }

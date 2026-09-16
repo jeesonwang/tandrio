@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use unicode_segmentation::UnicodeSegmentation;
 
 use agent::AgentDefinition;
 use futures::StreamExt;
@@ -184,8 +185,14 @@ impl RenameOverlay {
         if self.cursor > self.buffer.len() {
             self.cursor = self.buffer.len();
         }
-        while self.cursor > 0 && !self.buffer.is_char_boundary(self.cursor) {
-            self.cursor -= 1;
+        if self.cursor < self.buffer.len() {
+            self.cursor = self
+                .buffer
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .take_while(|i| *i <= self.cursor)
+                .last()
+                .unwrap_or(0);
         }
     }
 
@@ -217,9 +224,9 @@ impl RenameOverlay {
             return;
         }
         let prev = self.buffer[..self.cursor]
-            .chars()
+            .graphemes(true)
             .next_back()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         let start = self.cursor - prev;
         self.buffer.replace_range(start..self.cursor, "");
@@ -232,9 +239,9 @@ impl RenameOverlay {
             return;
         }
         let next = self.buffer[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         self.buffer
             .replace_range(self.cursor..self.cursor + next, "");
@@ -246,9 +253,9 @@ impl RenameOverlay {
             return;
         }
         let prev = self.buffer[..self.cursor]
-            .chars()
+            .graphemes(true)
             .next_back()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         self.cursor -= prev;
     }
@@ -259,9 +266,9 @@ impl RenameOverlay {
             return;
         }
         let next = self.buffer[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map(|c| c.len_utf8())
+            .map(str::len)
             .unwrap_or(0);
         self.cursor += next;
     }

@@ -12,6 +12,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::card::wrap_card_lines;
+use super::input_box::edit_window;
+use super::theme::BACKGROUND;
 use super::{shorten_cwd, BRANCH, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
@@ -102,11 +104,15 @@ pub struct ModalContentArea {
     pub content: Rect,
 }
 
+fn dim_with_gutter(available: u16, max_gutter: u16, min_keep: u16) -> u16 {
+    available.saturating_sub(available.saturating_sub(min_keep).min(max_gutter))
+}
+
 pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
     if sizing.fill {
         return (
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
+            dim_with_gutter(area.width, 2, 23),
+            dim_with_gutter(area.height, 2, 11),
         );
     }
     let max_width = area.width.saturating_sub(4).min(sizing.max_width);
@@ -115,9 +121,7 @@ pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
         .min(max_width)
         .max(sizing.min_width)
         .min(area.width);
-    let modal_height = area
-        .height
-        .saturating_sub(sizing.v_margin.saturating_mul(2));
+    let modal_height = dim_with_gutter(area.height, sizing.v_margin.saturating_mul(2), 22);
     (modal_width, modal_height)
 }
 
@@ -147,28 +151,74 @@ pub fn shortcuts_rows_needed(shortcuts: &[&str], width: u16) -> u16 {
     rows
 }
 
+/// Shared geometry for painting and keyboard paging.
+pub fn modal_regions(area: Rect, sizing: &ModalSizing, shortcuts: &[&str]) -> (Rect, Rect, Rect) {
+    let (width, height) = compute_modal_dims(area, sizing);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let inner = popup.inner(ratatui::layout::Margin::new(1, 1));
+    let hpad = if height < 16 { 1 } else { sizing.h_pad }.min(inner.width / 2);
+    let vpad = if height < 16 { 0 } else { sizing.v_pad };
+    let width = inner.width.saturating_sub(hpad * 2);
+    let footer_height = if height < 16 {
+        1
+    } else {
+        sizing
+            .footer_lines
+            .max(shortcuts_rows_needed(shortcuts, width))
+    }
+    .min(inner.height.saturating_sub(3));
+    let content = Rect::new(
+        inner.x + hpad,
+        inner.y + vpad,
+        width,
+        inner.height.saturating_sub(vpad + footer_height),
+    );
+    let footer = Rect::new(
+        inner.x + hpad,
+        inner.bottom().saturating_sub(footer_height),
+        width,
+        footer_height,
+    );
+    (popup, content, footer)
+}
+
 pub fn render_modal_window(
     buf: &mut Buffer,
     area: Rect,
     state: &mut ModalWindowState,
     config: &ModalWindowConfig<'_>,
 ) -> Option<ModalContentArea> {
-    let (modal_width, modal_height) = compute_modal_dims(area, &config.sizing);
-    if modal_width < 20 || modal_height < 6 {
-        state.popup_area = None;
+    let (modal_area, content, footer) = modal_regions(area, &config.sizing, config.shortcuts);
+    if modal_area.width < 20 || modal_area.height < 6 {
+        state.popup_area = Some(area);
         state.close_button_rect = None;
         state.search_bar_rect = None;
+        Clear.render(area, buf);
+        Block::default()
+            .style(Style::default().bg(rgb(BACKGROUND)))
+            .render(area, buf);
+        if area.width > 0 && area.height > 0 {
+            buf.set_stringn(
+                area.x,
+                area.y,
+                "Esc close / Resize",
+                area.width as usize,
+                Style::default().fg(rgb(FG)),
+            );
+        }
         return None;
     }
     state.search_bar_rect = None;
-    let modal_area = Rect {
-        x: area.x + (area.width.saturating_sub(modal_width)) / 2,
-        y: area.y + (area.height.saturating_sub(modal_height)) / 2,
-        width: modal_width,
-        height: modal_height,
-    };
     state.popup_area = Some(modal_area);
     Clear.render(modal_area, buf);
+    Block::default()
+        .style(Style::default().bg(rgb(BACKGROUND)))
+        .render(modal_area, buf);
 
     let border_style = Style::default().fg(rgb(DIM));
     let title_style = Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD);
@@ -177,45 +227,63 @@ pub fn render_modal_window(
         .border_type(BorderType::Rounded)
         .border_style(border_style);
     if !config.title.is_empty() {
+        let shown = modal_title_text(config.title, modal_area.width);
         let title = ratatui::text::Line::from(vec![
             Span::styled("\u{2500} ", border_style),
-            Span::styled(config.title, title_style),
+            Span::styled(shown, title_style),
             Span::styled(" \u{2500}", border_style),
         ]);
         block = block.title(title);
     }
-    let inner = block.inner(modal_area);
     block.render(modal_area, buf);
     render_close_button(buf, modal_area, state);
 
-    let footer_width = inner
-        .width
-        .saturating_sub(config.sizing.h_pad.saturating_mul(2));
-    let footer_lines = config
-        .sizing
-        .footer_lines
-        .max(shortcuts_rows_needed(config.shortcuts, footer_width));
-    let content_top = inner.y + config.sizing.v_pad;
-    let content_height = inner
-        .height
-        .saturating_sub(config.sizing.v_pad.saturating_add(footer_lines));
-    let content = Rect {
-        x: inner.x + config.sizing.h_pad,
-        y: content_top,
-        width: inner
-            .width
-            .saturating_sub(config.sizing.h_pad.saturating_mul(2)),
-        height: content_height,
-    };
-    let footer_height = footer_lines.min(inner.height);
-    let footer = Rect {
-        x: inner.x + config.sizing.h_pad,
-        y: inner.y + inner.height.saturating_sub(footer_height),
-        width: footer_width,
-        height: footer_height,
-    };
-    render_footer(buf, footer, config.shortcuts);
+    let compact_line = compact_footer_line(config.title, config.shortcuts, footer.width as usize);
+    let compact = [compact_line.as_str()];
+    render_footer(
+        buf,
+        footer,
+        if modal_area.height < 16 {
+            &compact
+        } else {
+            config.shortcuts
+        },
+    );
     Some(ModalContentArea { content })
+}
+
+fn modal_title_text(title: &str, modal_width: u16) -> String {
+    let close_reserve = 7usize;
+    let prefix_w = UnicodeWidthStr::width("\u{2500} ");
+    let suffix_w = UnicodeWidthStr::width(" \u{2500}");
+    let avail = (modal_width as usize)
+        .saturating_sub(close_reserve)
+        .saturating_sub(1);
+    let budget = avail.saturating_sub(prefix_w.saturating_add(suffix_w));
+    truncate_ellipsis(title, budget)
+}
+
+fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> String {
+    if title.starts_with("Delete") {
+        return "y/n · Esc".into();
+    }
+    let enter = shortcuts.iter().copied().find(|s| s.starts_with("Enter"));
+    let esc = shortcuts
+        .iter()
+        .copied()
+        .find(|s| s.contains("Esc"))
+        .unwrap_or("Esc");
+    match enter {
+        None => esc.to_string(),
+        Some(enter) => {
+            let long = format!("{enter} · {esc}");
+            if UnicodeWidthStr::width(long.as_str()) <= footer_width.max(1) {
+                long
+            } else {
+                "Enter · Esc".into()
+            }
+        }
+    }
 }
 
 fn render_close_button(buf: &mut Buffer, modal_area: Rect, state: &mut ModalWindowState) {
@@ -477,7 +545,7 @@ pub fn render_search_bar(
         return None;
     }
     let cursor_limit = input_w.saturating_sub(1) as usize;
-    let shown = truncate_ellipsis(query, cursor_limit);
+    let (shown, cursor_col) = edit_window(query, query.len(), cursor_limit + 1);
     buf.set_span(
         input_x,
         area.y,
@@ -487,7 +555,7 @@ pub fn render_search_bar(
     if !active {
         return None;
     }
-    let cursor_x = input_x.saturating_add(UnicodeWidthStr::width(shown.as_str()) as u16);
+    let cursor_x = input_x.saturating_add(cursor_col as u16);
     if cursor_x < area.right() {
         if let Some(cell) = buf.cell_mut((cursor_x, area.y)) {
             cell.set_symbol(" ");
@@ -709,10 +777,9 @@ pub fn resume_expanded_detail_lines(
             ));
         }
         Err(_) => {
-            lines.push(resume_tree_text_line(
-                "Could not load transcript preview",
-                resume_dim(),
-            ));
+            for text in wrap_card_lines("Could not load transcript preview", wrap_w) {
+                lines.push(resume_tree_text_line(&text, resume_dim()));
+            }
         }
     }
     mark_last_resume_tree_line(&mut lines);
@@ -795,6 +862,108 @@ mod tests {
     }
 
     #[test]
+    fn narrow_modal_title_does_not_overwrite_close_button() {
+        let mut state = ModalWindowState::new();
+        let mut term = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            let cfg = ModalWindowConfig {
+                title: "Delete this session?",
+                shortcuts: &["y confirm", "n cancel"],
+                sizing: ModalSizing::full(),
+            };
+            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            let popup = state.popup_area.expect("popup");
+            let close = state.close_button_rect.expect("close");
+            let buf = f.buffer_mut();
+            assert_eq!(buf[(close.x + 1, close.y)].symbol(), "[");
+            assert_eq!(buf[(close.x + 2, close.y)].symbol(), "X");
+            assert_eq!(buf[(close.x + 3, close.y)].symbol(), "]");
+            let mut title = String::new();
+            let mut x = popup.x;
+            while x < close.x {
+                let sym = buf[(x, popup.y)].symbol();
+                title.push_str(sym);
+                x = x.saturating_add(sym.width().max(1) as u16);
+            }
+            assert!(
+                title.contains("Delete"),
+                "title must remain readable beside [X]: {title:?}"
+            );
+            assert!(
+                title.contains('\u{2026}'),
+                "long title must ellipsize before [X]: {title:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn compact_help_footer_omits_enter() {
+        let mut state = ModalWindowState::new();
+        let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            let cfg = ModalWindowConfig {
+                title: "Help",
+                shortcuts: &["↑/↓ nav", "←/→ fold", "Esc close"],
+                sizing: ModalSizing::large(),
+            };
+            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            let buf = f.buffer_mut();
+            assert!(buf_has(buf, "Esc"));
+            assert!(!buf_has(buf, "Enter select"));
+            assert!(!buf_has(buf, "Enter · Esc"));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn modal_dims_do_not_shrink_when_terminal_grows() {
+        let large_11 = compute_modal_dims(Rect::new(0, 0, 80, 11), &ModalSizing::large());
+        let large_12 = compute_modal_dims(Rect::new(0, 0, 80, 12), &ModalSizing::large());
+        assert!(
+            large_12.1 >= large_11.1,
+            "large() height at 12 rows must not be shorter than at 11: {large_11:?} vs {large_12:?}"
+        );
+        let fill_23 = compute_modal_dims(Rect::new(0, 0, 23, 24), &ModalSizing::full());
+        let fill_24 = compute_modal_dims(Rect::new(0, 0, 24, 24), &ModalSizing::full());
+        assert!(
+            fill_24.0 >= fill_23.0,
+            "full() width at 24 cols must not be narrower than at 23: {fill_23:?} vs {fill_24:?}"
+        );
+        assert_eq!(
+            compute_modal_dims(Rect::new(0, 0, 80, 24), &ModalSizing::large()).1,
+            22,
+            "80x24 large() keeps a 2-cell gutter so click-outside has a cell"
+        );
+        for sizing in [
+            ModalSizing::large(),
+            ModalSizing::medium(),
+            ModalSizing::full(),
+        ] {
+            let mut prev_h = 0u16;
+            for h in 1..=40 {
+                let (_, mh) = compute_modal_dims(Rect::new(0, 0, 80, h), &sizing);
+                assert!(
+                    mh >= prev_h,
+                    "{sizing:?} height shrank at terminal h={h}: {mh} < {prev_h}"
+                );
+                prev_h = mh;
+            }
+            let mut prev_w = 0u16;
+            for w in 1..=40 {
+                let (mw, _) = compute_modal_dims(Rect::new(0, 0, w, 24), &sizing);
+                assert!(
+                    mw >= prev_w,
+                    "{sizing:?} width shrank at terminal w={w}: {mw} < {prev_w}"
+                );
+                prev_w = mw;
+            }
+        }
+    }
+
+    #[test]
     fn full_does_not_lift_width_with_medium_min_on_narrow_terminal() {
         let area = Rect::new(0, 0, 40, 24);
         let (w, h) = compute_modal_dims(area, &ModalSizing::full());
@@ -847,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn too_small_does_not_draw() {
+    fn too_small_draws_resize_and_escape_hint() {
         let mut state = ModalWindowState::new();
         let mut term = Terminal::new(TestBackend::new(19, 10)).unwrap();
         term.draw(|f| {
@@ -858,10 +1027,10 @@ mod tests {
                 sizing: ModalSizing::large(),
             };
             assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_none());
-            assert!(!buf_has(f.buffer_mut(), "Help"));
+            assert!(buf_has(f.buffer_mut(), "Esc close"));
         })
         .unwrap();
-        assert!(state.popup_area.is_none());
+        assert_eq!(state.popup_area, Some(Rect::new(0, 0, 19, 10)));
     }
 
     fn line_text(line: &Line<'_>) -> String {

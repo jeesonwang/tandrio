@@ -17,28 +17,14 @@ const ACCENT_BAR: &str = "┃";
 const SCROLLBAR_TRACK: &str = "│";
 const SCROLLBAR_THUMB: &str = "█";
 
-pub(crate) fn scrollbar_thumb(selected: usize, n: usize, view: usize) -> Option<(usize, usize)> {
-    if n <= view {
+pub(crate) fn scrollbar_thumb(offset: usize, n: usize, view: usize) -> Option<(usize, usize)> {
+    if view == 0 || n <= view {
         return None;
     }
-    let thumb_h = view.saturating_mul(view).saturating_div(n).max(1);
-    let thumb_y = if n > 1 {
-        selected
-            .min(n.saturating_sub(1))
-            .saturating_mul(view.saturating_sub(thumb_h))
-            / n.saturating_sub(1)
-    } else {
-        0
-    };
+    let thumb_h = view.saturating_mul(view).saturating_div(n).max(1).min(view);
+    let max_scroll = n - view;
+    let thumb_y = offset.min(max_scroll).saturating_mul(view - thumb_h) / max_scroll;
     Some((thumb_y, thumb_h))
-}
-
-pub(crate) fn overlay_inner_width(width: usize, n: usize) -> usize {
-    if scrollbar_thumb(0, n, MAX_BODY_ROWS).is_some() {
-        width.saturating_sub(1)
-    } else {
-        width
-    }
 }
 
 pub(crate) fn paint_overlay_scrollbar(frame: &mut Frame<'_>, body: Rect, thumb: (usize, usize)) {
@@ -1151,6 +1137,7 @@ pub(crate) fn render_card(
     }
 
     let mut block = Block::default()
+        .style(Style::default().bg(rgb(super::BACKGROUND)))
         .borders(borders)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(rgb(INPUT_FOCUS)));

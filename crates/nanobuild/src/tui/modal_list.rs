@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, Default)]
 pub struct ModalListState {
@@ -6,6 +7,7 @@ pub struct ModalListState {
     pub collapsed: BTreeSet<String>,
     pub selected: usize,
     pub scroll: usize,
+    pub detail_scroll: usize,
     pub fresh: bool,
     pub search_active: bool,
 }
@@ -260,9 +262,8 @@ pub fn dismiss_search(state: &mut ModalListState) -> Option<bool> {
 }
 
 pub fn backspace_query(state: &mut ModalListState) {
-    let mut chars: Vec<char> = state.query.chars().collect();
-    if chars.pop().is_some() {
-        state.query = chars.into_iter().collect();
+    if let Some((byte, _)) = state.query.grapheme_indices(true).next_back() {
+        state.query.truncate(byte);
     }
 }
 
