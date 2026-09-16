@@ -147,6 +147,6 @@ crate 名 `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filte
 - `@a.rs @b.rs`：两颗都是 At+Path，中间空格 `FG`
 - `@src/main.rs:2-3`：`:` 为 `DIM`，`2-3` 为 `TOOL_NUMBER`，皆 `bg=None`
 - `@src/main.rs:10-`：冒号及之后整段 `TOOL_PATH`，没有 `TOOL_NUMBER`
-- 折行：`layout_input("@src/main.rs", …, inner_width=8, max_rows=2, "")`。前缀宽 2，内容宽 6 → 第一行 `@src/m`、第二行 `ain.rs`（续行缩进 `  `）。两行的路径片段都是 `TOOL_PATH`；`@` 仍 `DIM`。
+- 折行：`inner_width=8`，前缀宽 2，内容宽 6 → 第一行 `@src/m`、第二行 `ain.rs`。`max_rows` 必须够看见续行（满行会多一格 caret 时用 3，否则 2）。两行路径片段都是 `TOOL_PATH`；`@` 仍 `DIM`。必须传入覆盖该 token 的 FileRef。
 
 现有 `input_layout_paints_mention_tokens` 按上面第一条改写。芯片删除、Tab 插入 `@rel/path` 的行为测试不改。

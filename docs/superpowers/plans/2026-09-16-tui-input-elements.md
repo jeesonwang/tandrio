@@ -136,6 +136,12 @@ fn expand_range_swallows_intersecting_elements() {
     assert_eq!(expand_range_to_elements(&els, 0, 2), (0, 2));
     assert_eq!(expand_range_to_elements(&els, 9, 21), (4, 25));
 }
+
+#[test]
+fn on_cursor_prefers_next_element_at_shared_boundary() {
+    let e = [file_ref(0, 4), file_ref(4, 8)];
+    assert_eq!(element_on_cursor(&e, 4).map(|x| (x.start, x.end)), Some((4, 8)));
+}
 ```
 
 - [ ] **Step 2: 跑测确认失败**
@@ -174,7 +180,13 @@ pub(crate) fn element_on_cursor(
     elements
         .iter()
         .copied()
-        .find(|e| cursor >= e.start && cursor <= e.end)
+        .find(|e| e.start == cursor)
+        .or_else(|| {
+            elements
+                .iter()
+                .copied()
+                .find(|e| cursor > e.start && cursor <= e.end)
+        })
 }
 
 pub(crate) fn snap_cursor_left(elements: &[InputElement], cursor: usize) -> usize {
@@ -257,36 +269,6 @@ pub(crate) fn expand_range_to_elements(
 }
 ```
 
-两颗紧贴时 `element_on_cursor` 用 `.find`，先匹配 start 较小的；`cursor == prev.end == next.start` 会命中前一颗的 end。spec：紧贴时算后一颗的头。`find` 要改成 **优先 `cursor == e.start` 的那颗**：
-
-```rust
-pub(crate) fn element_on_cursor(
-    elements: &[InputElement],
-    cursor: usize,
-) -> Option<InputElement> {
-    elements
-        .iter()
-        .copied()
-        .find(|e| e.start == cursor)
-        .or_else(|| {
-            elements
-                .iter()
-                .copied()
-                .find(|e| cursor > e.start && cursor <= e.end)
-        })
-}
-```
-
-单测 `snap_and_on_cursor` 只有一颗，不受影响。补一条紧贴：
-
-```rust
-#[test]
-fn on_cursor_prefers_next_element_at_shared_boundary() {
-    let e = [file_ref(0, 4), file_ref(4, 8)];
-    assert_eq!(element_on_cursor(&e, 4).map(|x| (x.start, x.end)), Some((4, 8)));
-}
-```
-
 - [ ] **Step 4: 跑测确认通过**
 
 Run:
@@ -335,6 +317,10 @@ git commit -m "feat(tui): add atomic input element geometry helpers"
             box_.file_ref_ranges(),
             vec![(0, "@src/main.rs".len()), ("@src/main.rs ".len(), box_.buffer().len())]
         );
+        assert!(!box_.mention_open());
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
     }
 
     #[test]
@@ -424,11 +410,29 @@ Expected: 编译失败 `cannot find method \`file_ref_ranges\``。
         self.mention_idx = 0;
         self.mention_dismissed = true;
         self.undo.last_cursor = self.cursor;
-        self.post_mutate();
     }
 ```
 
-`insert` / `insert_str`：写入 buffer 之后 `shift_elements_insert(&mut self.elements, at, n)`，其中 `at` 是插入前的 cursor。T4 再加 range 增长；本任务先平移，这样 `complete` 后 `insert(' ')` 不会拉长芯片（`at == end` → `shift` 不改这颗）。
+`insert` / `insert_str`：先看是否该拉长芯片（否则 T2 结束后 `appending_range_after_complete_does_not_reopen_mention` 会红到 T4）。
+
+```rust
+    fn file_ref_grows_with_insert(&self, at: usize, insert: &str) -> Option<usize> {
+        let (idx, elem) = self.elements.iter().enumerate().find(|(_, e)| {
+            e.kind == InputElementKind::FileRef && at == e.end
+        })?;
+        let mut token = self.buffer[elem.start..elem.end].to_string();
+        token.push_str(insert);
+        if token.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let rest = token.strip_prefix('@')?;
+        mention_range_being_appended(rest).then_some(idx)
+    }
+```
+
+若 `Some(idx)`：写入 buffer，`self.elements[idx].end += n`，**不要**再 `shift_elements_insert`。否则：写入后 `shift_elements_insert(&mut self.elements, at, n)`（`at` 是插入前 cursor；`at == end` 时这颗不拉长，空格和普通字走这条）。
+
+`complete_mention` **不要** `post_mutate`（现有实现也不调）；只设 `undo.last_cursor`。`after_edit` 会在下一次 `insert` 时跑。
 
 `backspace` / `delete`：把 `mention_chip_range_for_delete` 换成按 `elements`：
 
@@ -463,10 +467,10 @@ Expected: 编译失败 `cannot find method \`file_ref_ranges\``。
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- complete_mention_registers_file_ref undo_restores_file_ref complete_mention_then_backspace delete_on_dismissed_chip dismiss_mention_leaves mention_enter_inserts --nocapture
+cargo test -p nanobuild --lib --offline -- complete_mention_registers_file_ref undo_restores_file_ref complete_mention_then_backspace delete_on_dismissed_chip dismiss_mention_leaves mention_enter_inserts appending_range_after_complete complete_mention_keeps --nocapture
 ```
 
-Expected: PASS。旧「选中后 Backspace 整颗删」仍过，因为 element 已登记。
+Expected: PASS。`appending_range_after_complete` 必须过（T2 已含 `:range` 拉长）。旧「选中后 Backspace 整颗删」仍过。
 
 - [ ] **Step 5: 提交**
 
@@ -535,7 +539,20 @@ Expected: FAIL。现在 `move_left` 只退一 grapheme，`cursor` 变成 `end-1`
 
 - [ ] **Step 3: 最小实现**
 
+**不要**在 grapheme 步进之后再调 `snap_cursor_left/right`：那两个函数把 `end`/`start` 也当成要跳的边界。空格上 ← 会先落到 `end` 再被吸到 `start`，芯片前一个字上 → 会落到 `start` 再飞到 `end`。
+
 ```rust
+    fn eject_if_strictly_inside(&mut self, to_start: bool) {
+        let Some(e) = self
+            .elements
+            .iter()
+            .find(|e| self.cursor > e.start && self.cursor < e.end)
+        else {
+            return;
+        };
+        self.cursor = if to_start { e.start } else { e.end };
+    }
+
     pub fn move_left(&mut self) {
         if self.cursor == 0 {
             return;
@@ -551,7 +568,7 @@ Expected: FAIL。现在 `move_left` 只退一 grapheme，`cursor` 变成 `end-1`
             .map(str::len)
             .unwrap_or(0);
         self.cursor -= prev;
-        self.cursor = snap_cursor_left(&self.elements, self.cursor);
+        self.eject_if_strictly_inside(true);
     }
 
     pub fn move_right(&mut self) {
@@ -569,15 +586,12 @@ Expected: FAIL。现在 `move_left` 只退一 grapheme，`cursor` 变成 `end-1`
             .map(str::len)
             .unwrap_or(0);
         self.cursor += next;
-        self.cursor = snap_cursor_right(&self.elements, self.cursor);
+        self.eject_if_strictly_inside(false);
     }
 ```
 
-`move_home` / `move_end` 末尾：`self.cursor = snap_cursor_left(...)`（home）和 `snap_cursor_right`（end）。
-
-`move_word_left` 后 `snap_cursor_left`；`move_word_right` 后 `snap_cursor_right`。
-
-`move_visual_vertical`：落地后，`delta < 0` 用 left snap，否则 right snap。
+`move_home` / `move_word_left` / `delta < 0` 的 `move_visual_vertical`：落地后 `eject_if_strictly_inside(true)`。  
+`move_end` / `move_word_right` / `delta > 0` 的垂直移动：`eject_if_strictly_inside(false)`。
 
 - [ ] **Step 4: 跑测确认通过**
 
@@ -598,14 +612,14 @@ git commit -m "feat(tui): skip FileRef chips atomically when moving the caret"
 
 ---
 
-### Task 4: `:range` 拉长芯片；kill 吞整颗；芯片后普通字不拉长
+### Task 4: kill / 按词删吞整颗；芯片后普通字不拉长
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`（`insert` / `insert_str` / `delete_word_*` / `kill_to_line_*`）
+- Modify: `crates/nanobuild/src/tui/input_box.rs`（`delete_word_*` / `kill_to_line_*`；回归 `insert` 不拉长普通字）
 
 **Interfaces:**
-- Consumes: T1 `expand_range_to_elements`、`shift_elements_*`；现有 `mention_range_being_appended`
-- Produces: 在 FileRef `end` 打合法/半截 `:range` 时 `end` 增长。打 `x` 或空格不增长。word/kill 与 element 相交则并进去。
+- Consumes: T1 `expand_range_to_elements`、`shift_elements_delete`；T2 的 `file_ref_grows_with_insert`（已处理 `:range`）
+- Produces: word/kill 与 element 相交则并进去。打 `x` 不拉长（T2 平移已保证；本任务用测试钉死）。
 
 - [ ] **Step 1: 写失败单测**
 
@@ -651,40 +665,21 @@ git commit -m "feat(tui): skip FileRef chips atomically when moving the caret"
     }
 ```
 
-把旧测试 `mention_chip_delete_clears_after_further_edits` **删掉或改成** `mention_chip_stays_atomic_after_trailing_space`（不要留两个互相矛盾的期望）。
-
-现有 `appending_range_after_complete_does_not_reopen_mention` 在本任务前会失败（`:` 不增长则 Backspace 先删 `3`）。本任务 Step 3 修增长后它应恢复 PASS。
+把旧测试 `mention_chip_delete_clears_after_further_edits` **删掉或改成** `mention_chip_stays_atomic_after_trailing_space`（不要留两个互相矛盾的期望）。`appending_range_after_complete` 已在 T2 过，不要改回去。
 
 - [ ] **Step 2: 跑测确认失败**
 
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- mention_chip_stays_atomic typing_after_file_ref kill_to_line_start_swallows appending_range_after_complete --nocapture
+cargo test -p nanobuild --lib --offline -- kill_to_line_start_swallows_file_ref typing_after_file_ref --nocapture
 ```
 
-Expected: `typing_after_file_ref` 若 T2 的 shift 已正确（`at==end` 不增长）可能已过；`appending_range` FAIL（芯片没拉长，Backspace 不成整颗）；`mention_chip_stays_atomic` 在 T2 已过。至少 `appending_range_after_complete` 或 `kill_to_line_start_swallows` FAIL。
+Expected: `kill_to_line_start_swallows_file_ref` FAIL（kill 只删到光标，可能留下半截路径或留下 element）。`typing_after_file_ref` 在 T2 平移正确时可能已过。
 
 - [ ] **Step 3: 最小实现**
 
-```rust
-    fn file_ref_grows_with_insert(&self, at: usize, insert: &str) -> Option<usize> {
-        let (idx, elem) = self.elements.iter().enumerate().find(|(_, e)| {
-            e.kind == InputElementKind::FileRef && at == e.end
-        })?;
-        let mut token = self.buffer[elem.start..elem.end].to_string();
-        token.push_str(insert);
-        if token.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let rest = token.strip_prefix('@')?;
-        mention_range_being_appended(rest).then_some(idx)
-    }
-```
-
-`insert` / `insert_str`：若 `file_ref_grows_with_insert(cursor, text)` 是 `Some(idx)`，插入后 `self.elements[idx].end += n`，**不要**再 `shift_elements_insert`（否则会把后面芯片挪错；这颗的 end 已手改）。否则走 T2 的 `shift_elements_insert`。
-
-`delete_word_backward`：`start = word_boundary_left`；`(start, end) = expand_range_to_elements(&self.elements, start, self.cursor)`；删 `[start, cursor)` 前先用 expand 的 end（应用 `self.cursor` 扩到 element.end）。
+`delete_word_backward`：先 `word_boundary_left`，再并上相交的 element：
 
 ```rust
         let start = self.word_boundary_left(style);
@@ -695,7 +690,20 @@ Expected: `typing_after_file_ref` 若 T2 的 shift 已正确（`at==end` 不增�
         self.cursor = start;
 ```
 
-`delete_word_forward` / `kill_to_line_start` / `kill_to_line_end` 同样：算出 `[s,e)` 后 `expand_range_to_elements`，再删 + shift。
+`delete_word_forward`：`(self.cursor, word_boundary_right)` 先 `expand_range_to_elements`，再 `replace_range` + `shift_elements_delete`。
+
+`kill_to_line_start`：现有逻辑算出 `start` 后：
+
+```rust
+        let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
+        self.pre_mutate(MutationKind::Kill);
+        self.buffer.replace_range(start..end, "");
+        shift_elements_delete(&mut self.elements, start, end);
+        self.cursor = start;
+        self.post_mutate();
+```
+
+`kill_to_line_end`：对 `(self.cursor, end)` 做同样 expand，再删。普通 grapheme `backspace`/`delete` 已在 T2 按 element 整颗删，不必再改。
 
 - [ ] **Step 4: 跑测确认通过**
 
@@ -784,14 +792,36 @@ range / partial / wrap：整段 token 作为单一 ref。
 
 `input_layout_does_not_paint_embedded_at` 仍 `&[]`。
 
-生产调用（约 3010、3148 行）改成：
+生产调用目前有 **三处**（`rg 'layout_input\(' crates/nanobuild/src/tui/app.rs'`，含 permission 高度估算、layout 估算、draw）。都改成传 `&self.input.file_ref_ranges()`。漏一处仍会把未选中 `@token` 画绿。
+
+加一条走 `InputBox` 的绘制测，避免只测假 refs、没接到 `file_ref_ranges`：
 
 ```rust
-        let refs = self.input.file_ref_ranges();
-        let estimated = layout_input(&buffer, cursor, width.saturating_sub(2), 6, &ghost, &refs);
+    #[test]
+    fn input_layout_paints_completed_file_ref_from_input_box() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        let buf = box_.buffer().to_string();
+        let refs = box_.file_ref_ranges();
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs);
+        assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
+        box_.clear();
+        box_.insert_str("@对吧");
+        let buf = box_.buffer().to_string();
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &box_.file_ref_ranges());
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+            "{layout:?}"
+        );
+    }
 ```
 
-和 draw 那处同样传 `&self.input.file_ref_ranges()`（或先绑 `refs`）。
+`app.rs` 测试模块若看不到 `InputBox`，用 `use super::super::input_box::InputBox`（或文件里已有的 `InputBox` 路径）。
 
 其它 `layout_input("abcd\n你efgh", ...)` 和 grapheme 测试加 `&[]`。
 
@@ -843,8 +873,10 @@ git commit -m "feat(tui): paint only completed FileRef mention chips"
 | §5.5 undo 带 elements | T2 |
 | §7 站在芯片上不开下拉 | T2 `mention_open` |
 | §4 光标整颗跳过 | T3 |
-| §5.2 `:range` 拉长；其后普通字不拉长 | T4 |
+| §5.2 `:range` 拉长；其后普通字不拉长 | T2 拉长 + T4 钉死普通字 |
 | §5.3 Backspace/Delete 整颗；kill 并集 | T2 字删 + T4 kill |
+| 两颗芯片删后一颗 | T2 `complete_mention_registers` |
+| 站在芯片上不开下拉 | T2 `assert!(!box_.mention_open())` |
 | §6 只画 FileRef；`@对吧` 不上色 | T5 |
 | §1 不换 textarea、不自动空格、历史不恢复 | Global |
 | 09-16 色值 / `mention_chip_parts` | T5 复用，不改拆分 |

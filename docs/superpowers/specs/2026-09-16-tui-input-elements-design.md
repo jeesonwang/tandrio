@@ -65,20 +65,21 @@ pub(crate) struct InputElement {
 
 | 位置 | 含义 |
 | --- | --- |
-| `cursor == start` | 在芯片头（`@` 前） |
-| `start < cursor < end` | 非法；必须吸附 |
-| `cursor == end` | 在芯片尾 |
+| `cursor == start` | 合法：芯片头（`@` 前） |
+| `start < cursor < end` | **内部**，非法，必须吸附 |
+| `cursor == end` | 合法：芯片尾 |
 
 `cursor` 同时等于前一颗的 `end` 和后一颗的 `start` 时（两颗紧贴）：算后一颗的头。选中后不插空格时，若用户在尾部接着打非 range 字符，第二段是普通文字，两颗不会紧贴成两颗 FileRef；一颗 FileRef 后面紧贴普通字是允许的。
 
 ## 4. 光标
 
-所有把 `cursor` 放进 buffer 内部的入口，结束后不得停在 `start < cursor < end`。
+所有把 `cursor` 放进 buffer 的入口，结束后不得停在 **开区间** `(start, end)`。`start` 和 `end` 都是合法停靠点。
 
-- `move_left`：若 `start < cursor ≤ end`，直接到 `start`；否则先退一 grapheme，若落到内部再到 `start`。
-- `move_right`：若 `start ≤ cursor < end`，直接到 `end`；否则先进一 grapheme，若落到内部再到 `end`。
-- `move_home` / `move_end` / `move_word_*` / `move_visual_vertical`：先按现有规则落地，再按移动方向吸附（向左/向上 → start，向右/向下 → end）。
-- 在 `end` 按 ← 一次跳到 `start`（整颗跳过）。在 `start` 按 → 一次跳到 `end`。
+左右分两步，第二步只处理开区间，避免「芯片后一个空格按 ←」连空格带芯片一起跳过，或「芯片前一个字按 →」整颗飞走：
+
+- `move_left`：若已在 `(start, end]`（含尾），一步到 `start`。否则先退一 grapheme；**仅当**落到 `(start, end)` 再到 `start`。因此：在尾上 ← 跳整颗；在尾后的空格上 ← 先落到尾。
+- `move_right`：若已在 `[start, end)`（含头），一步到 `end`。否则先进一 grapheme；**仅当**落到 `(start, end)` 再到 `end`。因此：在头上 → 跳整颗；在头前一个字上 → 先落到头。
+- `move_home` / `move_end` / `move_word_*` / `move_visual_vertical`：先按现有规则落地，若在开区间内再按方向吸到 `start`（向左/上）或 `end`（向右/下）。
 
 ## 5. 编辑
 
@@ -152,7 +153,8 @@ Delete：若 `start ≤ cursor < end`，同样整颗删。
 - `@src` 逐字 Backspace，无 element。
 - `complete_mention("src/main.rs")` 后有一颗 FileRef；Backspace 缓冲空。
 - 选中 → 空格 → 再 Backspace（空格）→ 再 Backspace：**整颗芯片没了**（替换 `mention_chip_delete_clears_after_further_edits`）。
-- 两颗芯片：删后面一颗，前面区间不动。
+- 两颗芯片：删后面一颗，前面区间仍是原来的 `(start, end)`。
+- 选中后 `mention_open() == false`（光标在头或尾都如此）。
 - 在 end 打 `:2-3`：element 拉长；再 Backspace 一次清空。
 - 在 end 打 `x`：element 长度不变；Backspace 先删 `x`，再删整颗。
 - 在 end 按 ← 到 start，再 → 回到 end；`cursor` 从不在 `(start, end)` 内部。
