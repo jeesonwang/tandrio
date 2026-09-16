@@ -8,9 +8,8 @@ use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, Sl
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
-    run_session_loop_with_factory, run_session_ui_with_input, DeleteOverlay, InputEvent,
-    McpsOverlay, PreparedSession, PromptQueueView, RewindOverlay, SessionFactory,
-    SessionPickerEntry, SkillsOverlay, TerminalEvents, UiOperation,
+    run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
+    PromptQueueView, SessionFactory, SessionPickerEntry, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
@@ -101,7 +100,7 @@ struct RecordingView {
     turn_ended: Arc<AtomicUsize>,
     input_text: Arc<Mutex<Option<String>>>,
     systems: Arc<Mutex<Vec<String>>>,
-    delete_overlay: Arc<Mutex<Option<DeleteOverlay>>>,
+    delete_overlay: Arc<Mutex<Option<()>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
     queue: Arc<Mutex<PromptQueueView>>,
 }
@@ -149,19 +148,6 @@ impl SessionView for RecordingView {
         *self.permission_ask.lock().expect("permission_ask") =
             ask.map(|(name, summary)| (name.to_string(), summary.to_string()));
         self.inner.set_permission_ask(ask);
-    }
-    fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
-        self.inner.set_rewind_overlay(overlay);
-    }
-    fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
-        match overlay {
-            Some(_) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Delete));
-            }
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Delete));
-            }
-        }
     }
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
@@ -222,22 +208,9 @@ impl SessionView for RecordingView {
     fn set_session_replace_pending(&mut self, pending: bool) {
         self.inner.set_session_replace_pending(pending);
     }
-    fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
-        self.session_pickers
-            .lock()
-            .expect("session_pickers")
-            .push(entries.map(<[SessionPickerEntry]>::to_vec));
-        self.inner.set_session_picker(entries);
-    }
     fn toast(&mut self, text: &str, _duration: Duration) {
         self.toasts.lock().expect("toasts").push(text.to_string());
         self.inner.toast(text, _duration);
-    }
-    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
-        self.inner.set_mcps_overlay(overlay)
-    }
-    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
-        self.inner.set_skills_overlay(overlay)
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         self.inner.set_skill_slash_entries(entries);
@@ -245,8 +218,7 @@ impl SessionView for RecordingView {
     fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
         match cmd {
             OverlayCommand::Open(OverlayOpen::Delete) => {
-                *self.delete_overlay.lock().expect("delete_overlay") =
-                    Some(DeleteOverlay::confirm());
+                *self.delete_overlay.lock().expect("delete_overlay") = Some(());
                 OverlayAck::Unhosted
             }
             OverlayCommand::Open(OverlayOpen::Resume { entries }) => {
@@ -3135,7 +3107,7 @@ async fn spawn_recording_ui_with_permission(
     tokio::task::JoinHandle<i32>,
     mpsc::UnboundedSender<InputEvent>,
     Arc<InteractivePermission>,
-    Arc<Mutex<Option<DeleteOverlay>>>,
+    Arc<Mutex<Option<()>>>,
     Arc<Mutex<Option<(String, String)>>>,
 ) {
     let events = handle.subscribe().unwrap();
@@ -3174,7 +3146,7 @@ async fn spawn_recording_ui(
     mpsc::UnboundedSender<InputEvent>,
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<Vec<String>>>,
-    Arc<Mutex<Option<DeleteOverlay>>>,
+    Arc<Mutex<Option<()>>>,
 ) {
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();

@@ -1,20 +1,36 @@
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
 
 use agent::AgentDefinition;
-use mcp::{McpServerInfo, McpServerStatus};
-use protocol::ConversationItem;
 use sampler::SamplerConfig;
-use shell::{AgentHost, RewindReport, SessionCommand, SessionEvent, SessionHandle, SessionWiring};
-use skills::SkillInfo;
-use tokio::sync::{mpsc, oneshot};
+use shell::{AgentHost, SessionWiring};
+use tokio::sync::mpsc;
 
-use crate::config::{load_model_catalog, ModelCatalogEntry, ModelCatalogLoad};
-use crate::extensions_ui::SkillModalGroup;
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
-use crate::tui::{git_branch, NullView, SessionView, SystemKind, TuiView};
+use crate::tui::{git_branch, NullView, SessionView, TuiView};
+
+#[cfg(test)]
+use crate::config::{load_model_catalog, ModelCatalogEntry, ModelCatalogLoad};
+#[cfg(test)]
+use crate::extensions_ui::SkillModalGroup;
+#[cfg(test)]
+use crate::tui::SystemKind;
+#[cfg(test)]
+use mcp::{McpServerInfo, McpServerStatus};
+#[cfg(test)]
+use protocol::ConversationItem;
+#[cfg(test)]
+use shell::{RewindReport, SessionCommand, SessionEvent, SessionHandle};
+#[cfg(test)]
+use skills::SkillInfo;
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::path::Path;
+#[cfg(test)]
+use std::time::{Duration, Instant, SystemTime};
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 mod commands;
 mod event_loop;
@@ -26,24 +42,25 @@ mod session_ops;
 pub(crate) use crate::ui::UiOperation;
 #[allow(unused_imports)]
 pub use crate::ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
-    PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, RewindPick, SessionPickerEntry,
-    SkillsOverlay, SkillsOverlayItem, StatusOverlay,
+    InputEvent, McpsOverlayRow, PromptQueueView, RewindPick, SessionPickerEntry, SkillsOverlayItem,
 };
 pub use shell::{QueuedKind, QueuedPromptView};
 
 pub use event_loop::run_session_loop;
+#[allow(unused_imports)]
 pub(crate) use event_loop::{
     run_session_loop_with_factory, run_session_loop_with_max_turns, should_begin_turn_after_ended,
     spawn_crossterm_events,
 };
+#[allow(unused_imports)]
 pub(crate) use overlay_build::{
-    build_skills_overlay, cached_skill, copy_overlay_from_items, finish_skills_reload,
-    handle_model_command, model_overlay_from, open_mcps_overlay, open_session_picker,
-    open_skills_overlay, preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay,
-    reload_model_catalog, rename_overlay_from, resume_picker_entries, status_overlay_from,
+    cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
+    model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
+    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
+    rename_overlay_from, resume_picker_entries, skills_overlay_items, status_overlay_from,
     toggle_skill_enabled, try_invoke_skill, unknown_skill_parts,
 };
+#[allow(unused_imports)]
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
 pub(crate) use runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
@@ -464,10 +481,14 @@ mod tests {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
         let mut v = TuiView::headless_for_test(80, 24);
-        assert!(v.set_help_overlay(Some(HelpOverlay {
-            session_id: "sess-1".into(),
-            selected: 0,
-        })));
+        assert_eq!(
+            v.overlay(crate::ui::OverlayCommand::Open(
+                crate::ui::OverlayOpen::Help {
+                    session_id: "sess-1".into(),
+                }
+            )),
+            crate::ui::OverlayAck::Hosted
+        );
         apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
         let a = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(v.handle_crossterm(a.clone()).is_none());
@@ -477,15 +498,19 @@ mod tests {
         );
 
         v.clear_input();
-        v.set_session_picker(Some(&[SessionPickerEntry {
-            path: PathBuf::from("/tmp/a.jsonl"),
-            title: "A".into(),
-            detail: "now".into(),
-            modified: SystemTime::UNIX_EPOCH,
-            id: None,
-            created_at: None,
-            git_branch: None,
-        }]));
+        let _ = v.overlay(crate::ui::OverlayCommand::Open(
+            crate::ui::OverlayOpen::Resume {
+                entries: vec![SessionPickerEntry {
+                    path: PathBuf::from("/tmp/a.jsonl"),
+                    title: "A".into(),
+                    detail: "now".into(),
+                    modified: SystemTime::UNIX_EPOCH,
+                    id: None,
+                    created_at: None,
+                    git_branch: None,
+                }],
+            },
+        ));
         apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
         assert!(v.handle_crossterm(a).is_none());
         assert!(
@@ -527,14 +552,13 @@ mod tests {
     fn build_skills_overlay_tags_user_dir_as_user_group() {
         let mut skill = sample_skill();
         skill.source = "/Users/me/.nanobuild/skills".into();
-        let overlay = build_skills_overlay(
+        let overlay = skills_overlay_items(
             &[skill],
             &[],
-            None,
             Some(Path::new("/Users/me/.nanobuild")),
             Some(Path::new("/Users/me")),
         );
-        match &overlay.items[0] {
+        match &overlay[0] {
             SkillsOverlayItem::Skill { group, .. } => {
                 assert_eq!(*group, SkillModalGroup::User)
             }
@@ -567,16 +591,14 @@ mod tests {
         let tools = BTreeMap::new();
         open_mcps_overlay(&mut view, &servers, &tools);
         assert!(view.overlay_open(OverlayKind::Mcps));
-        assert!(view.mcps_overlay_is_open());
 
         let updated = vec![sample_mcp_server(McpServerStatus::Ready, 2)];
         refresh_mcps_overlay(&mut view, &updated, &tools);
-        assert!(view.mcps_overlay_is_open());
+        assert!(view.overlay_open(OverlayKind::Mcps));
 
         assert!(view.handle_crossterm(overlay_esc()).is_none());
-        assert!(!view.mcps_overlay_is_open());
+        assert!(!view.overlay_open(OverlayKind::Mcps));
         refresh_mcps_overlay(&mut view, &updated, &tools);
-        assert!(!view.mcps_overlay_is_open());
         assert!(!view.overlay_open(OverlayKind::Mcps));
     }
 
@@ -596,12 +618,10 @@ mod tests {
             None,
         );
         assert!(view.overlay_open(OverlayKind::Skills));
-        assert!(view.skills_overlay_is_open());
 
         assert!(view.handle_crossterm(overlay_esc()).is_none());
-        assert!(!view.skills_overlay_is_open());
+        assert!(!view.overlay_open(OverlayKind::Skills));
         refresh_skills_overlay(&mut view, &skills, &[], None, None);
-        assert!(!view.skills_overlay_is_open());
         assert!(!view.overlay_open(OverlayKind::Skills));
     }
 
@@ -621,7 +641,7 @@ mod tests {
             None,
             None,
         );
-        assert!(view.skills_overlay_is_open());
+        assert!(view.overlay_open(OverlayKind::Skills));
 
         let (handle, _cmd_rx) = dummy_session_handle();
         let mut queue = PromptQueueView::default();
@@ -637,10 +657,9 @@ mod tests {
             "/skills review".into(),
         );
         assert!(
-            view.skills_overlay_is_open(),
+            view.overlay_open(OverlayKind::Skills),
             "preview failure must keep the overlay open"
         );
-        assert!(view.overlay_open(OverlayKind::Skills));
 
         let ready = sample_skill();
         open_skills_overlay(
@@ -663,10 +682,9 @@ mod tests {
             "/skills review".into(),
         );
         assert!(
-            !view.skills_overlay_is_open(),
+            !view.overlay_open(OverlayKind::Skills),
             "preview success must close the overlay"
         );
-        assert!(!view.overlay_open(OverlayKind::Skills));
         assert!(!view.overlay_open(OverlayKind::Mcps));
     }
 
@@ -687,10 +705,9 @@ mod tests {
             Ok(()),
         );
         assert!(
-            !view.skills_overlay_is_open(),
+            !view.overlay_open(OverlayKind::Skills),
             "typed /skills reload must not open the TUI picker"
         );
-        assert!(!view.overlay_open(OverlayKind::Skills));
     }
 
     #[test]
@@ -710,8 +727,8 @@ mod tests {
         );
         assert!(view.handle_crossterm(overlay_esc()).is_none());
         open_mcps_overlay(&mut view, &servers, &tools);
-        assert!(view.mcps_overlay_is_open());
-        assert!(!view.skills_overlay_is_open());
+        assert!(view.overlay_open(crate::ui::OverlayKind::Mcps));
+        assert!(!view.overlay_open(crate::ui::OverlayKind::Skills));
 
         finish_skills_reload(
             &mut view,
@@ -724,10 +741,10 @@ mod tests {
             Ok(()),
         );
         assert!(
-            view.mcps_overlay_is_open(),
+            view.overlay_open(crate::ui::OverlayKind::Mcps),
             "reload completion must not replace an open MCP overlay"
         );
-        assert!(!view.skills_overlay_is_open());
+        assert!(!view.overlay_open(crate::ui::OverlayKind::Skills));
     }
 
     #[test]
@@ -753,7 +770,7 @@ mod tests {
             None,
             Ok(()),
         );
-        assert!(view.skills_overlay_is_open());
+        assert!(view.overlay_open(crate::ui::OverlayKind::Skills));
     }
 
     #[tokio::test]
@@ -817,7 +834,7 @@ mod tests {
             "/skills review".into(),
         );
         assert!(
-            view.skills_overlay_is_open(),
+            view.overlay_open(crate::ui::OverlayKind::Skills),
             "Enter after Space must see the disabled skill and keep the overlay"
         );
     }
@@ -878,7 +895,7 @@ mod tests {
         inner: NullView,
         toasts: Vec<String>,
         systems: Vec<String>,
-        overlay: Option<ModelOverlay>,
+        overlay: Option<(String, Vec<ModelCatalogEntry>)>,
         model: Option<String>,
         context_window: Option<u64>,
         hosted: bool,
@@ -921,12 +938,6 @@ mod tests {
         }
         fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
             self.inner.set_permission_ask(ask);
-        }
-        fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
-            self.inner.set_rewind_overlay(overlay);
-        }
-        fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
-            self.inner.set_delete_overlay(overlay);
         }
         fn permission_resolved(&mut self, allowed: bool) {
             self.inner.permission_resolved(allowed);
@@ -975,16 +986,9 @@ mod tests {
         fn set_session_replace_pending(&mut self, pending: bool) {
             self.inner.set_session_replace_pending(pending);
         }
-        fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
-            self.inner.set_session_picker(entries);
-        }
         fn toast(&mut self, text: &str, duration: Duration) {
             self.toasts.push(text.to_string());
             self.inner.toast(text, duration);
-        }
-        fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
-            self.overlay = overlay;
-            self.hosted
         }
         fn overlay(&mut self, cmd: crate::ui::OverlayCommand) -> crate::ui::OverlayAck {
             match cmd {
@@ -992,14 +996,7 @@ mod tests {
                     current,
                     entries,
                 }) => {
-                    self.overlay = Some(ModelOverlay {
-                        selected: entries
-                            .iter()
-                            .position(|entry| entry.id == current)
-                            .unwrap_or(0),
-                        current,
-                        entries,
-                    });
+                    self.overlay = Some((current, entries));
                 }
                 crate::ui::OverlayCommand::Close(crate::ui::OverlayKind::Model)
                 | crate::ui::OverlayCommand::CloseAll => {
@@ -1013,7 +1010,7 @@ mod tests {
                 crate::ui::OverlayAck::Unhosted
             }
         }
-        fn hosts_extension_overlays(&self) -> bool {
+        fn hosts_overlays(&self) -> bool {
             self.hosted
         }
     }
@@ -1340,14 +1337,12 @@ id = "grok-3"
         )
         .unwrap();
         let overlay = rename_overlay_from(&path, &[]);
-        assert_eq!(overlay.buffer, "Renamed");
-        assert_eq!(overlay.cursor, "Renamed".len());
+        assert_eq!(overlay, "Renamed");
 
         let missing = dir.path().join("missing.jsonl");
         let overlay =
             rename_overlay_from(&missing, &[ConversationItem::user("first user in memory")]);
-        assert_eq!(overlay.buffer, "first user in memory");
-        assert_eq!(overlay.cursor, "first user in memory".len());
+        assert_eq!(overlay, "first user in memory");
 
         let env = ConversationItem::user(format!(
             "{}\n<cwd>/repo</cwd>\n{}",
@@ -1362,8 +1357,23 @@ id = "grok-3"
                 ConversationItem::user("real prompt"),
             ],
         );
-        assert_eq!(overlay.buffer, "real prompt");
-        assert_eq!(overlay.cursor, "real prompt".len());
+        assert_eq!(overlay, "real prompt");
+    }
+
+    #[test]
+    fn copy_overlay_from_items_skips_empty_and_newest_first() {
+        assert!(copy_overlay_from_items(&[]).is_none());
+        let items = copy_overlay_from_items(&[
+            ConversationItem::user("prompt"),
+            ConversationItem::assistant("older reply", vec![]),
+            ConversationItem::assistant("", vec![]),
+            ConversationItem::assistant("newest reply", vec![]),
+        ])
+        .expect("two copyable assistants");
+        assert_eq!(
+            items,
+            vec!["newest reply".to_string(), "older reply".to_string()]
+        );
     }
 
     #[test]
@@ -1380,15 +1390,51 @@ id = "grok-3"
             None,
             "not a url https://user:secret@api.example.com/v1",
         );
-        assert_eq!(overlay.lines[1].1, "always-approve");
-        assert_eq!(overlay.lines[2].1, "12K / 256K (compact 85%)");
-        assert_eq!(overlay.lines[5].1, "not a url https://api.example.com/v1");
+        assert_eq!(overlay[1].1, "always-approve");
+        assert_eq!(overlay[2].1, "12K / 256K (compact 85%)");
+        assert_eq!(overlay[5].1, "not a url https://api.example.com/v1");
         let blob = overlay
-            .lines
             .iter()
             .map(|(_, value)| value.as_str())
             .collect::<String>();
         assert!(!blob.contains("secret"), "{blob}");
+
+        let defaulted = status_overlay_from(
+            "grok-4",
+            false,
+            false,
+            None,
+            256_000,
+            85,
+            "sess-uuid",
+            Path::new("/Users/me/work"),
+            Some(Path::new("/Users/me")),
+            "https://user:secret@api.example.com/v1",
+        );
+        assert_eq!(
+            defaulted
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "model",
+                "permission",
+                "tokens",
+                "session",
+                "cwd",
+                "endpoint"
+            ]
+        );
+        assert_eq!(defaulted[1].1, "default");
+        assert!(defaulted[2].1.contains('—'), "{}", defaulted[2].1);
+        assert_eq!(defaulted[4].1, "~/work");
+        assert_eq!(defaulted[5].1, "api.example.com");
+        let blob: String = defaulted
+            .iter()
+            .flat_map(|(label, value)| [label.as_str(), value.as_str()])
+            .collect();
+        assert!(!blob.contains("secret"), "{blob}");
+        assert!(!blob.contains("user:"), "{blob}");
     }
 
     #[test]

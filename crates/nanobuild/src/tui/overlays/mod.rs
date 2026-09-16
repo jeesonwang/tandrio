@@ -23,9 +23,9 @@ use super::modal_window::{
     modal_list_row_line, modal_list_row_line_with, ModalListBadge, ModalListRightAlign,
     ModalListRowKind, ModalWindowState,
 };
-use crate::session_ui::QueuedPromptView;
 use crate::tui::clipboard::CopyKind;
 use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
+use shell::QueuedPromptView;
 
 pub(crate) use copy::CopyState;
 pub(crate) use delete::DeleteState;

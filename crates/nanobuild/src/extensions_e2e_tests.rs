@@ -18,8 +18,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    run_session_loop_with_factory, DeleteOverlay, InputEvent, McpsOverlay, PromptQueueView,
-    RewindOverlay, SessionFactory, SessionPickerEntry, SkillsOverlay, TerminalEvents, UiOperation,
+    run_session_loop_with_factory, InputEvent, PromptQueueView, SessionFactory, TerminalEvents,
+    UiOperation,
 };
 use crate::tui::{
     render_entry, SessionView, SkillSlashEntry, SystemKind, ToolStatus, TranscriptEntry,
@@ -203,9 +203,6 @@ impl SessionView for CaptureView {
         }
     }
 
-    fn set_rewind_overlay(&mut self, _overlay: Option<RewindOverlay>) {}
-    fn set_delete_overlay(&mut self, _overlay: Option<DeleteOverlay>) {}
-
     fn permission_resolved(&mut self, allowed: bool) {
         *self.permission_ask.lock().expect("permission_ask") = None;
         self.transcript
@@ -244,14 +241,7 @@ impl SessionView for CaptureView {
     fn set_input(&mut self, _text: &str) {}
     fn set_ui_operation(&mut self, _operation: Option<UiOperation>) {}
     fn set_session_replace_pending(&mut self, _pending: bool) {}
-    fn set_session_picker(&mut self, _entries: Option<&[SessionPickerEntry]>) {}
     fn toast(&mut self, _text: &str, _duration: Duration) {}
-    fn set_mcps_overlay(&mut self, _overlay: Option<McpsOverlay>) -> bool {
-        false
-    }
-    fn set_skills_overlay(&mut self, _overlay: Option<SkillsOverlay>) -> bool {
-        false
-    }
     fn set_skill_slash_entries(&mut self, _entries: &[SkillSlashEntry]) {}
 }
 

@@ -24,7 +24,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
-use shell::SessionEvent;
 #[cfg(test)]
 use skills::{SkillDiagnostic, SkillInfo};
 use unicode_segmentation::UnicodeSegmentation;
@@ -66,12 +65,11 @@ use super::{
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::extensions_ui::truncate_ellipsis;
-use crate::session_ui::QueuedPromptView;
 use crate::ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, ModelOverlay, OverlayAck,
-    OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh, PromptQueueView, QueuePane,
-    RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay, StatusOverlay, UiOperation,
+    InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
+    PromptQueueView, UiOperation,
 };
+use shell::{QueuedPromptView, SessionEvent};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
@@ -2607,7 +2605,7 @@ impl TuiView {
             }
             KeyCode::Up => {
                 if self.input.is_empty() && !self.queued.is_empty() {
-                    let _ = self.set_queue_pane(Some(QueuePane { selected: 0 }));
+                    let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
                     return None;
                 }
                 self.input_move_vertical(-1);
@@ -3192,36 +3190,6 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
-    fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>) {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Rewind));
-            }
-            Some(RewindOverlay::Picker { points, .. }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker { points }));
-            }
-            Some(RewindOverlay::Confirm {
-                target, preview, ..
-            }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
-                    target,
-                    preview,
-                }));
-            }
-        }
-    }
-
-    fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>) {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Delete));
-            }
-            Some(DeleteOverlay::Confirm { .. }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Delete));
-            }
-        }
-    }
-
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
         self.note_new_output();
@@ -3358,156 +3326,12 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
-    fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>) {
-        match entries.filter(|list| !list.is_empty()) {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Resume));
-            }
-            Some(entries) if self.overlays.resume.is_none() => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Resume {
-                    entries: entries.to_vec(),
-                }));
-            }
-            Some(entries) => {
-                let _ = self.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-                    entries: entries.to_vec(),
-                }));
-            }
-        }
-    }
-
-    fn set_help_overlay(&mut self, overlay: Option<HelpOverlay>) -> bool {
-        match overlay {
-            Some(HelpOverlay { session_id, .. }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Help { session_id }));
-            }
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Help));
-            }
-        }
-        true
-    }
-
     fn toast(&mut self, text: &str, duration: Duration) {
         self.toast = Some(Toast {
             text: text.to_string(),
             until: Instant::now() + duration,
         });
         self.dirty = true;
-    }
-
-    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Mcps));
-            }
-            Some(McpsOverlay { servers, .. }) if self.overlays.mcps.is_none() => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers }));
-            }
-            Some(McpsOverlay { servers, .. }) => {
-                let _ = self.overlay(OverlayCommand::Refresh(OverlayRefresh::Mcps { servers }));
-            }
-        }
-        true
-    }
-
-    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Skills));
-            }
-            Some(SkillsOverlay { items, .. }) if self.overlays.skills.is_none() => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Skills { items }));
-            }
-            Some(SkillsOverlay { items, .. }) => {
-                let _ = self.overlay(OverlayCommand::Refresh(OverlayRefresh::Skills { items }));
-            }
-        }
-        true
-    }
-
-    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Copy));
-            }
-            Some(CopyOverlay { items, .. }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }));
-            }
-        }
-        true
-    }
-
-    fn set_status_overlay(&mut self, overlay: Option<StatusOverlay>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Status));
-            }
-            Some(StatusOverlay { lines, .. }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Status { lines }));
-            }
-        }
-        true
-    }
-
-    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Model));
-            }
-            Some(ModelOverlay {
-                current, entries, ..
-            }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Model {
-                    current,
-                    entries,
-                }));
-            }
-        }
-        true
-    }
-
-    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Rename));
-            }
-            Some(RenameOverlay { buffer, .. }) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Rename {
-                    initial: buffer,
-                }));
-            }
-        }
-        true
-    }
-
-    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
-        match overlay {
-            None => {
-                let _ = self.overlay(OverlayCommand::Close(OverlayKind::Queue));
-            }
-            Some(pane) => {
-                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
-                if let Some(queue) = self.overlays.queue.as_mut() {
-                    if !self.queued.is_empty() {
-                        queue.selected = pane.selected.min(self.queued.len() - 1);
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn mcps_overlay_is_open(&self) -> bool {
-        self.overlays.mcps.is_some()
-    }
-
-    fn skills_overlay_is_open(&self) -> bool {
-        self.overlays.skills.is_some()
-    }
-
-    fn hosts_extension_overlays(&self) -> bool {
-        true
     }
 
     fn hosts_overlays(&self) -> bool {
@@ -4527,13 +4351,10 @@ mod tests {
     use crate::config::ModelCatalogEntry;
     use crate::extensions_ui::SkillModalGroup;
     use crate::input::{parse_input, ParsedInput, SlashCommand};
-    use crate::session_ui::{
-        copy_overlay_from_items, model_overlay_from, status_overlay_from, QueuedKind,
-    };
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crate::ui::{
-        McpsOverlayRow, ModelOverlay, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,
-        OverlayRefresh, RewindPick, SkillsOverlayItem, StatusOverlay,
+        McpsOverlayRow, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
+        RewindPick, SessionPickerEntry, SkillsOverlayItem,
     };
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -4541,7 +4362,7 @@ mod tests {
     use mcp::McpServerStatus;
     use protocol::InvocationOutcome;
     use ratatui::style::Modifier;
-    use std::collections::BTreeSet;
+    use shell::QueuedKind;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -6520,14 +6341,23 @@ mod tests {
     #[test]
     fn rewind_confirm_accepts_only_yes_or_no() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         assert!(matches!(
             v.handle_crossterm(key('y')),
             Some(InputEvent::RewindConfirm { target: 2 })
         ));
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         assert!(v.handle_crossterm(key('a')).is_none());
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         assert!(matches!(
             v.handle_crossterm(key('n')),
             Some(InputEvent::RewindCancel)
@@ -6537,14 +6367,14 @@ mod tests {
     #[test]
     fn delete_confirm_accepts_only_yes_or_no() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
         assert!(matches!(
             v.handle_crossterm(key('y')),
             Some(InputEvent::DeleteConfirm)
         ));
-        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
         assert!(v.handle_crossterm(key('a')).is_none());
-        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
         assert!(matches!(
             v.handle_crossterm(key('n')),
             Some(InputEvent::DeleteCancel)
@@ -6554,7 +6384,7 @@ mod tests {
     #[test]
     fn delete_confirm_card_shows_permanent_delete_and_return_home_action() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
         let _ = v.draw();
         assert!(buffer_has(&v, "Delete this session permanently?"));
         assert!(buffer_has(&v, "Remove history and return to shell"));
@@ -6790,7 +6620,10 @@ mod tests {
     #[test]
     fn rewind_ctrl_n_does_not_confirm_no() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         assert!(v
             .handle_crossterm(key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL))
             .is_none());
@@ -7611,7 +7444,7 @@ mod tests {
             v.test_backend()
         );
         assert!(v.handle_crossterm(mouse_down(0, 0)).is_none());
-        assert!(!v.skills_overlay_is_open());
+        assert!(!v.overlay_open(OverlayKind::Skills));
     }
 
     #[test]
@@ -7707,13 +7540,13 @@ mod tests {
         );
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
         assert!(v.overlays.modal_chrome.popup_area.is_none());
         assert!(buffer_has(&v, "Run"), "{}", v.test_backend());
     }
 
     #[test]
-    fn set_skills_overlay_closes_session_picker() {
+    fn open_skills_closes_session_picker() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
             entries: ([picker_entry(
@@ -7759,7 +7592,7 @@ mod tests {
     }
 
     #[test]
-    fn set_session_picker_closes_skills_mcps_and_help() {
+    fn open_resume_closes_skills_mcps_and_help() {
         let mut v = TuiView::headless_for_test(80, 24);
         let entries = [picker_entry(
             "/tmp/first.jsonl",
@@ -7806,7 +7639,6 @@ mod tests {
     #[test]
     fn copy_overlay_no_assistant_toasts() {
         let mut v = TuiView::headless_for_test(80, 24);
-        assert!(copy_overlay_from_items(&[]).is_none());
         v.overlay(OverlayCommand::Open(OverlayOpen::Copy { items: vec![] }));
         assert!(v.overlays.copy.is_none());
         let _ = v.draw();
@@ -7819,22 +7651,9 @@ mod tests {
 
     #[test]
     fn copy_overlay_two_assistants_selects_newest() {
-        let overlay = copy_overlay_from_items(&[
-            ConversationItem::user("prompt"),
-            ConversationItem::assistant("older reply", vec![]),
-            ConversationItem::assistant("", vec![]),
-            ConversationItem::assistant("newest reply", vec![]),
-        ])
-        .expect("two copyable assistants");
-        assert_eq!(overlay.selected, 0);
-        assert_eq!(
-            overlay.items,
-            vec!["newest reply".to_string(), "older reply".to_string()]
-        );
+        let items = vec!["newest reply".to_string(), "older reply".to_string()];
         let mut v = TuiView::headless_for_test(80, 24);
-        v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
-            items: overlay.items,
-        }));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }));
         assert_eq!(
             v.overlays.copy.as_ref().map(|overlay| overlay.selected),
             Some(0)
@@ -7928,67 +7747,25 @@ mod tests {
         );
     }
 
-    fn sample_status_overlay() -> StatusOverlay {
-        status_overlay_from(
-            "grok-4",
-            false,
-            false,
-            None,
-            256_000,
-            85,
-            "sess-uuid",
-            Path::new("/Users/me/work"),
-            Some(Path::new("/Users/me")),
-            "https://user:secret@api.example.com/v1",
-        )
+    fn sample_status_lines() -> Vec<(String, String)> {
+        vec![
+            ("model".into(), "grok-4".into()),
+            ("permission".into(), "default".into()),
+            (
+                "tokens".into(),
+                format!("— / {} (compact 85%)", fmt_tokens(256_000)),
+            ),
+            ("session".into(), "sess-uuid".into()),
+            ("cwd".into(), "~/work".into()),
+            ("endpoint".into(), "api.example.com".into()),
+        ]
     }
 
     #[test]
     fn status_overlay_six_labels_and_secret_stripping() {
-        let overlay = sample_status_overlay();
-        assert_eq!(overlay.selected, 0);
-        assert_eq!(
-            overlay
-                .lines
-                .iter()
-                .map(|(label, _)| label.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "model",
-                "permission",
-                "tokens",
-                "session",
-                "cwd",
-                "endpoint"
-            ]
-        );
-        let value = |label: &str| {
-            overlay
-                .lines
-                .iter()
-                .find(|(name, _)| name == label)
-                .map(|(_, value)| value.as_str())
-        };
-        assert_eq!(value("model"), Some("grok-4"));
-        assert_eq!(value("permission"), Some("default"));
-        let tokens = value("tokens").expect("tokens");
-        assert!(tokens.contains('—'), "{tokens}");
-        assert!(tokens.contains("256K"), "{tokens}");
-        assert!(tokens.contains("compact 85%"), "{tokens}");
-        assert_eq!(value("session"), Some("sess-uuid"));
-        assert_eq!(value("cwd"), Some("~/work"));
-        assert_eq!(value("endpoint"), Some("api.example.com"));
-        let blob: String = overlay
-            .lines
-            .iter()
-            .flat_map(|(label, value)| [label.as_str(), value.as_str()])
-            .collect();
-        assert!(!blob.contains("secret"), "{blob}");
-        assert!(!blob.contains("user:"), "{blob}");
-
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: overlay.lines,
+            lines: sample_status_lines(),
         }));
         let _ = v.draw();
         assert!(buffer_has(&v, "Status"), "{}", v.test_backend());
@@ -8012,7 +7789,7 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_clipboard(MemoryClipboard::new());
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(v.handle_crossterm(key_enter()).is_none());
         assert!(
@@ -8031,7 +7808,7 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_clickable_bash(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(v
             .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
@@ -8066,14 +7843,14 @@ mod tests {
     }
 
     #[test]
-    fn set_status_overlay_closes_copy() {
+    fn open_status_closes_copy() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
             items: vec!["hello from assistant".into()],
         }));
         assert!(v.overlays.copy.is_some());
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(v.overlays.status.is_some());
         assert!(v.overlays.copy.is_none(), "opening status must close copy");
@@ -8091,7 +7868,7 @@ mod tests {
     fn set_permission_preview_closes_status_overlay() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(v.overlays.status.is_some());
         v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
@@ -8105,7 +7882,7 @@ mod tests {
     fn set_permission_ask_closes_status_overlay() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(v.overlays.status.is_some());
         v.set_permission_ask(Some(("bash", "echo hi")));
@@ -8115,33 +7892,34 @@ mod tests {
         );
     }
 
-    fn sample_model_overlay() -> ModelOverlay {
-        model_overlay_from(
-            &crate::config::ModelCatalogLoad {
-                entries: vec![
-                    ModelCatalogEntry {
-                        id: "grok-4".into(),
-                        name: "Grok 4".into(),
-                        context_window: Some(256_000),
-                        max_completion_tokens: Some(8192),
-                    },
-                    ModelCatalogEntry {
-                        id: "grok-3".into(),
-                        name: "grok-3".into(),
-                        context_window: None,
-                        max_completion_tokens: None,
-                    },
-                ],
-                warnings: Vec::new(),
-            },
-            "grok-4",
-        )
+    struct SampleModel {
+        current: String,
+        entries: Vec<ModelCatalogEntry>,
+    }
+
+    fn sample_model_overlay() -> SampleModel {
+        SampleModel {
+            current: "grok-4".into(),
+            entries: vec![
+                ModelCatalogEntry {
+                    id: "grok-4".into(),
+                    name: "Grok 4".into(),
+                    context_window: Some(256_000),
+                    max_completion_tokens: Some(8192),
+                },
+                ModelCatalogEntry {
+                    id: "grok-3".into(),
+                    name: "grok-3".into(),
+                    context_window: None,
+                    max_completion_tokens: None,
+                },
+            ],
+        }
     }
 
     #[test]
     fn model_overlay_current_row_prefix() {
         let overlay = sample_model_overlay();
-        assert_eq!(overlay.selected, 0);
         assert_eq!(overlay.current, "grok-4");
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Model {
@@ -8238,7 +8016,7 @@ mod tests {
     }
 
     #[test]
-    fn set_model_overlay_closes_copy_and_status() {
+    fn open_model_closes_copy_and_status() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
             items: vec!["hello from assistant".into()],
@@ -8254,7 +8032,7 @@ mod tests {
             "opening model must close status"
         );
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(
             v.overlays.model.is_none(),
@@ -8447,7 +8225,7 @@ mod tests {
     }
 
     #[test]
-    fn set_rename_overlay_closes_copy_status_model() {
+    fn open_rename_closes_copy_status_model() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
             items: vec!["hello from assistant".into()],
@@ -8467,7 +8245,7 @@ mod tests {
         );
 
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(
             v.overlays.rename.is_none(),
@@ -8535,17 +8313,10 @@ mod tests {
                 max_completion_tokens: None,
             })
             .collect();
-        let overlay = model_overlay_from(
-            &crate::config::ModelCatalogLoad {
-                entries,
-                warnings: Vec::new(),
-            },
-            "m0",
-        );
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Model {
-            current: overlay.current,
-            entries: overlay.entries,
+            current: "m0".into(),
+            entries,
         }));
         let _ = v.draw();
         let gutter = card_body_gutter_cells(&v);
@@ -8566,7 +8337,7 @@ mod tests {
             })
             .collect();
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(RewindOverlay::picker(points));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker { points }));
         assert_eq!(
             v.overlays.rewind.as_ref().map(RewindState::selected),
             Some(9)
@@ -8846,7 +8617,7 @@ mod tests {
     }
 
     #[test]
-    fn set_queue_pane_closes_copy_status_model_rename() {
+    fn open_queue_closes_copy_status_model_rename() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
@@ -8866,7 +8637,7 @@ mod tests {
         );
 
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: sample_status_overlay().lines,
+            lines: sample_status_lines(),
         }));
         assert!(
             v.overlays.queue.is_none(),
@@ -13184,29 +12955,24 @@ Untracked files:
     #[test]
     fn mcps_overlay_lists_servers_and_reconnects_selected() {
         let mut v = TuiView::headless_for_test(80, 36);
-        let overlay = McpsOverlay {
-            servers: vec![
-                McpsOverlayRow {
-                    name: "docs".into(),
-                    status: McpServerStatus::Ready,
-                    tool_count: 2,
-                    last_error: None,
-                    tools: vec!["echo".into(), "search".into()],
-                },
-                McpsOverlayRow {
-                    name: "broken".into(),
-                    status: McpServerStatus::Failed,
-                    tool_count: 0,
-                    last_error: Some("boom".into()),
-                    tools: vec![],
-                },
-            ],
-            selected: 0,
-            expanded: BTreeSet::new(),
-        };
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
-                servers: overlay.servers
+                servers: vec![
+                    McpsOverlayRow {
+                        name: "docs".into(),
+                        status: McpServerStatus::Ready,
+                        tool_count: 2,
+                        last_error: None,
+                        tools: vec!["echo".into(), "search".into()],
+                    },
+                    McpsOverlayRow {
+                        name: "broken".into(),
+                        status: McpServerStatus::Failed,
+                        tool_count: 0,
+                        last_error: Some("boom".into()),
+                        tools: vec![],
+                    },
+                ]
             })),
             OverlayAck::Hosted
         );
@@ -13226,7 +12992,7 @@ Untracked files:
         ));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         let _ = v.draw();
-        assert!(!v.mcps_overlay_is_open());
+        assert!(!v.overlay_open(OverlayKind::Mcps));
     }
 
     #[test]
@@ -13236,9 +13002,9 @@ Untracked files:
             v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] })),
             OverlayAck::Hosted
         );
-        assert!(v.mcps_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Mcps));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-        assert!(!v.mcps_overlay_is_open());
+        assert!(!v.overlay_open(OverlayKind::Mcps));
     }
 
     #[test]
@@ -13252,7 +13018,7 @@ Untracked files:
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC)
         ));
-        assert!(!v.mcps_overlay_is_open());
+        assert!(!v.overlay_open(OverlayKind::Mcps));
     }
 
     #[test]
@@ -13403,7 +13169,7 @@ Untracked files:
         assert!(buffer_has(&v, "search: z"), "{}", v.test_backend());
         assert!(buffer_has(&v, "No matches"), "{}", v.test_backend());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
         assert!(v.handle_crossterm(key(' ')).is_some());
         assert!(v.overlays.skills.as_ref().is_some());
         assert!(v.overlays.modal_list.query.is_empty());
@@ -13677,7 +13443,7 @@ Untracked files:
         );
         assert!(v.handle_crossterm(key('/')).is_none());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
         let _ = v.draw();
         assert!(
             buffer_has(&v, "/ to search"),
@@ -13702,13 +13468,13 @@ Untracked files:
             v.handle_crossterm(key(' ')),
             Some(InputEvent::SkillsToggle { ref name }) if name == "review"
         ));
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
         assert!(matches!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(ref s)) if s == "/skills review"
         ));
         assert!(
-            v.skills_overlay_is_open(),
+            v.overlay_open(OverlayKind::Skills),
             "Enter must leave the overlay open so session_ui can preview first"
         );
     }
@@ -13730,7 +13496,7 @@ Untracked files:
             Some(InputEvent::Line(ref s)) if s == "/skills review"
         ));
         assert!(
-            v.skills_overlay_is_open(),
+            v.overlay_open(OverlayKind::Skills),
             "disabled skill Enter still emits Line and must not close the overlay"
         );
     }
@@ -13749,7 +13515,7 @@ Untracked files:
             OverlayAck::Hosted
         );
         assert!(v.handle_crossterm(key_enter()).is_none());
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
 
         assert_eq!(
             v.overlay(OverlayCommand::Refresh(OverlayRefresh::Skills {
@@ -13758,7 +13524,7 @@ Untracked files:
             OverlayAck::Hosted
         );
         assert!(v.handle_crossterm(key_enter()).is_none());
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
     }
 
     #[test]
@@ -13768,9 +13534,9 @@ Untracked files:
             v.overlay(OverlayCommand::Open(OverlayOpen::Skills { items: vec![] })),
             OverlayAck::Hosted
         );
-        assert!(v.skills_overlay_is_open());
+        assert!(v.overlay_open(OverlayKind::Skills));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-        assert!(!v.skills_overlay_is_open());
+        assert!(!v.overlay_open(OverlayKind::Skills));
     }
 
     #[test]
@@ -13784,7 +13550,7 @@ Untracked files:
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC)
         ));
-        assert!(!v.skills_overlay_is_open());
+        assert!(!v.overlay_open(OverlayKind::Skills));
     }
 
     #[test]
@@ -13831,13 +13597,16 @@ Untracked files:
         v.permission_resolved(true);
         v.clear_input();
 
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(1, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 1,
+            preview: "latest turn".into(),
+        }));
         let scroll = v.scroll;
         assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
         assert!(v.follow);
         assert_eq!(v.scroll, scroll);
         assert!(v.handle_crossterm(key('a')).is_none());
-        v.set_rewind_overlay(None);
+        v.overlay(OverlayCommand::Close(OverlayKind::Rewind));
 
         v.handle_crossterm(key('/'));
         let _ = v.draw();
@@ -13853,7 +13622,10 @@ Untracked files:
     #[test]
     fn rewind_confirm_card_uses_preview_and_yes_no_rows() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         let _ = v.draw();
         assert!(buffer_has(&v, "Rewind conversation to"));
         assert!(buffer_has(&v, "latest turn"));
@@ -13867,7 +13639,10 @@ Untracked files:
             v.handle_crossterm(key('y')),
             Some(InputEvent::RewindConfirm { target: 2 })
         ));
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         assert!(v.handle_crossterm(key('a')).is_none());
         assert!(matches!(
             v.handle_crossterm(key_enter()),
@@ -15819,16 +15594,18 @@ Untracked files:
     #[test]
     fn rewind_picker_defaults_to_latest_and_enter_opens_confirm() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(RewindOverlay::picker(vec![
-            RewindPick {
-                prompt_index: 1,
-                preview: "first turn".into(),
-            },
-            RewindPick {
-                prompt_index: 2,
-                preview: "latest turn".into(),
-            },
-        ]));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+            points: vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "latest turn".into(),
+                },
+            ],
+        }));
         let _ = v.draw();
         assert!(buffer_has(&v, "Rewind to which turn?"));
         assert!(buffer_has(&v, "first turn"));
@@ -15861,16 +15638,18 @@ Untracked files:
     #[test]
     fn rewind_picker_up_then_enter_confirms_earlier_turn() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(RewindOverlay::picker(vec![
-            RewindPick {
-                prompt_index: 1,
-                preview: "first turn".into(),
-            },
-            RewindPick {
-                prompt_index: 2,
-                preview: "latest turn".into(),
-            },
-        ]));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+            points: vec![
+                RewindPick {
+                    prompt_index: 1,
+                    preview: "first turn".into(),
+                },
+                RewindPick {
+                    prompt_index: 2,
+                    preview: "latest turn".into(),
+                },
+            ],
+        }));
         assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
         assert!(v.handle_crossterm(key_enter()).is_none());
         let _ = v.draw();
@@ -15884,10 +15663,12 @@ Untracked files:
     #[test]
     fn rewind_picker_esc_cancels_without_confirming() {
         let mut v = TuiView::headless_for_test(80, 24);
-        v.set_rewind_overlay(RewindOverlay::picker(vec![RewindPick {
-            prompt_index: 1,
-            preview: "only turn".into(),
-        }]));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+            points: vec![RewindPick {
+                prompt_index: 1,
+                preview: "only turn".into(),
+            }],
+        }));
         assert!(matches!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
             Some(InputEvent::RewindCancel)
@@ -15914,7 +15695,10 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert!(v.selection.is_some());
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(1, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 1,
+            preview: "latest turn".into(),
+        }));
         let now = Instant::now();
         let _ = v.draw_at(now);
         assert!(buffer_has(&v, "Rewind conversation to"));
@@ -17155,12 +16939,15 @@ Untracked files:
         assert_narrow_yn_footer(&v, "permission");
 
         let mut v = TuiView::headless_for_test(20, 24);
-        v.set_delete_overlay(Some(DeleteOverlay::confirm()));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
         v.draw().unwrap();
         assert_narrow_yn_footer(&v, "delete");
 
         let mut v = TuiView::headless_for_test(20, 24);
-        v.set_rewind_overlay(Some(RewindOverlay::confirm(2, "latest turn")));
+        v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+            target: 2,
+            preview: "latest turn".into(),
+        }));
         v.draw().unwrap();
         assert_narrow_yn_footer(&v, "rewind");
     }
@@ -17240,7 +17027,7 @@ Untracked files:
     #[test]
     fn ux_fix_delete_reveals_selected_cancel() {
         let mut v = TuiView::headless_for_test(40, 9);
-        v.set_delete_overlay(Some(DeleteOverlay::Confirm { selected: 0 }));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
         v.draw().unwrap();
         v.handle_crossterm(key_code(KeyCode::Down));
         v.draw().unwrap();

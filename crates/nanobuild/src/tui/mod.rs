@@ -43,11 +43,7 @@ use chrono::Local;
 use protocol::ConversationItem;
 use shell::SessionEvent;
 
-use crate::ui::{
-    CopyOverlay, DeleteOverlay, McpsOverlay, ModelOverlay, OverlayAck, OverlayCommand,
-    PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay,
-    StatusOverlay, UiOperation,
-};
+use crate::ui::{OverlayAck, OverlayCommand, PromptQueueView, UiOperation};
 pub use crate::ui::{SessionView, SystemKind};
 
 pub(crate) fn copy_text_best_effort(text: String) {
@@ -90,10 +86,6 @@ impl SessionView for NullView {
         }
     }
 
-    fn set_rewind_overlay(&mut self, _overlay: Option<RewindOverlay>) {}
-
-    fn set_delete_overlay(&mut self, _overlay: Option<DeleteOverlay>) {}
-
     fn permission_resolved(&mut self, allowed: bool) {
         self.transcript.permission_resolved(allowed);
     }
@@ -133,44 +125,7 @@ impl SessionView for NullView {
 
     fn set_session_replace_pending(&mut self, _pending: bool) {}
 
-    fn set_session_picker(&mut self, _entries: Option<&[SessionPickerEntry]>) {}
-
     fn toast(&mut self, _text: &str, _duration: Duration) {}
-
-    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-
-    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-
-    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-
-    fn set_status_overlay(&mut self, overlay: Option<StatusOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-
-    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-
-    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-
-    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
-        let _ = overlay;
-        false
-    }
 
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
@@ -190,41 +145,58 @@ mod tests {
 
     #[test]
     fn null_view_status_overlay_is_not_hosted() {
+        use crate::ui::{OverlayAck, OverlayCommand, OverlayOpen};
+
         let mut v = NullView::default();
-        assert!(!v.set_status_overlay(Some(StatusOverlay {
-            selected: 0,
-            lines: vec![("model".into(), "grok-4".into())],
-        })));
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Status {
+                lines: vec![("model".into(), "grok-4".into())],
+            })),
+            OverlayAck::Unhosted
+        );
     }
 
     #[test]
     fn null_view_model_overlay_is_not_hosted() {
+        use crate::ui::{OverlayAck, OverlayCommand, OverlayOpen};
+
         let mut v = NullView::default();
-        assert!(!v.set_model_overlay(Some(ModelOverlay {
-            selected: 0,
-            current: "grok-4".into(),
-            entries: vec![crate::config::ModelCatalogEntry {
-                id: "grok-4".into(),
-                name: "grok-4".into(),
-                context_window: None,
-                max_completion_tokens: None,
-            }],
-        })));
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+                current: "grok-4".into(),
+                entries: vec![crate::config::ModelCatalogEntry {
+                    id: "grok-4".into(),
+                    name: "grok-4".into(),
+                    context_window: None,
+                    max_completion_tokens: None,
+                }],
+            })),
+            OverlayAck::Unhosted
+        );
     }
 
     #[test]
     fn null_view_rename_overlay_is_not_hosted() {
+        use crate::ui::{OverlayAck, OverlayCommand, OverlayOpen};
+
         let mut v = NullView::default();
-        assert!(!v.set_rename_overlay(Some(RenameOverlay {
-            buffer: "hello".into(),
-            cursor: 5,
-        })));
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+                initial: "hello".into(),
+            })),
+            OverlayAck::Unhosted
+        );
     }
 
     #[test]
     fn null_view_queue_pane_is_not_hosted() {
+        use crate::ui::{OverlayAck, OverlayCommand, OverlayOpen};
+
         let mut v = NullView::default();
-        assert!(!v.set_queue_pane(Some(crate::session_ui::QueuePane { selected: 0 })));
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Queue)),
+            OverlayAck::Unhosted
+        );
     }
 
     #[test]

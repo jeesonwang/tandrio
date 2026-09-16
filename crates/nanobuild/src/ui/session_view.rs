@@ -5,9 +5,8 @@ use protocol::ConversationItem;
 use shell::SessionEvent;
 
 use crate::ui::{
-    CopyOverlay, DeleteOverlay, HelpOverlay, McpsOverlay, ModelOverlay, OverlayAck, OverlayCommand,
-    OverlayKind, PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry,
-    SkillSlashEntry, SkillsOverlay, StatusOverlay, SystemKind, UiOperation,
+    OverlayAck, OverlayCommand, OverlayKind, PromptQueueView, SkillSlashEntry, SystemKind,
+    UiOperation,
 };
 
 pub trait SessionView: Send {
@@ -23,8 +22,6 @@ pub trait SessionView: Send {
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.set_permission_ask(Some((name, &tools::plain_text_preview(preview))));
     }
-    fn set_rewind_overlay(&mut self, overlay: Option<RewindOverlay>);
-    fn set_delete_overlay(&mut self, overlay: Option<DeleteOverlay>);
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
     fn set_cancelling(&mut self);
@@ -49,49 +46,7 @@ pub trait SessionView: Send {
     fn set_input(&mut self, text: &str);
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
-    fn set_session_picker(&mut self, entries: Option<&[SessionPickerEntry]>);
-    fn set_help_overlay(&mut self, overlay: Option<HelpOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
     fn toast(&mut self, text: &str, duration: Duration);
-    fn set_mcps_overlay(&mut self, overlay: Option<McpsOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn set_skills_overlay(&mut self, overlay: Option<SkillsOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn set_status_overlay(&mut self, overlay: Option<StatusOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn set_model_overlay(&mut self, overlay: Option<ModelOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn set_rename_overlay(&mut self, overlay: Option<RenameOverlay>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn set_queue_pane(&mut self, overlay: Option<QueuePane>) -> bool {
-        let _ = overlay;
-        false
-    }
-    fn mcps_overlay_is_open(&self) -> bool {
-        false
-    }
-    fn skills_overlay_is_open(&self) -> bool {
-        false
-    }
-    fn hosts_extension_overlays(&self) -> bool {
-        false
-    }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }
@@ -104,6 +59,6 @@ pub trait SessionView: Send {
         false
     }
     fn hosts_overlays(&self) -> bool {
-        self.hosts_extension_overlays()
+        false
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -6,7 +5,6 @@ use mcp::McpServerStatus;
 use shell::{QueuedPromptView, SessionEvent};
 use skills::{SkillDiagnostic, SkillInfo};
 
-use crate::config::ModelCatalogEntry;
 use crate::extensions_ui::SkillModalGroup;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,54 +25,6 @@ pub struct RewindPick {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RewindOverlay {
-    Picker {
-        points: Vec<RewindPick>,
-        selected: usize,
-    },
-    Confirm {
-        target: u64,
-        preview: String,
-        selected: usize,
-    },
-}
-
-impl RewindOverlay {
-    pub fn picker(points: Vec<RewindPick>) -> Option<Self> {
-        if points.is_empty() {
-            return None;
-        }
-        let selected = points.len() - 1;
-        Some(Self::Picker { points, selected })
-    }
-
-    pub fn confirm(target: u64, preview: impl Into<String>) -> Self {
-        Self::Confirm {
-            target,
-            preview: preview.into(),
-            selected: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeleteOverlay {
-    Confirm { selected: usize },
-}
-
-impl DeleteOverlay {
-    pub fn confirm() -> Self {
-        Self::Confirm { selected: 0 }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HelpOverlay {
-    pub session_id: String,
-    pub selected: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpsOverlayRow {
     pub name: String,
     pub status: McpServerStatus,
@@ -86,55 +36,12 @@ pub struct McpsOverlayRow {
 pub type McpsServerSnapshot = McpsOverlayRow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpsOverlay {
-    pub servers: Vec<McpsOverlayRow>,
-    pub selected: usize,
-    pub expanded: BTreeSet<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillsOverlayItem {
     Skill {
         skill: SkillInfo,
         group: SkillModalGroup,
     },
     Diagnostic(SkillDiagnostic),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SkillsOverlay {
-    pub items: Vec<SkillsOverlayItem>,
-    pub selected: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CopyOverlay {
-    pub selected: usize,
-    pub items: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatusOverlay {
-    pub selected: usize,
-    pub lines: Vec<(String, String)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelOverlay {
-    pub selected: usize,
-    pub current: String,
-    pub entries: Vec<ModelCatalogEntry>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenameOverlay {
-    pub buffer: String,
-    pub cursor: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueuePane {
-    pub selected: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

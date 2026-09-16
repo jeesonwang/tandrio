@@ -19,20 +19,18 @@ use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
 };
 use crate::ui::{
-    CopyOverlay, McpsOverlayRow, McpsServerSnapshot, ModelOverlay, OverlayAck, OverlayCommand,
-    OverlayKind, OverlayOpen, OverlayRefresh, PromptQueueView, RenameOverlay, RewindPick,
-    SessionPickerEntry, SessionView, SkillsOverlay, SkillsOverlayItem, StatusOverlay,
+    McpsOverlayRow, McpsServerSnapshot, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,
+    OverlayRefresh, PromptQueueView, RewindPick, SessionPickerEntry, SessionView,
+    SkillsOverlayItem,
 };
 
 use super::runtime::StatusSnapshot;
 use super::session_ops::{reject_rewind_message, session_busy};
 
-pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> RenameOverlay {
-    let buffer = chat::session_picker_title(path)
+pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> String {
+    chat::session_picker_title(path)
         .or_else(|| first_user_title_from_items(items))
-        .unwrap_or_default();
-    let cursor = buffer.len();
-    RenameOverlay { buffer, cursor }
+        .unwrap_or_default()
 }
 
 pub(crate) fn first_user_title_from_items(items: &[ConversationItem]) -> Option<String> {
@@ -63,17 +61,11 @@ pub(crate) fn first_user_title_from_items(items: &[ConversationItem]) -> Option<
     })
 }
 
-pub(crate) fn model_overlay_from(catalog: &ModelCatalogLoad, current: &str) -> ModelOverlay {
-    let selected = catalog
-        .entries
-        .iter()
-        .position(|entry| entry.id == current)
-        .unwrap_or(0);
-    ModelOverlay {
-        selected,
-        current: current.to_string(),
-        entries: catalog.entries.clone(),
-    }
+pub(crate) fn model_overlay_from(
+    catalog: &ModelCatalogLoad,
+    current: &str,
+) -> (String, Vec<ModelCatalogEntry>) {
+    (current.to_string(), catalog.entries.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -88,30 +80,27 @@ pub(crate) fn status_overlay_from(
     cwd: &Path,
     home: Option<&Path>,
     base_url: &str,
-) -> StatusOverlay {
+) -> Vec<(String, String)> {
     let used = used_tokens
         .map(fmt_tokens)
         .unwrap_or_else(|| "—".to_string());
-    StatusOverlay {
-        selected: 0,
-        lines: vec![
-            ("model".into(), model.to_string()),
-            (
-                "permission".into(),
-                permission_label(bypass, accept_edits).to_string(),
+    vec![
+        ("model".into(), model.to_string()),
+        (
+            "permission".into(),
+            permission_label(bypass, accept_edits).to_string(),
+        ),
+        (
+            "tokens".into(),
+            format!(
+                "{used} / {} (compact {auto_compact_threshold_percent}%)",
+                fmt_tokens(context_window)
             ),
-            (
-                "tokens".into(),
-                format!(
-                    "{used} / {} (compact {auto_compact_threshold_percent}%)",
-                    fmt_tokens(context_window)
-                ),
-            ),
-            ("session".into(), session_id.to_string()),
-            ("cwd".into(), shorten_cwd(cwd, home)),
-            ("endpoint".into(), status_endpoint(base_url)),
-        ],
-    }
+        ),
+        ("session".into(), session_id.to_string()),
+        ("cwd".into(), shorten_cwd(cwd, home)),
+        ("endpoint".into(), status_endpoint(base_url)),
+    ]
 }
 
 pub(crate) fn status_endpoint(base_url: &str) -> String {
@@ -143,7 +132,7 @@ pub(crate) fn strip_url_userinfo(raw: &str) -> String {
     }
 }
 
-pub(crate) fn copy_overlay_from_items(items: &[ConversationItem]) -> Option<CopyOverlay> {
+pub(crate) fn copy_overlay_from_items(items: &[ConversationItem]) -> Option<Vec<String>> {
     let items: Vec<String> = items
         .iter()
         .rev()
@@ -157,7 +146,7 @@ pub(crate) fn copy_overlay_from_items(items: &[ConversationItem]) -> Option<Copy
     if items.is_empty() {
         None
     } else {
-        Some(CopyOverlay { selected: 0, items })
+        Some(items)
     }
 }
 
@@ -209,11 +198,10 @@ pub(crate) async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn S
                 view.system("no assistant reply to copy", SystemKind::Info);
             }
         }
-        Some(overlay) => {
-            let newest = overlay.items[0].clone();
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
-                items: overlay.items,
-            })) == OverlayAck::Unhosted
+        Some(items) => {
+            let newest = items[0].clone();
+            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }))
+                == OverlayAck::Unhosted
             {
                 crate::tui::copy_text_best_effort(newest);
             }
@@ -227,7 +215,7 @@ pub(crate) fn handle_status_command(
     snapshot: &StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
-    let overlay = status_overlay_from(
+    let lines = status_overlay_from(
         &snapshot.model,
         permission.bypass(),
         permission.accept_edits(),
@@ -240,10 +228,10 @@ pub(crate) fn handle_status_command(
         &snapshot.base_url,
     );
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: overlay.lines.clone(),
+        lines: lines.clone(),
     })) == OverlayAck::Unhosted
     {
-        for (label, value) in &overlay.lines {
+        for (label, value) in &lines {
             view.system(&format!("{label}  {value}"), SystemKind::Info);
         }
     }
@@ -295,9 +283,13 @@ pub(crate) fn reload_model_catalog(
     }
 }
 
-pub(crate) fn dump_model_catalog(view: &mut dyn SessionView, overlay: &ModelOverlay) {
-    for entry in &overlay.entries {
-        let line = if entry.id == overlay.current {
+pub(crate) fn dump_model_catalog(
+    view: &mut dyn SessionView,
+    current: &str,
+    entries: &[ModelCatalogEntry],
+) {
+    for entry in entries {
+        let line = if entry.id == current {
             format!("› {}", entry.id)
         } else {
             entry.id.clone()
@@ -322,13 +314,13 @@ pub(crate) async fn handle_model_command(
     match id {
         None => {
             reload_model_catalog(config_path, &status.model, catalog, view);
-            let overlay = model_overlay_from(catalog, &status.model);
+            let (current, entries) = model_overlay_from(catalog, &status.model);
             if view.overlay(OverlayCommand::Open(OverlayOpen::Model {
-                current: overlay.current.clone(),
-                entries: overlay.entries.clone(),
+                current: current.clone(),
+                entries: entries.clone(),
             })) == OverlayAck::Unhosted
             {
-                dump_model_catalog(view, &overlay);
+                dump_model_catalog(view, &current, &entries);
             }
         }
         Some(id) => {
@@ -411,12 +403,12 @@ pub(crate) async fn handle_rename_command(
     }
     let Some(title) = title.filter(|title| !title.is_empty()) else {
         let items = handle.items().await.unwrap_or_default();
-        let overlay = rename_overlay_from(&handle.session_path(), &items);
+        let title = rename_overlay_from(&handle.session_path(), &items);
         if view.overlay(OverlayCommand::Open(OverlayOpen::Rename {
-            initial: overlay.buffer.clone(),
+            initial: title.clone(),
         })) == OverlayAck::Unhosted
         {
-            view.system(&format!("title: {}", overlay.buffer), SystemKind::Info);
+            view.system(&format!("title: {title}"), SystemKind::Info);
             view.system(
                 &format!("usage: {}", crate::input::RENAME_USAGE),
                 SystemKind::Info,
@@ -670,14 +662,6 @@ pub(crate) fn mcp_tools_map(handle: &SessionHandle) -> BTreeMap<String, Vec<Stri
         .unwrap_or_default()
 }
 
-pub(crate) fn clamp_selected(len: usize, selected: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        selected.min(len - 1)
-    }
-}
-
 pub(crate) fn mcps_server_snapshots(
     servers: &[McpServerInfo],
     tools_by_server: &BTreeMap<String, Vec<String>>,
@@ -695,15 +679,6 @@ pub(crate) fn mcps_server_snapshots(
                 .unwrap_or_default(),
         })
         .collect()
-}
-
-pub(crate) fn skills_item_key(item: &SkillsOverlayItem) -> String {
-    match item {
-        SkillsOverlayItem::Skill { skill, .. } => format!("s:{}", skill.name),
-        SkillsOverlayItem::Diagnostic(diagnostic) => {
-            format!("d:{}", diagnostic.path.display())
-        }
-    }
 }
 
 pub(crate) fn skills_overlay_items(
@@ -726,23 +701,6 @@ pub(crate) fn skills_overlay_items(
                 .map(SkillsOverlayItem::Diagnostic),
         )
         .collect()
-}
-
-pub(crate) fn build_skills_overlay(
-    skills: &[SkillInfo],
-    diagnostics: &[SkillDiagnostic],
-    selected_key: Option<&str>,
-    user_dir: Option<&Path>,
-    home: Option<&Path>,
-) -> SkillsOverlay {
-    let items = skills_overlay_items(skills, diagnostics, user_dir, home);
-    let selected = selected_key
-        .and_then(|key| items.iter().position(|item| skills_item_key(item) == key))
-        .unwrap_or(0);
-    SkillsOverlay {
-        selected: clamp_selected(items.len(), selected),
-        items,
-    }
 }
 
 pub(crate) fn open_mcps_overlay(

@@ -2,9 +2,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
-use crate::session_ui::{QueuedKind, QueuedPromptView};
 use crate::tui::card::plain_selection_row_with_detail;
 use crate::ui::InputEvent;
+use shell::{QueuedKind, QueuedPromptView};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueState {
