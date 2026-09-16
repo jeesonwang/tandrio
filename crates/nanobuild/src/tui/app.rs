@@ -79,10 +79,11 @@ use crate::extensions_ui::{
     compact_source, diagnostic_kind_label, mcp_group_header, mcp_modal_group, skill_group_header,
     skill_modal_badge, truncate_ellipsis, McpModalGroup, SkillModalGroup,
 };
-use crate::session_ui::{
+use crate::session_ui::{QueuedKind, QueuedPromptView};
+use crate::ui::{
     CopyOverlay, DeleteOverlay, HelpOverlay, InputEvent, McpsOverlay, McpsOverlayRow, ModelOverlay,
-    PromptQueueView, QueuePane, QueuedKind, QueuedPromptView, RenameOverlay, RewindOverlay,
-    SessionPickerEntry, SkillsOverlay, SkillsOverlayItem, StatusOverlay, UiOperation,
+    PromptQueueView, QueuePane, RenameOverlay, RewindOverlay, SessionPickerEntry, SkillsOverlay,
+    SkillsOverlayItem, StatusOverlay, UiOperation,
 };
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
@@ -7735,8 +7736,10 @@ mod tests {
     use crate::config::ModelCatalogEntry;
     use crate::input::{parse_input, ParsedInput, SlashCommand};
     use crate::session_ui::{
-        copy_overlay_from_items, model_overlay_from, status_overlay_from, CopyOverlay,
-        ModelOverlay, QueuePane, QueuedKind, RenameOverlay, RewindPick, StatusOverlay,
+        copy_overlay_from_items, model_overlay_from, status_overlay_from, QueuedKind,
+    };
+    use crate::ui::{
+        CopyOverlay, ModelOverlay, QueuePane, RenameOverlay, RewindPick, StatusOverlay,
     };
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crossterm::event::{

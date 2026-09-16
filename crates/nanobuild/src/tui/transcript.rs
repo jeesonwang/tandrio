@@ -37,11 +37,7 @@ pub enum ToolStatus {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SystemKind {
-    Info,
-    Error,
-}
+pub use crate::ui::SystemKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranscriptEntry {

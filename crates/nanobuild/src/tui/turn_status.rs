@@ -7,7 +7,7 @@ use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{fmt_tokens, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
-use crate::session_ui::UiOperation;
+use crate::ui::UiOperation;
 
 pub(crate) const STATUS_ANIMATION_INTERVAL: Duration = Duration::from_millis(133);
 const STATUS_SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -542,7 +542,7 @@ mod tests {
 
     use shell::{SessionEvent, SessionOperation, TurnOutcome};
 
-    use crate::session_ui::UiOperation;
+    use crate::ui::UiOperation;
 
     use super::*;
 

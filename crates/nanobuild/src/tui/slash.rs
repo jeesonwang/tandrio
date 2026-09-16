@@ -10,12 +10,7 @@ pub struct SlashEntry {
     pub ghost: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SkillSlashEntry {
-    pub command: String,
-    pub help: String,
-    pub tab: String,
-}
+pub use crate::ui::SkillSlashEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashEntryView {

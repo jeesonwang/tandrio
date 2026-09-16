@@ -18,7 +18,7 @@ use super::{shorten_cwd, BRANCH, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
 };
-use crate::session_ui::SessionPickerEntry;
+use crate::ui::SessionPickerEntry;
 
 pub const MODAL_CHEVRON: &str = "\u{203A}";
 pub const MODAL_CHEVRON_DOWN: &str = "\u{2304}";
