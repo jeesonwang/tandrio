@@ -2,6 +2,9 @@ use std::collections::VecDeque;
 
 use unicode_width::UnicodeWidthChar;
 
+use super::text_element::{
+    element_on_cursor, shift_elements_delete, shift_elements_insert, InputElement, InputElementKind,
+};
 use super::{is_slash_prefix, slash_matches_with, SkillSlashEntry, SlashEntryView};
 use crate::input::split_continuation;
 
@@ -13,6 +16,7 @@ struct UndoEntry {
     buffer: String,
     cursor: usize,
     pending_cont: Option<String>,
+    elements: Vec<InputElement>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,7 +78,7 @@ pub struct InputBox {
     slash_dismissed: bool,
     mention_idx: usize,
     mention_dismissed: bool,
-    mention_chip_completed: bool,
+    elements: Vec<InputElement>,
     hist_draft: Option<String>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
@@ -90,8 +94,17 @@ impl InputBox {
             self.undo.last_kind = None;
         }
         self.pre_mutate(MutationKind::Insert);
-        self.buffer.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
+        let at = self.cursor;
+        let n = ch.len_utf8();
+        let ch_str = ch.to_string();
+        if let Some(idx) = self.file_ref_grows_with_insert(at, &ch_str) {
+            self.buffer.insert(at, ch);
+            self.elements[idx].end += n;
+        } else {
+            self.buffer.insert(at, ch);
+            shift_elements_insert(&mut self.elements, at, n);
+        }
+        self.cursor += n;
         self.undo.last_insert_ws = ch.is_whitespace();
         self.post_mutate();
     }
@@ -112,8 +125,16 @@ impl InputBox {
             }
         }
         self.pre_mutate(MutationKind::Insert);
-        self.buffer.insert_str(self.cursor, &filtered);
-        self.cursor += filtered.len();
+        let at = self.cursor;
+        let n = filtered.len();
+        if let Some(idx) = self.file_ref_grows_with_insert(at, &filtered) {
+            self.buffer.insert_str(at, &filtered);
+            self.elements[idx].end += n;
+        } else {
+            self.buffer.insert_str(at, &filtered);
+            shift_elements_insert(&mut self.elements, at, n);
+        }
+        self.cursor += n;
         if let Some(last) = filtered.chars().last() {
             self.undo.last_insert_ws = last.is_whitespace();
         }
@@ -125,9 +146,10 @@ impl InputBox {
             self.edit_live();
             return;
         }
-        if let Some((start, end)) = self.mention_chip_range_for_delete(false) {
+        if let Some((start, end)) = self.element_range_for_delete(false) {
             self.pre_mutate(MutationKind::Delete);
             self.buffer.replace_range(start..end, "");
+            shift_elements_delete(&mut self.elements, start, end);
             self.cursor = start;
             self.post_mutate();
             return;
@@ -140,6 +162,7 @@ impl InputBox {
             .unwrap_or(0);
         let start = self.cursor - prev;
         self.buffer.replace_range(start..self.cursor, "");
+        shift_elements_delete(&mut self.elements, start, self.cursor);
         self.cursor = start;
         self.post_mutate();
     }
@@ -149,9 +172,10 @@ impl InputBox {
             self.edit_live();
             return;
         }
-        if let Some((start, end)) = self.mention_chip_range_for_delete(true) {
+        if let Some((start, end)) = self.element_range_for_delete(true) {
             self.pre_mutate(MutationKind::Delete);
             self.buffer.replace_range(start..end, "");
+            shift_elements_delete(&mut self.elements, start, end);
             self.cursor = start;
             self.post_mutate();
             return;
@@ -162,8 +186,9 @@ impl InputBox {
             .next()
             .map(|c| c.len_utf8())
             .unwrap_or(0);
-        self.buffer
-            .replace_range(self.cursor..self.cursor + next, "");
+        let end = self.cursor + next;
+        self.buffer.replace_range(self.cursor..end, "");
+        shift_elements_delete(&mut self.elements, self.cursor, end);
         self.post_mutate();
     }
 
@@ -352,6 +377,7 @@ impl InputBox {
         };
         self.pre_mutate(MutationKind::Replace);
         self.buffer = entry.tab;
+        self.elements.clear();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = false;
@@ -401,10 +427,10 @@ impl InputBox {
                     self.push_history_checkpoint();
                     self.hist_idx = None;
                     self.buffer = self.hist_draft.take().unwrap_or_default();
+                    self.elements.clear();
                     self.cursor = self.buffer.len();
                     self.slash_dismissed = true;
                     self.mention_dismissed = true;
-                    self.mention_chip_completed = false;
                     self.undo.last_cursor = self.cursor;
                     return;
                 }
@@ -418,10 +444,10 @@ impl InputBox {
         if let Some(idx) = self.hist_idx {
             if let Some(line) = self.history.get(idx) {
                 self.buffer = line.clone();
+                self.elements.clear();
                 self.cursor = self.buffer.len();
                 self.slash_dismissed = true;
                 self.mention_dismissed = true;
-                self.mention_chip_completed = false;
                 self.undo.last_cursor = self.cursor;
             }
         }
@@ -429,6 +455,7 @@ impl InputBox {
 
     pub fn submit(&mut self) -> Option<String> {
         let raw = std::mem::take(&mut self.buffer);
+        self.elements.clear();
         self.cursor = 0;
         self.hist_idx = None;
         self.hist_draft = None;
@@ -446,7 +473,6 @@ impl InputBox {
         self.slash_dismissed = false;
         self.mention_idx = 0;
         self.mention_dismissed = false;
-        self.mention_chip_completed = false;
 
         if let Some(part) = split_continuation(&line) {
             self.pending_cont = Some(match self.pending_cont.take() {
@@ -472,7 +498,6 @@ impl InputBox {
 
     pub fn dismiss_mention(&mut self) {
         self.mention_dismissed = true;
-        self.mention_chip_completed = false;
     }
 
     pub fn mention_token(&self) -> Option<(usize, usize)> {
@@ -480,7 +505,18 @@ impl InputBox {
     }
 
     pub fn mention_open(&self) -> bool {
-        !self.mention_dismissed && self.mention_token().is_some() && !is_slash_prefix(&self.buffer)
+        !self.mention_dismissed
+            && element_on_cursor(&self.elements, self.cursor).is_none()
+            && self.mention_token().is_some()
+            && !is_slash_prefix(&self.buffer)
+    }
+
+    pub(crate) fn file_ref_ranges(&self) -> Vec<(usize, usize)> {
+        self.elements
+            .iter()
+            .filter(|e| e.kind == InputElementKind::FileRef)
+            .map(|e| (e.start, e.end))
+            .collect()
     }
 
     pub fn complete_mention(&mut self, path: &str) {
@@ -490,11 +526,18 @@ impl InputBox {
         let range = mention_token_range_suffix(&self.buffer[start..end]).to_string();
         let replacement = format!("@{path}{range}");
         self.pre_mutate(MutationKind::Replace);
+        shift_elements_delete(&mut self.elements, start, end);
         self.buffer.replace_range(start..end, &replacement);
+        shift_elements_insert(&mut self.elements, start, replacement.len());
+        self.elements.push(InputElement {
+            kind: InputElementKind::FileRef,
+            start,
+            end: start + replacement.len(),
+        });
+        self.elements.sort_by_key(|e| e.start);
         self.cursor = start + replacement.len();
         self.mention_idx = 0;
         self.mention_dismissed = true;
-        self.mention_chip_completed = true;
         self.undo.last_cursor = self.cursor;
     }
 
@@ -530,12 +573,12 @@ impl InputBox {
             .chars()
             .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
             .collect();
+        self.elements.clear();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = true;
         self.mention_idx = 0;
         self.mention_dismissed = true;
-        self.mention_chip_completed = false;
         self.pending_cont = None;
         self.undo.last_cursor = self.cursor;
     }
@@ -548,11 +591,11 @@ impl InputBox {
             self.slash_dismissed = false;
             self.mention_idx = 0;
             self.mention_dismissed = false;
-            self.mention_chip_completed = false;
             return;
         }
         self.pre_mutate(MutationKind::Replace);
         self.buffer.clear();
+        self.elements.clear();
         self.cursor = 0;
         self.hist_idx = None;
         self.hist_draft = None;
@@ -560,7 +603,6 @@ impl InputBox {
         self.slash_dismissed = false;
         self.mention_idx = 0;
         self.mention_dismissed = false;
-        self.mention_chip_completed = false;
         self.pending_cont = None;
         self.post_mutate();
     }
@@ -682,6 +724,7 @@ impl InputBox {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
             pending_cont: self.pending_cont.clone(),
+            elements: self.elements.clone(),
         }
     }
 
@@ -689,6 +732,7 @@ impl InputBox {
         self.buffer = entry.buffer;
         self.cursor = entry.cursor;
         self.pending_cont = entry.pending_cont;
+        self.elements = entry.elements;
         self.undo.last_kind = None;
         self.undo.last_cursor = self.cursor;
         self.edit_live();
@@ -739,43 +783,35 @@ impl InputBox {
         {
             self.edit_refreshes = self.edit_refreshes.saturating_add(1);
         }
-        let keep_completed_chip = self.should_keep_completed_mention_chip();
         self.slash_dismissed = false;
-        self.mention_dismissed = false;
-        self.mention_chip_completed = false;
-        if keep_completed_chip {
-            self.mention_dismissed = true;
-            self.mention_chip_completed = true;
-        }
+        self.mention_dismissed = element_on_cursor(&self.elements, self.cursor).is_some();
         self.clamp_slash_idx();
     }
 
-    fn should_keep_completed_mention_chip(&self) -> bool {
-        if !self.mention_chip_completed {
-            return false;
-        }
-        let Some((start, end)) = mention_token_at(&self.buffer, self.cursor) else {
-            return false;
-        };
-        if self.cursor != end {
-            return false;
-        }
-        let Some(rest) = self.buffer[start..end].strip_prefix('@') else {
-            return false;
-        };
-        mention_range_being_appended(rest)
-    }
-
-    fn mention_chip_range_for_delete(&self, forward: bool) -> Option<(usize, usize)> {
-        if !self.mention_chip_completed || self.mention_open() {
+    fn file_ref_grows_with_insert(&self, at: usize, insert: &str) -> Option<usize> {
+        let (idx, elem) = self
+            .elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.kind == InputElementKind::FileRef && at == e.end)?;
+        let mut token = self.buffer[elem.start..elem.end].to_string();
+        token.push_str(insert);
+        if token.chars().any(char::is_whitespace) {
             return None;
         }
-        let (start, end) = self.mention_token()?;
-        if forward {
-            (self.cursor >= start && self.cursor < end).then_some((start, end))
-        } else {
-            (self.cursor > start && self.cursor <= end).then_some((start, end))
-        }
+        let rest = token.strip_prefix('@')?;
+        mention_range_being_appended(rest).then_some(idx)
+    }
+
+    fn element_range_for_delete(&self, forward: bool) -> Option<(usize, usize)> {
+        self.elements.iter().find_map(|e| {
+            let hit = if forward {
+                self.cursor >= e.start && self.cursor < e.end
+            } else {
+                self.cursor > e.start && self.cursor <= e.end
+            };
+            hit.then_some((e.start, e.end))
+        })
     }
 }
 
@@ -1420,6 +1456,43 @@ mod tests {
     }
 
     #[test]
+    fn complete_mention_registers_file_ref_that_survives_space() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
+        box_.insert(' ');
+        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
+        box_.insert_str("@b");
+        box_.complete_mention("b.rs");
+        assert_eq!(
+            box_.file_ref_ranges(),
+            vec![
+                (0, "@src/main.rs".len()),
+                ("@src/main.rs ".len(), box_.buffer().len())
+            ]
+        );
+        assert!(!box_.mention_open());
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
+    }
+
+    #[test]
+    fn undo_restores_file_ref_elements() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        assert!(!box_.file_ref_ranges().is_empty());
+        assert!(box_.undo());
+        assert!(box_.file_ref_ranges().is_empty());
+        assert_eq!(box_.buffer(), "@src");
+        assert!(box_.redo());
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
+    }
+
+    #[test]
     fn delete_on_dismissed_chip_removes_whole_token() {
         let mut box_ = InputBox::default();
         box_.insert_str("see @src");
@@ -1470,7 +1543,7 @@ mod tests {
         box_.insert(' ');
         box_.backspace();
         box_.backspace();
-        assert_eq!(box_.buffer(), "@src/main.r");
+        assert_eq!(box_.buffer(), "");
     }
 
     #[test]
