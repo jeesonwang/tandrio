@@ -2,9 +2,9 @@
 
 日期：2026-09-16  
 状态：待审核  
-范围：只改输入框里 `@token` 的绘制。buffer、删除芯片、下拉、提交附件不变。  
+范围：输入框里 **已完成 FileRef** 的路径色。谁算芯片、光标、整段删见 `2026-09-16-tui-input-elements-design.md`。  
 参考：Grok `styled_file_ref` / `file_ref_display`（`@` muted、路径 `theme.path`、无背景；`:range` 冒号 muted、数字 gray_bright）。不移植 Codex 文件名优先、不移植紫底 pill。  
-修订：`2026-09-11-tui-file-mentions-design.md` §3.3 芯片视觉。该节原先规定 `INPUT_FOCUS` 底 + `FG` 字；本文件覆盖那一句。行号语法、芯片删除、附件编码仍以 09-11 为准。同日晚：补 API、range 取最后一段 `:`、测试尺寸、打字中/半截 range、禁止 `Modifier::DIM`。
+修订：`2026-09-11-tui-file-mentions-design.md` §3.3 芯片视觉。该节原先规定 `INPUT_FOCUS` 底 + `FG` 字；本文件覆盖那一句。同日晚：补 API、range 取最后一段 `:`、禁止 `Modifier::DIM`。再晚：上色范围改为仅 FileRef element，打字中的 `@token` 不上色（见 input-elements spec）。行号语法、附件编码仍以 09-11 为准。
 
 ## 1. 目标与非目标
 
@@ -20,10 +20,9 @@
 - 不缩短、不省略路径。不把芯片显示成文件名。
 - 不新增主题常量。不用琥珀/青。
 - 不改 buffer / JSONL / 历史 / 队列 `e`。底层仍是字面 `@path`。
-- 不改 Backspace/Delete 一次删整颗已完成芯片。
 - 不改提交时读盘、`<attached_file>`、权限跳过 toast。
 - 不把芯片画进 transcript User 条。
-- 不引入 textarea element / display Line 与 buffer 分家。
+- 不把显示字符串和 buffer 分家（不显示成文件名）。原子 element 见 input-elements spec。
 - 不合并 `shell::session::mentions` 里那份 `parse_range_suffix`（附件解析，本任务不动）。
 - 输入框聚焦描边仍是 `INPUT_FOCUS`。只是芯片不再用这个色当背景。
 - 不上色 `foo@bar`（token 必须以 `@` 起头）。
@@ -33,13 +32,13 @@
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | 形态 | 完整 `@rel/path`，语法高亮，无背景 | 紫底和输入框描边同色，整行像一块大 pill |
-| 上色范围 | 所有空白分隔的 `@token`，与现有 `mention_chip_ranges` 一致 | 现有绘制已经对所有 `@token` 上色；打字中的 `@src` 路径段也是 `TOOL_PATH`，不是等选中才变色 |
+| 上色范围 | 仅 `complete_mention` 登记的 FileRef element | 打字中的 `@对吧` / `@src` 是普通文字；见 input-elements spec |
 | 路径色 | `TOOL_PATH` | 工具输出里的路径已经是这个绿 |
 | 行号 | 与 `mention_filter_needle` 同一套合法 range 才拆开画 | 非法 / 半截 `:foo` `:0-1` `:10-` 整段当路径 |
 | 颜色手段 | `Style::fg(rgb(...))`，不设 `bg`，不加 `Modifier::DIM` / bold / underline | 本 TUI 的 `DIM` 是 RGB `#6A6A6A`，不是 ANSI dim |
 | 实现 | `file_mentions` 导出拆分；`layout_input` 按 grapheme 上色 | 拆分跟过滤共用 range 函数；绘制仍只在 `layout_input` |
 
-否决：仅已完成芯片上色（方案 B）；浅底 `SELECT_BG`（方案 C）。
+否决：浅底 `SELECT_BG`。谁上色由 input-elements spec 的 FileRef 决定（取代「所有 `@token`」）。
 
 ## 3. 视觉
 
@@ -59,12 +58,11 @@
                ^^^^^ TOOL_NUMBER（含中间的 `-`）
 ```
 
-打字中（下拉还开着）同样上色：
+打字中（下拉还开着、尚未选中）**不上色**，与正文一样：
 
 ```text
 › @src
-  ^ DIM
-   ^^^ TOOL_PATH
+  ^^^^ 默认 FG
 ```
 
 | 片段 | fg | bg | modifier |
@@ -118,10 +116,10 @@ pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)>
 | 路径 | 职责 |
 | --- | --- |
 | `crates/nanobuild/src/tui/file_mentions.rs` | 新增 `MentionChipPart`、`mention_chip_parts`。内部继续用现有私有 `parse_range_suffix` / `strip_trailing_range`，只通过 `mention_filter_needle` 暴露合法 path。不要 `pub` `parse_range_suffix`。 |
-| `crates/nanobuild/src/tui/app.rs` `layout_input` | 用 `mention_chip_ranges` 找 token，再用 `mention_chip_parts` 给 token 内 grapheme 分类。`push_input_span` 的 `bool` 改成 `Option<MentionChipPart>`，相邻同 part 合并。`› ` / 续行缩进 part=`None`。芯片 span 不得带 `INPUT_FOCUS`。 |
-| `crates/nanobuild/src/tui/input_box.rs` `mention_chip_ranges` | 不动。 |
+| `crates/nanobuild/src/tui/app.rs` `layout_input` | 只给 FileRef element 区间走 `mention_chip_parts`。`› ` / 续行缩进 part=`None`。芯片 span 不得带 `INPUT_FOCUS`。 |
+| `crates/nanobuild/src/tui/input_box.rs` | FileRef 区间由 element 提供，见 input-elements spec。`mention_chip_ranges` 不再用于绘制。 |
 
-`layout_input(buffer, cursor, inner_width, max_rows, ghost)` 的 `inner_width` 含前缀列。折行测试必须把 `max_rows` 设到够显示续行。
+`layout_input(..., file_refs)` 的 `inner_width` 含前缀列。折行测试必须把 `max_rows` 设到够显示续行。无 FileRef 时 `@token` 不上色。
 
 crate 名 `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
 
@@ -138,9 +136,9 @@ crate 名 `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filte
 - `src/main.rs`（无 `@`）→ 空
 - `mention_filter_needle("@src/a.rs:10-50")` 仍是 `src/a.rs`（回归，拆分不得改过滤）
 
-绘制（`app.rs` `layout_input`）。**不要**再断言存在一个 span 的 `content` 等于整段 `@src/main.rs`——现在是多 span。
+绘制（`app.rs` `layout_input`）。必须传入 FileRef 区间；**不要**再断言存在一个 span 的 `content` 等于整段 `@src/main.rs`。
 
-- `@src/main.rs`、`inner_width=40`、`max_rows=1`：
+- `@src/main.rs` 且 `file_refs=[(0, len)]`、`inner_width=40`、`max_rows=1`：
   - 含 `@` 的 span：`fg=Some(rgb(DIM))`，`bg=None`，无 BOLD / DIM modifier
   - 含 `src/main.rs` 的 span：`fg=Some(rgb(TOOL_PATH))`，`bg=None`
   - 任何 span 的 `bg` 都不是 `INPUT_FOCUS`

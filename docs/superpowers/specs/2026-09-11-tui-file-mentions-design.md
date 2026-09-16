@@ -5,7 +5,7 @@
 范围：输入 `@` 的工作区文件下拉；路径芯片；提交时把文件内容作为当轮附件读给模型。  
 参考：Grok file chip（附加的是文件内容）；Codex `@` / mention 把工作区文件挂到当轮。  
 姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`、`2026-09-11-tui-copy-status-model-design.md`（叠层优先级）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-queue-pane-design.md`。  
-修订：芯片视觉以 `2026-09-16-tui-mention-chip-style-design.md` 为准（Grok 路径色、无紫底）。§3.3 的 `INPUT_FOCUS` 底 + `FG` 字作废。
+修订：芯片视觉以色值为 `2026-09-16-tui-mention-chip-style-design.md`；谁是芯片、光标整颗跳过、整段删以 `2026-09-16-tui-input-elements-design.md` 为准。§3.3 的 `INPUT_FOCUS` 底 + `FG` 字作废。
 
 ## 1. 目标与非目标
 
@@ -59,7 +59,7 @@
 
 ### 3.3 芯片
 
-输入框视觉：`@src/main.rs` 或 `@src/main.rs:10-50` 按 grapheme cluster 宽度占位；颜色见 `2026-09-16-tui-mention-chip-style-design.md`（`@` `DIM`、路径 `TOOL_PATH`、合法 range 数字 `TOOL_NUMBER`，无背景）。删除键一次删掉整个 token。底层 buffer **就是**这段字面文本，提交、历史 ↑、队列 `e` 都看到同一字符串。
+输入框视觉：Tab/Enter 选中后登记为 FileRef element。`@src/main.rs` 或 `@src/main.rs:10-50` 按 grapheme cluster 宽度占位；颜色见 `2026-09-16-tui-mention-chip-style-design.md`。光标进不去芯片、删除一次整颗、多颗并存：见 `2026-09-16-tui-input-elements-design.md`。底层 buffer **就是**这段字面文本，提交、历史 ↑、队列 `e` 都看到同一字符串（历史不恢复 element）。
 
 行号：`:start` 或 `:start-end`，1-based 含端点。`start < 1`、`end < start`、非数字 → 不当行号，整段当路径（多半解析不到文件，提交时不当附件）。
 
