@@ -42,6 +42,37 @@ pub fn mention_filter_needle(text: &str) -> &str {
     strip_trailing_range(rest)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MentionChipPart {
+    At,
+    Path,
+    RangeSep,
+    Range,
+}
+
+pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)> {
+    let Some(rest) = token.strip_prefix('@') else {
+        return Vec::new();
+    };
+    let mut parts = vec![("@", MentionChipPart::At)];
+    if rest.is_empty() {
+        return parts;
+    }
+    let path = mention_filter_needle(token);
+    if let Some(suffix) = rest
+        .strip_prefix(path)
+        .and_then(|s| s.strip_prefix(':'))
+        .filter(|s| !s.is_empty())
+    {
+        parts.push((path, MentionChipPart::Path));
+        parts.push((":", MentionChipPart::RangeSep));
+        parts.push((suffix, MentionChipPart::Range));
+    } else {
+        parts.push((rest, MentionChipPart::Path));
+    }
+    parts
+}
+
 fn strip_trailing_range(rest: &str) -> &str {
     let Some((path, suffix)) = rest.rsplit_once(':') else {
         return rest;
@@ -406,6 +437,53 @@ mod tests {
         assert_eq!(
             filter_mention_files(&files, "@src/a.rs:2-3"),
             vec!["src/a.rs"]
+        );
+    }
+
+    #[test]
+    fn mention_chip_parts_splits_at_path_and_range() {
+        use MentionChipPart::{At, Path, Range, RangeSep};
+        assert_eq!(
+            mention_chip_parts("@src/main.rs"),
+            vec![("@", At), ("src/main.rs", Path)]
+        );
+        assert_eq!(
+            mention_chip_parts("@src/main.rs:10-50"),
+            vec![
+                ("@", At),
+                ("src/main.rs", Path),
+                (":", RangeSep),
+                ("10-50", Range)
+            ]
+        );
+        assert_eq!(
+            mention_chip_parts("@src/main.rs:10"),
+            vec![("@", At), ("src/main.rs", Path), (":", RangeSep), ("10", Range)]
+        );
+        for token in [
+            "@src/main.rs:foo",
+            "@src/main.rs:0-1",
+            "@src/main.rs:",
+            "@src/main.rs:10-",
+            "@src/main.rs:10-3",
+        ] {
+            let rest = token.strip_prefix('@').unwrap();
+            assert_eq!(
+                mention_chip_parts(token),
+                vec![("@", At), (rest, Path)],
+                "{token}"
+            );
+        }
+        assert_eq!(
+            mention_chip_parts("@foo:bar:2"),
+            vec![("@", At), ("foo:bar", Path), (":", RangeSep), ("2", Range)]
+        );
+        assert_eq!(mention_chip_parts("@"), vec![("@", At)]);
+        assert!(mention_chip_parts("src/main.rs").is_empty());
+        assert_eq!(mention_filter_needle("@src/a.rs:10-50"), "src/a.rs");
+        assert_eq!(
+            mention_chip_parts("@@foo"),
+            vec![("@", At), ("@foo", Path)]
         );
     }
 }
