@@ -4,7 +4,8 @@
 状态：已确认  
 范围：`crates/nanobuild` 内把会话循环、overlay 协议、TUI 表面拆开。行为不变。  
 参考：Grok pager 的 `views/` 按面板切；Codex 的 `chatwidget` / `bottom_pane` / `resume_picker`。不移植 Grok Action / Effect / dispatch，不抽独立 TUI crate。  
-不取代任何既有 overlay 功能规格（modal window、resume fullscreen、queue pane、copy/status/model 等）。那些文档仍管**画什么、键做什么**；本文件只管**代码住哪、谁拥有状态**。
+不取代任何既有 overlay 功能规格（modal window、resume fullscreen、queue pane、copy/status/model 等）。那些文档仍管**画什么、键做什么**；本文件只管**代码住哪、谁拥有状态**。  
+修订：`OverlayKind` / `OverlayAck` 锁定 `Copy + Debug + PartialEq + Eq`；`OverlayCommand` / `Open` / `Refresh` 锁定 `Clone + Debug + PartialEq + Eq`。`NullView` 留在 `tui`，继续持有 `TranscriptModel`（`ui/` 不能依赖 tui）。`OverlayCtx` 不含 `modal_list` / `modal_chrome`；slash/mention 关闭由 `TuiView` 包装。跨 overlay / 鼠标命中 / 整屏像素测试留在 `app.rs`。
 
 ## 1. 目标与非目标
 
@@ -14,7 +15,7 @@
 - `TuiView` 不再同时实现 12 个 overlay 的状态、按键、绘制。
 - `session_ui.rs` 的 `select!` 局部变量收进 `SessionRuntime`；斜杠副作用仍在 runtime。
 - 拆掉 `session_ui` ↔ `tui` 的模块环：协议放到 `ui/`。
-- 测试注入 `InputEvent` 的路径不变；`NullView` 仍不托管 overlay，dump 到 transcript。
+- 测试注入 `InputEvent` 的路径不变；`NullView` 仍不托管 overlay。`Open + Unhosted` 时 runtime 调 `view.system(…)`，`NullView` 把这些行写进自己的 `TranscriptModel`（不是静默 sink）。
 - 可分步合入，每步 `cargo test -p nanobuild` 通过。
 
 ### 非目标
@@ -37,6 +38,7 @@
 | 学谁 | Codex 表面切分 + Grok `views/` | 不学 Grok Elm 架构 |
 | overlay 所有权 | TUI 持有 selected / 搜索 / 展开 / 滚动 | 消灭镜像状态 |
 | 协议 | `OverlayCommand` + 现有 `InputEvent` | 打开用领域快照；意图回传不另起总线 |
+| 枚举 derive | `OverlayKind`/`OverlayAck`：`Copy, Clone, Debug, PartialEq, Eq`；`OverlayCommand`/`Open`/`Refresh`：`Clone, Debug, PartialEq, Eq`（含 `String`/`Vec`，不 `Copy`） | 测试 `assert_eq!`、T4 比较 `OverlayKind` |
 | 打开未托管 | 仅 `Open + Unhosted` dump | `Refresh`/`Close` 未打开是 no-op，禁止 dump |
 | 循环里仍留的意图 | `pending_rewind`、`pending_delete` | 确认前的会话意图，不是 UI 副本 |
 | OverlayHost | 结构体 + `Option` 字段，不是互斥 enum | 保持现有共存与按键优先级 |
@@ -65,7 +67,7 @@ tui/            TuiView 壳 + overlays/* ；transcript / render 不动
 ```text
 src/ui/
   mod.rs                 再导出
-  session_view.rs        SessionView、NullView
+  session_view.rs        SessionView trait（不含 NullView）
   overlay.rs             OverlayCommand / OverlayOpen / OverlayRefresh / OverlayKind / OverlayAck
   input_event.rs         现有 InputEvent
   snapshots.rs           SessionPickerEntry、RewindPick、McpsServerSnapshot、
@@ -91,6 +93,8 @@ src/tui/tool_renderers/  不动
 
 `ui/` 可以依赖本 crate 已有的 `mcp` / `skills` / `protocol` / `config` 类型（`McpServerStatus`、`ModelCatalogEntry` 等）。它不能 `use crate::tui` 或 `crate::session_ui`。`session_ui/mod.rs` 继续再导出 `InputEvent` 等现有 pub 类型，crate 外 / 测试的 `use crate::session_ui::…` 不必改名。
 
+`NullView` **留在 `tui/`**（继续持有 `TranscriptModel`），由 `tui/mod.rs` 再导出。`SessionView` trait 在 `ui/`。这样 `Open + Unhosted` 的 `view.system(…)` 仍进 transcript，且 `ui/` 不依赖 `tui`。
+
 `OverlayKind::Rewind` 同时覆盖 picker 和 confirm：`overlay_open(Rewind)` 在两种形态下都为 true，`Close(Rewind)` 两种都关。
 
 ### 所有权
@@ -111,6 +115,7 @@ TUI **不**发 `SessionCommand`。
 ## 4. Overlay 协议
 
 ```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayCommand {
     Open(OverlayOpen),
     Refresh(OverlayRefresh),
@@ -118,6 +123,7 @@ pub enum OverlayCommand {
     CloseAll,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     Help,
     Resume,
@@ -132,11 +138,13 @@ pub enum OverlayKind {
     Delete,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayAck {
     Hosted,
     Unhosted,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOpen {
     Help { session_id: String },
     Resume { entries: Vec<SessionPickerEntry> },
@@ -152,6 +160,7 @@ pub enum OverlayOpen {
     Delete,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayRefresh {
     Mcps { servers: Vec<McpsServerSnapshot> },
     Skills { items: Vec<SkillsOverlayItem> },
@@ -282,13 +291,24 @@ OverlayHost
 10. slash / mention 卡片
 11. 输入盒 / scrollback
 
-每个 overlay 文件导出 `handle_key(state, key, ctx) -> Option<InputEvent>`。`ctx` 只给必要字段：`page_step`、队列切片、cwd、共用 `modal_list`。不要传入整个 `TuiView`。
+每个 overlay 文件导出 `handle_key`。`OverlayCtx` 只含 `TuiView` 上与 `OverlayHost` **不相交**的只读字段：`width` / `height` / `page_step` / `queued` / `cwd`。**不含** `modal_list` / `modal_chrome`（它们属于 `OverlayHost`，放进 ctx 再 `handle_key(&mut self, ctx)` 会双重可变借用）。`OverlayHost::handle_key` 内部拆借自己的字段再调用各面板。不要传入整个 `TuiView`（permission 除外，见下）。
+
+`OverlayHost::dismiss_peers(keep)` 只清 overlay 字段并重置共用 chrome。slash / mention 关闭由 `TuiView` 包装：
+
+```rust
+fn dismiss_peer_modals(&mut self, keep: OverlayKind) {
+    self.overlays.dismiss_peers(keep);
+    self.input.dismiss_slash();
+    self.input.dismiss_mention();
+    self.sync_mention_list();
+}
+```
 
 ### 绘制
 
 `draw_at` 继续算分区。`OverlayHost` 报告行数需求（copy 条数、rewind 行数等），现有 `allocate_screen` 排版。每个 overlay 在分到的 `Rect` 里自己画。`card.rs` / `modal_window.rs` / `modal_list.rs` 仍是共享原语。
 
-`TuiView::overlay(Open(_))` 走 `dismiss_peer_modals` + 重置该面板。`overlay_open` 读 `OverlayHost`（Delete/Rewind 看对应 `Option`）。`hosts_overlays` 对 `TuiView` 为 true。
+`TuiView::overlay(Open(_))` 走 `TuiView::dismiss_peer_modals` + 重置该面板。`overlay_open` 读 `OverlayHost`（Delete/Rewind 看对应 `Option`）。`hosts_overlays` 对 `TuiView` 为 true。
 
 ## 8. 错误与降级
 
@@ -303,20 +323,9 @@ OverlayHost
 
 `InputEvent` 注入路径不变。`NullView` 不托管 overlay。
 
-`app.rs` 约 385 个测试跟着代码走，不重写像素/按键断言：
+`app.rs` 约 385 个测试**默认留在 `app.rs`**。`overlays/<name>.rs` 只收不碰 `TuiView` 私有字段的纯状态/按键测试（例如 `HelpState` + `handle_key`）。跨 overlay、鼠标命中、`v.help` / `v.modal_chrome` / `v.focus` / `v.header_hits` 等整屏像素测试必须留在 `app.rs`（兄弟模块读不到 `tui::app` 的私有字段）。不要为搬家把 overlay 字段改 `pub`。若某条纯逻辑测试确需看 host 状态，再加窄的 `#[cfg(test)] pub(crate)` getter，不要提前设计一整套测试接口。
 
-| 现在 | 之后 |
-| --- | --- |
-| 各 overlay 的键和绘制 | `overlays/<name>.rs` 的 `#[cfg(test)]` |
-| permission 卡 | `overlays/permission.rs` |
-| 路由、布局、Ctrl+C、Esc 武装、transcript 交互 | `app.rs` 或 `tui/app/tests.rs` |
-| `session_ui_tests.rs` | 协议不变 |
-| `RecordingView` 的 `DeleteOverlay` | 改记 Delete 是否打开；`is_some()` / `is_none()` 语义不变 |
-| `ModelProbe::set_model_overlay` | 改实现 `overlay()` |
-
-测试里 `set_help_overlay(Some(HelpOverlay { session_id, selected: 0 }))` 换成 `overlay(Open(Help { session_id }))`。内部状态用 `pub(crate)` getter，overlay 字段不要变 `pub`。
-
-`TuiView::headless_for_test` 保留。能单测的 state+key 就单测；要 `TestBackend` 画面的仍走整视图。
+测试里 `set_help_overlay(Some(HelpOverlay { session_id, selected: 0 }))` 换成 `overlay(Open(Help { session_id }))`。`TuiView::headless_for_test` 保留。`session_ui_tests.rs` 的 `InputEvent` 注入不变；`RecordingView` 改记 Delete 是否打开。
 
 `session_ui.rs` 里现有 `#[cfg(test)]` 跟着拆到对应模块。
 
@@ -324,10 +333,10 @@ OverlayHost
 
 一次 spec，分步合入。每步 `cargo test -p nanobuild`。
 
-1. 抽出 `ui/`：把 `InputEvent`、快照类型、`SessionView`、`NullView` 挪过去。旧 `set_*_overlay` 暂时留在 trait 上。
+1. 抽出 `ui/`：把 `InputEvent`、快照类型、`SessionView` trait 挪过去。`NullView` 留在 `tui`。旧 `set_*_overlay` 暂时留在 trait 上。
 2. `session_ui/` 拆文件 + `SessionRuntime`。行为不变，仍走旧 setter。
 3. 加上 `OverlayCommand`。runtime 改为 `overlay()`。删 `McpsSkillsUi`。`pending_delete` 替换 `delete_overlay_open`。
-4. 建 `OverlayHost`。按 help → 其它全屏 modal → 底卡（copy/status/model/rename/queue）→ 确认卡（rewind/delete）→ permission 搬。测试跟着搬。
+4. 建 `OverlayHost`。按 help → 其它全屏 modal → 底卡（copy/status/model/rename/queue）→ 确认卡（rewind/delete）→ permission 搬。整屏/鼠标测试留在 `app.rs`。
 5. 从 `SessionView` 删除旧 setter 与 `hosts_extension_overlays`。
 
 不改 `shell` / `chat`，不改 `-p`。

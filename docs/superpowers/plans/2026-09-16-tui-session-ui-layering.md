@@ -17,10 +17,13 @@
 - `OverlayHost` 用 `Option` 字段，不是互斥 enum。rewind picker Enter 切 confirm 只改 TUI，不发 `OverlayCommand`。
 - 只有 `Open + Unhosted` 才 dump。`Refresh` / `Close` 未打开是 no-op。
 - `ui/` 不能 `use crate::tui` 或 `crate::session_ui`。`session_ui/mod.rs` 继续再导出 `InputEvent` 等现有 pub 名字。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --offline`。过滤用 `--lib`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。验证命令一律一次调用、至多一个 `TESTNAME`：`cargo test -p nanobuild --offline --lib` 或 `cargo test -p nanobuild --offline --lib <one.filter>`。禁止 `cargo test … foo bar`（Cargo 会 `unexpected argument`）。
 - 每个任务单独提交。不要 `git add .`。
 - 搬家时用 `git mv`。不要重写像素断言。`TuiView::headless_for_test` 保留。
 - 过渡期（T1–T8）`SessionView` 可同时留旧 `set_*_overlay`；T9 删除。
+- `OverlayCtx` 不含 `modal_list` / `modal_chrome`。`OverlayHost::handle_key(&mut self, ctx)` 内部拆借自己的 chrome 字段。slash/mention 由 `TuiView::dismiss_peer_modals` 关。
+- `overlays/*.rs` 只收不读 `TuiView` 私有字段的测试。跨 overlay / 鼠标 / 整屏像素测试留在 `app.rs`。
+- `NullView` 留在 `tui`，继续持有 `TranscriptModel`。不要改成空壳。
 
 ---
 
@@ -32,7 +35,7 @@
 | `crates/nanobuild/src/ui/input_event.rs` | `InputEvent` |
 | `crates/nanobuild/src/ui/snapshots.rs` | 快照类型、`SystemKind`、`SkillSlashEntry`、`PromptQueueView`、`UiOperation` |
 | `crates/nanobuild/src/ui/overlay.rs` | `OverlayCommand` 等（T3 起） |
-| `crates/nanobuild/src/ui/session_view.rs` | `SessionView`、`NullView` |
+| `crates/nanobuild/src/ui/session_view.rs` | `SessionView` trait |
 | `crates/nanobuild/src/session_ui/mod.rs` | 入口、`TerminalEvents`、再导出 |
 | `crates/nanobuild/src/session_ui/loop.rs` | `select!` |
 | `crates/nanobuild/src/session_ui/runtime.rs` | `SessionRuntime` |
@@ -60,7 +63,7 @@
 - Create: `crates/nanobuild/src/ui/session_view.rs`
 - Modify: `crates/nanobuild/src/lib.rs`（`mod ui;`）
 - Modify: `crates/nanobuild/src/session_ui.rs`（类型改 `pub use crate::ui::…`，删结构体定义）
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`SessionView`/`NullView` 改再导出；`use crate::ui::…`）
+- Modify: `crates/nanobuild/src/tui/mod.rs`（`SessionView` 改 `pub use crate::ui::SessionView`；`NullView` **留在本文件**，继续持有 `TranscriptModel`）
 - Modify: `crates/nanobuild/src/tui/transcript.rs`（`SystemKind` 改 `pub use crate::ui::SystemKind`）
 - Modify: `crates/nanobuild/src/tui/slash.rs`（`SkillSlashEntry` 改 `pub use crate::ui::SkillSlashEntry`）
 - Modify: `crates/nanobuild/src/tui/app.rs`、`tui/modal_window.rs`、`tui/turn_status.rs`（`use crate::ui::…` 替代 `use crate::session_ui::…`）
@@ -71,35 +74,20 @@
 - Produces:
   - `crate::ui::InputEvent`（变体与今天 `session_ui::InputEvent` 完全相同）
   - `crate::ui::{SessionPickerEntry, RewindPick, HelpOverlay, McpsOverlay, McpsOverlayRow, SkillsOverlay, SkillsOverlayItem, CopyOverlay, StatusOverlay, ModelOverlay, RenameOverlay, QueuePane, DeleteOverlay, RewindOverlay, PromptQueueView, UiOperation, SystemKind, SkillSlashEntry}`
-  - `crate::ui::{SessionView, NullView}`
+  - `crate::ui::SessionView`
+  - `crate::tui::NullView`（位置不变；`echo_user` / `apply_event` / `system` 仍写 `TranscriptModel`）
   - `session_ui` 与 `tui` 对上述名字的 `pub use` 保持可用
   - 本任务 **不** 加 `OverlayCommand`
 
 - [ ] **Step 1: 写失败单测**
 
-在即将创建的 `ui/session_view.rs` 里放这些测试（此时模块还不存在，先建文件只含测试也会因缺类型失败）。`NullView` 改成不持有 `TranscriptModel` 的空壳：`echo_user` / `apply_event` / `system` 为空实现。现有 `tui/mod.rs` 里 `null_view_*` 测试整段搬过来，并把 `use super::*` 改成 `use crate::ui::*`。
-
-```rust
-#[test]
-fn null_view_is_in_ui_module() {
-    let mut v = NullView::default();
-    v.echo_user("x");
-    v.system("y", SystemKind::Info);
-    v.set_help_overlay(Some(HelpOverlay {
-        session_id: "s".into(),
-        selected: 0,
-    }));
-    assert!(!v.hosts_extension_overlays());
-    assert!(!v.mcps_overlay_is_open());
-    assert!(!v.skills_overlay_is_open());
-}
-```
+先在 `crates/nanobuild/src/ui/mod.rs` 建空模块并在 `lib.rs` 加 `mod ui;` **之前**，跑下面命令应失败。`tui/mod.rs` 现有 `null_view_*` 测试不要搬。
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --offline --lib ui::session_view -- --nocapture`
+Run: `cargo test -p nanobuild --offline --lib ui::`
 
-Expected: FAIL，`ui` 模块不存在或 `NullView` 找不到。
+Expected: FAIL，`ui` 模块不存在。
 
 - [ ] **Step 3: 实现最小搬家**
 
@@ -113,7 +101,7 @@ mod session_view;
 mod snapshots;
 
 pub use input_event::InputEvent;
-pub use session_view::{NullView, SessionView};
+pub use session_view::SessionView;
 pub use snapshots::*;
 ```
 
@@ -121,46 +109,14 @@ pub use snapshots::*;
 
 `snapshots.rs`：从 `session_ui.rs` 剪走这些定义（含 impl）：`SessionPickerEntry`、`RewindPick`、`RewindOverlay`（含 `picker` / `confirm`）、`DeleteOverlay`、`HelpOverlay`、`McpsOverlayRow`、`McpsOverlay`、`SkillsOverlayItem`、`SkillsOverlay`、`CopyOverlay`、`StatusOverlay`、`ModelOverlay`、`RenameOverlay`（含 grapheme 编辑方法）、`QueuePane`、`PromptQueueView`、`UiOperation`。再从 `tui/transcript.rs` 剪走 `SystemKind`，从 `tui/slash.rs` 剪走 `SkillSlashEntry`。`RewindOverlay` / `DeleteOverlay` 的 `use` 保持 `BTreeSet` 等只在需要的类型上。
 
-`session_view.rs`：把 `tui/mod.rs` 的 `SessionView` trait **原样**搬过来（旧 `set_*_overlay` 全留着）。`use` 改成 `crate::ui::{…}`、`shell::SessionEvent`、`protocol::ConversationItem`、`tools::PermissionPreview`。`NullView` 改成：
+`session_view.rs`：把 `tui/mod.rs` 的 `SessionView` trait **原样**搬过来（旧 `set_*_overlay` 全留着）。`use` 改成 `crate::ui::{…}`、`shell::SessionEvent`、`protocol::ConversationItem`、`tools::PermissionPreview`。
 
-```rust
-#[derive(Default)]
-pub struct NullView;
-
-impl SessionView for NullView {
-    fn echo_user(&mut self, _text: &str) {}
-    fn begin_turn(&mut self) {}
-    fn apply_event(&mut self, _event: &SessionEvent) {}
-    fn system(&mut self, _text: &str, _kind: SystemKind) {}
-    fn set_permission_ask(&mut self, _ask: Option<(&str, &str)>) {}
-    fn set_rewind_overlay(&mut self, _overlay: Option<RewindOverlay>) {}
-    fn set_delete_overlay(&mut self, _overlay: Option<DeleteOverlay>) {}
-    fn permission_resolved(&mut self, _allowed: bool) {}
-    fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool) {}
-    fn set_cancelling(&mut self) {}
-    fn set_queue(&mut self, _queue: &PromptQueueView) {}
-    fn set_model(&mut self, _model: &str) {}
-    fn set_header(&mut self, _branch: Option<&str>, _cwd: &Path) {}
-    fn set_context_window(&mut self, _window: u64) {}
-    fn replace_items(&mut self, _items: &[ConversationItem]) {}
-    fn reset_usage(&mut self) {}
-    fn tick(&mut self, _now: Instant) {}
-    fn input_is_empty(&self) -> bool { true }
-    fn clear_input(&mut self) {}
-    fn set_input(&mut self, _text: &str) {}
-    fn set_ui_operation(&mut self, _operation: Option<UiOperation>) {}
-    fn set_session_replace_pending(&mut self, _pending: bool) {}
-    fn set_session_picker(&mut self, _entries: Option<&[SessionPickerEntry]>) {}
-    fn toast(&mut self, _text: &str, _duration: Duration) {}
-}
-```
-
-其余带默认实现的 trait 方法不用覆写。把 `tui/mod.rs` 里原来的 `NullView` impl 和 `mod tests` 删掉，测试搬到 `session_view.rs`。
+**不要**把 `NullView` 搬进 `ui/`，**不要**把它改成空壳。`tui/mod.rs` 保留 `NullView { transcript: TranscriptModel }` 和现有 `null_view_*` 测试；`impl SessionView for NullView` 的 `use` 改为 `crate::ui::SessionView` 以及 `crate::ui` 快照类型。
 
 `tui/mod.rs`：
 
 ```rust
-pub use crate::ui::{NullView, SessionView, SystemKind};
+pub use crate::ui::{SessionView, SystemKind};
 ```
 
 删掉对 `crate::session_ui::{CopyOverlay, …}` 的 `use`（trait 已不在此文件）。`TuiView` 的 `impl SessionView` 仍在 `app.rs`，改为 `use crate::ui::*`。
@@ -187,7 +143,7 @@ pub use crate::ui::{
 
 Run: `cargo test -p nanobuild --offline --lib`
 
-Expected: PASS。若失败，先修导入环，不要改断言。
+Expected: PASS。必须包含 `null_view_permission_roundtrip_does_not_panic`。若失败，先修导入环，不要改断言，不要把 `NullView.system` 改成空实现。
 
 - [ ] **Step 5: Commit**
 
@@ -337,7 +293,26 @@ EOF
 
 **Interfaces:**
 - Consumes: T1 快照类型、T2 `SessionRuntime`
-- Produces: spec §4 的 `OverlayCommand` / `OverlayOpen` / `OverlayRefresh` / `OverlayKind` / `OverlayAck` 原样。`SessionView` 增加：
+- Produces: spec §4 的枚举，**必须带 derive**（不是无 derive 的“原样粘贴”）：
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayCommand { /* Open/Refresh/Close/CloseAll */ }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKind { /* … */ }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAck { Hosted, Unhosted }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayOpen { /* … */ }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayRefresh { /* … */ }
+```
+
+`OverlayKind` / `OverlayAck` 可 `Copy`。`OverlayCommand` / `Open` / `Refresh` 含 `String`/`Vec`，不要 `Copy`。`SessionView` 增加：
 
 ```rust
 fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
@@ -357,42 +332,37 @@ fn hosts_overlays(&self) -> bool {
 
 删除 `McpsSkillsUi`。`delete_overlay_open` 改名为 `pending_delete: bool`。`notify_user(view, view.overlay_open(OverlayKind::Mcps), …)`。
 
-- [ ] **Step 1: 写失败单测（放 `ui/overlay.rs`）**
+- [ ] **Step 1: 写失败单测**
+
+`NullView` 测试放在 `tui/mod.rs` 现有 `mod tests`（`ui/` 不能 `use crate::tui`）。`TuiView` 测试放 `tui/app.rs`。
 
 ```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::{HelpOverlay, NullView, SessionView};
-
-    #[test]
-    fn null_view_open_is_unhosted_refresh_is_hosted() {
-        let mut v = NullView::default();
-        assert_eq!(
-            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
-                session_id: "s".into()
-            })),
-            OverlayAck::Unhosted
-        );
-        assert_eq!(
-            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-                entries: Vec::new()
-            })),
-            OverlayAck::Hosted
-        );
-        assert_eq!(
-            v.overlay(OverlayCommand::Close(OverlayKind::Help)),
-            OverlayAck::Hosted
-        );
-        assert!(!v.overlay_open(OverlayKind::Help));
-        assert!(!v.hosts_overlays());
-        let _ = HelpOverlay {
-            session_id: "s".into(),
-            selected: 0,
-        };
-    }
+#[test]
+fn null_view_open_is_unhosted_refresh_is_hosted() {
+    let mut v = NullView::default();
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+            session_id: "s".into()
+        })),
+        OverlayAck::Unhosted
+    );
+    v.system("dumped", SystemKind::Info);
+    assert_eq!(
+        v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
+            entries: Vec::new()
+        })),
+        OverlayAck::Hosted
+    );
+    assert_eq!(
+        v.overlay(OverlayCommand::Close(OverlayKind::Help)),
+        OverlayAck::Hosted
+    );
+    assert!(!v.overlay_open(OverlayKind::Help));
+    assert!(!v.hosts_overlays());
 }
 ```
+
+`system("dumped")` 必须继续写进 `TranscriptModel`（现有 `null_view_permission_roundtrip_does_not_panic` 覆盖不 panic；不要断言私有 transcript 字段）。
 
 在 `tui/app.rs` 的 `#[cfg(test)]` 加：
 
@@ -418,13 +388,17 @@ fn tui_view_hosts_help_overlay_command() {
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --offline --lib ui::overlay --lib tui::app::tests::tui_view_hosts_help_overlay_command`
+Run: `cargo test -p nanobuild --offline --lib null_view_open_is_unhosted_refresh_is_hosted`
 
 Expected: FAIL，`overlay` 还是默认 `Unhosted` / 方法不存在。
 
+然后再跑：`cargo test -p nanobuild --offline --lib tui_view_hosts_help_overlay_command`
+
+Expected: 同样 FAIL。
+
 - [ ] **Step 3: 实现协议与转调**
 
-`overlay.rs` 按 spec §4 粘贴枚举。`McpsServerSnapshot` 字段与今天 `McpsOverlayRow` 相同（`name` / `status` / `tool_count` / `last_error` / `tools`）。T3 可 `pub type McpsServerSnapshot = McpsOverlayRow;` 避免双结构；T9 再改名。
+`overlay.rs` 按上面 **带 derive** 的枚举实现，变体与 spec §4 相同。`McpsServerSnapshot` 字段与今天 `McpsOverlayRow` 相同（`name` / `status` / `tool_count` / `last_error` / `tools`）。T3 可 `pub type McpsServerSnapshot = McpsOverlayRow;` 避免双结构；T9 再改名。
 
 `TuiView::overlay` 内部转调现有 setter，**在 TuiView 里**填 `selected: 0`：
 
@@ -540,10 +514,36 @@ pub(crate) struct OverlayCtx<'a> {
     pub page_step: i32,
     pub queued: &'a [QueuedPromptView],
     pub cwd: &'a Path,
-    pub modal_list: &'a mut ModalListState,
-    pub modal_chrome: &'a mut ModalWindowState,
 }
+```
 
+`OverlayCtx` **禁止**包含 `modal_list` / `modal_chrome`。调用方是：
+
+```rust
+let page_step = self.overlay_page_step();
+let ctx = OverlayCtx {
+    width: self.width,
+    height: self.height,
+    page_step,
+    queued: &self.queued,
+    cwd: &self.cwd,
+};
+self.overlays.handle_key(key, ctx)
+```
+
+`page_step` 必须在可变借用 `overlays` 之前算好。`queued` / `cwd` 与 `overlays` 是 `TuiView` 的不相交字段，NLL 允许。`OverlayHost::handle_key` 内部再拆借 `self.help` 与 `self.modal_list`：
+
+```rust
+pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
+    if let Some(state) = self.help.as_mut() {
+        return help::handle_key(state, key, ctx, &mut self.modal_list, &mut self.modal_chrome);
+    }
+    // …
+    None
+}
+```
+
+```rust
 pub(crate) struct OverlayLayout {
     pub copy_rows: usize,
     pub status_rows: usize,
@@ -570,8 +570,6 @@ pub(crate) struct OverlayHost {
     pub modal_chrome: ModalWindowState,
 }
 
-`SessionPickerState` 本任务从 `app.rs` 挪到 `overlays/mod.rs`（或先留 `pub(crate) use`）。T5–T7 再把各 `Option<旧类型>` 换成专用 `*State`。
-
 impl OverlayHost {
     pub fn open(&mut self, cmd: OverlayOpen) -> OverlayAck;
     pub fn refresh(&mut self, cmd: OverlayRefresh) -> OverlayAck;
@@ -580,11 +578,24 @@ impl OverlayHost {
     pub fn is_open(&self, kind: OverlayKind) -> bool;
     pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent>;
     pub fn layout(&self, queued_len: usize) -> OverlayLayout;
-    pub fn dismiss_peer_modals(&mut self, keep: OverlayKind);
+    pub fn dismiss_peers(&mut self, keep: OverlayKind);
 }
 ```
 
-T4 只把 **help** 的状态/键/绘制真正搬进 `help.rs`。其它字段在 `OverlayHost` 里暂时仍是现在的 `HelpOverlay`/`McpsOverlay` 等类型别名，键处理仍可从 `app.rs` 转调，避免一次搬 12 个面板。
+`SessionPickerState` 本任务从 `app.rs` 挪到 `overlays/mod.rs`（或先留 `pub(crate) use`）。T5–T7 再把各 `Option<旧类型>` 换成专用 `*State`。
+
+`dismiss_peers` **只**清 overlay 字段并重置 `modal_list` / `modal_chrome`。slash / mention 由 `TuiView` 包装（`OverlayHost` 碰不到 `input`）：
+
+```rust
+fn dismiss_peer_modals(&mut self, keep: OverlayKind) {
+    self.overlays.dismiss_peers(keep);
+    self.input.dismiss_slash();
+    self.input.dismiss_mention();
+    self.sync_mention_list();
+}
+```
+
+T4 只把 **help** 的状态/键/绘制真正搬进 `help.rs`。其它字段在 `OverlayHost` 里暂时仍是现在的 `McpsOverlay` 等类型，键处理仍可从 `app.rs` 转调，避免一次搬 12 个面板。
 
 `HelpState`：
 
@@ -594,25 +605,37 @@ pub struct HelpState {
 }
 ```
 
-选中/搜索在共用 `modal_list`。`Open(Help)` 重置 `modal_list` + `dismiss_peer_modals(Help)`。
+选中/搜索在共用 `modal_list`。`Open(Help)` 重置 `modal_list`，然后走 `TuiView::dismiss_peer_modals(OverlayKind::Help)`（不是 `OverlayHost::dismiss_peers` 单独关 slash）。
 
-从 `app.rs` **剪到** `help.rs` 的函数：`handle_help_key`、`move_help_selection`、`push_help_query_chars`、`help_list_view_rows`、`prepare_help_rows`、`help_modal_groups`、`help_row_search_text`、`render_help_modal`。签名改成吃 `&mut HelpState` + `OverlayCtx`，不要 `&mut TuiView`。
+从 `app.rs` **剪到** `help.rs` 的函数：`handle_help_key`、`move_help_selection`、`push_help_query_chars`、`help_list_view_rows`、`prepare_help_rows`、`help_modal_groups`、`help_row_search_text`、`render_help_modal`。签名：
+
+```rust
+pub(crate) fn handle_key(
+    state: &mut HelpState,
+    key: KeyEvent,
+    ctx: OverlayCtx<'_>,
+    modal_list: &mut ModalListState,
+    modal_chrome: &mut ModalWindowState,
+) -> Option<InputEvent>
+```
+
+不要 `&mut TuiView`。chrome 由 `OverlayHost::handle_key` 传入，不放进 `OverlayCtx`。
 
 `dispatch_key` 优先级不变；help 分支改 `self.overlays.handle_key`。`draw_at` 里 help 绘制改调用 `overlays::help::render`。
 
-`dismiss_peer_modals` 清的集合锁死：help / mcps / skills / resume 互斥，并清 copy / status / model / rename / queue / slash / mention。**不清** rewind / delete / permission。slash/mention 仍由 `TuiView` 在 `dismiss_peer_modals` 里 `input.dismiss_*`。
+`dismiss_peers` 清的集合锁死：help / mcps / skills / resume 互斥，并清 copy / status / model / rename / queue。**不清** rewind / delete / permission。slash/mention 只在 `TuiView::dismiss_peer_modals` 里关。
 
 - [ ] **Step 1: 把 help 相关测试改成 `overlay(Open(Help {…}))`**
 
-在 `app.rs` tests 里所有 `set_help_overlay(Some(HelpOverlay { session_id, selected: 0 }))` 换成 `overlay(Open(Help { session_id }))`。先编译，确认测试名仍在 `app.rs`。
+在 `app.rs` tests 里所有 `set_help_overlay(Some(HelpOverlay { session_id, selected: 0 }))` 换成 `overlay(Open(Help { session_id }))`。测试函数**留在 `app.rs`**。
 
-- [ ] **Step 2: 抽出 `OverlayHost` + `help.rs`，测试跟着 `help.rs` 走**
+- [ ] **Step 2: 抽出 `OverlayHost` + `help.rs`**
 
-把名字含 `help` 且测的是 help 浮窗的测试函数剪到 `help.rs` 的 `#[cfg(test)]`。共享 `key()` 放到 `tui/test_support.rs`。需要整视图的测试继续 `TuiView::headless_for_test`。
+只把不读 `TuiView` 私有字段的纯 `HelpState` + `handle_key` 单测放到 `help.rs`。`help_modal_click_outside_closes_without_selecting_scrollback` 这类读 `v.help` / `v.modal_chrome` / `v.focus` / `v.header_hits` 的测试必须留在 `app.rs`。共享 `key()` 可放到 `tui/test_support.rs`。不要为搬家把 `TuiView` 字段改 `pub`。
 
 - [ ] **Step 3: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib tui::overlays::help tui::app`
+Run: `cargo test -p nanobuild --offline --lib`
 
 Expected: PASS。
 
@@ -654,12 +677,12 @@ EOF
 
 `handle_crossterm` 里 paste 进 resume/help/mcps/skills 查询的分支改问 `overlays`。Ctrl+C `close_modal` 改 `overlays.close` 这四个 kind。
 
-测试：`app.rs` 中名字含 `resume` / `mcp` / `skill` 且测对应浮窗的，搬到各文件。`set_session_picker` / `set_mcps_overlay` / `set_skills_overlay` 测试入口改 `overlay(Open/Refresh)`。
+测试入口 `set_session_picker` / `set_mcps_overlay` / `set_skills_overlay` 改 `overlay(Open/Refresh)`，函数仍留在 `app.rs`。只有纯 `ResumeState`/`McpsState`/`SkillsState` 键处理单测可以进对应 overlay 文件。读 `v.session_picker` / `v.modal_chrome` / `v.focus` 的点击测试留在 `app.rs`。
 
 - [ ] **Step 1: 搬家并改测试入口**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib tui::overlays tui::app`
+Run: `cargo test -p nanobuild --offline --lib`
 
 Expected: PASS。
 
@@ -699,12 +722,12 @@ EOF
 
 从 `app.rs` 剪对应 `handle_*_overlay_key`、`move_*_selection`、`submit_*`、`copy_overlay_preview`、`status_overlay_row`。`draw_at` 的底卡绘制改各 `render`。`OverlayLayout` 行数由 `OverlayHost::layout` 提供，`allocate_screen` 调用处改读它。
 
-测试随文件搬。`set_copy_overlay` 等改 `overlay(Open(…))`。
+`set_copy_overlay` 等改 `overlay(Open(…))`。读 `TuiView` 私有字段的测试留在 `app.rs`。`rename.rs` 可以收 grapheme 编辑的纯函数测试（不需要 `TuiView`）。
 
 - [ ] **Step 1: 搬家**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib tui::overlays tui::app`
+Run: `cargo test -p nanobuild --offline --lib`
 
 Expected: PASS。
 
@@ -742,10 +765,12 @@ EOF
 
 从 `app.rs` 剪：`handle_rewind_key`、`handle_delete_key`、`rewind_card_*`、`delete_card_rows` 及 confirm 辅助。`draw_at` 确认卡改各 `render`。
 
+`rewind_confirm_accepts_only_yes_or_no` / `delete_confirm_*` 若只操 `RewindState`/`DeleteState`，可进 overlay 文件；否则留 `app.rs`。`ctrl_c_dismisses_delete_overlay` 留在 `session_ui_tests.rs`。
+
 - [ ] **Step 1: 搬家**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib tui::overlays tui::app session_ui`
+Run: `cargo test -p nanobuild --offline --lib`
 
 Expected: PASS。包括 `rewind_confirm_accepts_only_yes_or_no`、`delete_confirm_*`、`ctrl_c_dismisses_delete_overlay`、session_ui rewind `Line("y")`。
 
@@ -778,12 +803,12 @@ EOF
 
 从 `app.rs` 剪：`handle_permission_key`、`permission_context_visible`、`move_permission_selection`、`submit_permission_*`、`handle_permission_hover/click/release`、`scroll_permission`、`clear_permission_state`、`permission_selectable_lines`、`begin_permission_text_selection` 等。`dispatch_key` 第一项改 `permission::handle_key`。Esc 仍 `Line("n")`。
 
-测试名字含 `permission` 的搬到 `permission.rs`。
+permission 测试读 `v.focus` / transcript / 鼠标命中的全部留在 `app.rs`。`permission.rs` 只收不碰 `TuiView` 的纯辅助函数测试（若有）。
 
 - [ ] **Step 1: 搬家**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib tui::overlays::permission tui::app`
+Run: `cargo test -p nanobuild --offline --lib`
 
 Expected: PASS。
 
@@ -869,4 +894,6 @@ EOF
 | 删旧 setter、验收 grep | T9 |
 | 不抽 crate、不上 Action/Effect、不改 `-p` | Global Constraints |
 | `InputEvent` 不扩 rename/model | T6 |
-| 测试跟着搬、不重写像素断言 | T4–T8 |
+| 纯 overlay 单测可搬；整屏/鼠标测试留 `app.rs` | T4–T8 |
+| `NullView` 留 tui + TranscriptModel | T1 |
+| `OverlayCtx` 不含 chrome；TuiView 关 slash/mention | T4 |
