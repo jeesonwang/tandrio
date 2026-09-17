@@ -1789,6 +1789,153 @@ async fn slash_always_approve_and_accept_edits_toggle_off() {
 }
 
 #[tokio::test]
+async fn slash_permission_modes_notice_uses_always_approve_not_auto_approve() {
+    let (handle, _cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
+    wait_for_recorded(&systems, "always-approve on · skip all prompts").await;
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
+    wait_for_recorded(&systems, "always-approve off").await;
+    input_tx
+        .send(InputEvent::Line("/accept-edits".into()))
+        .unwrap();
+    wait_for_recorded(&systems, "accept-edits on · skip file-edit prompts").await;
+    input_tx
+        .send(InputEvent::Line("/accept-edits".into()))
+        .unwrap();
+    wait_for_recorded(&systems, "accept-edits off").await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("permission mode toggles should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+
+    let systems = systems.lock().expect("systems").clone();
+    let toasts = toasts.lock().expect("toasts").clone();
+    assert!(
+        systems
+            .iter()
+            .all(|text| !text.contains("auto-approve") && !text.contains("enabled")),
+        "dump path must use always-approve on/off, not auto-approve enabled: {systems:?}"
+    );
+    assert!(
+        toasts.is_empty(),
+        "NullView dump path must not toast: {toasts:?}"
+    );
+}
+
+#[tokio::test]
+async fn shift_tab_first_step_enables_accept_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission.clone(),
+            asks_rx,
+            Some(path),
+            None,
+            Some(input_rx),
+            test_wiring(),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+    assert!(!permission.bypass());
+    assert!(permission.accept_edits());
+}
+
+#[tokio::test]
+async fn shift_tab_cycles_default_accept_edits_always_approve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
+    drop(
+        ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+    );
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_ui_with_input(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            permission.clone(),
+            asks_rx,
+            Some(path),
+            None,
+            Some(input_rx),
+            test_wiring(),
+        ),
+    )
+    .await
+    .expect("ui should finish");
+    assert_eq!(code, 0);
+    assert!(!permission.bypass());
+    assert!(!permission.accept_edits());
+}
+
+#[tokio::test]
+async fn shift_tab_cycle_notices_land_on_each_mode() {
+    let (handle, _cwd) = spawn_scripted(
+        vec![completed_text("ok")],
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .await;
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    wait_for_recorded(&systems, "accept-edits on · skip file-edit prompts").await;
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    wait_for_recorded(&systems, "always-approve on · skip all prompts").await;
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    wait_for_recorded(&systems, "default").await;
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("permission cycle should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(
+        toasts.lock().expect("toasts").is_empty(),
+        "NullView dump path must not toast"
+    );
+}
+
+#[tokio::test]
 async fn session_ui_new_session_receives_resume_path() {
     let dir = tempfile::tempdir().unwrap();
     let (id, path) = chat::create_session_file(dir.path()).unwrap();

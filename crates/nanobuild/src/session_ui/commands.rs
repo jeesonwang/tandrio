@@ -2,12 +2,12 @@ use shell::{SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
-use crate::tui::SystemKind;
+use crate::tui::{permission_toggle_notice, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, OverlayOpen, SessionView};
 use tools::PermissionDecision;
 
 use super::overlay_build::{
-    cached_skill, handle_copy_command, handle_model_command, handle_queue_command,
+    cached_skill, ephemeral_info, handle_copy_command, handle_model_command, handle_queue_command,
     handle_rename_command, handle_status_command, is_removed_skill_slash, mcp_tools_map,
     open_mcps_overlay, open_session_picker, open_skills_overlay, rewind_picks_from_items,
     show_help, start_mcp_reconnect, start_skills_reload, try_invoke_skill, unknown_skill_parts,
@@ -120,26 +120,18 @@ impl SessionRuntime {
             ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
                 self.permission.set_bypass(!self.permission.bypass());
                 view.set_permission_mode(self.permission.bypass(), self.permission.accept_edits());
-                view.system(
-                    if self.permission.bypass() {
-                        "auto-approve enabled"
-                    } else {
-                        "auto-approve disabled"
-                    },
-                    SystemKind::Info,
+                ephemeral_info(
+                    view,
+                    permission_toggle_notice(true, self.permission.bypass()),
                 );
             }
             ParsedInput::Slash(SlashCommand::AcceptEdits) => {
                 self.permission
                     .set_accept_edits(!self.permission.accept_edits());
                 view.set_permission_mode(self.permission.bypass(), self.permission.accept_edits());
-                view.system(
-                    if self.permission.accept_edits() {
-                        "accept-edits enabled"
-                    } else {
-                        "accept-edits disabled"
-                    },
-                    SystemKind::Info,
+                ephemeral_info(
+                    view,
+                    permission_toggle_notice(false, self.permission.accept_edits()),
                 );
             }
             ParsedInput::Slash(SlashCommand::Resume) => {

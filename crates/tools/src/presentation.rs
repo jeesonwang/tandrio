@@ -8,7 +8,7 @@ pub const TOOL_DISPLAY_VERSION: u32 = 1;
 pub const MCP_STATUS_RUNNING: &str = "执行中";
 pub const MCP_UNKNOWN_RESULT: &str = "远端结果未知：远程工具可能已执行，并未被撤销";
 pub const MCP_REWIND_NOTE: &str = "外部操作无法由 /rewind 撤销";
-pub const SKILL_STATUS_LOADING: &str = "加载中";
+pub const SKILL_STATUS_LOADING: &str = "loading";
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(skill_header_summary("review", ""), "Skill review");
         assert_eq!(
             skill_header_summary("review", SKILL_STATUS_LOADING),
-            "Skill review  加载中"
+            "Skill review  loading"
         );
         assert_eq!(skill_status_label(InvocationOutcome::Succeeded), "");
 

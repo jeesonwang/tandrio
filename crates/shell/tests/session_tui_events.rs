@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
-use protocol::{ApiBackend, ConversationResponse, ProviderScope};
+use protocol::{ApiBackend, ConversationResponse, ProviderScope, TokenUsage, UsageCompleteness};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
     AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionOperation,
@@ -53,6 +53,28 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> SessionHandle {
     );
     std::mem::forget(dir);
     handle
+}
+
+fn complete_usage(total: u64) -> TokenUsage {
+    TokenUsage {
+        total_tokens: Some(total),
+        completeness: UsageCompleteness::Complete,
+        ..Default::default()
+    }
+}
+
+async fn spawn_resumed_session(path: std::path::PathBuf) -> SessionHandle {
+    let cwd = path.parent().expect("session jsonl parent").to_path_buf();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    )
 }
 
 async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
@@ -200,6 +222,35 @@ async fn rewind_success_emits_usage() {
         }
     }
     assert!(saw, "rewind success must emit Usage");
+}
+
+#[tokio::test]
+async fn resume_emits_usage_from_sidecar_without_a_new_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("remember me".into()).await.unwrap();
+    chat.record_usage(Some(complete_usage(4_200)))
+        .await
+        .unwrap();
+    drop(chat);
+
+    let handle = spawn_resumed_session(path).await;
+    let mut ev = handle.subscribe().unwrap();
+    let mut saw = None;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
+        if let SessionEvent::Usage { used_tokens } = event {
+            saw = Some(used_tokens);
+            break;
+        }
+    }
+    assert_eq!(
+        saw,
+        Some(4_200),
+        "resume must emit restored sidecar usage before any new turn"
+    );
 }
 
 fn drain_pending(ev: &mut SessionEventReceiver) -> Vec<SessionEvent> {

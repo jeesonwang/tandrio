@@ -798,6 +798,8 @@ impl SessionActor {
     }
 
     pub(crate) async fn run(mut self) {
+        // Resume restores the ledger from sidecar; header/status only paint after Usage.
+        self.turn_ctx.emit_usage().await;
         loop {
             tokio::select! {
                 cmd = self.mailbox.recv() => match cmd {

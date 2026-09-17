@@ -15,6 +15,7 @@ pub enum InputEvent {
     QueueReorder { prompt_id: String, delta: i32 },
     QueueTake(String),
     QueueSendNow(String),
+    CyclePermission,
     CtrlC,
     Eof,
     Error(String),

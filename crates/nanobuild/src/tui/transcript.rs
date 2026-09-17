@@ -4725,7 +4725,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "load_skill".into(),
-                summary: "Skill review  加载中".into(),
+                summary: "Skill review  loading".into(),
                 display: Some(skill_tool_display("src", "", false)),
             },
             now(),
@@ -4737,7 +4737,7 @@ mod tests {
                 summary,
                 status: ToolStatus::Running,
                 ..
-            } => assert_eq!(summary, "Skill review  加载中"),
+            } => assert_eq!(summary, "Skill review  loading"),
             other => panic!("{other:?}"),
         }
         let id = t.entries()[0].id();
@@ -4810,7 +4810,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "load_skill".into(),
-                summary: "Skill review  加载中".into(),
+                summary: "Skill review  loading".into(),
                 display: Some(display.clone()),
             },
             now(),
@@ -4897,7 +4897,7 @@ mod tests {
         );
         assert_eq!(t.entries().len(), 2);
         let rendered = render_entry(&t.entries()[1], 80).join("\n");
-        assert!(rendered.contains("加载中"), "{rendered}");
+        assert!(rendered.contains("loading"), "{rendered}");
         t.apply_event(
             &SessionEvent::SkillInvocationUpdated {
                 prompt_id: "p1".into(),
@@ -4912,7 +4912,7 @@ mod tests {
         assert_eq!(t.entries().len(), 2);
         let cancelled = render_entry(&t.entries()[1], 80).join("\n");
         assert!(cancelled.contains("取消"), "{cancelled}");
-        assert!(!cancelled.contains("加载中"), "{cancelled}");
+        assert!(!cancelled.contains("loading"), "{cancelled}");
         t.apply_event(
             &SessionEvent::Error {
                 message: "later model failure".into(),

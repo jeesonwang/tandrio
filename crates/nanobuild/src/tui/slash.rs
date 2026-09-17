@@ -272,19 +272,28 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         },
     ];
     for (label, detail) in [
-        ("Esc", "dismiss overlay; empty input arms rewind / clear"),
+        (
+            "Esc",
+            "dismiss overlay; draft arms clear; empty input arms rewind",
+        ),
         ("Esc Esc", "rewind or clear draft"),
-        ("Enter", "submit"),
+        ("Enter", "submit; insert highlighted @ mention"),
         ("Shift+Enter", "newline"),
-        ("Tab", "complete slash / focus scrollback"),
+        ("Tab", "complete slash or @ / focus scrollback"),
+        ("Shift+Tab", "cycle default / accept-edits / always-approve"),
+        ("@", "mention a file"),
+        ("→", "insert highlighted @ mention"),
         ("↑/↓", "move overlay or cursor"),
         ("PageUp/PageDown", "page overlay or transcript"),
         ("Ctrl+C", "cancel turn"),
         ("Ctrl+D", "exit when input is empty"),
         ("Ctrl+R", "resume session"),
         ("Ctrl+Z", "undo"),
-        ("?", "this help (empty input)"),
-        ("y / a / w / n", "permission once / session / always / deny"),
+        ("? / Ctrl+.", "this help (? needs empty input)"),
+        (
+            "y / a / w / n",
+            "permission once / session / always / cancel",
+        ),
     ] {
         rows.push(HelpRow {
             label: label.into(),
@@ -565,6 +574,71 @@ mod tests {
             .iter()
             .any(|row| row.heading && row.label == "Keyboard"));
         assert!(rows.iter().any(|row| row.label == "Ctrl+R"));
+        let esc = rows
+            .iter()
+            .find(|row| row.label == "Esc")
+            .expect("Esc help row");
+        assert!(
+            esc.detail.contains("draft") && esc.detail.contains("rewind"),
+            "Esc must distinguish draft-clear from empty rewind: {}",
+            esc.detail
+        );
+        assert!(
+            !esc.detail.contains("empty input arms rewind / clear"),
+            "Esc must not treat clear as empty-input: {}",
+            esc.detail
+        );
+        let enter = rows
+            .iter()
+            .find(|row| row.label == "Enter")
+            .expect("Enter help row");
+        assert!(
+            enter.detail.contains("submit")
+                && enter.detail.to_ascii_lowercase().contains("mention"),
+            "Enter must mention @ accept vs submit: {}",
+            enter.detail
+        );
+        let tab = rows
+            .iter()
+            .find(|row| row.label == "Tab")
+            .expect("Tab help row");
+        assert!(
+            tab.detail.contains('@') || tab.detail.to_ascii_lowercase().contains("mention"),
+            "Tab must mention @ complete: {}",
+            tab.detail
+        );
+        let shift_tab = rows
+            .iter()
+            .find(|row| row.label == "Shift+Tab")
+            .expect("Shift+Tab help row");
+        assert!(
+            shift_tab.detail.contains("always-approve")
+                && shift_tab.detail.contains("accept-edits")
+                && shift_tab.detail.contains("default"),
+            "Shift+Tab must cycle the footer permission modes: {}",
+            shift_tab.detail
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.label == "@" || row.label.contains('@')),
+            "Help Keyboard must list @ file mention"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                (row.label.contains("Ctrl+.") || row.detail.contains("Ctrl+."))
+                    && (row.label.contains('?') || row.detail.contains('?'))
+            }),
+            "Help must list both ? and Ctrl+."
+        );
+        let permission = rows
+            .iter()
+            .find(|row| row.label.contains("y / a / w / n"))
+            .expect("permission help row");
+        assert!(
+            permission.detail.contains("cancel") && !permission.detail.contains("deny"),
+            "permission n must match the Cancel card label: {}",
+            permission.detail
+        );
         assert!(rows
             .iter()
             .any(|row| row.heading && row.label == "Commands"));

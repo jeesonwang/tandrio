@@ -257,6 +257,14 @@ pub(crate) fn model_notice(view: &mut dyn SessionView, text: &str) {
     }
 }
 
+pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str) {
+    if view.hosts_overlays() {
+        view.toast(text, Duration::from_secs(2));
+    } else {
+        view.system(text, SystemKind::Info);
+    }
+}
+
 pub(crate) fn reload_model_catalog(
     path: Option<&Path>,
     current_model: &str,

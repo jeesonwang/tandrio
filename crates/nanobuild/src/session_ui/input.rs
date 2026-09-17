@@ -1,13 +1,15 @@
 use std::time::Duration;
 
 use crate::permission_ui::PermissionAsk;
-use crate::tui::SystemKind;
+use crate::tui::{cycle_permission_mode, permission_cycle_notice, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, SessionView};
 use shell::{SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 use tools::PermissionDecision;
 
-use super::overlay_build::{start_mcp_reconnect, start_skills_reload, toggle_skill_enabled};
+use super::overlay_build::{
+    ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
+};
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
     cancellable_busy, delete_pending, dismiss_delete_overlay, handle_exit, reject_rewind_message,
@@ -233,6 +235,15 @@ impl SessionRuntime {
             InputEvent::QueueSendNow(prompt_id) => {
                 self.handle.queue_send_now(prompt_id);
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
+                None
+            }
+            InputEvent::CyclePermission => {
+                let (bypass, accept_edits) =
+                    cycle_permission_mode(self.permission.bypass(), self.permission.accept_edits());
+                self.permission.set_bypass(bypass);
+                self.permission.set_accept_edits(accept_edits);
+                view.set_permission_mode(bypass, accept_edits);
+                ephemeral_info(view, permission_cycle_notice(bypass, accept_edits));
                 None
             }
             InputEvent::CtrlC => {

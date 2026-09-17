@@ -303,16 +303,25 @@ impl ScrollbackCache {
         self.total_lines
     }
 
-    pub(crate) fn follow_offset(&self, height: usize) -> usize {
-        let max_offset = self.total_lines.saturating_sub(height);
-        let last_content = self.entries.iter().rev().find_map(|entry| {
+    fn last_content_line(&self) -> Option<usize> {
+        self.entries.iter().rev().find_map(|entry| {
             entry
                 .lines
                 .len()
                 .checked_sub(1)
                 .map(|line| entry.start_line + line)
-        });
-        last_content.map_or(0, |line| max_offset.min(line))
+        })
+    }
+
+    pub(crate) fn last_content_end(&self) -> usize {
+        self.last_content_line()
+            .map_or(0, |line| line.saturating_add(1))
+    }
+
+    pub(crate) fn follow_offset(&self, height: usize) -> usize {
+        let max_offset = self.total_lines.saturating_sub(height);
+        self.last_content_line()
+            .map_or(0, |line| max_offset.min(line))
     }
 
     pub(crate) fn visible_painted(&self, offset: usize, height: usize) -> Vec<&PaintedLine> {

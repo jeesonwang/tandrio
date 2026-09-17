@@ -1377,6 +1377,74 @@ id = "grok-3"
     }
 
     #[test]
+    fn permission_toggle_toasts_in_tui_and_dumps_without_auto_approve() {
+        let mut hosted = ModelProbe::hosted();
+        super::overlay_build::ephemeral_info(
+            &mut hosted,
+            crate::tui::permission_toggle_notice(true, true),
+        );
+        super::overlay_build::ephemeral_info(
+            &mut hosted,
+            crate::tui::permission_toggle_notice(true, false),
+        );
+        super::overlay_build::ephemeral_info(
+            &mut hosted,
+            crate::tui::permission_toggle_notice(false, true),
+        );
+        super::overlay_build::ephemeral_info(
+            &mut hosted,
+            crate::tui::permission_toggle_notice(false, false),
+        );
+        assert_eq!(
+            hosted.toasts,
+            vec![
+                "always-approve on · skip all prompts".to_string(),
+                "always-approve off".to_string(),
+                "accept-edits on · skip file-edit prompts".to_string(),
+                "accept-edits off".to_string(),
+            ]
+        );
+        assert!(
+            hosted.systems.is_empty(),
+            "TUI mode switches must not dump into scrollback: {:?}",
+            hosted.systems
+        );
+        assert!(
+            hosted
+                .toasts
+                .iter()
+                .all(|text| !text.contains("auto-approve")),
+            "{:?}",
+            hosted.toasts
+        );
+
+        let mut dump = ModelProbe::null();
+        super::overlay_build::ephemeral_info(
+            &mut dump,
+            crate::tui::permission_toggle_notice(true, true),
+        );
+        super::overlay_build::ephemeral_info(
+            &mut dump,
+            crate::tui::permission_toggle_notice(false, false),
+        );
+        assert_eq!(
+            dump.systems,
+            vec![
+                "always-approve on · skip all prompts".to_string(),
+                "accept-edits off".to_string(),
+            ]
+        );
+        assert!(dump.toasts.is_empty(), "{:?}", dump.toasts);
+        assert!(
+            dump.systems
+                .iter()
+                .all(|text| !text.contains("auto-approve")),
+            "{:?}",
+            dump.systems
+        );
+    }
+
+    #[test]
     fn status_overlay_formats_used_tokens_and_always_approve() {
         let overlay = status_overlay_from(
             "grok-4",

@@ -158,6 +158,33 @@ pub fn permission_label(bypass: bool, accept_edits: bool) -> &'static str {
     }
 }
 
+pub fn permission_toggle_notice(always_approve: bool, on: bool) -> &'static str {
+    match (always_approve, on) {
+        (true, true) => "always-approve on · skip all prompts",
+        (true, false) => "always-approve off",
+        (false, true) => "accept-edits on · skip file-edit prompts",
+        (false, false) => "accept-edits off",
+    }
+}
+
+pub fn cycle_permission_mode(bypass: bool, accept_edits: bool) -> (bool, bool) {
+    if bypass {
+        (false, false)
+    } else if accept_edits {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
+pub fn permission_cycle_notice(bypass: bool, accept_edits: bool) -> &'static str {
+    match permission_label(bypass, accept_edits) {
+        "always-approve" => permission_toggle_notice(true, true),
+        "accept-edits" => permission_toggle_notice(false, true),
+        _ => "default",
+    }
+}
+
 pub fn render_header(
     branch: Option<&str>,
     cwd_disp: &str,
@@ -2681,6 +2708,33 @@ mod tests {
             render_footer("grok-4", true, true, 0),
             "grok-4 · always-approve"
         );
+        assert_eq!(
+            permission_toggle_notice(true, true),
+            "always-approve on · skip all prompts"
+        );
+        assert_eq!(permission_toggle_notice(true, false), "always-approve off");
+        assert_eq!(
+            permission_toggle_notice(false, true),
+            "accept-edits on · skip file-edit prompts"
+        );
+        assert_eq!(permission_toggle_notice(false, false), "accept-edits off");
+        assert!(
+            !permission_toggle_notice(true, true).contains("auto-approve"),
+            "scrollback/toast copy must use always-approve, not auto-approve"
+        );
+        assert_eq!(cycle_permission_mode(false, false), (false, true));
+        assert_eq!(cycle_permission_mode(false, true), (true, false));
+        assert_eq!(cycle_permission_mode(true, false), (false, false));
+        assert_eq!(cycle_permission_mode(true, true), (false, false));
+        assert_eq!(
+            permission_cycle_notice(false, true),
+            "accept-edits on · skip file-edit prompts"
+        );
+        assert_eq!(
+            permission_cycle_notice(true, false),
+            "always-approve on · skip all prompts"
+        );
+        assert_eq!(permission_cycle_notice(false, false), "default");
     }
 
     #[test]

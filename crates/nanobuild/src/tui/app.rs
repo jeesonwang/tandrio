@@ -78,6 +78,7 @@ const NEW_MESSAGES_CUE: &str = "↓ New messages";
 const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
 const ESC_CLEAR_HINT: &str = "press again to clear";
+const ESC_REWIND_HINT: &str = "press again to rewind";
 
 enum TuiTerminal {
     Crossterm(Terminal<CrosstermBackend<Stdout>>),
@@ -101,6 +102,13 @@ pub(crate) struct Toast {
 enum EscArm {
     Clear,
     Rewind,
+}
+
+fn esc_arm_hint(arm: EscArm) -> Option<&'static str> {
+    match arm {
+        EscArm::Clear => Some(ESC_CLEAR_HINT),
+        EscArm::Rewind => Some(ESC_REWIND_HINT),
+    }
 }
 
 enum EscPolicy {
@@ -591,7 +599,7 @@ impl TuiView {
 
     fn footer_context_hint(&self, slash_open: bool) -> Option<&'static str> {
         if self.permission.is_some() {
-            Some("y once · a session · w always · n/Esc deny")
+            Some("y once · a session · w always · n/Esc cancel")
         } else if self.overlays.delete.is_some() {
             Some("y delete · n/Esc cancel")
         } else if matches!(self.overlays.rewind, Some(RewindState::Picker { .. })) {
@@ -614,8 +622,10 @@ impl TuiView {
             Some("Enter · Esc")
         } else if self.overlays.queue.is_some() {
             Some("↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc")
-        } else if slash_open || self.mention_card_open() {
-            Some("↑/↓ · Tab · Enter · Esc")
+        } else if self.mention_card_open() {
+            Some("↑/↓ · Tab/Enter/→ insert · Esc")
+        } else if slash_open {
+            Some("↑/↓ · Tab complete · Enter submit · Esc")
         } else {
             None
         }
@@ -642,15 +652,14 @@ impl TuiView {
     }
 
     fn cancel_esc_arm(&mut self) {
-        if matches!(
-            self.pending_esc.as_ref().map(|pending| pending.arm),
-            Some(EscArm::Clear)
-        ) && self
-            .toast
+        if let Some(hint) = self
+            .pending_esc
             .as_ref()
-            .is_some_and(|toast| toast.text == ESC_CLEAR_HINT)
+            .and_then(|pending| esc_arm_hint(pending.arm))
         {
-            self.toast = None;
+            if self.toast.as_ref().is_some_and(|toast| toast.text == hint) {
+                self.toast = None;
+            }
         }
         self.pending_esc = None;
     }
@@ -660,8 +669,8 @@ impl TuiView {
             arm,
             until: now + ESC_DOUBLE_PRESS_TTL,
         });
-        if arm == EscArm::Clear {
-            self.toast(ESC_CLEAR_HINT, ESC_DOUBLE_PRESS_TTL);
+        if let Some(hint) = esc_arm_hint(arm) {
+            self.toast(hint, ESC_DOUBLE_PRESS_TTL);
         }
     }
 
@@ -679,7 +688,10 @@ impl TuiView {
                         self.toast = None;
                         None
                     }
-                    EscArm::Rewind => Some(InputEvent::Line("/rewind".into())),
+                    EscArm::Rewind => {
+                        self.toast = None;
+                        Some(InputEvent::Line("/rewind".into()))
+                    }
                 });
             }
         }
@@ -693,6 +705,18 @@ impl TuiView {
             (false, Focus::Input, false) => {}
         }
         EscPolicy::Handled(None)
+    }
+
+    fn is_shift_tab(key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::BackTab
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                true
+            }
+            KeyCode::Tab if key.modifiers == KeyModifiers::SHIFT => true,
+            _ => false,
+        }
     }
 
     fn dispatch_key(&mut self, mut key: KeyEvent) -> Option<InputEvent> {
@@ -806,6 +830,12 @@ impl TuiView {
         match self.try_handle_esc_policy(&key) {
             EscPolicy::Handled(outcome) => return outcome,
             EscPolicy::NotEsc => {}
+        }
+        if Self::is_shift_tab(&key) {
+            if self.slash_card_open() || self.mention_card_open() {
+                return None;
+            }
+            return Some(InputEvent::CyclePermission);
         }
         if self.slash_card_open() {
             return self.handle_slash_key(key);
@@ -1353,8 +1383,9 @@ impl TuiView {
             &self.input.file_ref_ranges(),
         );
         let status_line = self.turn_status.line(now, width, self.used_tokens);
-        let cue_active = !self.follow
-            && (self.last_total.saturating_sub(self.page.max(1) as usize) > 0 || self.new_output);
+        let cue_page = self.page.max(1) as usize;
+        let visible_end = self.scroll.saturating_add(cue_page);
+        let cue_active = !self.follow && self.scrollback.last_content_end() > visible_end;
         let mut screen = allocate_screen(LayoutRequest {
             width: self.width.max(1),
             height: self.height,
@@ -1403,13 +1434,13 @@ impl TuiView {
         if let Some(hint) = self.footer_context_hint(slash_open) {
             footer = format!("{hint} · {footer}");
         } else if self.focus == Focus::Scrollback {
-            footer = format!("↑/↓ select · ←/→ fold · Tab/Esc input · {footer}");
+            footer = format!("↑/↓ select · ←/→ fold · Tab input · {footer}");
         }
         if UnicodeWidthStr::width(footer.as_str()) > width {
             let compact = if self.overlays.queue.is_some() {
                 "Enter send · Esc close · ↑↓ · j/k · e · d"
             } else if self.permission.is_some() {
-                "Esc deny · y/a/w allow"
+                "Esc cancel · y/a/w allow"
             } else if self.overlays.delete.is_some() {
                 "Esc cancel · y delete"
             } else if matches!(self.overlays.rewind, Some(RewindState::Picker { .. })) {
@@ -1424,8 +1455,10 @@ impl TuiView {
                 "Enter copy · Esc"
             } else if self.overlays.model.is_some() {
                 "Enter select · Esc close"
-            } else if slash_open || mention_open {
-                "Enter · Esc · Tab · ↑↓"
+            } else if mention_open {
+                "Tab/Enter/→ insert · Esc"
+            } else if slash_open {
+                "Enter submit · Esc · Tab"
             } else {
                 ""
             };
@@ -2962,7 +2995,7 @@ impl TuiView {
 
     fn reveal(&mut self, target: InteractionTarget) {
         self.sync_scrollback();
-        let Some((start, _)) = self.scrollback.target_span(target) else {
+        let Some((start, len)) = self.scrollback.target_span(target) else {
             return;
         };
         let page = self.page.max(1) as usize;
@@ -2971,11 +3004,24 @@ impl TuiView {
         } else {
             self.scroll
         };
-        if start < visible {
-            self.leave_bottom_at(start);
-        } else if start >= visible.saturating_add(page) {
-            self.leave_bottom_at(start.saturating_add(1).saturating_sub(page));
-        }
+        let end = start.saturating_add(len);
+        let visible_end = visible.saturating_add(page);
+        let next = if start < visible {
+            start
+        } else if end > visible_end {
+            if len <= page {
+                end.saturating_sub(page)
+            } else {
+                start
+            }
+        } else {
+            return;
+        };
+        // Selecting a block owns the viewport even when it sits at max scroll.
+        self.follow = false;
+        let max = self.scrollback.total_lines().saturating_sub(page);
+        self.scroll = next.min(max);
+        self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
     fn scroll_to_top(&mut self) {
@@ -8805,7 +8851,7 @@ mod tests {
         v.set_permission_ask(Some(("bash", "echo")));
         let _ = v.draw();
         assert!(
-            buffer_has(&v, "w always") && buffer_has(&v, "n/Esc deny"),
+            buffer_has(&v, "w always") && buffer_has(&v, "n/Esc cancel"),
             "{}",
             v.test_backend()
         );
@@ -8815,6 +8861,49 @@ mod tests {
         assert!(
             buffer_has(&v, "Tab") && buffer_has(&v, "grok-4"),
             "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn slash_footer_says_enter_submits() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_model("grok-4");
+        v.handle_crossterm(key('/'));
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Enter submit"),
+            "slash Enter submits the command\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "insert"),
+            "slash footer must not say insert\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn mention_footer_says_enter_inserts() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_model("grok-4");
+        v.stub_mention_listing(vec!["src/a.rs".into()], false);
+        type_chars(&mut v, "@a");
+        let _ = v.draw();
+        assert!(v.mention_card_open(), "fixture must open the mention card");
+        assert!(
+            buffer_has(&v, "insert"),
+            "mention Enter/Tab/→ insert a file\n{}",
+            v.test_backend()
+        );
+        assert!(
+            buffer_has(&v, "→"),
+            "mention footer must advertise Right/→\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "Enter submit"),
+            "mention Enter must not look like submit\n{}",
             v.test_backend()
         );
     }
@@ -14242,6 +14331,7 @@ Untracked files:
         let last_body = start + len - 1;
         v.follow = false;
         v.scroll = last_body.saturating_add(1).saturating_sub(page);
+        v.anchor = v.scrollback.anchor_at(v.scroll);
         v.draw().expect("flush");
         let y = find_row(&v, "unique-last-user").expect("last user visible");
         assert_eq!(
@@ -14318,6 +14408,11 @@ Untracked files:
         assert!(
             ch == "│" || ch == "┌" || ch == "└",
             "last assistant must be boxed, got {ch:?}\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+            "Tab onto the last visible block must not offer jump to bottom\n{}",
             v.test_backend()
         );
         assert_no_dashed_box(&v);
@@ -14917,7 +15012,15 @@ Untracked files:
             Color::Rgb(INPUT_BORDER.0, INPUT_BORDER.1, INPUT_BORDER.2)
         );
         assert!(buffer_has(&v, "↑/↓ select"));
-        assert!(buffer_has(&v, "Tab/Esc input"));
+        assert!(buffer_has(&v, "Tab input"));
+        assert!(
+            !buffer_has(&v, "Tab/Esc input"),
+            "Esc no longer returns to input from scrollback when a conversation exists"
+        );
+        assert!(
+            !buffer_has(&v, "Esc input"),
+            "footer must not advertise Esc as returning to input"
+        );
     }
 
     #[test]
@@ -15238,6 +15341,77 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Tab));
         assert_eq!(v.focus, Focus::Scrollback);
         assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+    }
+
+    #[test]
+    fn selecting_next_message_scrolls_until_the_block_is_fully_visible() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            summary: "Check render.rs diff details".into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolOutputDelta {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            text: (1..=20)
+                .map(|i| format!("diff-line-{i}\n"))
+                .collect::<String>(),
+        });
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "asst-head-unique\nasst-mid-unique\nasst-tail-unique".into(),
+        });
+        v.draw().expect("layout");
+        let tool = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Tool { .. }));
+        let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+        let (start, len) = v
+            .scrollback
+            .target_span(InteractionTarget::Member(asst))
+            .expect("assistant span");
+        assert!(
+            len > 1,
+            "fixture must wrap the last message across multiple rows"
+        );
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.draw().expect("tool selected");
+        assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
+        assert!(
+            find_row(&v, "asst-tail-unique").is_none(),
+            "Down-target tail must start off-screen after focusing the tool\n{}",
+            v.test_backend()
+        );
+
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().expect("message selected");
+        assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+        let head = find_row(&v, "asst-head-unique").expect("focused block head");
+        let tail = find_row(&v, "asst-tail-unique").expect("focused block tail");
+        let top = v.transcript_area.y;
+        let bottom = v.transcript_area.bottom();
+        assert!(
+            head >= top && tail < bottom,
+            "focused block must sit fully in the transcript, span={start}+{len} page={} scroll={} follow={}\n{}",
+            v.page,
+            v.scroll,
+            v.follow,
+            v.test_backend()
+        );
+        assert_eq!(cell_symbol(&v, 0, head), "│");
+        assert_eq!(cell_symbol(&v, 0, tail), "│");
+        if head > 0 {
+            assert_eq!(cell_symbol(&v, 0, head - 1), "┌");
+        }
+        if tail + 1 < v.test_backend().buffer().area().height {
+            assert_eq!(cell_symbol(&v, 0, tail + 1), "└");
+        }
+        assert!(
+            !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+            "fully visible last block must not offer jump to bottom\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]
@@ -16314,6 +16488,11 @@ Untracked files:
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(v.pending_esc.is_some());
         let _ = v.draw();
+        assert!(
+            buffer_has(&v, "press again to rewind"),
+            "first Esc on empty input with a conversation must hint rewind: {}",
+            v.test_backend()
+        );
         assert!(!buffer_has(&v, "press again to clear"));
         assert!(matches!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
@@ -16510,7 +16689,7 @@ Untracked files:
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: "c1".into(),
             name: "load_skill".into(),
-            summary: "Skill review  加载中".into(),
+            summary: "Skill review  loading".into(),
             display: Some(skill_display("")),
         });
         let id = tool_id(&v, "c1");
@@ -17296,6 +17475,69 @@ Untracked files:
         v.set_permission_mode(false, true);
         v.draw().unwrap();
         assert!(buffer_has(&v, "accept-edits"));
+    }
+
+    #[test]
+    fn shift_tab_emits_cycle_permission_for_all_encodings() {
+        let encodings = [
+            key_code(KeyCode::BackTab),
+            key_mod(KeyCode::BackTab, KeyModifiers::SHIFT),
+            key_mod(KeyCode::Tab, KeyModifiers::SHIFT),
+        ];
+        for event in encodings {
+            let mut v = TuiView::headless_for_test(80, 12);
+            assert!(
+                matches!(
+                    v.handle_crossterm(event.clone()),
+                    Some(InputEvent::CyclePermission)
+                ),
+                "Shift+Tab ({event:?}) must cycle permission mode"
+            );
+            assert_eq!(v.focus, Focus::Input);
+            assert!(
+                v.handle_crossterm(key_code(KeyCode::Tab)).is_none(),
+                "plain Tab must still enter scrollback"
+            );
+            assert_eq!(v.focus, Focus::Scrollback);
+            assert!(
+                matches!(v.handle_crossterm(event), Some(InputEvent::CyclePermission)),
+                "Shift+Tab from scrollback must still cycle"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_tab_does_not_cycle_while_slash_mention_or_help_owns_keys() {
+        let mut slash = TuiView::headless_for_test(80, 16);
+        slash.handle_crossterm(key('/'));
+        assert!(slash.slash_card_open());
+        assert!(
+            slash.handle_crossterm(key_code(KeyCode::BackTab)).is_none(),
+            "Shift+Tab must not cycle while the slash card is open"
+        );
+        assert_eq!(slash.input.buffer(), "/");
+
+        let mut mention = TuiView::headless_for_test(80, 16);
+        mention.handle_crossterm(key('@'));
+        assert!(mention.mention_card_open());
+        assert!(
+            mention
+                .handle_crossterm(key_mod(KeyCode::Tab, KeyModifiers::SHIFT))
+                .is_none(),
+            "Shift+Tab must not cycle while @ mentions are open"
+        );
+
+        let mut help = TuiView::headless_for_test(80, 16);
+        assert_eq!(
+            help.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "sess-1".into(),
+            })),
+            OverlayAck::Hosted
+        );
+        assert!(
+            help.handle_crossterm(key_code(KeyCode::BackTab)).is_none(),
+            "Shift+Tab must not cycle while Help is open"
+        );
     }
     #[test]
     fn ux_fix_vertical_motion_keeps_desired_column() {
