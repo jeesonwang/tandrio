@@ -41,7 +41,6 @@ pub(crate) use status::StatusState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 
-#[allow(dead_code)]
 pub(crate) struct OverlayCtx<'a> {
     pub width: u16,
     pub height: u16,

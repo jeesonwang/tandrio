@@ -11,7 +11,6 @@ pub enum OverlayCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum OverlayKind {
     Help,
     Resume,

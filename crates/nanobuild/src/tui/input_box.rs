@@ -914,28 +914,6 @@ fn mention_token_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
         .map(|_| (start, end))
 }
 
-pub(crate) fn mention_chip_ranges(buffer: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut start = None;
-    for (idx, ch) in buffer.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(s) = start.take() {
-                if buffer[s..idx].starts_with('@') {
-                    ranges.push((s, idx));
-                }
-            }
-        } else if start.is_none() {
-            start = Some(idx);
-        }
-    }
-    if let Some(s) = start {
-        if buffer[s..].starts_with('@') {
-            ranges.push((s, buffer.len()));
-        }
-    }
-    ranges
-}
-
 /// Byte positions and display coordinates share one wrapping rule with the painter.
 pub(crate) fn input_cursor_stops(text: &str, width: usize) -> Vec<(usize, usize, usize)> {
     let width = width.max(1);

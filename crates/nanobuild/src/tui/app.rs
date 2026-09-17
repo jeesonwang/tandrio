@@ -50,7 +50,7 @@ use super::overlays::{
     OverlayHost, OverlayLayout, RewindState,
 };
 use super::scrollback::ScrollbackCache;
-use super::text_selection::{SelectionJoiner, TextPoint, TextSelection};
+use super::text_selection::{TextPoint, TextSelection};
 use super::turn_status::TurnStatus;
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches_with,
@@ -4352,6 +4352,7 @@ fn install_panic_hook() {
 mod tests {
     use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
     use super::super::modal_window::MODAL_CHEVRON;
+    use super::super::text_selection::SelectionJoiner;
     use super::*;
     use crate::config::ModelCatalogEntry;
     use crate::extensions_ui::SkillModalGroup;
