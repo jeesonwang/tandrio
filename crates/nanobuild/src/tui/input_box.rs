@@ -573,13 +573,17 @@ impl InputBox {
         shift_elements_delete(&mut self.elements, start, end);
         self.buffer.replace_range(start..end, &replacement);
         shift_elements_insert(&mut self.elements, start, replacement.len());
+        let chip_end = start + replacement.len();
         self.elements.push(InputElement {
             kind: InputElementKind::FileRef,
             start,
-            end: start + replacement.len(),
+            end: chip_end,
         });
         self.elements.sort_by_key(|e| e.start);
-        self.cursor = start + replacement.len();
+        // Trailing space is plain text, matching Grok Tab/Enter accept.
+        self.buffer.insert(chip_end, ' ');
+        shift_elements_insert(&mut self.elements, chip_end, 1);
+        self.cursor = chip_end + 1;
         self.mention_idx = 0;
         self.mention_dismissed = true;
         self.undo.last_cursor = self.cursor;
@@ -1524,6 +1528,21 @@ mod tests {
     }
 
     #[test]
+    fn complete_mention_appends_trailing_space_outside_file_ref() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        let chip = "@src/main.rs";
+        assert_eq!(box_.buffer(), format!("{chip} "));
+        assert_eq!(box_.cursor(), format!("{chip} ").len());
+        assert_eq!(box_.file_ref_ranges(), vec![(0, chip.len())]);
+        assert!(!box_.mention_open());
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "@src");
+        assert!(box_.file_ref_ranges().is_empty());
+    }
+
+    #[test]
     fn complete_mention_then_backspace_deletes_chip() {
         let mut box_ = InputBox::default();
         for c in "@src".chars() {
@@ -1534,9 +1553,11 @@ mod tests {
         assert_eq!(box_.buffer(), "@sr");
         box_.insert('c');
         box_.complete_mention("src/main.rs");
-        assert_eq!(box_.buffer(), "@src/main.rs");
+        assert_eq!(box_.buffer(), "@src/main.rs ");
         assert!(!box_.mention_open());
         assert!(!box_.overlay_open());
+        box_.backspace();
+        assert_eq!(box_.buffer(), "@src/main.rs");
         box_.backspace();
         assert_eq!(box_.buffer(), "");
         assert_eq!(box_.cursor(), 0);
@@ -1557,18 +1578,17 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        let end = box_.buffer().len();
-        assert_eq!(box_.cursor(), end);
+        let chip_end = "@src/main.rs".len();
+        assert_eq!(box_.cursor(), chip_end + 1);
         box_.move_left();
-        assert_eq!(box_.cursor(), 0);
+        assert_eq!(box_.cursor(), chip_end);
         assert_cursor_on_file_ref_boundary(&box_);
-        box_.move_right();
-        assert_eq!(box_.cursor(), end);
-        box_.insert(' ');
-        box_.move_left();
-        assert_eq!(box_.cursor(), end);
         box_.move_left();
         assert_eq!(box_.cursor(), 0);
+        box_.move_right();
+        assert_eq!(box_.cursor(), chip_end);
+        box_.move_right();
+        assert_eq!(box_.cursor(), chip_end + 1);
         box_.move_end();
         assert_cursor_on_file_ref_boundary(&box_);
         box_.move_home();
@@ -1580,23 +1600,22 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
-        box_.insert(' ');
+        let first = "@src/main.rs".len();
+        assert_eq!(box_.file_ref_ranges(), vec![(0, first)]);
         assert_eq!(box_.buffer(), "@src/main.rs ");
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
         box_.insert_str("@b");
         box_.complete_mention("b.rs");
+        let second_start = "@src/main.rs ".len();
+        let second_end = second_start + "@b.rs".len();
         assert_eq!(
             box_.file_ref_ranges(),
-            vec![
-                (0, "@src/main.rs".len()),
-                ("@src/main.rs ".len(), box_.buffer().len())
-            ]
+            vec![(0, first), (second_start, second_end)]
         );
         assert!(!box_.mention_open());
         box_.backspace();
+        box_.backspace();
         assert_eq!(box_.buffer(), "@src/main.rs ");
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
+        assert_eq!(box_.file_ref_ranges(), vec![(0, first)]);
     }
 
     #[test]
@@ -1617,13 +1636,13 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("see @src");
         box_.complete_mention("src/main.rs");
-        assert_eq!(box_.buffer(), "see @src/main.rs");
+        assert_eq!(box_.buffer(), "see @src/main.rs ");
         box_.move_home();
         for _ in 0.."see ".len() {
             box_.move_right();
         }
         box_.delete();
-        assert_eq!(box_.buffer(), "see ");
+        assert_eq!(box_.buffer(), "see  ");
     }
 
     #[test]
@@ -1660,7 +1679,6 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        box_.insert(' ');
         box_.backspace();
         box_.backspace();
         assert_eq!(box_.buffer(), "");
@@ -1674,10 +1692,10 @@ mod tests {
         box_.complete_mention("src/main.rs");
         let chip = "@src/main.rs".len();
         box_.insert('x');
-        assert_eq!(box_.buffer(), "@src/main.rsx");
+        assert_eq!(box_.buffer(), "@src/main.rs x");
         assert_eq!(box_.file_ref_ranges(), vec![(0, chip)]);
         box_.backspace();
-        assert_eq!(box_.buffer(), "@src/main.rs");
+        assert_eq!(box_.buffer(), "@src/main.rs ");
         assert_eq!(box_.file_ref_ranges(), vec![(0, chip)]);
     }
 
@@ -1687,7 +1705,6 @@ mod tests {
         box_.insert_str("see ");
         box_.insert_str("@src");
         box_.complete_mention("src/a.rs");
-        box_.insert(' ');
         box_.kill_to_line_start();
         assert_eq!(box_.buffer(), "");
         assert!(box_.file_ref_ranges().is_empty());
@@ -1698,8 +1715,9 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src/a.rs:2-3");
         box_.complete_mention("src/a.rs");
-        assert_eq!(box_.buffer(), "@src/a.rs:2-3");
-        assert_eq!(box_.cursor(), "@src/a.rs:2-3".len());
+        assert_eq!(box_.buffer(), "@src/a.rs:2-3 ");
+        assert_eq!(box_.cursor(), "@src/a.rs:2-3 ".len());
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/a.rs:2-3".len())]);
         assert!(!box_.mention_open());
     }
 
@@ -1708,7 +1726,8 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@lib.rs:10");
         box_.complete_mention("lib.rs");
-        assert_eq!(box_.buffer(), "@lib.rs:10");
+        assert_eq!(box_.buffer(), "@lib.rs:10 ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@lib.rs:10".len())]);
         assert!(!box_.mention_open());
     }
 
@@ -1718,8 +1737,10 @@ mod tests {
         box_.insert_str("@src");
         box_.complete_mention("src/a.rs");
         assert!(!box_.mention_open());
+        box_.move_left();
         box_.insert_str(":2-3");
-        assert_eq!(box_.buffer(), "@src/a.rs:2-3");
+        assert_eq!(box_.buffer(), "@src/a.rs:2-3 ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/a.rs:2-3".len())]);
         assert!(
             !box_.mention_open(),
             "typing :range after a completed chip must not reopen the dropdown"
@@ -1727,7 +1748,7 @@ mod tests {
         box_.backspace();
         assert_eq!(
             box_.buffer(),
-            "",
+            " ",
             "completed chip with range still deletes as one token"
         );
     }
@@ -1737,18 +1758,18 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@a.rs");
         box_.complete_mention("a.rs");
-        box_.insert(' ');
         box_.insert_str("@b.rs");
         box_.complete_mention("b.rs");
         box_.move_home();
         box_.move_right();
         box_.insert_str(":2");
-        assert_eq!(box_.buffer(), "@a.rs:2 @b.rs");
+        assert_eq!(box_.buffer(), "@a.rs:2 @b.rs ");
+        let second_start = "@a.rs:2 ".len();
         assert_eq!(
             box_.file_ref_ranges(),
             vec![
                 (0, "@a.rs:2".len()),
-                ("@a.rs:2 ".len(), box_.buffer().len())
+                (second_start, second_start + "@b.rs".len())
             ]
         );
     }
@@ -1758,24 +1779,25 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@a.rs");
         box_.complete_mention("a.rs");
-        box_.insert(' ');
         box_.insert_str("@b.rs");
         box_.complete_mention("b.rs");
         box_.move_left();
+        box_.move_left();
         box_.backspace();
-        assert_eq!(box_.buffer(), "@a.rs@b.rs");
+        assert_eq!(box_.buffer(), "@a.rs@b.rs ");
+        let shared = "@a.rs".len();
         assert_eq!(
             box_.file_ref_ranges(),
-            vec![(0, "@a.rs".len()), ("@a.rs".len(), box_.buffer().len())]
+            vec![(0, shared), (shared, shared + "@b.rs".len())]
         );
-        assert_eq!(box_.cursor(), "@a.rs".len());
+        assert_eq!(box_.cursor(), shared);
         box_.insert(':');
-        assert_eq!(box_.buffer(), "@a.rs:@b.rs");
+        assert_eq!(box_.buffer(), "@a.rs:@b.rs ");
         assert_eq!(
             box_.file_ref_ranges(),
             vec![
-                (0, "@a.rs".len()),
-                ("@a.rs:".len(), box_.buffer().len())
+                (0, shared),
+                ("@a.rs:".len(), "@a.rs:".len() + "@b.rs".len())
             ]
         );
     }

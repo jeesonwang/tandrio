@@ -20,7 +20,7 @@
 - 不引入 `xai-ratatui-textarea`，不换掉 `InputBox`。
 - 不把 display 字符串和 buffer 分家（不显示成文件名）。element **不**存 `Line`；绘制仍从 buffer 切片 + `mention_chip_parts`。
 - 不移植 Grok 行选择器（`:` / Ctrl-L popup）。`:range` 仍手打。
-- 选中后不自动插入尾空格（保持现在的 `complete_mention`）。
+- Tab/Enter 选中文件后，在 FileRef **后面**插入一个普通空格（Grok `accept_file_search_result_inner`：`replace_range_with_element` 再 `insert_str(" ")`）。空格不是芯片；第一次 Backspace 先删空格，第二次删整颗。
 - 历史 ↑、队列 `e`、JSONL **不**恢复 element（仍是纯字符串）。
 - 不改提交附件解析、下拉样子（`slash_row`）、`shell::session::mentions`。
 - 不改折行算法：长路径仍按 grapheme 切开，不整颗芯片换行。
@@ -69,7 +69,7 @@ pub(crate) struct InputElement {
 | `start < cursor < end` | **内部**，非法，必须吸附 |
 | `cursor == end` | 合法：芯片尾 |
 
-`cursor` 同时等于前一颗的 `end` 和后一颗的 `start` 时（两颗紧贴）：算后一颗的头。选中后不插空格时，若用户在尾部接着打非 range 字符，第二段是普通文字，两颗不会紧贴成两颗 FileRef；一颗 FileRef 后面紧贴普通字是允许的。
+`cursor` 同时等于前一颗的 `end` 和后一颗的 `start` 时（两颗紧贴）：算后一颗的头。Tab/Enter 会在芯片后插空格，所以连续选中两颗不会紧贴；若用户删掉中间空格，一颗 FileRef 后面紧贴另一颗或普通字是允许的。
 
 ## 4. 光标
 
@@ -87,7 +87,7 @@ pub(crate) struct InputElement {
 
 ### 5.1 登记
 
-`complete_mention` 用 `@path` + 已打的 range 后缀替换当前提及 token，然后 `push` 一颗 `FileRef { start, end: start + replacement.len() }`，光标放 `end`，`mention_dismissed = true`。已有 element 按替换点平移。
+`complete_mention` 用 `@path` + 已打的 range 后缀替换当前提及 token，然后 `push` 一颗 `FileRef { start, end: start + replacement.len() }`，再在 `end` 插入一个**不属于** FileRef 的空格，光标放空格后，`mention_dismissed = true`。已有 element 按替换点平移。空格与芯片同一 undo 步。在芯片尾手打 `:range` 仍会拉长 FileRef（先 ← 落到 `end`，再打 `:`）。
 
 ### 5.2 插入
 
@@ -151,7 +151,7 @@ Delete：若 `start ≤ cursor < end`，同样整颗删。
 `input_box.rs`：
 
 - `@src` 逐字 Backspace，无 element。
-- `complete_mention("src/main.rs")` 后有一颗 FileRef；Backspace 缓冲空。
+- `complete_mention("src/main.rs")` 后有一颗 FileRef，buffer 为 `@src/main.rs `（尾空格不在 element 里）；第一次 Backspace 删空格，第二次清空芯片。
 - 选中 → 空格 → 再 Backspace（空格）→ 再 Backspace：**整颗芯片没了**（替换 `mention_chip_delete_clears_after_further_edits`）。
 - 两颗芯片：删后面一颗，前面区间仍是原来的 `(start, end)`。
 - 选中后 `mention_open() == false`（光标在头或尾都如此）。
