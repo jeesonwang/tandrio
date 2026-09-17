@@ -871,6 +871,10 @@ impl TuiView {
                 self.complete_selected_mention();
                 None
             }
+            KeyCode::Right if n > 0 => {
+                self.complete_selected_mention();
+                None
+            }
             KeyCode::Esc => {
                 self.input.dismiss_mention();
                 self.sync_mention_list();
@@ -2479,6 +2483,7 @@ impl TuiView {
                             filter_mention_files(files, &needle).len()
                         };
                         self.input.select_mention(idx, n);
+                        self.complete_selected_mention();
                         self.dirty = true;
                     }
                 }
@@ -6681,6 +6686,26 @@ mod tests {
     }
 
     #[test]
+    fn mention_right_inserts_at_rel_path() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@src");
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        assert_eq!(v.input.buffer(), "@src/main.rs ");
+        assert!(!v.input.mention_open());
+    }
+
+    #[test]
+    fn mention_right_accepts_highlighted_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.stub_mention_listing(vec!["src/a.rs".into(), "src/b.rs".into()], false);
+        type_chars(&mut v, "@");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        assert_eq!(v.input.buffer(), "@src/b.rs ");
+        assert!(!v.input.mention_open());
+    }
+
+    #[test]
     fn mention_backspace_deletes_whole_chip() {
         let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
         type_chars(&mut v, "@src");
@@ -7141,7 +7166,7 @@ mod tests {
     }
 
     #[test]
-    fn mention_in_card_click_changes_highlight() {
+    fn mention_in_card_click_accepts() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.stub_mention_listing(vec!["src/a.rs".into(), "src/b.rs".into()], false);
         type_chars(&mut v, "@");
@@ -7157,8 +7182,8 @@ mod tests {
             .map(|(_, rect)| *rect)
             .expect("second mention row");
         assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
-        assert_eq!(v.input.mention_index(2), 1);
-        assert!(v.input.mention_open());
+        assert_eq!(v.input.buffer(), "@src/b.rs ");
+        assert!(!v.input.mention_open());
     }
 
     #[test]
@@ -7196,6 +7221,17 @@ mod tests {
             v.handle_crossterm(key_enter()),
             Some(InputEvent::Line(ref line)) if line == "@someone"
         ));
+    }
+
+    #[test]
+    fn mention_right_with_no_matches_does_not_complete() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@someone");
+        let _ = v.draw();
+        assert!(v.input.mention_open());
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        assert_eq!(v.input.buffer(), "@someone");
+        assert!(v.input.mention_open());
     }
 
     #[test]
