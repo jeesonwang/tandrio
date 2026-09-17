@@ -31,14 +31,15 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
-    allocate_screen, layout_card, layout_permission_card, outer_hpad, outer_vpad,
+    allocate_screen, layout_card, layout_permission_card, mention_row, outer_hpad, outer_vpad,
     paint_overlay_scrollbar, permission_title, render_card, render_permission_card,
     scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
     MAX_BODY_ROWS, PERMISSION_CHOICES,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{
-    filter_mention_files, list_mention_files, mention_chip_parts, MentionChipPart,
+    filter_mention_files, list_mention_files, mention_chip_parts, rank_mention_files,
+    MentionChipPart, MentionHit,
 };
 use super::input_box::{input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
@@ -516,14 +517,25 @@ impl TuiView {
         self.mention_list = Some(files);
     }
 
-    fn filtered_mentions(&self) -> Vec<&str> {
-        let files = self.mention_list.as_deref().unwrap_or(&[]);
-        let needle = self
-            .input
+    fn mention_needle(&self) -> &str {
+        self.input
             .mention_token()
             .map(|(start, end)| &self.input.buffer()[start..end])
-            .unwrap_or("");
-        filter_mention_files(files, needle)
+            .unwrap_or("")
+    }
+
+    fn filtered_mentions(&self) -> Vec<&str> {
+        filter_mention_files(
+            self.mention_list.as_deref().unwrap_or(&[]),
+            self.mention_needle(),
+        )
+    }
+
+    fn ranked_mentions(&self) -> Vec<MentionHit<'_>> {
+        rank_mention_files(
+            self.mention_list.as_deref().unwrap_or(&[]),
+            self.mention_needle(),
+        )
     }
 
     fn complete_selected_mention(&mut self) {
@@ -1290,10 +1302,10 @@ impl TuiView {
         } else {
             Vec::new()
         };
-        let mention_hits: Vec<String> = if mention_open {
-            self.filtered_mentions()
+        let mention_hits: Vec<(String, Vec<usize>)> = if mention_open {
+            self.ranked_mentions()
                 .into_iter()
-                .map(str::to_string)
+                .map(|hit| (hit.path.to_string(), hit.indices))
                 .collect()
         } else {
             Vec::new()
@@ -1786,7 +1798,9 @@ impl TuiView {
                 mention_hits
                     .iter()
                     .enumerate()
-                    .map(|(i, path)| slash_row(path, "", i == selected, content_w, false))
+                    .map(|(i, (path, indices))| {
+                        mention_row(path, indices, i == selected, content_w)
+                    })
                     .collect()
             };
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
@@ -2473,15 +2487,7 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        let n = {
-                            let files = self.mention_list.as_deref().unwrap_or(&[]);
-                            let needle = self
-                                .input
-                                .mention_token()
-                                .map(|(start, end)| self.input.buffer()[start..end].to_string())
-                                .unwrap_or_default();
-                            filter_mention_files(files, &needle).len()
-                        };
+                        let n = self.filtered_mentions().len();
                         self.input.select_mention(idx, n);
                         self.complete_selected_mention();
                         self.dirty = true;
@@ -6687,6 +6693,15 @@ mod tests {
     }
 
     #[test]
+    fn mention_tab_accepts_fuzzy_subsequence() {
+        let (_dir, mut v) = mention_temp_view(&[("src/Main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@mn");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), "@src/Main.rs ");
+        assert!(!v.input.mention_open());
+    }
+
+    #[test]
     fn mention_right_inserts_at_rel_path() {
         let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
         type_chars(&mut v, "@src");
@@ -6745,6 +6760,85 @@ mod tests {
         v.handle_crossterm(key_code(KeyCode::Up));
         assert_eq!(v.input.buffer(), "previous prompt");
         assert!(!v.input.mention_open());
+    }
+
+    #[test]
+    fn mention_dropdown_highlights_fuzzy_matches() {
+        let (_dir, mut v) = mention_temp_view(&[("src/Main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@mn");
+        let _ = v.draw();
+        let y = find_row(&v, "src/Main.rs").expect("fuzzy match row");
+        let buf = v.test_backend().buffer();
+        let mut saw_m = false;
+        let mut saw_n = false;
+        for x in 0..buf.area().width {
+            let cell = &buf[(x, y)];
+            match cell.symbol() {
+                "M" => {
+                    assert_eq!(
+                        cell.fg,
+                        rgb(TOOL_NUMBER),
+                        "matched M should use TOOL_NUMBER\n{}",
+                        v.test_backend()
+                    );
+                    saw_m = true;
+                }
+                "n" => {
+                    assert_eq!(
+                        cell.fg,
+                        rgb(TOOL_NUMBER),
+                        "matched n should use TOOL_NUMBER\n{}",
+                        v.test_backend()
+                    );
+                    saw_n = true;
+                }
+                "a" | "i" => {
+                    assert_eq!(
+                        cell.fg,
+                        rgb(TOOL_PATH),
+                        "unmatched filename {ch} should stay TOOL_PATH\n{}",
+                        v.test_backend(),
+                        ch = cell.symbol()
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_m && saw_n,
+            "expected highlighted M and n\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn mention_dropdown_paints_path_in_tool_path_not_branch() {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+        type_chars(&mut v, "@");
+        let _ = v.draw();
+        let y = find_row(&v, "src/main.rs").expect("mention row");
+        let buf = v.test_backend().buffer();
+        let mut saw_tool_path = false;
+        for x in 0..buf.area().width {
+            let cell = &buf[(x, y)];
+            let ch = cell.symbol();
+            if ch != " " && "src/main.rs".contains(ch) {
+                assert_ne!(
+                    cell.fg,
+                    rgb(BRANCH),
+                    "mention path {ch:?} must not use slash BRANCH\n{}",
+                    v.test_backend()
+                );
+                if cell.fg == rgb(TOOL_PATH) {
+                    saw_tool_path = true;
+                }
+            }
+        }
+        assert!(
+            saw_tool_path,
+            "filename should use TOOL_PATH\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]

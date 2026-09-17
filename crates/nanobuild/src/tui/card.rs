@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_BG, PERMISSION_HOVER, SLASH_SEL,
+    TOOL_NUMBER, TOOL_PATH,
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
@@ -481,6 +482,60 @@ pub(crate) fn slash_row(
         }
     }
     Line::from(spans)
+}
+
+pub(crate) fn mention_row(
+    path: &str,
+    match_indices: &[usize],
+    selected: bool,
+    inner_width: usize,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let marker = if selected { "› " } else { "  " };
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    let marker_shown = truncate_width(marker, inner_width);
+    used = used.saturating_add(UnicodeWidthStr::width(marker_shown.as_str()));
+    push_styled_span(&mut spans, marker_shown, Style::default().fg(rgb(DIM)));
+    if used >= inner_width {
+        return Line::from(spans);
+    }
+    let file_start = path.rfind('/').map(|i| i + 1).unwrap_or(0);
+    for (char_i, (byte_i, ch)) in path.char_indices().enumerate() {
+        let mut utf8 = [0u8; 4];
+        let grapheme = ch.encode_utf8(&mut utf8);
+        let w = UnicodeWidthStr::width(grapheme);
+        if used.saturating_add(w) > inner_width {
+            break;
+        }
+        used = used.saturating_add(w);
+        let style = if match_indices.contains(&char_i) {
+            Style::default()
+                .fg(rgb(TOOL_NUMBER))
+                .add_modifier(Modifier::BOLD)
+        } else if byte_i >= file_start {
+            Style::default().fg(rgb(TOOL_PATH))
+        } else {
+            Style::default().fg(rgb(DIM))
+        };
+        push_styled_span(&mut spans, grapheme.to_string(), style);
+    }
+    Line::from(spans)
+}
+
+fn push_styled_span(spans: &mut Vec<Span<'static>>, text: String, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.content.to_mut().push_str(&text);
+            return;
+        }
+    }
+    spans.push(Span::styled(text, style));
 }
 
 pub(crate) fn selection_row(

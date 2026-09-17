@@ -25,16 +25,82 @@ pub fn list_mention_files(cwd: &Path) -> (Vec<String>, bool) {
 }
 
 pub fn filter_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<&'a str> {
+    rank_mention_files(files, needle)
+        .into_iter()
+        .map(|hit| hit.path)
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MentionHit<'a> {
+    pub path: &'a str,
+    pub indices: Vec<usize>,
+}
+
+pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<MentionHit<'a>> {
     let needle = mention_filter_needle(needle);
     if needle.is_empty() {
-        return files.iter().map(String::as_str).collect();
+        return files
+            .iter()
+            .map(|path| MentionHit {
+                path,
+                indices: Vec::new(),
+            })
+            .collect();
     }
-    let needle = needle.to_lowercase();
-    files
+    let mut hits: Vec<(i32, usize, MentionHit<'a>)> = files
         .iter()
-        .filter(|path| path.to_lowercase().contains(&needle))
-        .map(String::as_str)
-        .collect()
+        .enumerate()
+        .filter_map(|(orig, path)| {
+            fuzzy_match(path, needle)
+                .map(|(score, indices)| (score, orig, MentionHit { path, indices }))
+        })
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    hits.into_iter().map(|(_, _, hit)| hit).collect()
+}
+
+fn fuzzy_match(path: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+    let hay: Vec<char> = path.chars().collect();
+    let mut indices = Vec::with_capacity(needle.chars().count());
+    let mut pos = 0;
+    for want in needle.chars() {
+        let found = hay[pos..]
+            .iter()
+            .position(|got| got.eq_ignore_ascii_case(&want))?;
+        let idx = pos + found;
+        indices.push(idx);
+        pos = idx + 1;
+    }
+    let basename_start = path
+        .rfind('/')
+        .map(|byte| path[..byte + 1].chars().count())
+        .unwrap_or(0);
+    let mut score = 0i32;
+    let mut prev = None;
+    for &idx in &indices {
+        if prev == Some(idx.saturating_sub(1)) {
+            score += 16;
+        } else {
+            score += 1;
+        }
+        let at_boundary = idx == 0
+            || hay
+                .get(idx - 1)
+                .is_some_and(|ch| matches!(ch, '/' | '_' | '-' | '.'));
+        if at_boundary {
+            score += 8;
+        }
+        if idx >= basename_start {
+            score += 4;
+        }
+        prev = Some(idx);
+    }
+    if indices.iter().all(|&idx| idx >= basename_start) {
+        score += 32;
+    }
+    score -= hay.len() as i32;
+    Some((score, indices))
 }
 
 pub fn mention_filter_needle(text: &str) -> &str {
@@ -427,6 +493,43 @@ mod tests {
     }
 
     #[test]
+    fn filter_mention_files_matches_fuzzy_subsequence() {
+        let files = vec![
+            "src/Main.rs".to_string(),
+            "lib.rs".to_string(),
+            "README.md".to_string(),
+        ];
+        assert_eq!(filter_mention_files(&files, "mn"), vec!["src/Main.rs"]);
+        assert_eq!(filter_mention_files(&files, "@mn"), vec!["src/Main.rs"]);
+    }
+
+    #[test]
+    fn rank_mention_files_records_match_char_indices() {
+        let files = vec!["src/Main.rs".to_string()];
+        let hits = rank_mention_files(&files, "mn");
+        assert_eq!(hits[0].path, "src/Main.rs");
+        assert_eq!(hits[0].indices, vec![4, 7]);
+    }
+
+    #[test]
+    fn filter_mention_files_ranks_consecutive_basename_first() {
+        let files = vec![
+            "a/x/b/y.rs".to_string(),
+            "src/main.rs".to_string(),
+            "ab.rs".to_string(),
+            "main.rs".to_string(),
+        ];
+        assert_eq!(
+            filter_mention_files(&files, "ab"),
+            vec!["ab.rs", "a/x/b/y.rs"]
+        );
+        assert_eq!(
+            filter_mention_files(&files, "main"),
+            vec!["main.rs", "src/main.rs"]
+        );
+    }
+
+    #[test]
     fn mention_filter_needle_strips_at_and_trailing_range() {
         assert_eq!(mention_filter_needle("@src/a.rs:2-3"), "src/a.rs");
         assert_eq!(mention_filter_needle("src/a.rs:10"), "src/a.rs");
@@ -458,7 +561,12 @@ mod tests {
         );
         assert_eq!(
             mention_chip_parts("@src/main.rs:10"),
-            vec![("@", At), ("src/main.rs", Path), (":", RangeSep), ("10", Range)]
+            vec![
+                ("@", At),
+                ("src/main.rs", Path),
+                (":", RangeSep),
+                ("10", Range)
+            ]
         );
         for token in [
             "@src/main.rs:foo",
@@ -481,9 +589,6 @@ mod tests {
         assert_eq!(mention_chip_parts("@"), vec![("@", At)]);
         assert!(mention_chip_parts("src/main.rs").is_empty());
         assert_eq!(mention_filter_needle("@src/a.rs:10-50"), "src/a.rs");
-        assert_eq!(
-            mention_chip_parts("@@foo"),
-            vec![("@", At), ("@foo", Path)]
-        );
+        assert_eq!(mention_chip_parts("@@foo"), vec![("@", At), ("@foo", Path)]);
     }
 }
