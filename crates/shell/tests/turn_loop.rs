@@ -11,7 +11,8 @@ use tokio::time::timeout;
 use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
-    ApiBackend, AssistantItem, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
+    ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ConversationResponse,
+    ProviderScope, ToolCall, ToolChoice,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
@@ -158,6 +159,13 @@ fn completed_compact_summary(marker: &str) -> ScriptedResponse {
     completed_text(&compacted_summary(marker))
 }
 
+fn bulky_compact_summary(marker: &str) -> ScriptedResponse {
+    completed_text(&format!(
+        "<summary>\n{marker}\n{}\n</summary>",
+        "x".repeat(8_000)
+    ))
+}
+
 #[tokio::test]
 async fn empty_chat_completions_is_turn_empty() {
     let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Events(vec![
@@ -301,17 +309,62 @@ fn overflow_response() -> ScriptedResponse {
     }])
 }
 
-/// ToolStub + Budget(1/2/4) + Lossy: five overflow samples, then Size fail.
+/// Size-fail fixture: one overflow sample, then Fitted/Lossy skip-on-estimate at
+/// compact-fits windows (tools + prompt already near the window).
 fn overflow_ladder() -> Vec<ScriptedResponse> {
-    (0..5).map(|_| overflow_response()).collect()
+    vec![overflow_response()]
+}
+
+fn compact_requests(probe: &ScriptedProbe) -> Vec<ConversationRequest> {
+    probe
+        .captured_requests()
+        .into_iter()
+        .filter(|request| request.tool_choice == ToolChoice::None)
+        .collect()
 }
 
 fn summarizer_submit_count(probe: &ScriptedProbe) -> usize {
-    probe
-        .captured_requests()
-        .iter()
-        .filter(|request| request.tools.is_empty())
-        .count()
+    compact_requests(probe).len()
+}
+
+fn assert_structured_compact_request(request: &ConversationRequest) {
+    assert_eq!(request.tool_choice, ToolChoice::None);
+    assert!(
+        !request.tools.is_empty(),
+        "compact must send session tool defs, not tools: []"
+    );
+    match request.items.first() {
+        Some(ConversationItem::System(system)) => {
+            assert!(
+                !system.content.contains("1. Primary Request and Intent"),
+                "5-section summarizer text must not be the System item: {}",
+                system.content
+            );
+        }
+        other => panic!("compact request must start with session System, got {other:?}"),
+    }
+    match request.items.last() {
+        Some(ConversationItem::User(user)) => {
+            assert!(
+                user.content.contains("1. Primary Request and Intent")
+                    && user.content.contains("5. Current Work and Next Step"),
+                "trailing user must be the 5-section summarizer prompt"
+            );
+        }
+        other => panic!("compact request must end with summarizer User, got {other:?}"),
+    }
+    assert!(
+        request
+            .items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_)))
+            || request
+                .items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Assistant(_))),
+        "compact request must stay a structured conversation, not one flattened user string: {:?}",
+        request.items
+    );
 }
 
 async fn rewind_and_wait(handle: &SessionHandle, target: Option<u64>) -> RewindReport {
@@ -916,10 +969,10 @@ async fn preflight_budget_compacts_before_first_user_sample() {
             completed_compact_summary("summary"),
             completed_text("after compact"),
         ],
-        64,
+        3000,
     )
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let outcome = prompt_and_wait(&handle, "preflight", "go").await;
     assert_eq!(
         outcome,
@@ -996,10 +1049,10 @@ async fn hard_preflight_without_413_when_estimate_exceeds_window() {
             completed_compact_summary("hard-preflight"),
             completed_text("after hard preflight"),
         ],
-        64,
+        3000,
     )
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "hard-preflight", "go").await;
     assert_eq!(
@@ -1017,7 +1070,7 @@ async fn hard_preflight_without_413_when_estimate_exceeds_window() {
 async fn fit_still_over_window_sets_sticky() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
-            completed_compact_summary("sum"),
+            bulky_compact_summary("sum"),
             ScriptedResponse::Events(vec![SamplingEvent::Error {
                 request_id: String::new(),
                 error: context_overflow_error(),
@@ -1025,10 +1078,10 @@ async fn fit_still_over_window_sets_sticky() {
             completed_compact_summary("blocked"),
             completed_text("should not sample"),
         ],
-        64,
+        3000,
     )
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "sticky", "go").await;
     assert!(
@@ -1051,10 +1104,10 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
             completed_compact_summary("summary"),
             completed_text("user completion"),
         ],
-        64,
+        3000,
     )
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "no-reenter", "go").await;
     assert_eq!(
@@ -1081,8 +1134,8 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         completed_compact_summary("rewound"),
         completed_text("p3 after compact"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 64).await;
-    seed_user_turns(&chat, 5).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3000).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let mut ev = handle.subscribe().unwrap();
 
     let p1 = prompt_and_wait(&handle, "p1", "go").await;
@@ -1099,7 +1152,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "overflow Size fail must not emit CompactionCompleted: {p1_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 5);
+    assert_eq!(summarizer_submit_count(&probe), 1);
     while ev.try_recv().is_ok() {}
 
     let p2 = prompt_and_wait(&handle, "p2", "again").await;
@@ -1115,7 +1168,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "sticky Size fail must skip Auto on the next prompt: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 5);
+    assert_eq!(summarizer_submit_count(&probe), 1);
     while ev.try_recv().is_ok() {}
 
     let report = rewind_and_wait(&handle, None).await;
@@ -1134,7 +1187,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         1,
         "successful rewind must clear sticky so Auto can run: {p3_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 6);
+    assert_eq!(summarizer_submit_count(&probe), 2);
 }
 
 #[tokio::test]
@@ -1145,24 +1198,24 @@ async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
         completed_text("after size fail"),
         completed_compact_summary("manual-while-sticky"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 64).await;
-    seed_user_turns(&chat, 5).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 3000).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let _ = prompt_and_wait(&handle, "p1", "go").await;
-    assert_eq!(summarizer_submit_count(&probe), 5);
+    assert_eq!(summarizer_submit_count(&probe), 1);
     assert_eq!(compact_and_wait(&handle).await, Ok(true));
-    assert_eq!(summarizer_submit_count(&probe), 6);
+    assert_eq!(summarizer_submit_count(&probe), 2);
 
-    // Compacted with a tiny window resticks: next Auto must not compact.
+    // Compacted skeleton still over the window resticks: next Auto must not compact.
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
-            completed_compact_summary("manual"),
+            bulky_compact_summary("manual"),
             completed_compact_summary("should-not-auto"),
             completed_text("after restick"),
         ],
-        64,
+        3000,
     )
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let mut ev = handle.subscribe().unwrap();
     assert_eq!(compact_and_wait(&handle).await, Ok(true));
     assert_eq!(summarizer_submit_count(&probe), 1);
@@ -1189,14 +1242,14 @@ async fn set_model_clears_compact_sticky() {
         completed_compact_summary("after-set-model"),
         completed_text("p2 after compact"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 64).await;
-    seed_user_turns(&chat, 5).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3000).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let mut ev = handle.subscribe().unwrap();
     let _ = prompt_and_wait(&handle, "p1", "go").await;
     let _ = recv_until_ended(&mut ev).await;
-    assert_eq!(summarizer_submit_count(&probe), 5);
+    assert_eq!(summarizer_submit_count(&probe), 1);
     handle
-        .set_model("grok-3".into(), Some(64), None)
+        .set_model("grok-3".into(), Some(3000), None)
         .await
         .expect("idle set_model");
     while ev.try_recv().is_ok() {}
@@ -1213,7 +1266,7 @@ async fn set_model_clears_compact_sticky() {
         1,
         "set_model must clear sticky so Auto can run: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 6);
+    assert_eq!(summarizer_submit_count(&probe), 2);
 }
 
 #[tokio::test]
@@ -1509,7 +1562,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 #[tokio::test]
 async fn fit_drops_working_tail_when_assembled_exceeds_window() {
     let (h, _, chat) =
-        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 64).await;
+        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 3000).await;
     chat.push_indexed_user_message("only".into(), 1)
         .await
         .unwrap();
@@ -1520,7 +1573,7 @@ async fn fit_drops_working_tail_when_assembled_exceeds_window() {
     })
     .await
     .unwrap();
-    chat.push_item(ConversationItem::tool_result("c1", "out"))
+    chat.push_item(ConversationItem::tool_result("c1", "x".repeat(20_000)))
         .await
         .unwrap();
     let (tx, rx) = oneshot::channel();
@@ -1574,6 +1627,183 @@ async fn fit_drops_working_tail_when_assembled_exceeds_window() {
         )),
         "fit must not rewrite rewind sidecar ToolResult: {rewind:?}"
     );
+}
+
+#[tokio::test]
+async fn compact_skips_verbatim_sample_when_estimate_exceeds_window() {
+    let (handle, probe, chat) =
+        spawn_session_with_chat_context(vec![completed_compact_summary("should-not-need-413")], 64)
+            .await;
+    chat.push_indexed_user_message("only".into(), 1)
+        .await
+        .unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c1", "bash", "{}")],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c1", "out"))
+        .await
+        .unwrap();
+    let live_len = chat.items().await.unwrap().len();
+
+    let result = compact_and_wait(&handle).await;
+    let compact = compact_requests(&probe);
+    match compact.first() {
+        None => {
+            assert!(
+                result.is_err(),
+                "skip-all Size must fail compact, got {result:?}"
+            );
+            assert_eq!(
+                probe.submits.load(Ordering::SeqCst),
+                0,
+                "do not sample Verbatim when the whole compact request exceeds the window"
+            );
+        }
+        Some(first) => {
+            assert_structured_compact_request(first);
+            assert!(
+                first.items.len() < live_len,
+                "first compact submit must already be fitted or lossy (item count {} vs live {}), not full Verbatim",
+                first.items.len(),
+                live_len
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_overflow_steps_verbatim_to_fitted() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![overflow_response(), completed_compact_summary("fitted")],
+        40_000,
+    )
+    .await;
+    chat.push_user_message("first".into()).await.unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c-old", "bash", "{}")],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c-old", "OLD".repeat(10_000)))
+        .await
+        .unwrap();
+    chat.push_user_message("second".into()).await.unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c-keep", "bash", "{}")],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c-keep", "KEEP_RESULT"))
+        .await
+        .unwrap();
+
+    assert_eq!(compact_and_wait(&handle).await, Ok(true));
+    let compact = compact_requests(&probe);
+    assert!(
+        compact.len() >= 2,
+        "413 on Verbatim must demote and sample Fitted, got {} compact submits",
+        compact.len()
+    );
+    assert_structured_compact_request(&compact[0]);
+    assert_structured_compact_request(&compact[1]);
+    assert!(
+        compact[0]
+            .items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "Verbatim compact request must keep a standalone ToolResult item: {:?}",
+        compact[0].items
+    );
+    assert!(
+        compact[1].items.len() < compact[0].items.len(),
+        "Fitted compact request must be shorter ({} vs {} items)",
+        compact[1].items.len(),
+        compact[0].items.len()
+    );
+    assert!(
+        compact[1]
+            .items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "Fitted compact request must still have a standalone ToolResult, not one flattened user string: {:?}",
+        compact[1].items
+    );
+}
+
+#[tokio::test]
+async fn compact_response_with_tool_calls_is_not_executed() {
+    let marker = "compact-should-not-run";
+    let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c-bash",
+                    "bash",
+                    &format!(
+                        r#"{{"command":"touch {marker}","description":"must not run during compact"}}"#
+                    ),
+                )],
+            ),
+            completed_compact_summary("sum"),
+        ],
+        256_000,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    chat.push_indexed_user_message("only".into(), 1)
+        .await
+        .unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c1", "bash", "{}")],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c1", "out"))
+        .await
+        .unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compacted = timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    assert!(
+        !cwd.join(marker).exists(),
+        "summarizer tool_calls must not be executed"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(result) if result.tool_call_id == "c-bash"
+        )),
+        "tool_calls compact response must not write a history stub: {items:?}"
+    );
+    let compact = compact_requests(&probe);
+    assert!(
+        compact.len() >= 2,
+        "tool_calls-only response must be a transient retry, got {} compact submits",
+        compact.len()
+    );
+    for request in &compact {
+        assert_structured_compact_request(request);
+    }
 }
 
 #[tokio::test]

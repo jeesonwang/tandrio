@@ -4,10 +4,10 @@ use std::time::Instant;
 
 use chat::{
     assemble_compacted_history_with, drop_extra_compaction_reminders, drop_working_tail,
-    is_compactable, ChatError, CompactAssembleError, CompactAssembleOptions,
-    WORKING_TAIL_TOKEN_BUDGET,
+    fit_conversation_to_budget, is_compactable, prepare_compact_history, prepare_lossy_history,
+    ChatError, CompactAssembleError, CompactAssembleOptions, WORKING_TAIL_TOKEN_BUDGET,
 };
-use protocol::{ConversationItem, ConversationRequest, ProviderScope};
+use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::estimate_request_token_budget;
 use tokio_util::sync::CancellationToken;
 use tools::{
@@ -45,9 +45,7 @@ pub(crate) const AGENTS_MD_COMPACTION_PREFIX: &str =
 pub(crate) const RUNTIME_COMPACTION_PREFIX: &str = "Session state after compaction:";
 const MAX_RUNTIME_TASKS: usize = 20;
 const MAX_RUNTIME_FILES: usize = 32;
-pub(crate) const TOOL_OUTPUT_STUB: &str = "Output truncated for compaction";
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
-const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
 
 const SUMMARIZER_SYSTEM: &str = r#"Your task is to produce a faithful, concise summary of the conversation so far so that a successor assistant can continue the work after earlier turns are discarded. The successor will see the user's latest query plus this summary; it will not see tool calls or tool outputs.
@@ -158,10 +156,61 @@ fn estimate_candidate_request_tokens(
     estimate_request_token_budget(&request).input_tokens()
 }
 
-enum CompactLadder {
-    ToolStub,
-    Budget,
+#[derive(Clone, Copy)]
+enum CompactInputStage {
+    Verbatim,
+    Fitted,
     Lossy,
+}
+
+impl CompactInputStage {
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::Verbatim => Some(Self::Fitted),
+            Self::Fitted => Some(Self::Lossy),
+            Self::Lossy => None,
+        }
+    }
+}
+
+fn with_prompt(
+    mut history: Vec<ConversationItem>,
+    prompt: &ConversationItem,
+) -> Vec<ConversationItem> {
+    history.push(prompt.clone());
+    history
+}
+
+fn compact_stage_items(
+    stage: CompactInputStage,
+    history: &[ConversationItem],
+    prompt: &ConversationItem,
+    context_window: u64,
+) -> Vec<ConversationItem> {
+    match stage {
+        CompactInputStage::Verbatim => with_prompt(history.to_vec(), prompt),
+        CompactInputStage::Fitted => with_prompt(
+            fit_conversation_to_budget(history.to_vec(), compact_input_budget(context_window)),
+            prompt,
+        ),
+        CompactInputStage::Lossy => with_prompt(
+            fit_conversation_to_budget(
+                prepare_lossy_history(history.to_vec()),
+                context_window.saturating_mul(7) / 10,
+            ),
+            prompt,
+        ),
+    }
+}
+
+fn compact_summarizer_request(
+    provider_scope: &ProviderScope,
+    items: Vec<ConversationItem>,
+    tools: Vec<protocol::ToolSpec>,
+) -> ConversationRequest {
+    let mut request = ConversationRequest::new(provider_scope.clone(), items, tools);
+    request.tool_choice = ToolChoice::None;
+    request
 }
 
 async fn compact_full_replace(
@@ -177,49 +226,46 @@ async fn compact_full_replace(
         return Ok(CompactOutcome::Cancelled);
     }
     let context_window = ctx.sampler.context_window();
-    let base_budget = compact_input_budget(context_window);
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let mut working = items.clone();
+    let history = prepare_compact_history(items.clone());
+    let prompt = ConversationItem::user(build_summarizer_prompt(focus));
+    let tool_defs = tools.definitions();
     let mut last_error: Option<String> = None;
     let mut last_failure_was_overflow = false;
     let mut cleaned = None;
+    let mut stage = Some(CompactInputStage::Verbatim);
 
-    'stages: for stage in [
-        CompactLadder::ToolStub,
-        CompactLadder::Budget,
-        CompactLadder::Lossy,
-    ] {
-        let mut budget_steps = COMPACT_INPUT_STEPS.into_iter();
-        let mut divisor = budget_steps.next().expect("nonempty compact budgets");
+    'stages: while let Some(current) = stage {
+        if cancel.is_cancelled() {
+            return Ok(CompactOutcome::Cancelled);
+        }
+        let request_items = compact_stage_items(current, &history, &prompt, context_window);
+        let request =
+            compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
+        if estimate_request_token_budget(&request).input_tokens() > context_window {
+            last_failure_was_overflow = true;
+            stage = current.next();
+            if stage.is_none() {
+                return Ok(CompactOutcome::Failed {
+                    message: last_error.unwrap_or_else(|| {
+                        "compaction failed: compact input exceeds context window".into()
+                    }),
+                    kind: CompactFailKind::Size,
+                });
+            }
+            continue;
+        }
+
         let mut attempt = 0;
         while attempt < MAX_SUMMARY_ATTEMPTS {
             attempt += 1;
             if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
             }
-            let user_text = match stage {
-                CompactLadder::ToolStub => {
-                    let max_bytes = (base_budget.saturating_mul(4).min(usize::MAX as u64)) as usize;
-                    stub_oldest_tool_results(&mut working, max_bytes);
-                    flattened_text(&working)
-                }
-                CompactLadder::Budget => format_prefix(&working, base_budget / divisor),
-                CompactLadder::Lossy => {
-                    format_prefix(&lossy_copy(&working), base_budget.saturating_mul(7) / 10)
-                }
-            };
-            let request = ConversationRequest::new(
-                ctx.provider_scope.clone(),
-                vec![
-                    ConversationItem::system(build_summarizer_system(focus)),
-                    ConversationItem::user(user_text),
-                ],
-                vec![],
-            );
             let request_id = uuid::Uuid::now_v7().to_string();
-            let current =
+            let current_guard =
                 CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
-            ctx.sampler.submit(request_id.clone(), request);
+            ctx.sampler.submit(request_id.clone(), request.clone());
             let sampled = drain_sample(
                 ctx.sampler.clone(),
                 ctx.sampler_events.clone(),
@@ -228,7 +274,7 @@ async fn compact_full_replace(
                 &request_id,
             )
             .await;
-            drop(current);
+            drop(current_guard);
             match sampled {
                 SampleOut::Outcome(TurnOutcome::Cancelled)
                 | SampleOut::Error(sampler::SamplingError::Cancelled) => {
@@ -236,17 +282,16 @@ async fn compact_full_replace(
                 }
                 SampleOut::Error(error) if error.is_context_overflow_hint() => {
                     last_error = Some(error.to_string());
-                    if matches!(stage, CompactLadder::Budget) {
-                        if let Some(next_divisor) = budget_steps.next() {
-                            divisor = next_divisor;
-                            attempt = 0;
-                            continue;
-                        }
-                    }
                     last_failure_was_overflow = true;
                     break;
                 }
                 SampleOut::Response(response) => {
+                    if !response.tool_calls().is_empty() {
+                        last_error = Some("compaction failed: empty summary".into());
+                        last_failure_was_overflow = false;
+                        tokio::time::sleep(compact_retry_delay()).await;
+                        continue;
+                    }
                     let text = response.text();
                     if text.is_empty() || is_degenerate_summary(&text) {
                         last_error = Some("compaction failed: empty summary".into());
@@ -274,6 +319,7 @@ async fn compact_full_replace(
                 }
             }
         }
+        stage = current.next();
     }
 
     if cancel.is_cancelled() {
@@ -521,65 +567,6 @@ fn compact_retry_delay() -> std::time::Duration {
     }
 }
 
-fn format_prefix(prefix: &[ConversationItem], max_tokens: u64) -> String {
-    let max_bytes = max_tokens.saturating_mul(4).min(usize::MAX as u64) as usize;
-    let pairs: Vec<(&ConversationItem, String)> = prefix
-        .iter()
-        .filter_map(|item| format_item(item).map(|text| (item, text)))
-        .collect();
-    if max_bytes == 0 || pairs.is_empty() {
-        return String::new();
-    }
-
-    let mut remaining = max_bytes;
-    let mut start = pairs.len();
-    for index in (0..pairs.len()).rev() {
-        let separator = usize::from(start < pairs.len());
-        let cost = pairs[index].1.len().saturating_add(separator);
-        if cost > remaining {
-            break;
-        }
-        remaining -= cost;
-        start = index;
-    }
-
-    // Do not start the summary on an orphaned tool result.
-    while start < pairs.len() && matches!(pairs[start].0, ConversationItem::ToolResult(_)) {
-        start += 1;
-    }
-    if start < pairs.len() {
-        return pairs[start..]
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
-    // If nothing fits, keep a byte-capped tail with its assistant owner.
-    let mut fallback_start = pairs.len() - 1;
-    if matches!(
-        pairs.last().map(|(item, _)| *item),
-        Some(ConversationItem::ToolResult(_))
-    ) {
-        while fallback_start > 0
-            && matches!(pairs[fallback_start].0, ConversationItem::ToolResult(_))
-        {
-            fallback_start -= 1;
-        }
-        if !matches!(pairs[fallback_start].0, ConversationItem::Assistant(_)) {
-            fallback_start = pairs.len() - 1;
-        }
-    }
-    truncate_utf8_bytes(
-        &pairs[fallback_start..]
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        max_bytes,
-    )
-}
-
 fn compact_input_budget(context_window: u64) -> u64 {
     context_window
         .saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS)
@@ -596,56 +583,7 @@ pub(crate) fn should_auto_compact(
             >= context_window.saturating_mul(u64::from(threshold_percent))
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
-}
-
-fn format_item(item: &ConversationItem) -> Option<String> {
-    if item.is_environment_context() {
-        return None;
-    }
-    match item {
-        ConversationItem::System(s) => Some(format!("System: {}", s.content)),
-        ConversationItem::User(u) => Some(format!("User: {}", u.content)),
-        ConversationItem::Assistant(a) => {
-            let mut text = format!("Assistant: {}", a.content);
-            for call in &a.tool_calls {
-                text.push_str(&format!(
-                    "\nTool call {} {}: {}",
-                    call.id, call.name, call.arguments
-                ));
-            }
-            Some(text)
-        }
-        ConversationItem::ToolResult(t) => {
-            Some(format!("Tool result {}: {}", t.tool_call_id, t.content))
-        }
-        ConversationItem::SystemReminder(r) => Some(format!("Reminder: {}", r.content)),
-        ConversationItem::Reasoning(r) => {
-            Some(match r.text.as_deref().filter(|text| !text.is_empty()) {
-                Some(text) => format!("[reasoning] {text}"),
-                None => "[reasoning]".to_string(),
-            })
-        }
-        ConversationItem::BackendToolCall(b) => Some(
-            b.summary
-                .as_deref()
-                .filter(|summary| !summary.is_empty())
-                .unwrap_or(b.name.as_str())
-                .to_string(),
-        ),
-        ConversationItem::SessionMeta(_) => None,
-    }
-}
-
-pub(crate) fn build_summarizer_system(focus: Option<&str>) -> String {
+pub(crate) fn build_summarizer_prompt(focus: Option<&str>) -> String {
     match focus {
         Some(focus) if !focus.is_empty() => format!(
             "{SUMMARIZER_SYSTEM}\n\n**User-provided context for this compaction:**\n{focus}\n\nIncorporate this context into the relevant sections."
@@ -704,53 +642,6 @@ pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
     format_compact_summary(raw).chars().count() < MIN_SUMMARY_SEED_CHARS
 }
 
-fn flattened_text(items: &[ConversationItem]) -> String {
-    items
-        .iter()
-        .filter_map(format_item)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn stub_oldest_tool_results(items: &mut [ConversationItem], max_bytes: usize) {
-    loop {
-        if flattened_text(items).len() <= max_bytes {
-            return;
-        }
-        match items.iter().position(|item| {
-            matches!(
-                item,
-                ConversationItem::ToolResult(result) if result.content != TOOL_OUTPUT_STUB
-            )
-        }) {
-            Some(index) => {
-                if let ConversationItem::ToolResult(result) = &mut items[index] {
-                    result.content = TOOL_OUTPUT_STUB.to_string();
-                }
-            }
-            None => return,
-        }
-    }
-}
-
-fn lossy_copy(items: &[ConversationItem]) -> Vec<ConversationItem> {
-    let mut copied = items.to_vec();
-    for item in &mut copied {
-        match item {
-            ConversationItem::ToolResult(result) => {
-                result.content = TOOL_OUTPUT_STUB.to_string();
-            }
-            ConversationItem::Assistant(assistant) => {
-                for call in &mut assistant.tool_calls {
-                    call.arguments = "{}".to_string();
-                }
-            }
-            _ => {}
-        }
-    }
-    copied
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -790,70 +681,6 @@ mod tests {
     }
 
     #[test]
-    fn fitted_prefix_keeps_recent_items_instead_of_large_oldest_item() {
-        let prefix = vec![
-            ConversationItem::user("x".repeat(1_000)),
-            ConversationItem::assistant("recent decision", vec![]),
-        ];
-
-        let formatted = format_prefix(&prefix, 8);
-
-        assert_eq!(formatted, "Assistant: recent decision");
-        assert!(!formatted.contains(&"x".repeat(32)));
-    }
-
-    #[test]
-    fn fitted_prefix_uses_utf8_bytes_for_token_budget() {
-        let prefix = vec![ConversationItem::user("中".repeat(100))];
-
-        let formatted = format_prefix(&prefix, 10);
-
-        assert!(formatted.len() <= 40);
-        assert!(formatted.is_char_boundary(formatted.len()));
-    }
-
-    #[test]
-    fn fitted_prefix_drops_orphaned_tool_results() {
-        let prefix = vec![
-            ConversationItem::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "call-1".into(),
-                    name: "bash".into(),
-                    arguments: "{}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("call-1", "short result"),
-            ConversationItem::assistant("final", vec![]),
-        ];
-
-        let formatted = format_prefix(&prefix, 7);
-
-        assert_eq!(formatted, "Assistant: final");
-    }
-
-    #[test]
-    fn fitted_prefix_keeps_tool_owner_when_tail_is_a_result() {
-        let prefix = vec![
-            ConversationItem::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "call-1".into(),
-                    name: "bash".into(),
-                    arguments: "{}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("call-1", "short result"),
-        ];
-
-        let formatted = format_prefix(&prefix, 9);
-
-        assert!(formatted.starts_with("Assistant:"));
-        assert!(!formatted.starts_with("Tool result"));
-        assert!(formatted.len() <= 36);
-    }
-
-    #[test]
     fn compact_budget_uses_fixed_summary_reserve() {
         assert_eq!(compact_input_budget(256_000), 223_232);
         assert_eq!(compact_input_budget(32_768), 1);
@@ -863,53 +690,6 @@ mod tests {
     fn auto_compact_threshold_does_not_round_down_small_windows() {
         assert!(!should_auto_compact(1, 3, 50));
         assert!(should_auto_compact(2, 3, 50));
-    }
-
-    #[test]
-    fn format_omits_session_meta_title() {
-        let title = "Fix picker wrap";
-        let meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
-            title: Some(title.into()),
-            manual: true,
-        });
-        assert!(format_item(&meta).is_none());
-
-        let items = vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user("hi"),
-            meta,
-            ConversationItem::assistant("ok", vec![]),
-        ];
-        let text = flattened_text(&items);
-        assert!(!text.contains(title));
-        assert_eq!(text, "System: sys\nUser: hi\nAssistant: ok");
-        let formatted = format_prefix(&items, 10_000);
-        assert!(!formatted.contains(title));
-        assert_eq!(formatted, "System: sys\nUser: hi\nAssistant: ok");
-    }
-
-    #[test]
-    fn format_omits_environment_context() {
-        let env = ConversationItem::user(format!(
-            "{}\n<cwd>/repo</cwd>\n{}",
-            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
-            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
-        ));
-        assert!(format_item(&env).is_none());
-
-        let items = vec![
-            ConversationItem::system("sys"),
-            env,
-            ConversationItem::user("hi"),
-            ConversationItem::assistant("ok", vec![]),
-        ];
-        let text = flattened_text(&items);
-        assert!(!text.contains(protocol::ENVIRONMENT_CONTEXT_OPEN_TAG));
-        assert!(!text.contains("<cwd>"));
-        assert_eq!(text, "System: sys\nUser: hi\nAssistant: ok");
-        let formatted = format_prefix(&items, 10_000);
-        assert!(!formatted.contains(protocol::ENVIRONMENT_CONTEXT_OPEN_TAG));
-        assert_eq!(formatted, "System: sys\nUser: hi\nAssistant: ok");
     }
 
     #[test]
@@ -940,60 +720,6 @@ mod tests {
         assert!(items[1].is_environment_context());
         assert!(matches!(&items[2], ConversationItem::SessionMeta(_)));
         assert!(matches!(&items[3], ConversationItem::User(u) if u.content == "last"));
-    }
-
-    #[test]
-    fn format_reasoning_uses_marker_and_omits_encrypted() {
-        let item = ConversationItem::Reasoning(protocol::ReasoningItem {
-            scope: protocol::ProviderScope::new(
-                protocol::ApiBackend::Messages,
-                "anthropic",
-                "claude-test",
-            ),
-            text: Some("visible thought".into()),
-            encrypted: Some("secret-enc".into()),
-            id: None,
-            raw: None,
-        });
-        let formatted = format_item(&item).expect("reasoning is formatted");
-        assert!(formatted.contains("[reasoning]"));
-        assert!(formatted.contains("visible thought"));
-        assert!(!formatted.contains("secret-enc"));
-    }
-
-    #[test]
-    fn format_backend_tool_prefers_summary_then_name() {
-        let with_summary = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
-            scope: protocol::ProviderScope::new(
-                protocol::ApiBackend::Responses,
-                "openai",
-                "gpt-test",
-            ),
-            id: "ws_1".into(),
-            name: "web_search_call".into(),
-            raw: protocol::ProviderRawItem::new(
-                r#"{"type":"web_search_call","secret":"raw-sentinel"}"#.to_string(),
-            )
-            .unwrap(),
-            summary: Some("searched rust".into()),
-        });
-        let formatted = format_item(&with_summary).expect("backend tool is formatted");
-        assert_eq!(formatted, "searched rust");
-        assert!(!formatted.contains("raw-sentinel"));
-
-        let name_only = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
-            scope: protocol::ProviderScope::new(
-                protocol::ApiBackend::Responses,
-                "openai",
-                "gpt-test",
-            ),
-            id: "ws_2".into(),
-            name: "web_search_call".into(),
-            raw: protocol::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.to_string())
-                .unwrap(),
-            summary: None,
-        });
-        assert_eq!(format_item(&name_only).as_deref(), Some("web_search_call"));
     }
 
     #[test]
@@ -1099,12 +825,12 @@ mod tests {
     }
 
     #[test]
-    fn summarizer_system_contains_five_sections_and_optional_focus() {
-        let base = build_summarizer_system(None);
+    fn summarizer_prompt_contains_five_sections_and_optional_focus() {
+        let base = build_summarizer_prompt(None);
         assert!(base.contains("1. Primary Request and Intent"));
         assert!(base.contains("4. All User Messages"));
         assert!(!base.contains("User-provided context for this compaction"));
-        let focused = build_summarizer_system(Some("关注 auth"));
+        let focused = build_summarizer_prompt(Some("关注 auth"));
         assert!(focused.contains("关注 auth"));
         assert!(focused.contains("**User-provided context for this compaction:**"));
     }
@@ -1137,67 +863,6 @@ mod tests {
         assert!(is_degenerate_summary("<summary>ok</summary>"));
         let long = "x".repeat(MIN_SUMMARY_SEED_CHARS);
         assert!(!is_degenerate_summary(&long));
-    }
-
-    #[test]
-    fn stub_oldest_tools_shrinks_from_the_front() {
-        let mut items = vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user("u"),
-            ConversationItem::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "old".into(),
-                    name: "bash".into(),
-                    arguments: "{}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("old", "Y".repeat(200)),
-            ConversationItem::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "new".into(),
-                    name: "bash".into(),
-                    arguments: "{}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("new", "Z".repeat(200)),
-        ];
-        let before = flattened_text(&items).len();
-        stub_oldest_tool_results(&mut items, before / 2);
-        assert!(matches!(
-            &items[3],
-            ConversationItem::ToolResult(t) if t.content == TOOL_OUTPUT_STUB
-        ));
-        assert!(flattened_text(&items).len() < before);
-    }
-
-    #[test]
-    fn lossy_copy_stubs_all_tool_io_and_keeps_user_text() {
-        let items = vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user("keep me"),
-            ConversationItem::assistant(
-                "said",
-                vec![protocol::ToolCall {
-                    id: "c".into(),
-                    name: "bash".into(),
-                    arguments: "{\"cmd\":\"secret\"}".into(),
-                }],
-            ),
-            ConversationItem::tool_result("c", "huge output"),
-        ];
-        let lossy = lossy_copy(&items);
-        assert!(matches!(&lossy[1], ConversationItem::User(u) if u.content == "keep me"));
-        assert!(matches!(
-            &lossy[2],
-            ConversationItem::Assistant(a)
-                if a.content == "said" && a.tool_calls[0].arguments == "{}"
-        ));
-        assert!(matches!(
-            &lossy[3],
-            ConversationItem::ToolResult(t) if t.content == TOOL_OUTPUT_STUB
-        ));
     }
 
     fn completed_text(text: &str) -> ScriptedResponse {
@@ -1340,20 +1005,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn overflow_reaches_quarter_budget_before_failing() {
+    async fn overflow_demotes_verbatim_and_retries_fitted() {
         let dir = tempfile::tempdir().unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
             .await
             .unwrap();
-        let mut scripts: Vec<_> = (0..3)
-            .map(|_| {
-                ScriptedResponse::Events(vec![SamplingEvent::Error {
-                    request_id: String::new(),
-                    error: context_overflow_error(),
-                }])
-            })
-            .collect();
-        scripts.push(completed_text(&"valid summary ".repeat(50)));
+        let scripts = vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: context_overflow_error(),
+            }]),
+            completed_text(&"valid summary ".repeat(50)),
+        ];
         let (sampler, probe) = scripted_handle(scripts);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
@@ -1373,7 +1036,25 @@ mod tests {
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
             Ok(true)
         );
-        assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+        let compact: Vec<_> = probe
+            .captured_requests()
+            .into_iter()
+            .filter(|request| request.tool_choice == protocol::ToolChoice::None)
+            .collect();
+        assert_eq!(compact.len(), 2);
+        for request in &compact {
+            assert!(!request.tools.is_empty());
+            assert!(matches!(
+                request.items.first(),
+                Some(ConversationItem::System(s)) if s.content == "sys"
+            ));
+            assert!(matches!(
+                request.items.last(),
+                Some(ConversationItem::User(u))
+                    if u.content.contains("1. Primary Request and Intent")
+            ));
+        }
         let items = chat.items().await.unwrap();
         assert!(items[1].is_environment_context());
         assert!(items.iter().any(|item| matches!(
@@ -1396,24 +1077,8 @@ mod tests {
         let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
             .await
             .unwrap();
-        let overflow_event = || {
-            ScriptedResponse::Events(vec![SamplingEvent::Error {
-                request_id: String::new(),
-                error: context_overflow_error(),
-            }])
-        };
-        let (sampler, probe) = scripted_handle_with_limits(
-            vec![
-                overflow_event(),
-                overflow_event(),
-                overflow_event(),
-                overflow_event(),
-                overflow_event(),
-                completed_text("after fail"),
-            ],
-            64,
-            8,
-        );
+        let (sampler, probe) =
+            scripted_handle_with_limits(vec![completed_text("after fail")], 64, 8);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
             AgentDefinition::builtin(),
@@ -1443,7 +1108,7 @@ mod tests {
             item,
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
-        assert_eq!(probe.submits.load(Ordering::SeqCst), 6);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

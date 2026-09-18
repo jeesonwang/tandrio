@@ -1420,7 +1420,7 @@ mod tests {
                     completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
-                64,
+                3000,
                 8,
             );
             let handle = AgentHost::new_session_with_handles(
@@ -1448,7 +1448,7 @@ mod tests {
                 None
             );
 
-            seed_user_turns(&chat, 5, &"x".repeat(400)).await;
+            seed_user_turns(&chat, 5, &"x".repeat(800)).await;
 
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {
