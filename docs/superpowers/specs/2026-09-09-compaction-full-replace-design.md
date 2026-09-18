@@ -1,7 +1,7 @@
 # nanobuild 压缩改为 full-replace
 
 日期：2026-09-09
-状态：已审阅，已实现
+状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。
 范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。
 取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。
 参考：grok-build `xai-grok-compaction::code_compaction`；Codex `codex-rs/core/src/compact.rs`。
@@ -31,15 +31,15 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 - two-pass prefire、`compaction/segment_*.md`、compaction checkpoint 文件、跨 compact 的 rewind replay
 - 专用 compaction 模型；summarizer 携带会话 tools 做 KV cache
 - 改变 TUI transcript 回放（压缩仍只改模型上下文，滚动区不删旧卡片）
-- 改变 rewind 协议：被压掉的旧 User 仍从 live history 消失，target 缺失则拒绝
-- 改变自动阈值百分比（仍是 85%）和「每条 Prompt 最多 compact 一次」
+- 改变自动阈值百分比（仍是 85%）
+- 闸门次数、Turn/Sticky suppress、骨架拟合：见 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md)（不再以「每 Prompt 一次」为防循环合同；跨压 rewind 走 sidecar，见下文 Rewind 节）
 
 ## 关键决策
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | 替换策略 | full-replace，丢掉全部 assistant / tool / reasoning / 旧 User | grok-build 与 Codex 都丢掉 tool 原文；nanobuild 的痛点是单轮 tool dump，留 tail 压不下去 |
-| 骨架 | `[System, last User, SystemReminder]` | grok-build 的 `last_user_query + summary`；nanobuild 没有独立 user_info item，AGENTS.md 仍走 `on_agents_md_compaction()` 下一轮再注入 |
+| 骨架 | `[System, last User, ≤16k working tail, continuation, 可选 AGENTS/runtime reminder]` | grok-build 的 last_user + summary；nanobuild 另留本轮 working tail，并把 AGENTS/runtime 写进骨架（启动链 AGENTS 仍在 System） |
 | 摘要载体 | 继续 `SystemReminder`，加 continuation 前缀 | 不学 Codex 把摘要伪装成 user；与 stationarity nudge 同一 item 类型 |
 | 可压判定 | 存在 droppable item，而不是 User 条数 ≥ 3 | 一轮 tool 会话必须能压；已是骨架则 `nothing to compact` |
 | Droppable | 非最后一条的 `User`，以及任何 `Assistant` / `ToolResult` / `Reasoning` / `BackendToolCall` | 单独的旧摘要 / AGENTS / stationarity reminder 不构成「有东西可压」，避免对骨架反复摘要 |
@@ -48,8 +48,7 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 | Summarizer | 当前会话模型，**无工具** | 不抄 grok-build 为 cache 带 tools；本地模型更稳 |
 | Prompt | 精简版 grok-build 结构化 5 节 | 编码续做需要文件路径和全部用户消息；不要求几千字 dump |
 | 失败 | 清洗后 &lt; 500 字当瞬时失败，最多 3 次；仍失败不写历史 | 取代 2026-08-19 的 stub 成功路径 |
-| 超限 | 每条 Prompt 最多成功 compact **1** 次再采样 | 保持现合同，防止死循环。不学 Codex「采样超窗直接失败」 |
-| 自动失败抑制 | 确定性失败后本轮不再 auto；手动不受限 | grok-build suppress；避免 85% 门槛上反复打满失败的 summarizer |
+| 超限 / 自动失败抑制 | 见 2026-09-18：Auto 每 Prompt 至多 1 次，总成功 ≤ 2，Hard/413 可再压，Turn/Sticky | 旧「每 Prompt 一次 + 本轮 bool」已被门闩拆开后的闸门取代 |
 | 输入降级 | stub 大 tool → 缩预算 → lossy 全 stub tool I/O | Codex 先削 tool，grok-build 再 fitted/lossy；切点不拆 tool 对 |
 | transcript | 不回放、不删滚动区 | 与现行 TUI 合同一致 |
 | token | 成功后 `reseed_after_compaction` | 已有，保持 |
@@ -134,13 +133,9 @@ TUI 仍把 `CompactionCompleted` 渲染成 `Context compacted: X → Y tokens`�
 
 斜杠浮层 help 改为 `Compact conversation [focus]`，tab 仍 `/compact`。`/help` 写明可选焦点会进入摘要指令。
 
-**自动。** turn loop 在每次采样前，若本 Prompt 尚未成功 compact，且 `should_auto_compact(estimated_input, window, 85)`，则跑同一 `compact_chat`。`NothingToCompact` 不置 `compacted` 标志。确定性失败置本轮 `auto_compact_suppressed`，本 Prompt 内不再因 85% 触发；overflow 恢复不受这张票限制（仍受「每 Prompt 一次成功 compact」限制）。
+**自动 / Overflow / 每 Prompt 成功次数与 suppress。** 旧「每条 Prompt 最多成功 compact 一次」与「确定性失败置本轮 `auto_compact_suppressed`」已废止。现行合同：Auto 每 Prompt 至多一次；Hard（估计 > 整窗）与 413 兜底可再压；同 Prompt 总成功 ≤ 2 且第二次须有进展；Turn / Sticky 会话级 suppress。详见 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md)。
 
-**Overflow。** `SamplingError` 且 `is_context_overflow_hint()`，且本 Prompt 尚未成功 compact：跑一次；成功则 `continue` 再采样；`NothingToCompact` / 摘要失败则返回原来的超限错误。
-
-每条 Prompt 最多 **成功** compact 一次。取消（`CompactOutcome::Cancelled`）结束 turn，不消耗「成功」票，也不 suppress。
-
-Ctrl-C 在 compact 进行中：现有 mailbox `Cancel` → cancel token → `compact cancelled`。不 suppress。
+取消（`CompactOutcome::Cancelled`）结束 turn，不消耗「成功」票，也不 suppress。Ctrl-C 在 compact 进行中：现有 mailbox `Cancel` → cancel token → `compact cancelled`。不 suppress。
 
 ### 摘要生成
 
@@ -205,8 +200,7 @@ Incorporate this context into the relevant sections.
 清洗后字符数 `< 500`（`MIN_SUMMARY_SEED_CHARS`）视为瞬时失败，重试。三次仍退化或空：
 
 - 手动：`respond_to` 回 `Err`，TUI `SystemKind::Error`，历史不变
-- auto：历史不变，本轮 suppress auto，继续用未压缩历史采样
-- overflow：历史不变，返回原来的超限错误
+- auto / overflow：历史不变；Transient → Turn suppress，Size → Sticky（见 2026-09-18）；继续用未压缩历史采样或退回原超限错误
 
 删除 `COMPACT_STUB`。禁止把 `"Earlier turns were dropped after a context overflow."` 写进 history。
 
@@ -237,7 +231,7 @@ Incorporate this context into the relevant sections.
 | `crates/nanobuild-shell/src/session/compact.rs` | full-replace 编排、结构化 prompt、清洗、阶梯、去掉 `COMPACT_KEEP_USER_TURNS` 与 `COMPACT_STUB`；`compact_chat` 接受 `focus: Option<&str>` |
 | `crates/nanobuild-shell/src/session/commands.rs` | `Compact { focus: Option<String>, respond_to }` |
 | `crates/nanobuild-shell/src/session/actor.rs` | 传入 focus；busy 时第二次 Compact 仍拒 |
-| `crates/nanobuild-shell/src/session/turn.rs` | auto/overflow 调 `compact_chat(..., None)`；确定性 auto 失败 suppress |
+| `crates/nanobuild-shell/src/session/turn.rs` | auto/overflow 调 `compact_chat(..., None)`；闸门与 suppress 见 2026-09-18 |
 | `crates/nanobuild/src/input.rs` | `SlashCommand::Compact { focus: Option<String> }` |
 | `crates/nanobuild/src/session_ui.rs` | 把 focus 送进 command |
 | `crates/nanobuild/src/tui/slash.rs` | help 文案 |
@@ -259,8 +253,8 @@ Incorporate this context into the relevant sections.
 7. `/compact 关注 auth`：发给 summarizer 的 **system** 含 `关注 auth`，展平后的 user 对话文本不含这段指令包装。
 8. 清洗：带 `<summary>` 与 leading `<analysis>` 的模型输出，写入 reminder 的是 inner，且含 continuation 前缀。
 9. 退化：三次返回 `"ok"`（&lt; 500 字）→ 手动 `Err`，JSONL 仍是压缩前 items。此条做成 `--lib` 单测（需 3 阶 × 3 attempt = 9 次短响应）。成功 compact 的 scripted 摘要清洗后必须 ≥ 500 字。
-10. overflow：第一次采样超限，compact 成功，第二次采样成功；同一 Prompt 不得 compact 两次。overflow 后 summarizer 也失败：用三阶 overflow（不要单条 Transport），历史不变，退回原超限错误。
-11. auto 85%：用量跨过阈值且可压则 compact；骨架且仍超阈值则不 compact、不报错。auto Failed 后本 Prompt 抑制再 auto，改用未压缩历史采样。
+10. overflow / 闸门：413 救援仍可一次 compact 再采样；工具后再压、Auto 不重入、progress / Sticky 等见 2026-09-18 测试合同。overflow 后 summarizer 也失败：用阶梯 overflow（不要单条 Transport），历史不变，退回原超限错误。
+11. auto 85%：用量跨过阈值且可压则 compact；拟合后请求估计 ≤ 窗口且未增长则不得立刻第二次 Auto。Failed 按 Turn/Sticky suppress（见 2026-09-18）。
 12. rewind：三轮后 compact，live `prompt_index` 只剩 `3`；rewind 历史仍含 `1/2/3`；rewind `2` 成功且 live 只剩 u1。
 
 现有依赖 `keep_user_turns=2` / `COMPACT_STUB` / prefix 非空 的测试一并改掉，不要留双语义。
