@@ -1,0 +1,280 @@
+# nanobuild follow-up：Queue 与 Steer
+
+日期：2026-09-19  
+状态：待审核  
+范围：Turn 进行中的 follow-up 默认排队；可持久化切到 Steer；Ctrl+Enter / Ctrl+O 在下一个安全点注入当前 turn（不取消）。修正排队时立刻 `echo_user` 的观感。  
+参考：Grok `FollowUpBehavior`（默认 queue）与 mid-turn interjection；本仓 `crates/shell/src/session/actor.rs`、`turn.rs`、`events.rs`；`crates/nanobuild/src/session_ui/commands.rs`、`tui/overlays/queue.rs`。  
+姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`/queue` 卡、`e`/`d`/`j`/`k`、Send now、Ctrl+C 丢队）。本文改的是「Enter 进哪条通道、何时 echo、如何注入」；队列卡打开方式与 Send now 取消语义保持该文。  
+不抄：Grok 本地/服务双队列、combine follow-ups、ACP/leader、第一次排队教学 toast、设置弹窗、`<user_query>` 包装。
+
+## 1. 目标与架构
+
+**Goal：** Turn 还在跑时，用户可以排队下一条，也可以在不取消当前工具/采样的前提下把一句话注入本轮。默认 Queue。空闲发送不变。
+
+今日缺口：actor 已 FIFO 排队到 turn 结束，但 `handle_line` 立刻 `echo_user`，看起来像已经发出去；没有安全点注入（Grok/Codex Steer）。
+
+**两条通道，一条 FIFO：** 等待和注入不是两个 deque 再拼接，而是同一队列上的 `inject` 标记。否则 `j`/`k` 无法跨类重排，面板也做不到到达序。
+
+| 通道 | 何时进 | 何时出 | transcript |
+| --- | --- | --- | --- |
+| 等待（`inject == false`） | 运行中 + Queue 模式 + Enter | 当前 turn **整轮结束** 后 `start_next_queued`（已有） | 该条真正 `start_turn` 时才 `echo_user` |
+| 注入（`inject == true`） | Steer 模式 Enter，或 Ctrl+Enter / Ctrl+O | 当前 turn 的下一个安全点 | 注入写入成功时才 `echo_user` |
+
+空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。
+
+**组件**
+
+| 组件 | 职责 |
+| --- | --- |
+| TUI / session_ui | 运行中提交不乐观 echo；按设置和按键选择 `inject`；`/steer` 写配置 |
+| session actor | 一条 `queued`；`PromptQueueState` 含 `inject` 标记；注入槽与 turn worker 共享 |
+| `TurnCtx` | `Arc` 指向同一队列（或可抽 `inject == true` 的共享视图），worker 在安全点 `take` |
+| turn loop | 工具批次结束后、下一次 sample 前、本轮本来要 `Completed` 时注入，不 `cancel` |
+
+**明确不做**
+
+- 连续 follow-up 合并成一条 prompt
+- Steer 技能展开（中途 skill 默认只等待；见 §2）
+- 打断正在进行的 `drain_sample` / `execute_tool_calls` / `compact_chat`
+- CLI 旗标或 `NANOBUILD_*` 环境变量
+- 常驻 transcript 队列预览条（仍只走队列卡）
+
+## 2. 路由
+
+### 2.1 空闲
+
+没有 running turn：Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`。composer 清空。仍立刻 `echo_user`（与今日空闲路径相同）。
+
+### 2.2 Turn 正在跑，composer 有内容
+
+| 操作 | Queue 模式（默认） | Steer 模式 |
+| --- | --- | --- |
+| Enter | `inject == false`，等本轮结束后当下一轮 | `inject == true`，下一个安全点注入本轮 |
+| Ctrl+Enter / Ctrl+O | 强制 `inject == true` | 同样 `inject == true` |
+
+Composer 清空。transcript 先不画用户气泡。条目出现在队列面板；注入条目标 `steer`。
+
+`SessionCommand::Prompt` 增加 `inject: bool`。`SkillPrompt` 始终 `inject == false`（中途 skill 只等待；要注入走队列上的 `QueueSteer`，用 `original_input`）。actor **不读** `follow_up_behavior`；只接收这条标记。设置只活在 session_ui。
+
+### 2.3 Turn 正在跑，composer 为空
+
+| 操作 | 行为 |
+| --- | --- |
+| Enter | 不发送。队列卡已打开时，Enter 仍是 **Send now**（取消当前 turn，见队列卡 spec） |
+| Ctrl+Enter / Ctrl+O | `QueueSteer` 队列头；队列空则 noop |
+
+### 2.4 队列面板
+
+打开方式不变：`/queue` 或空输入 ↑。按键：
+
+| 键 | 行为 |
+| --- | --- |
+| `d` | 删除选中（等待或未写入的注入都从这一条队列拿走） |
+| `e` | 取回 composer（同上，未写入的注入一并撤回） |
+| `j` / `k` | 按到达序重排整队（等待与注入混排） |
+| Enter | Send now：取消 running，**不** `fail_queue`；选中条移到队头并作为**普通新 turn** 立刻开（无信封） |
+| Ctrl+Enter / Ctrl+O | `SessionCommand::QueueSteer { prompt_id }`：选中行 `inject = true`；已是注入则 noop |
+| Esc | 关卡 |
+
+面板顺序 = 到达顺序。`QueuedPromptView` 增加 `inject: bool`。行标记：`inject` 时标 `steer`；仅 skill 且未注入时标 `skill`。同时是 skill 又强制注入时只标 `steer`（注入走 `original_input` 原文，本轮不再 skill 展开）。
+
+### 2.5 FIFO 与插队
+
+- 强制 Steer 不把等待条目提前开成下一轮。
+- 它只把「这一条」标注入；其余 `inject == false` 仍等本轮（含注入后的续跑）全部结束。
+- 同一安全点抽出**当时所有** `inject == true` 的条目（穿过夹在中间的等待项），各写一组 reminder+User，然后 **一次** sample。不把正文合并。
+- Send now 仍是插队：取消当前 turn；未 `push_item` 的注入条按 §3.5 降回等待（无信封），选中条作为新 turn。其余等待条目保留。
+
+### 2.6 中途 skill
+
+`/skill` 与技能 slash 只进等待队列（`inject == false`）。Ctrl+Enter 打在技能行上：把 `original_input` 当普通文本注入，不在本轮做 skill 展开。
+
+### 2.7 Overlay
+
+权限卡、slash/@、其它 modal 吞掉 Ctrl+Enter / Ctrl+O，不触发注入。与今日 overlay 抢键一致。Ctrl+M 仍是 Enter（现有 TTY 测试），不能当 steer。
+
+### 2.8 `/steer`
+
+无参数开关：`queue` ↔ `steer`，写回 `follow_up_behavior`。带参数 → `InvalidUsage`，usage：`/steer`。
+
+已在队列里的条目不因切换而改 `inject`。之后新的 Enter 才跟新设置走。busy 时也可以切设置。
+
+## 3. 安全点与信封
+
+### 3.1 何时注入
+
+当前 sample 和当前工具批次都结束后再看注入槽。落在 `process_conversation_turn`：
+
+1. 工具批次 `Continue` 之后、下一次 sample 之前（含 compact 成功后回到 loop 顶）。
+2. 模型返回最终文本、本来要 `Completed` 时：助手文本照常落盘，**不要结束 turn**；注入后再 `continue` loop。
+
+**不注入：** `drain_sample` 流式中、`execute_tool_calls` 进行中（含权限卡等待）、`compact_chat` 进行中。这些期间只把条目标进队列，等下一个安全点。
+
+Loop 顶与 `Completed` 前各调一次取出逻辑。有货则写入再继续；没货才真正 `Completed`。
+
+### 3.2 写入对话
+
+nanobuild User 没有 `<user_query>` 包装，这里也不加。一次注入写两条：
+
+1. `SystemReminder`，内容固定为：
+
+   ```
+   The user sent a message while you were working:
+
+   Make sure to complete any unfinished tasks from previous turns.
+   ```
+
+2. `User`：composer **原文**（与普通 prompt 相同）。`prompt_index` = **当前 running turn** 的 index，不新开 rewind 槽。
+
+TUI 只 `echo_user(原文)`。Reminder 不画成用户气泡。
+
+常量放在 shell 会话代码里，不引入 Grok `xai-interjection-core`。
+
+### 3.3 Turn / rewind / compact
+
+- 仍是同一 `prompt_id` / running turn，不发 `TurnEnded`。
+- `/rewind` 仍回到这条原始 user 轮；steer 算这轮后半段。
+- 之后 compact 的「最后一条真实 User」变成这条 steer；原 prompt 可能进 working tail / rewind sidecar。接受。
+- 不增加 `max_turns`；steer 续跑不是新的 tool turn。stationarity 计数不变。
+
+### 3.4 @ 提及
+
+注入走与普通 prompt 相同的 `attach_mentions`（超限 / 二进制 / 拒绝仍 notice）。附件必须绑在**这条 steer User** 上。
+
+今日 `apply_current_user_attachments` 取「同一 `prompt_index` 的最后一条 User」。Steer 共用 index 会把原 turn 的附件贴到 steer 上。本功能必须改成按 User 身份绑定：
+
+- 开 turn 时的附件 → 第一条该 `prompt_index` 的 User
+- steer 的附件 → 对应那条 steer User
+
+这是本 spec 的一部分，不是跟进项。
+
+### 3.5 取消与失败
+
+| 操作 | 尚未 `push_item` 的注入条 |
+| --- | --- |
+| Ctrl+C（`drop_queue=true`） | 与等待队列一起 `Cancelled` |
+| Send now / 只取消 running | **不丢**：清 `inject`，留在队列（Send now 选中条按队列卡 spec 移到队头）；随后当普通 prompt 开新 turn，无信封 |
+| 本轮正常 Completed（注入槽已抽空） | 等待队列照旧 `start_next_queued` |
+| `/new`、`/exit`、Shutdown | 未写入的等待 + 注入随会话丢掉 |
+
+`push_item` 一旦成功，这条 User 已进对话；之后 cancel 只停后续 sample/工具，不撤回。
+
+Reminder 或 User 落盘失败：与今日 user persist 失败相同，turn `Error`。尚未写出的条目按「只取消 running」处理（回等待、无信封）。
+
+## 4. 设置、slash、快捷键、chrome
+
+### 4.1 配置
+
+`~/.nanobuild/config.toml` 顶层：
+
+```toml
+follow_up_behavior = "queue"   # 默认；或 "steer"
+```
+
+缺省或非法值 → `queue`。不新增 CLI / 环境变量。
+
+`/steer` 用 `toml_edit` + `write_config_atomic`（与 `write_skills_disabled` 相同：只改这一项，其余 TOML 不动）。文件不存在则创建只含该项的文档。
+
+进程内 `follow_up_behavior` 存在 session_ui，启动时从配置加载。
+
+### 4.2 `/steer`
+
+| 输入 | 结果 |
+| --- | --- |
+| `/steer` | 切换并写盘；toast |
+| `/steer` 带参数 | `InvalidUsage`，usage：`/steer` |
+
+Toast（`ephemeral_info`，不进 scrollback System 行）：
+
+- 打开：`steer on · inject follow-ups mid-turn`
+- 关闭：`steer off · queue until turn ends`
+
+斜杠表：`/queue` 之后、`/exit` 之前。help：`Toggle mid-turn queue vs steer`。tab：`/steer `（与其它无参命令一样带尾空格，overlay 因空格关闭）。
+
+### 4.3 快捷键
+
+| 键 | 行为 |
+| --- | --- |
+| Enter | 空闲发送；运行中跟设置走 |
+| Ctrl+Enter、Ctrl+O | 空闲与 Enter 相同；运行中强制注入；空 composer 提升队头；队列卡提升选中行 |
+| Shift+Enter / Alt+Enter | 换行，不发送 |
+
+Help Keyboard：
+
+- 新增：`Ctrl+Enter / Ctrl+O` → `steer into current turn`
+- Enter 改为：`submit; queue or steer while turn running`
+
+### 4.4 Footer / 队列卡 / status / README
+
+Footer：`queued N` 照旧（N=0 不写）。仅 steer 模式加 `· steer`，例如 `grok-4 · default · steer · queued 2`。默认 Queue **不**写 `· queue`。窄宽度：现有压缩 footer，保留顺序为 model → permission → `steer` → `queued N`。
+
+队列卡 footer：
+
+- 正常：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc`
+- 窄：`Enter send · Ctrl+Enter steer · Esc close · ↑↓ · j/k · e · d`
+
+`/status` 增加一行 `follow-up`：`queue` 或 `steer`。
+
+README（中英）：turn 中 Enter 默认入等待队列且不立刻画用户气泡；`/steer` 切模式并写配置；Ctrl+Enter / Ctrl+O 注入当前 turn。队列卡按键表补 Ctrl+Enter steer。
+
+不做：第一次排队的 send-now 教学 toast；Grok 式设置弹窗。
+
+## 5. Echo 去重
+
+| 路径 | 何时 `echo_user` |
+| --- | --- |
+| 空闲提交 | `handle_line` 立刻 echo（今日行为） |
+| 运行中提交 | **不** echo |
+| 等待条被 `start_turn` | 事件（`prompt_id` + 原文）→ echo |
+| 注入 `push_item` 成功 | 事件（`prompt_id` + 原文）→ echo |
+
+TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画两次。`begin_turn`：空闲提交且当时不 busy 时与今日相同；等待条轮到时按现有「队列非空才开下一轮时钟」；注入不 `begin_turn`、不重置 worked 时钟。
+
+建议事件名（实现可合并，语义要有）：`PromptStarted { prompt_id, text }`（等待条开 turn）、`PromptSteered { prompt_id, text }`（注入成功）。`PromptQueueState` 仍广播整队（含 `inject`）。
+
+## 6. 边界
+
+- **busy：** `queued` 含注入条，`queue.busy()` 仍为真。`/compact`、`/rewind`、`/model`、skill enable 等继续拒绝。`/steer` 可在 busy 时切换。
+- **权限卡：** 工具批次未结束，不是安全点。Steer 只进队。权限键优先。
+- **Compact：** 压缩过程中不注入；压完 loop 顶再取。注入后的下一次 sample 走现有预采样闸。
+- **重复提交：** 一条不会既等待又注入。已 `inject` 的行再 Ctrl+Enter：noop。
+- **空白：** 与今日一样不发送。空 composer 的 Ctrl+Enter 只提升队头。
+- **Headless `-p`：** 单发，无中途第二句。配置仍可读。
+- **NullView：** 运行中提交不 echo；队列非空时 `/queue` 仍按到达序打印 `1. {preview}`（与今日相同，不另打 `steer` 标签）。无交互键。
+
+## 7. 测试
+
+### 7.1 Harness（`turn_loop` / compact / mentions）
+
+- 运行中普通 Enter：等 `Completed` 再开下一轮；当前 sample 的请求里没有第二句 User。
+- 工具批次结束后才注入；流式中和 tool 执行中不注入。
+- 无 tool 的最终回复：先落盘助手，再注入，再 sample，而不是立刻 `Completed`。
+- 同一安全点两条 steer：两条 User + 两条 reminder，一次 sample，正文不合并。
+- Ctrl+C `drop_queue`：等待 + 未写入注入都 `Cancelled`。
+- Send now：未写入的注入清标记留队；选中条无信封开新 turn。
+- 原 turn 的 `@` 仍附在第一条 User；steer 的 `@` 附在 steer User。
+- 注入后 compact：「最后一条真实 User」是 steer。
+
+### 7.2 TUI / session_ui / config
+
+- 运行中 Enter：不 `echo_user`，footer `queued N`，面板看得到。
+- 轮到 / 注入后才出现用户气泡。
+- `/steer` 写 `follow_up_behavior`、toast、footer `· steer`；再一次回到 queue；非法 toml 回落 `queue`；写回保留文件其它键。
+- Ctrl+Enter 与 Ctrl+O：有字进注入；空输入提升队头；面板提升选中行。
+- 权限 / slash / @ overlay 吞掉 Ctrl+Enter。
+- Help、队列 footer、`/status` 文案。
+- `mid_turn_can_submit` 仍为 true（运行中可提交，只是不 echo）。
+
+不测：combine follow-ups、leader/ACP、教学 toast。
+
+## 8. 实现落点（供后续 plan，不在本文展开任务切分）
+
+- `crates/nanobuild/src/config.rs`：读/写 `follow_up_behavior`
+- `crates/nanobuild/src/input.rs`、`tui/slash.rs`：`/steer`、Help
+- `crates/nanobuild/src/session_ui/commands.rs`：运行中不 echo、投递 `inject`、空 Ctrl+Enter 提升队头
+- `crates/nanobuild/src/tui/app.rs`、`overlays/queue.rs`、`render.rs`：键、footer、面板标记
+- `crates/shell/src/session/commands.rs`、`actor.rs`、`events.rs`：`Prompt.inject`、`QueueSteer`、队列广播、start/steer 事件
+- `crates/shell/src/session/turn.rs`、`mentions.rs`：安全点、信封、附件绑定
+- `README.md` / `README.zh-CN.md`
+
+现有队列卡 spec 的 Send now / Ctrl+C / `e`/`d`/`j`/`k` 仍然有效；本文覆盖「Enter 默认排队不 echo」和 Steer 注入。
