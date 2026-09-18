@@ -1,6 +1,7 @@
 mod actor;
 mod commands;
 mod compact;
+mod compact_policy;
 mod events;
 mod handle;
 mod mentions;
