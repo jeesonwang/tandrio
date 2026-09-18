@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chat::{
-    assemble_compacted_history_with, drop_extra_compaction_reminders, drop_working_tail,
-    fit_conversation_to_budget, is_compactable, prepare_compact_history, prepare_lossy_history,
-    ChatError, CompactAssembleError, CompactAssembleOptions, WORKING_TAIL_TOKEN_BUDGET,
+    assemble_compacted_history_with, drop_extra_compaction_reminders, estimate_items_tokens,
+    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, prepare_compact_history,
+    prepare_lossy_history, ChatError, CompactAssembleError, CompactAssembleOptions,
+    WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::estimate_request_token_budget;
@@ -364,10 +365,12 @@ async fn compact_full_replace(
     };
     ctx.chat.capture_rewind_history(&items).await?;
     let mut fitted = new_items;
-    if estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope)
-        > context_window
-    {
-        fitted = drop_working_tail(fitted);
+    let assembled_request_tokens =
+        estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
+    if assembled_request_tokens > context_window {
+        let item_budget = estimate_items_tokens(&fitted)
+            .saturating_sub(assembled_request_tokens.saturating_sub(context_window));
+        fitted = fit_skeleton_working_tail(fitted, item_budget);
     }
     if estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope)
         > context_window

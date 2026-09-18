@@ -1560,7 +1560,8 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 }
 
 #[tokio::test]
-async fn fit_drops_working_tail_when_assembled_exceeds_window() {
+async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
+    const TOOL_PAYLOAD: usize = 20_000;
     let (h, _, chat) =
         spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 3000).await;
     chat.push_indexed_user_message("only".into(), 1)
@@ -1573,9 +1574,12 @@ async fn fit_drops_working_tail_when_assembled_exceeds_window() {
     })
     .await
     .unwrap();
-    chat.push_item(ConversationItem::tool_result("c1", "x".repeat(20_000)))
-        .await
-        .unwrap();
+    chat.push_item(ConversationItem::tool_result(
+        "c1",
+        "x".repeat(TOOL_PAYLOAD),
+    ))
+    .await
+    .unwrap();
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Compact {
         focus: None,
@@ -1597,19 +1601,23 @@ async fn fit_drops_working_tail_when_assembled_exceeds_window() {
         ConversationItem::SystemReminder(r)
             if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
     )));
+    let live_tool = items.iter().find_map(|item| match item {
+        ConversationItem::ToolResult(result) if result.tool_call_id == "c1" => {
+            Some(result.content.as_str())
+        }
+        _ => None,
+    });
+    let has_truncated_marker = items.iter().any(|item| {
+        let text = match item {
+            ConversationItem::ToolResult(result) => result.content.as_str(),
+            ConversationItem::Assistant(assistant) => assistant.content.as_str(),
+            _ => return false,
+        };
+        text.contains("[... truncated ") && text.contains(" bytes ...]")
+    });
     assert!(
-        !items.iter().any(|item| matches!(
-            item,
-            ConversationItem::Assistant(a) if a.tool_calls.iter().any(|call| call.id == "c1")
-        )),
-        "fit must drop last-user Assistant from live history: {items:?}"
-    );
-    assert!(
-        !items.iter().any(|item| matches!(
-            item,
-            ConversationItem::ToolResult(result) if result.tool_call_id == "c1"
-        )),
-        "fit must drop last-user ToolResult from live history: {items:?}"
+        has_truncated_marker || live_tool.is_some_and(|content| content.len() < TOOL_PAYLOAD),
+        "fitted tail must be thinner than the 16k assembled tail: {items:?}"
     );
 
     let rewind = chat.rewind_history().await.unwrap();
