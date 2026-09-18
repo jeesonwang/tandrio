@@ -95,11 +95,15 @@ fn title_case_and_underscores_become_slugs() {
         "presentations"
     );
     assert_eq!(
-        parse_named("/skills/review/SKILL.md", "Review").unwrap().name,
+        parse_named("/skills/review/SKILL.md", "Review")
+            .unwrap()
+            .name,
         "review"
     );
     assert_eq!(
-        parse_named("/skills/review/SKILL.md", "re_view").unwrap().name,
+        parse_named("/skills/review/SKILL.md", "re_view")
+            .unwrap()
+            .name,
         "re-view"
     );
     assert_eq!(
@@ -156,10 +160,7 @@ fn missing_name_normalizes_directory() {
 fn both_candidates_invalid_keeps_raw_in_error() {
     let err = parse_named("/skills/スライド/SKILL.md", "日本語").unwrap_err();
     let message = err.to_string();
-    assert!(
-        matches!(err, SkillError::InvalidName(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, SkillError::InvalidName(_)), "{err:?}");
     assert!(message.contains("日本語"), "{message}");
     assert!(!message.contains("invalid skill name ''"), "{message}");
 }
@@ -209,7 +210,10 @@ fn normalize_skill_name_matches_grok() {
     assert_eq!(normalize_skill_name("my cool skill"), "my-cool-skill");
     assert_eq!(normalize_skill_name("My  Cool  Skill"), "my-cool-skill");
     assert_eq!(normalize_skill_name("re_view"), "re-view");
-    assert_eq!(normalize_skill_name("narrate_crash_video"), "narrate-crash-video");
+    assert_eq!(
+        normalize_skill_name("narrate_crash_video"),
+        "narrate-crash-video"
+    );
     assert_eq!(normalize_skill_name("no__double"), "no-double");
     assert_eq!(normalize_skill_name("_leading"), "leading");
     assert_eq!(normalize_skill_name("trailing_"), "trailing");

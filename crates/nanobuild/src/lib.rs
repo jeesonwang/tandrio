@@ -10,8 +10,8 @@ mod permission_ui;
 mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
-mod ui;
 mod tui;
+mod ui;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};

@@ -710,7 +710,8 @@ mod tests {
         assert!(
             preview
                 .iter()
-                .all(|line| line.speaker == TranscriptSpeaker::Assistant && !line.text.contains('\n')),
+                .all(|line| line.speaker == TranscriptSpeaker::Assistant
+                    && !line.text.contains('\n')),
             "{preview:?}"
         );
     }

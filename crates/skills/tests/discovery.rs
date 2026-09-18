@@ -697,5 +697,9 @@ fn title_case_name_is_cataloged_as_slug() {
         catalog.resolve("Presentations"),
         Err(SkillError::Disabled(_))
     ));
-    assert!(catalog.diagnostics().is_empty(), "{:?}", catalog.diagnostics());
+    assert!(
+        catalog.diagnostics().is_empty(),
+        "{:?}",
+        catalog.diagnostics()
+    );
 }

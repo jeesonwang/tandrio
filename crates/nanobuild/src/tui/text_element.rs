@@ -10,10 +10,7 @@ pub(crate) struct InputElement {
     pub end: usize,
 }
 
-pub(crate) fn element_on_cursor(
-    elements: &[InputElement],
-    cursor: usize,
-) -> Option<InputElement> {
+pub(crate) fn element_on_cursor(elements: &[InputElement], cursor: usize) -> Option<InputElement> {
     elements
         .iter()
         .copied()
@@ -56,11 +53,7 @@ pub(crate) fn shift_elements_insert(elements: &mut [InputElement], at: usize, le
     }
 }
 
-pub(crate) fn shift_elements_delete(
-    elements: &mut Vec<InputElement>,
-    start: usize,
-    end: usize,
-) {
+pub(crate) fn shift_elements_delete(elements: &mut Vec<InputElement>, start: usize, end: usize) {
     if end <= start {
         return;
     }
