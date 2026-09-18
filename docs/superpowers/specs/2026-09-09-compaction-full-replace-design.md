@@ -1,7 +1,7 @@
 # nanobuild 压缩改为 full-replace
 
 日期：2026-09-09
-状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。
+状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；Layer 2 结构化 verbatim / fitted / lossy 阶梯已落地（见本文「输入降级」与 2026-09-18 §2 / §5 / §8）。本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。
 范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。
 取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。
 参考：grok-build `xai-grok-compaction::code_compaction`；Codex `codex-rs/core/src/compact.rs`。
@@ -29,7 +29,7 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 - 远端 `/v1/responses/compact`、Codex v2 `CompactionTrigger`、token-budget「只换窗不摘要」
 - Grok chat 的 intra/inter 双管线、50% tail-keep、chunk DnC
 - two-pass prefire、`compaction/segment_*.md`、compaction checkpoint 文件、跨 compact 的 rewind replay
-- 专用 compaction 模型；summarizer 携带会话 tools 做 KV cache
+- 专用 compaction 模型；执行 summarizer 返回的 tool_calls（允许附带会话 ToolSpec + `tool_choice=none`）
 - 改变 TUI transcript 回放（压缩仍只改模型上下文，滚动区不删旧卡片）
 - 改变自动阈值百分比（仍是 85%）
 - 闸门次数、Turn/Sticky suppress、骨架拟合：见 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md)（不再以「每 Prompt 一次」为防循环合同；跨压 rewind 走 sidecar，见下文 Rewind 节）
@@ -44,12 +44,12 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 | 可压判定 | 存在 droppable item，而不是 User 条数 ≥ 3 | 一轮 tool 会话必须能压；已是骨架则 `nothing to compact` |
 | Droppable | 非最后一条的 `User`，以及任何 `Assistant` / `ToolResult` / `Reasoning` / `BackendToolCall` | 单独的旧摘要 / AGENTS / stationarity reminder 不构成「有东西可压」，避免对骨架反复摘要 |
 | 无最后 User | 骨架为 `[System, SystemReminder]` | 罕见（turn 总从 User 起）；与 grok-build `last_user_query: None` 一致 |
-| `/compact [焦点]` | `/compact` 后的剩余行作为可选焦点，拼进 summarizer 的 **system** prompt | grok-build / Codex 都支持；空则无焦点。焦点是指令不是对话，不放进展平后的 user 文本 |
-| Summarizer | 当前会话模型，**无工具** | 不抄 grok-build 为 cache 带 tools；本地模型更稳 |
-| Prompt | 精简版 grok-build 结构化 5 节 | 编码续做需要文件路径和全部用户消息；不要求几千字 dump |
+| `/compact [焦点]` | `/compact` 后的剩余行作为可选焦点，拼进 summarizer 末尾 **User** 的 5 节指令（非 system） | grok-build / Codex 都支持；空则无焦点。会话 System / AGENTS 保持原文；焦点是指令不是对话历史 |
+| Summarizer | 当前会话模型；附带会话 ToolSpec，`tool_choice = none`；永不执行返回的 tool_calls | tools 空则省略字段；与 live turn 同模型，不为 KV cache 专用带 tools |
+| Prompt | 精简版 grok-build 结构化 5 节（挂在末尾 User） | 编码续做需要文件路径和全部用户消息；不要求几千字 dump；不扩到 9 节 |
 | 失败 | 清洗后 &lt; 500 字当瞬时失败，最多 3 次；仍失败不写历史 | 取代 2026-08-19 的 stub 成功路径 |
 | 超限 / 自动失败抑制 | 见 2026-09-18：Auto 每 Prompt 至多 1 次，总成功 ≤ 2，Hard/413 可再压，Turn/Sticky | 旧「每 Prompt 一次 + 本轮 bool」已被门闩拆开后的闸门取代 |
-| 输入降级 | stub 大 tool → 缩预算 → lossy 全 stub tool I/O | Codex 先削 tool，grok-build 再 fitted/lossy；切点不拆 tool 对 |
+| 输入降级 | Verbatim → Fitted → Lossy 结构化 ConversationItem | 整请求估点已超窗则跳过该档采样；413 降档；不展平再按字节切 |
 | transcript | 不回放、不删滚动区 | 与现行 TUI 合同一致 |
 | token | 成功后 `reseed_after_compaction` | 已有，保持 |
 
@@ -139,13 +139,13 @@ TUI 仍把 `CompactionCompleted` 渲染成 `Context compacted: X → Y tokens`�
 
 ### 摘要生成
 
-一次无工具 `ConversationRequest`：
+一次结构化 `ConversationRequest`（不展平成单条 user 字符串）：
 
-- system = 下面结构化 prompt（焦点非空时追加焦点段）
-- user = 展平后的对话文本（含旧摘要、全部 User、assistant、tool）
-- tools = `[]`
+- items = `prepare_compact_history(live)`（丢掉 SessionMeta / env context User / Reasoning；截掉末尾无 ToolResult 配对的 dangling `tool_use` Assistant）+ 末尾一条 **User** = 下面 5 节指令（`focus` 非空时追加焦点段）
+- 会话 **System**（及其中 AGENTS）保持原文，排在 prepared history 前部；摘要指令 **不是** system
+- `tools` = 当前会话 ToolSpec；`tool_choice = none`（tools 空则省略该字段）。采样若返回非空 `tool_calls`，当作瞬时失败重试，**永不执行**
 
-结构化 prompt（固定字符串，实现里用常量，测试可断言关键节标题）：
+结构化 prompt（固定字符串，实现里用常量，测试可断言关键节标题；挂在末尾 User，不扩到 9 节）：
 
 ```
 Your task is to produce a faithful, concise summary of the conversation so far so that a successor assistant can continue the work after earlier turns are discarded. The successor will see the user's latest query plus this summary; it will not see tool calls or tool outputs.
@@ -172,21 +172,23 @@ Do NOT emit a separate analysis block. Do NOT call tools. Output the final summa
 Incorporate this context into the relevant sections.
 ```
 
-展平规则：复用并扩展现有 `format_item`（`System:` / `User:` / `Assistant:` + tool calls / `Tool result` / `Reminder:` / `[reasoning]`）。`BackendToolCall` 继续用 summary 否则 name。不把 encrypted reasoning 放进文本。
+`format_item` / 旧展平路径 **不再**作为 summarizer 采样输入。采样走结构化 ConversationItem；`format_prefix` / `COMPACT_INPUT_STEPS` / `tools = []` 已从采样路径删除。
 
 ### 输入降级
 
-`SUMMARY_BUDGET_RESERVE_TOKENS = 32_768` 保留。基预算 = `context_window.saturating_sub(reserve).max(1)`。
+`SUMMARY_BUDGET_RESERVE_TOKENS = 32_768` 保留。Fitted 基预算 = `context_window.saturating_sub(reserve).max(1)`。不换模型。每档先用整请求 `estimate_request_token_budget` 估点：已超窗则 **跳过该档采样**，直接降下一档。
 
-展平文本的 token 预算按现有 `format_prefix`：`max_tokens.saturating_mul(4)` 字节。Summarizer 采样若 `is_context_overflow_hint()`，按阶梯重建 **同一请求的 user 文本** 再试，不换模型：
+三档结构化请求（`CompactInputStage`）：
 
-1. **Stub 大 tool 结果**（Codex）：从最旧的 `ToolResult` 起，把 `content` 换成 `Output truncated for compaction`，直到展平字节 ≤ 基预算对应字节。不删 item，不拆对。
-2. **缩预算**（现 `[1, 2, 4]`）：用 `base_budget / divisor` 从 **最近** 往回截展平片段；若截点落在 `Tool result` 行，向前跳过直到非 tool-result（与现 `format_prefix` 孤儿 tool 规则相同）。
-3. **Lossy**：所有 `ToolResult` / assistant 内 tool call arguments 换成 stub，只保留 User、Assistant 文本、System、Reminder。再按基预算的 70% 截。
+1. **Verbatim**：prepared history + 末尾 User 指令，原样发送。
+2. **Fitted**：对 prepared history 跑 `fit_conversation_to_budget`（保留 leading System；按整轮丢最旧 item；不拆 tool 对 / 不以孤儿 ToolResult 起头；装不下则末轮文本截断并加 `[... truncated N bytes ...]`），再挂末尾 User 指令。预算用上式基预算。
+3. **Lossy**：`prepare_lossy_history`——丢掉 `ToolResult` / `BackendToolCall`，assistant `tool_calls` 展平成正文 `[Called tools: …]`——再 `fit_conversation_to_budget` 到约 `context_window * 7/10`，挂末尾 User 指令。
 
-每个阶梯内，瞬时错误（空流、5xx、timeout）和退化摘要最多 `max_attempts = 3`，间隔 3s（`cfg!(test)` 为 0）。overflow **不计入**瞬时失败重试次数：Budget 阶段依次尝试 1、1/2、1/4 预算，每次换档重置重试计数；其它阶段或 Budget 档位耗尽时进入下一阶段。所有档位都 overflow：确定性失败。最多 5 个输入档位 × 3 次采样。
+413 / `is_context_overflow_hint()`：**降档**（换下一 stage），不计入该档瞬时重试。Lossy 仍 413，或三档估点均已超窗跳过：`CompactFailKind::Size`。
 
-`cfg!(test)` 只作用于 `cargo test --lib`。`tests/*.rs` 集成测试编译 shell crate 时没有 `cfg(test)`，禁止用「短摘要 / Transport 错误 × 3」做集成用例（会实睡或 scripted 脚本耗尽后 `HangUntilCancel`）。三次退化做成 lib 单测；集成失败用例用阶梯 overflow。
+每个阶梯内，瞬时错误（空流、退化摘要清洗后 &lt; 500 字、5xx、timeout、**非空 tool_calls**）最多 `max_attempts = 3`，间隔 3s（`cfg!(test)` 为 0）。换档重置重试计数。最多 3 档 × 3 次采样。
+
+`cfg!(test)` 只作用于 `cargo test --lib`。`tests/*.rs` 集成测试编译 shell crate 时没有 `cfg(test)`，禁止用「短摘要 / Transport 错误 × 3」做集成用例（会实睡或 scripted 脚本耗尽后 `HangUntilCancel`）。三次退化做成 lib 单测；集成失败用例用阶梯 overflow / Size。
 
 ### 清洗与退化
 
@@ -250,7 +252,7 @@ Incorporate this context into the relevant sections.
 4. 手动：1 User + 工具 → `Ok(true)`，items 为骨架。
 5. 手动：仅 System+User → `Ok(false)`，无 `OperationStarted`。
 6. 手动：已是骨架 → `Ok(false)`。
-7. `/compact 关注 auth`：发给 summarizer 的 **system** 含 `关注 auth`，展平后的 user 对话文本不含这段指令包装。
+7. `/compact 关注 auth`：发给 summarizer 的末尾 **User** 指令含 `关注 auth`；会话 System / prepared history 不含这段指令包装。
 8. 清洗：带 `<summary>` 与 leading `<analysis>` 的模型输出，写入 reminder 的是 inner，且含 continuation 前缀。
 9. 退化：三次返回 `"ok"`（&lt; 500 字）→ 手动 `Err`，JSONL 仍是压缩前 items。此条做成 `--lib` 单测（需 3 阶 × 3 attempt = 9 次短响应）。成功 compact 的 scripted 摘要清洗后必须 ≥ 500 字。
 10. overflow / 闸门：413 救援仍可一次 compact 再采样；工具后再压、Auto 不重入、progress / Sticky 等见 2026-09-18 测试合同。overflow 后 summarizer 也失败：用阶梯 overflow（不要单条 Transport），历史不变，退回原超限错误。

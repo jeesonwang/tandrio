@@ -1,9 +1,9 @@
 # nanobuild 压缩策略：预采样闸 + 骨架拟合 + 会话 suppress
 
 日期：2026-09-18  
-状态：第 1 层已实现（HEAD `dac1811`）。第 2 / 3 层规格写死，默认不开工。  
-范围：何时压、压完怎么装得下、失败怎么停。不改 full-replace 骨架语义、不改 85% 阈值、不做 two-pass / prefire。  
-取代：`2026-09-09-compaction-full-replace-design.md` 里「每条 Prompt 最多成功 compact 一次」与「自动失败只 suppress 本轮 bool」两条。骨架组装、working tail、摘要阶梯、跨压 rewind sidecar 仍以该文与本文 §2 为准。  
+状态：第 1 层已实现；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地（HEAD `fa627be`）。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
+范围：何时压、压完怎么装得下、失败怎么停；第 2 层摘要请求形状与骨架结构化 fit。不改 full-replace 骨架语义、不改 85% 阈值、不做 two-pass / prefire、不把 5 节 prompt 扩到 9 节。  
+取代：`2026-09-09-compaction-full-replace-design.md` 里「每条 Prompt 最多成功 compact 一次」与「自动失败只 suppress 本轮 bool」两条；该文摘要阶梯已改为本文 §2 / 该文「输入降级」所述结构化三档。  
 参考：本仓 `crates/shell/src/session/compact_policy.rs` / `turn.rs` / `compact.rs`；`crates/chat/src/compact.rs`。不抄 Grok two-pass prefire、Codex token-budget。
 
 ## 1. 目标与架构
@@ -17,7 +17,7 @@
 | live JSONL | 模型上下文。压完通常只留最后一条 User + working tail / 摘要 / reminder |
 | `*.jsonl.rewind_history` sidecar | 对话 rewind 档案。compact 开始时捕获完整 live，压完仍可回到 u1/u2 |
 
-LLM 摘要继续只走 `compact_chat`（当前会话模型，`tools = []`）。第 1 层新增的是统一预采样闸、骨架拟合、会话级 Turn / Sticky suppress。
+LLM 摘要继续只走 `compact_chat`（当前会话模型；附带会话 ToolSpec，`tool_choice = none`；永不执行 summarizer tool_calls）。第 1 层是统一预采样闸、骨架拟合、会话级 Turn / Sticky suppress；第 2 层是结构化三档输入与骨架 working-tail 结构化 fit。
 
 产品闸门文案：
 
@@ -30,7 +30,7 @@ LLM 摘要继续只走 `compact_chat`（当前会话模型，`tools = []`）。�
 | 0 | full-replace 骨架（working tail + AGENTS / runtime reminder） | 已落地 |
 | 0.5 | 跨压对话 rewind（`*.jsonl.rewind_history` sidecar） | 已落地 |
 | 1 | 预采样闸 + 骨架拟合 + Turn / Sticky suppress | 已落地（本文） |
-| 2 | 摘要 +2 节、第 4 刀阶梯 | 规格写死，不阻塞 |
+| 2 | 结构化 verbatim / fitted / lossy + 末尾 User 指令 + 会话 tools/`tool_choice=none` + 骨架结构化 fit tail | 已落地 |
 | 3 | two-pass / prefire | 默认不做 |
 
 ### 2.1 Layer 0 骨架（已交付）
@@ -41,9 +41,9 @@ LLM 摘要继续只走 `compact_chat`（当前会话模型，`tools = []`）。�
 
 - working tail：last User 之后的 Assistant / ToolResult / Reasoning / BackendToolCall；旧 SystemReminder 不进 tail；超预算或会留下孤儿 ToolResult 时整段丢掉
 - 手动 `/compact [焦点]`、85% 自动、采样超限共用 `compact_chat`
-- 摘要失败不写 stub；输入阶梯 stub → 预算 1/2/4 → lossy；清洗后 &lt; 500 字当瞬时失败
+- 摘要失败不写 stub；输入阶梯为三档结构化请求（Verbatim → Fitted → Lossy）；清洗后 &lt; 500 字当瞬时失败
 
-细节见 `2026-09-09-compaction-full-replace-design.md` 的组装与摘要节。
+细节见 `2026-09-09-compaction-full-replace-design.md` 的组装与「输入降级」节。
 
 ### 2.2 Layer 0.5 跨压 rewind（已交付）
 
@@ -141,9 +141,11 @@ pub fn allow(&self, trigger: CompactTrigger, suppressed: u8, current_estimate: u
 拟合步骤：
 
 1. 请求估计 ≤ 窗口：原样提交
-2. 否则 `drop_working_tail`（continuation / AGENTS / runtime / env / session_meta 不动）
-3. 仍超：`drop_extra_compaction_reminders`（丢掉 AGENTS / runtime 前缀的 reminder；continuation 摘要留下）
+2. 否则 `fit_skeleton_working_tail`：只收缩 last User 与 continuation 之间的 keepable working tail（与 summarizer Fitted 同款 `fit_conversation_to_budget`：整轮丢最旧、不拆 tool 对、必要时截断末轮文本）；保护 last User + continuation，以及 AGENTS / runtime / env / session_meta
+3. 仍超：`drop_extra_compaction_reminders`（丢掉 AGENTS / runtime 前缀的 reminder；continuation 摘要留下）——第二道阀
 4. 提交拟合后的骨架。若请求估计仍 > 窗口：本次仍算 `Compacted`，调用方 `suppress_sticky`
+
+成功路径不再整段 `drop_working_tail`；`drop_working_tail` 仅作辅助 / 测试保留。组装时的 16k `select_working_tail` 预算不变。
 
 `after_tokens`（事件 / `record_success`）保持 replace+reseed 后的 ledger 口径。Sticky「骨架仍超窗」看拟合循环的**请求估计**，不要拿 ledger `after_tokens` 和窗口比。`SessionEvent::CompactionCompleted` 字段形状不变（只发 `before_tokens` / `after_tokens`）；`request_tokens` 仅内部给 sticky 判定。
 
@@ -155,31 +157,33 @@ pub fn allow(&self, trigger: CompactTrigger, suppressed: u8, current_estimate: u
 | 闸门位置 | 只放采样前；工具后 `Continue` 复用 | 比 Grok 三现场简单；Hard 仍覆盖 Turn suppress |
 | Hard vs Auto | Hard = 估计 > 整窗，忽略 Turn | 保留「自动失败仍可 overflow」合同，并避免先付 413 |
 | suppress | 会话级 Turn / Sticky，无 credit/auth；内存-only | nanobuild 没有账号闸；size 必须跨 Prompt |
-| 骨架超窗 | 先丢 tail 再丢 extra reminder，不回滚摘要 | 无 LLM；16k tail 是超窗主因 |
+| 骨架超窗 | 先结构化 fit tail，再丢 extra reminder，不回滚摘要 | 无 LLM；与 summarizer Fitted 同切点；16k assemble tail 仍保留 |
 | 拟合估点 | 候选 `ConversationRequest`，不读 ledger | 拟合发生在 replace/reseed 前 |
 | capture | compact 开始的 `&items` | 捕获骨架会丢掉 u1/u2；捕获拟合后会丢掉 tail |
 | 跨压 rewind | sidecar JSONL（已实现） | 不抄 Grok checkpoint；与闸门正交 |
 | Failed kind | 阶梯旗标，不解析 message | 避免中英文案耦合 |
 
-## 7. 非目标（第 1 层禁止再塞）
+## 7. 非目标（禁止再塞）
 
 - 改 85% 阈值、改 16k working tail 预算
 - two-pass / prefire / 后台 summarizer
-- 9 节 Grok prompt、第 4 刀阶梯（属第 2 层）
+- 把 5 节 prompt 扩到 9 节 Grok prompt（含旧「+2 节 / 第 4 刀」延后项）
 - 远端 compact、token-budget 换窗
 - Grok `segment_*.md` / updates.jsonl replay
 - rewind 恢复工作区文件
-- summarizer 带 tools / 专用模型
+- 专用 compaction 模型；执行 summarizer 返回的 tool_calls
 - 改 TUI transcript 回放
 - 改 `CompactionCompleted` 字段形状
 - 把 Sticky 写进 sidecar / 跨进程恢复
 - 重做或回滚已落地的 `merge_rewind_history` sidecar
 
-## 8. 第 2 / 3 层（规格写死，默认不开）
+## 8. 第 2 / 3 层
 
-**第 2 层：** 在现有 5 节摘要上加 Constraints and Decisions、Pending Work；输入阶梯第 4 刀丢掉最旧完整 user 段后再试 Lossy。有「摘要丢约束」实测再开。
+**第 2 层（已落地）：** 结构化 verbatim / fitted / lossy 请求；末尾 User 挂 5 节指令（可选 `/compact` 焦点）；会话 tools + `tool_choice=none`；骨架 overflow 用 `fit_skeleton_working_tail` 再丢 extra reminder。细节见 `2026-09-09`「输入降级」与本文 §5。
 
-**第 3 层：** 同步 two-pass，再考虑 75% 后台 pass-1。没有 two-pass 就做 prefire，等于提前跑一次会过期的整段摘要。仅当 compact 阻塞采样成为实测痛点才启动。
+旧「在 5 节上加 Constraints and Decisions、Pending Work；输入阶梯第 4 刀」**不是**本层，仍延后；有「摘要丢约束」实测再开。
+
+**第 3 层（默认不开）：** 同步 two-pass，再考虑 75% 后台 pass-1。没有 two-pass 就做 prefire，等于提前跑一次会过期的整段摘要。仅当 compact 阻塞采样成为实测痛点才启动。
 
 ## 9. 与旧规格的关系
 
@@ -188,16 +192,16 @@ pub fn allow(&self, trigger: CompactTrigger, suppressed: u8, current_estimate: u
 - 「每条 Prompt 最多成功 compact 一次」防死循环合同
 - 「确定性失败置本轮 `auto_compact_suppressed`」单 bool 语义
 
-该文的 full-replace 判定、骨架组装、working tail、摘要 prompt / 阶梯、跨压 rewind sidecar 合同仍然有效；读闸门与 suppress 时以本文为准。
+该文的 full-replace 判定、骨架组装、working tail、结构化摘要阶梯、跨压 rewind sidecar 合同仍然有效；读闸门与 suppress、骨架 fit 时以本文为准。
 
-## 10. 测试合同（Layer 1，已落地）
+## 10. 测试合同（Layer 1 / 2，已落地）
 
-第 1 层闸门 / 拟合的回归钉（从执行方案蒸馏；名称以仓库现状为准）：
+第 1 层闸门 / 拟合与第 2 层骨架 fit 的回归钉（从执行方案蒸馏；名称以仓库现状为准）：
 
 1. `compact_turn_state_allow_table`（lib）：None+Auto 允许；Turn+Auto 拒、Turn+Hard 允；Sticky 全拒；`successful=2` 拒；`successful=1` 且 `after≥before` 拒；有进展且 `current>last_after` 时 Hard 允、Auto 拒；`current≤last_after` 时 Hard 拒。
 2. `auto_then_tool_overflow_compacts_second_time`：85% Auto 成功 → 工具写出超窗 → 同 Prompt 第二次 compact → Completed。
 3. `hard_preflight_without_413_when_estimate_exceeds_window`：估计 > window 则首次采样前 compact，不得先付 413。
-4. `fit_drops_working_tail_when_assembled_exceeds_window`（+ chat `drop_working_tail_*`）：拟合后 live 无 Assistant/Tool，保留 continuation 与 last User；**不得**改写 rewind sidecar 里的旧 assistant/tool。
+4. `fit_shrinks_working_tail_when_assembled_exceeds_window`（+ chat `fit_skeleton_*`）：组装超窗时结构化收缩 working tail；live 仍可保留被截断的 Assistant/Tool；last User + continuation 必须留下；**不得**改写 rewind sidecar 里压缩前的 tool id / 旧 assistant/tool。
 5. `sticky_size_failure_skips_auto_on_next_prompt`：Size 失败后下一条 Prompt 不再因 85% 打 summarizer；rewind / `SetModel` / 成功手动 compact 可清 sticky。
 6. `auto_compact_does_not_reenter_while_still_over_threshold`：85% compact 成功后骨架仍 ≥85% 但请求估计 ≤ 窗口且 estimate 未增长 → 下一次 loop 直接采样，不得立刻第二次 Auto。
 7. `context_overflow_compacts_once_then_resamples`：413 → 一次 compact → 再采样成功（仍只要一次 compact；另有「两次」用例，勿把本条改成两次）。
