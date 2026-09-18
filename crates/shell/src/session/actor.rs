@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::compact::{compact_chat, CompactOutcome, SessionOperationGuard};
+use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
@@ -516,6 +516,7 @@ impl SessionActor {
         self.turn_ctx
             .sampler
             .update_model(model, context_window, max_completion_tokens);
+        self.turn_ctx.compact.clear_sticky();
         let _ = respond_to.send(Ok(()));
     }
 
@@ -766,6 +767,21 @@ impl SessionActor {
             }
         };
 
+        match &result {
+            Ok(CompactOutcome::Compacted { request_tokens, .. }) => {
+                self.turn_ctx.compact.clear_sticky();
+                if *request_tokens > self.turn_ctx.sampler.context_window() {
+                    self.turn_ctx.compact.suppress_sticky();
+                }
+            }
+            Ok(CompactOutcome::Failed {
+                kind: CompactFailKind::Size,
+                ..
+            }) => {
+                self.turn_ctx.compact.suppress_sticky();
+            }
+            _ => {}
+        }
         let command_result = match result {
             Ok(CompactOutcome::Compacted { .. }) => Ok(true),
             Ok(CompactOutcome::NothingToCompact) => Ok(false),
@@ -872,6 +888,7 @@ impl SessionActor {
                         let report = run_rewind(&self.turn_ctx, target).await;
                         if report.message == "rewound" {
                             self.turn_ctx.emit_usage().await;
+                            self.turn_ctx.compact.clear_sticky();
                         }
                         drop(guard);
                         let _ = respond_to.send(report);

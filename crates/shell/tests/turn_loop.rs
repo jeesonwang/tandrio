@@ -18,8 +18,8 @@ use sampler::{
     ScriptedResponse,
 };
 use shell::{
-    AgentHost, QueuedKind, QueuedPromptView, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+    AgentHost, QueuedKind, QueuedPromptView, RewindReport, SessionCommand, SessionEvent,
+    SessionEventReceiver, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -292,6 +292,50 @@ fn compaction_completed_count(events: &[SessionEvent]) -> usize {
         .iter()
         .filter(|event| matches!(event, SessionEvent::CompactionCompleted { .. }))
         .count()
+}
+
+fn overflow_response() -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Error {
+        request_id: String::new(),
+        error: context_overflow_error(),
+    }])
+}
+
+/// ToolStub + Budget(1/2/4) + Lossy: five overflow samples, then Size fail.
+fn overflow_ladder() -> Vec<ScriptedResponse> {
+    (0..5).map(|_| overflow_response()).collect()
+}
+
+fn summarizer_submit_count(probe: &ScriptedProbe) -> usize {
+    probe
+        .captured_requests()
+        .iter()
+        .filter(|request| request.tools.is_empty())
+        .count()
+}
+
+async fn rewind_and_wait(handle: &SessionHandle, target: Option<u64>) -> RewindReport {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("rewind oneshot timed out")
+        .unwrap()
+}
+
+async fn compact_and_wait(handle: &SessionHandle) -> Result<bool, String> {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1026,6 +1070,150 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
         "Auto must not re-enter while still over threshold: {events:?}"
     );
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn sticky_size_failure_skips_auto_on_next_prompt() {
+    let mut scripts = overflow_ladder();
+    scripts.extend([
+        completed_text("p1 after size fail"),
+        completed_text("p2 skipped auto"),
+        completed_compact_summary("rewound"),
+        completed_text("p3 after compact"),
+    ]);
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 64).await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = handle.subscribe().unwrap();
+
+    let p1 = prompt_and_wait(&handle, "p1", "go").await;
+    assert!(
+        matches!(
+            p1,
+            TurnOutcome::Completed { .. } | TurnOutcome::Error { .. }
+        ),
+        "size-fail Auto may complete or error as long as sticky is set, got {p1:?}"
+    );
+    let p1_events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&p1_events),
+        0,
+        "overflow Size fail must not emit CompactionCompleted: {p1_events:?}"
+    );
+    assert_eq!(summarizer_submit_count(&probe), 5);
+    while ev.try_recv().is_ok() {}
+
+    let p2 = prompt_and_wait(&handle, "p2", "again").await;
+    assert_eq!(
+        p2,
+        TurnOutcome::Completed {
+            final_text: "p2 skipped auto".into()
+        }
+    );
+    let p2_events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&p2_events),
+        0,
+        "sticky Size fail must skip Auto on the next prompt: {p2_events:?}"
+    );
+    assert_eq!(summarizer_submit_count(&probe), 5);
+    while ev.try_recv().is_ok() {}
+
+    let report = rewind_and_wait(&handle, None).await;
+    assert_eq!(report.message, "rewound");
+
+    let p3 = prompt_and_wait(&handle, "p3", "resume").await;
+    assert_eq!(
+        p3,
+        TurnOutcome::Completed {
+            final_text: "p3 after compact".into()
+        }
+    );
+    let p3_events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&p3_events),
+        1,
+        "successful rewind must clear sticky so Auto can run: {p3_events:?}"
+    );
+    assert_eq!(summarizer_submit_count(&probe), 6);
+}
+
+#[tokio::test]
+async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
+    // Manual /compact still runs after Auto Size-fail sticky.
+    let mut sticky_scripts = overflow_ladder();
+    sticky_scripts.extend([
+        completed_text("after size fail"),
+        completed_compact_summary("manual-while-sticky"),
+    ]);
+    let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 64).await;
+    seed_user_turns(&chat, 5).await;
+    let _ = prompt_and_wait(&handle, "p1", "go").await;
+    assert_eq!(summarizer_submit_count(&probe), 5);
+    assert_eq!(compact_and_wait(&handle).await, Ok(true));
+    assert_eq!(summarizer_submit_count(&probe), 6);
+
+    // Compacted with a tiny window resticks: next Auto must not compact.
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_compact_summary("manual"),
+            completed_compact_summary("should-not-auto"),
+            completed_text("after restick"),
+        ],
+        64,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = handle.subscribe().unwrap();
+    assert_eq!(compact_and_wait(&handle).await, Ok(true));
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    while ev.try_recv().is_ok() {}
+    let outcome = prompt_and_wait(&handle, "p2", "go").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "next prompt after over-window manual compact should still sample, got {outcome:?}"
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&events),
+        0,
+        "request_tokens > window must restick and skip Auto: {events:?}"
+    );
+    assert_eq!(summarizer_submit_count(&probe), 1);
+}
+
+#[tokio::test]
+async fn set_model_clears_compact_sticky() {
+    let mut scripts = overflow_ladder();
+    scripts.extend([
+        completed_text("p1 after size fail"),
+        completed_compact_summary("after-set-model"),
+        completed_text("p2 after compact"),
+    ]);
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 64).await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = handle.subscribe().unwrap();
+    let _ = prompt_and_wait(&handle, "p1", "go").await;
+    let _ = recv_until_ended(&mut ev).await;
+    assert_eq!(summarizer_submit_count(&probe), 5);
+    handle
+        .set_model("grok-3".into(), Some(64), None)
+        .await
+        .expect("idle set_model");
+    while ev.try_recv().is_ok() {}
+    let p2 = prompt_and_wait(&handle, "p2", "again").await;
+    assert_eq!(
+        p2,
+        TurnOutcome::Completed {
+            final_text: "p2 after compact".into()
+        }
+    );
+    let p2_events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&p2_events),
+        1,
+        "set_model must clear sticky so Auto can run: {p2_events:?}"
+    );
+    assert_eq!(summarizer_submit_count(&probe), 6);
 }
 
 #[tokio::test]
