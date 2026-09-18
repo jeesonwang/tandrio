@@ -10,9 +10,9 @@ mod session_preview;
 pub mod usage;
 
 pub use compact::{
-    assemble_compacted_history, assemble_compacted_history_with, is_compactable, last_user_index,
-    merge_rewind_history, select_working_tail, CompactAssembleError, CompactAssembleOptions,
-    CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
+    assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
+    drop_working_tail, is_compactable, last_user_index, merge_rewind_history, select_working_tail,
+    CompactAssembleError, CompactAssembleOptions, CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use persist::{

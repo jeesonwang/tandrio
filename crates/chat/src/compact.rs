@@ -125,6 +125,53 @@ pub fn select_working_tail(tail: &[ConversationItem], max_tokens: u64) -> Vec<Co
     keepable[start..].to_vec()
 }
 
+/// Drop Assistant/Tool/Reasoning/BackendToolCall between the last real User and
+/// the continuation reminder. Other item types in that span are kept.
+pub fn drop_working_tail(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    let Some(user_idx) = last_user_index(&items) else {
+        return items;
+    };
+    let Some(cont_idx) = items.iter().position(|item| {
+        matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )
+    }) else {
+        return items;
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(i, item)| {
+            if *i <= user_idx || *i >= cont_idx {
+                return true;
+            }
+            !is_keepable_tail_item(item)
+        })
+        .map(|(_, item)| item)
+        .collect()
+}
+
+/// Remove compaction extra reminders whose content starts with any of `prefixes`.
+/// Continuation reminders are always kept.
+pub fn drop_extra_compaction_reminders(
+    items: Vec<ConversationItem>,
+    prefixes: &[&str],
+) -> Vec<ConversationItem> {
+    items
+        .into_iter()
+        .filter(|item| match item {
+            ConversationItem::SystemReminder(r) => {
+                if r.content.starts_with(CONTINUATION_PREFIX) {
+                    return true;
+                }
+                !prefixes.iter().any(|prefix| r.content.starts_with(prefix))
+            }
+            _ => true,
+        })
+        .collect()
+}
+
 fn rewind_user_index(item: &ConversationItem) -> Option<u64> {
     match item {
         ConversationItem::User(user) if !item.is_environment_context() => user.prompt_index,
@@ -546,5 +593,93 @@ mod tests {
         let merged = merge_rewind_history(&archive, &live);
         let users: Vec<_> = merged.iter().filter_map(rewind_user_index).collect();
         assert_eq!(users, [1, 2]);
+    }
+
+    #[test]
+    fn drop_working_tail_keeps_continuation_and_user() {
+        let (asst, tool) = tool_pair("t1", "out");
+        let env = ConversationItem::user(format!(
+            "{}<cwd>/repo</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let items = vec![
+            ConversationItem::system("sys"),
+            env.clone(),
+            ConversationItem::indexed_user("u2", 2),
+            asst,
+            tool,
+            ConversationItem::system_reminder("old discovery"),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}did work")),
+            ConversationItem::system_reminder("AGENTS.md body"),
+        ];
+        let out = drop_working_tail(items);
+        assert!(matches!(&out[0], ConversationItem::System(s) if s.content == "sys"));
+        assert_eq!(out[1], env);
+        assert!(matches!(
+            &out[2],
+            ConversationItem::User(u) if u.content == "u2" && u.prompt_index == Some(2)
+        ));
+        assert!(matches!(
+            &out[3],
+            ConversationItem::SystemReminder(r) if r.content == "old discovery"
+        ));
+        assert!(matches!(
+            &out[4],
+            ConversationItem::SystemReminder(r)
+                if r.content.starts_with(CONTINUATION_PREFIX) && r.content.ends_with("did work")
+        ));
+        assert!(matches!(
+            &out[5],
+            ConversationItem::SystemReminder(r) if r.content == "AGENTS.md body"
+        ));
+        assert_eq!(out.len(), 6);
+        assert!(!out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::Assistant(_))));
+        assert!(!out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::ToolResult(_))));
+    }
+
+    #[test]
+    fn drop_working_tail_without_continuation_is_unchanged() {
+        let (asst, tool) = tool_pair("t1", "out");
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            asst.clone(),
+            tool.clone(),
+            ConversationItem::system_reminder("not a continuation"),
+        ];
+        assert_eq!(drop_working_tail(items.clone()), items);
+    }
+
+    #[test]
+    fn drop_extra_compaction_reminders_keeps_continuation() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+            ConversationItem::system_reminder("AGENTS_PREFIX: body"),
+            ConversationItem::system_reminder("RUNTIME_PREFIX: tasks"),
+            ConversationItem::system_reminder("keep me"),
+        ];
+        let out = drop_extra_compaction_reminders(
+            items,
+            &["AGENTS_PREFIX:", "RUNTIME_PREFIX:"],
+        );
+        let reminders: Vec<&str> = out
+            .iter()
+            .filter_map(|i| match i {
+                ConversationItem::SystemReminder(r) => Some(r.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reminders.len(), 2);
+        assert!(reminders[0].starts_with(CONTINUATION_PREFIX));
+        assert_eq!(reminders[1], "keep me");
+        assert!(matches!(&out[0], ConversationItem::System(_)));
+        assert!(matches!(&out[1], ConversationItem::User(_)));
     }
 }
