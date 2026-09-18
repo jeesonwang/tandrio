@@ -90,15 +90,21 @@ pub struct RewindJournal {
     pub conversation_tmp: PathBuf,
     pub meta_tmp: PathBuf,
     pub points_tmp: PathBuf,
+    #[serde(default)]
+    pub history_tmp: PathBuf,
     pub conversation_backup: Option<PathBuf>,
     pub meta_backup: Option<PathBuf>,
     pub points_backup: Option<PathBuf>,
+    #[serde(default)]
+    pub history_backup: Option<PathBuf>,
     #[serde(default)]
     pub conversation_applied: bool,
     #[serde(default)]
     pub meta_applied: bool,
     #[serde(default)]
     pub points_applied: bool,
+    #[serde(default)]
+    pub history_applied: bool,
 }
 
 #[derive(Debug)]
@@ -137,6 +143,7 @@ pub async fn prepare_rewind_transaction(
     remaining_points: &[RewindPoint],
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
+    history_tmp: PathBuf,
     taints: &[CheckpointTaint],
     write_guard: Option<&WritePathGuard>,
 ) -> Result<RewindTransaction, PrepareError> {
@@ -200,6 +207,15 @@ pub async fn prepare_rewind_transaction(
         } else {
             None
         };
+        let history_path = persist::rewind_history_path(session_path);
+        let history_backup = if history_path.exists() {
+            let backup = sidecar_suffix(&history_path, &format!(".rewind-{txn_id}.bak"));
+            persist::copy_private_file(&history_path, &backup)?;
+            created.push(backup.clone());
+            Some(backup)
+        } else {
+            None
+        };
 
         let journal = RewindJournal {
             id: txn_id,
@@ -212,12 +228,15 @@ pub async fn prepare_rewind_transaction(
             conversation_tmp,
             meta_tmp,
             points_tmp,
+            history_tmp,
             conversation_backup,
             meta_backup,
             points_backup,
+            history_backup,
             conversation_applied: false,
             meta_applied: false,
             points_applied: false,
+            history_applied: false,
         };
         let txn = RewindTransaction { journal };
         txn.persist_journal()?;
@@ -303,6 +322,10 @@ fn precheck_disk_space(
     }
     let points = rewind_points_path(session_path);
     if let Ok(meta) = std::fs::metadata(points) {
+        needed = needed.saturating_add(meta.len());
+    }
+    let history = persist::rewind_history_path(session_path);
+    if let Ok(meta) = std::fs::metadata(history) {
         needed = needed.saturating_add(meta.len());
     }
     needed = needed.saturating_add(64 * 1024);
@@ -426,6 +449,9 @@ impl RewindTransaction {
     pub fn note_session_artifacts_applied(&mut self) {
         self.journal.conversation_applied = true;
         self.journal.meta_applied = true;
+        if history_staged(&self.journal) {
+            self.journal.history_applied = true;
+        }
     }
 
     pub async fn rollback(&mut self) -> Result<(), TxnError> {
@@ -493,6 +519,22 @@ impl RewindTransaction {
             self.journal.meta_applied = false;
             self.persist_journal()?;
         }
+        if history_staged(&self.journal)
+            && should_restore_session_artifact(
+                session,
+                self.journal.history_applied,
+                &persist::rewind_history_path(&self.journal.session_path),
+                self.journal.history_backup.as_deref(),
+                &self.journal.history_tmp,
+            )
+        {
+            restore_session_artifact(
+                persist::rewind_history_path(&self.journal.session_path),
+                self.journal.history_backup.as_deref(),
+            )?;
+            self.journal.history_applied = false;
+            self.persist_journal()?;
+        }
         self.journal.phase = RewindPhase::RolledBack;
         self.persist_journal()?;
         self.cleanup_staging().await?;
@@ -518,6 +560,9 @@ impl RewindTransaction {
         let _ = tokio::fs::remove_file(&self.journal.points_tmp).await;
         let _ = tokio::fs::remove_file(&self.journal.conversation_tmp).await;
         let _ = tokio::fs::remove_file(&self.journal.meta_tmp).await;
+        if history_staged(&self.journal) {
+            let _ = tokio::fs::remove_file(&self.journal.history_tmp).await;
+        }
         if let Some(path) = &self.journal.conversation_backup {
             let _ = tokio::fs::remove_file(path).await;
         }
@@ -525,6 +570,9 @@ impl RewindTransaction {
             let _ = tokio::fs::remove_file(path).await;
         }
         if let Some(path) = &self.journal.points_backup {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        if let Some(path) = &self.journal.history_backup {
             let _ = tokio::fs::remove_file(path).await;
         }
         Ok(())
@@ -651,10 +699,15 @@ fn effects_applied(journal: &RewindJournal) -> bool {
     journal.conversation_applied
         && journal.meta_applied
         && journal.points_applied
+        && (!history_staged(journal) || journal.history_applied)
         && journal
             .file_backups
             .iter()
             .all(|op| op.applied || file_op_phase(op) == FileOpPhase::Applied)
+}
+
+fn history_staged(journal: &RewindJournal) -> bool {
+    !journal.history_tmp.as_os_str().is_empty()
 }
 
 fn file_op_phase(op: &FileOp) -> FileOpPhase {
@@ -711,6 +764,12 @@ pub(crate) fn persist_conversation_applied(session_path: &Path) -> Result<(), Tx
 pub(crate) fn persist_meta_applied(session_path: &Path) -> Result<(), TxnError> {
     update_journal_on_disk(session_path, |journal| {
         journal.meta_applied = true;
+    })
+}
+
+pub(crate) fn persist_history_applied(session_path: &Path) -> Result<(), TxnError> {
+    update_journal_on_disk(session_path, |journal| {
+        journal.history_applied = true;
     })
 }
 
@@ -846,6 +905,7 @@ pub(crate) mod txn_fault {
     static FAIL_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_AFTER_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_META_RENAME: Mutex<bool> = Mutex::new(false);
+    static FAIL_HISTORY_RENAME: Mutex<bool> = Mutex::new(false);
     static FAIL_PERSIST: Mutex<bool> = Mutex::new(false);
 
     pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
@@ -938,6 +998,17 @@ pub(crate) mod txn_fault {
 
     pub fn take_fail_meta_rename() -> bool {
         let mut flag = FAIL_META_RENAME.lock().expect("txn fault");
+        let set = *flag;
+        *flag = false;
+        set
+    }
+
+    pub fn fail_history_rename() {
+        *FAIL_HISTORY_RENAME.lock().expect("txn fault") = true;
+    }
+
+    pub fn take_fail_history_rename() -> bool {
+        let mut flag = FAIL_HISTORY_RENAME.lock().expect("txn fault");
         let set = *flag;
         *flag = false;
         set

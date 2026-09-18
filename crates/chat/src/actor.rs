@@ -27,6 +27,7 @@ struct RewindPause {
     txn_id: String,
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
+    history_tmp: PathBuf,
     new_items: Vec<ConversationItem>,
     new_ledger: TokenLedger,
 }
@@ -137,7 +138,10 @@ pub(crate) async fn run(
             }
             ChatCommand::RewindHistory { reply } => {
                 let _ = reply.send(snapshot(&failed, || {
-                    merge_rewind_history(&rewind_history, &items)
+                    crate::compact::overlay_live_envelope(
+                        merge_rewind_history(&rewind_history, &items),
+                        &items,
+                    )
                 }));
             }
             ChatCommand::CaptureRewindHistory { live, reply } => {
@@ -282,7 +286,7 @@ async fn persist_rewind_history_sidecar(
     let Some(path) = path else {
         return Ok(());
     };
-    persist::write_jsonl_file(&path, items).await
+    persist::write_jsonl_file_atomic(&path, items).await
 }
 
 async fn capture_rewind_history(
@@ -562,10 +566,16 @@ async fn prepare_rewind(
         new_ledger.clone(),
     );
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
+    let history_tmp = sidecar_suffix(
+        &persist::rewind_history_path(&path),
+        &format!(".rewind-{txn_id}.tmp"),
+    );
+    persist::write_jsonl_file(&history_tmp, &new_items).await?;
     *rewind_pause = Some(RewindPause {
         txn_id,
         conversation_tmp: conversation_tmp.clone(),
         meta_tmp: meta_tmp.clone(),
+        history_tmp: history_tmp.clone(),
         new_items,
         new_ledger,
     });
@@ -574,6 +584,7 @@ async fn prepare_rewind(
     Ok(RewindPrepareInfo {
         conversation_tmp,
         meta_tmp,
+        history_tmp,
     })
 }
 
@@ -660,16 +671,27 @@ async fn commit_rewind(
         return Err(ChatError::PersistenceFailed(error.to_string()));
     }
     persist::tighten_file_mode(&crate::usage::meta_path_for(&session_path))?;
+    #[cfg(test)]
+    if crate::rewind_txn::txn_fault::take_fail_history_rename() {
+        *failed = Some("injected history rename failure".into());
+        return Err(ChatError::PersistenceFailed(
+            "injected history rename failure".into(),
+        ));
+    }
+    let history_path = persist::rewind_history_path(&session_path);
+    if let Err(error) = tokio::fs::rename(&pause.history_tmp, &history_path).await {
+        *failed = Some(error.to_string());
+        return Err(error.into());
+    }
+    if let Err(error) = crate::rewind_txn::persist_history_applied(&session_path) {
+        *failed = Some("rewind journal update failed".into());
+        return Err(ChatError::PersistenceFailed(error.to_string()));
+    }
+    persist::tighten_file_mode(&history_path)?;
     persist::sync_parent_dir(&session_path)?;
     *items = pause.new_items;
     *ledger = pause.new_ledger;
     *rewind_history = items.clone();
-    if let Err(error) =
-        persist::write_jsonl_file(&persist::rewind_history_path(&session_path), rewind_history)
-            .await
-    {
-        tracing::error!(error = %error, "rewind history sidecar write failed after commit");
-    }
     Ok(())
 }
 
@@ -684,6 +706,7 @@ async fn restore_after_rewind_rollback(
     if let Some(pause) = rewind_pause.take() {
         let _ = tokio::fs::remove_file(&pause.conversation_tmp).await;
         let _ = tokio::fs::remove_file(&pause.meta_tmp).await;
+        let _ = tokio::fs::remove_file(&pause.history_tmp).await;
     }
     let ChatPersistence::File {
         path,
@@ -745,6 +768,7 @@ async fn abort_rewind(rewind_pause: &mut Option<RewindPause>, txn_id: String) ->
     }
     let _ = tokio::fs::remove_file(&pause.conversation_tmp).await;
     let _ = tokio::fs::remove_file(&pause.meta_tmp).await;
+    let _ = tokio::fs::remove_file(&pause.history_tmp).await;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use chat::{rewind::CheckpointTaint, ChatError};
+use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
     validate_provider_state_limits, ConversationItem, ConversationResponse, InvocationOutcome,
     InvocationPhase, SkillInvocationDisplay, UserItem,
@@ -412,6 +412,16 @@ fn apply_current_user_attachments(
     user.content.push_str(&blocks.join("\n\n"));
 }
 
+fn request_has_compaction_continuation(items: &[ConversationItem]) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::SystemReminder(reminder)
+                if reminder.content.starts_with(CONTINUATION_PREFIX)
+        )
+    })
+}
+
 /// Runs one user conversation turn until the model returns a final response,
 /// a tool execution stops the turn, or cancellation/error handling terminates it.
 ///
@@ -515,6 +525,7 @@ pub(crate) async fn process_conversation_turn(
         let estimated_input_tokens = chat_request
             .ledger
             .effective_input_tokens(token_estimate.input_tokens());
+        let has_compaction_continuation = request_has_compaction_continuation(&req.items);
         let window = ctx.sampler.context_window();
         let suppressed = ctx.compact.load();
         let auto = turn.allow(CompactTrigger::Auto, suppressed, estimated_input_tokens)
@@ -547,7 +558,7 @@ pub(crate) async fn process_conversation_turn(
                     continue;
                 }
                 Ok(CompactOutcome::NothingToCompact) => {
-                    if hard {
+                    if hard && has_compaction_continuation {
                         ctx.compact.suppress_sticky();
                     }
                 }
@@ -606,7 +617,9 @@ pub(crate) async fn process_conversation_turn(
                             continue;
                         }
                         Ok(CompactOutcome::NothingToCompact) => {
-                            ctx.compact.suppress_sticky();
+                            if has_compaction_continuation {
+                                ctx.compact.suppress_sticky();
+                            }
                             return sample_error(&ctx.events, error).into_outcome();
                         }
                         Ok(CompactOutcome::Failed { kind, .. }) => {

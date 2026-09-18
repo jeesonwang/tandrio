@@ -16,6 +16,7 @@ pub struct ChatRequest {
 pub struct RewindPrepareInfo {
     pub conversation_tmp: PathBuf,
     pub meta_tmp: PathBuf,
+    pub history_tmp: PathBuf,
 }
 
 pub(crate) enum ChatCommand {

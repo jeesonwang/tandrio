@@ -191,10 +191,11 @@ fn skip_rewind_history_item(item: &ConversationItem) -> bool {
 
 /// Merge a compact-era live snapshot into the rewind archive.
 ///
-/// First compact (empty archive) stores `live` verbatim. Later snapshots only
-/// append users with a `prompt_index` greater than the archive's last user,
-/// skipping system / env / session-meta / compaction reminders so the
-/// assembled skeleton is not duplicated.
+/// First compact (empty archive) stores `live` verbatim. Later snapshots keep
+/// the prefix through the last archived user, then merge that user's later
+/// assistant/tool tail (same-prompt second compact) and any newer users.
+/// System / env / session-meta / compaction reminders from live are skipped
+/// so the assembled skeleton is not duplicated.
 pub fn merge_rewind_history(
     archive: &[ConversationItem],
     live: &[ConversationItem],
@@ -205,20 +206,110 @@ pub fn merge_rewind_history(
     let Some(last) = archive.iter().rev().find_map(rewind_user_index) else {
         return live.to_vec();
     };
-    let Some(start) = live
+    let Some(archive_user_pos) = archive
         .iter()
-        .position(|item| rewind_user_index(item).is_some_and(|index| index > last))
+        .rposition(|item| rewind_user_index(item) == Some(last))
     else {
-        return archive.to_vec();
+        return live.to_vec();
     };
-    let mut out = archive.to_vec();
-    out.extend(
-        live[start..]
+    let archive_tail = filtered_rewind_tail(&archive[archive_user_pos + 1..]);
+    let Some(live_user_pos) = live
+        .iter()
+        .rposition(|item| rewind_user_index(item) == Some(last))
+    else {
+        let Some(start) = live
             .iter()
-            .filter(|item| !skip_rewind_history_item(item))
-            .cloned(),
-    );
+            .position(|item| rewind_user_index(item).is_some_and(|index| index > last))
+        else {
+            return archive.to_vec();
+        };
+        let mut out = archive[..=archive_user_pos].to_vec();
+        out.extend(archive_tail);
+        out.extend(filtered_rewind_tail(&live[start..]));
+        return out;
+    };
+    let live_tail = filtered_rewind_tail(&live[live_user_pos + 1..]);
+    let mut out = archive[..=archive_user_pos].to_vec();
+    out.extend(merge_rewind_tails(&archive_tail, &live_tail));
     out
+}
+
+fn filtered_rewind_tail(items: &[ConversationItem]) -> Vec<ConversationItem> {
+    items
+        .iter()
+        .filter(|item| !skip_rewind_history_item(item))
+        .cloned()
+        .collect()
+}
+
+fn merge_rewind_tails(
+    archive_tail: &[ConversationItem],
+    live_tail: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    if live_tail.is_empty() {
+        return archive_tail.to_vec();
+    }
+    if archive_tail.is_empty() || live_tail.starts_with(archive_tail) {
+        return live_tail.to_vec();
+    }
+    // Working tail is a budgeted suffix, so live may overlap the archive tail
+    // rather than extend it as a prefix.
+    if archive_tail.starts_with(live_tail) || archive_tail.ends_with(live_tail) {
+        return archive_tail.to_vec();
+    }
+    let max = archive_tail.len().min(live_tail.len());
+    for overlap in (1..=max).rev() {
+        if archive_tail[archive_tail.len() - overlap..] == live_tail[..overlap] {
+            let mut out = archive_tail.to_vec();
+            out.extend(live_tail[overlap..].iter().cloned());
+            return out;
+        }
+    }
+    let mut out = archive_tail.to_vec();
+    out.extend(live_tail.iter().cloned());
+    out
+}
+
+/// Replace archive System / environment context / SessionMeta with live's
+/// current envelope so `/rewind` does not restore a stale prompt, cwd, or title.
+pub fn overlay_live_envelope(
+    mut history: Vec<ConversationItem>,
+    live: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    if let Some(system) = live
+        .iter()
+        .find(|item| matches!(item, ConversationItem::System(_)))
+    {
+        match history.first_mut() {
+            Some(ConversationItem::System(_)) => history[0] = system.clone(),
+            _ => history.insert(0, system.clone()),
+        }
+    }
+    history.retain(|item| {
+        !item.is_environment_context() && !matches!(item, ConversationItem::SessionMeta(_))
+    });
+    if let Some(ConversationItem::User(env)) =
+        live.iter().find(|item| item.is_environment_context())
+    {
+        protocol::apply_environment_context(&mut history, env.content.clone());
+    }
+    let metas: Vec<ConversationItem> = live
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+        .cloned()
+        .collect();
+    if !metas.is_empty() {
+        let insert_at = history
+            .iter()
+            .position(ConversationItem::is_environment_context)
+            .map(|idx| idx + 1)
+            .unwrap_or_else(|| match history.first() {
+                Some(ConversationItem::System(_)) => 1,
+                _ => 0,
+            });
+        history.splice(insert_at..insert_at, metas);
+    }
+    history
 }
 
 #[cfg(test)]
@@ -596,6 +687,160 @@ mod tests {
     }
 
     #[test]
+    fn merge_rewind_history_appends_same_prompt_tool_tail() {
+        let (old_asst, old_tool) = tool_pair("old", "first compact");
+        let (new_asst, new_tool) = tool_pair("new", "second compact");
+        let archive = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::assistant("a1", vec![]),
+            ConversationItem::indexed_user("u2", 2),
+            old_asst.clone(),
+            old_tool.clone(),
+        ];
+        let live = vec![
+            ConversationItem::system("sys-new"),
+            ConversationItem::indexed_user("u2", 2),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+            new_asst.clone(),
+            new_tool.clone(),
+        ];
+        let merged = merge_rewind_history(&archive, &live);
+        assert!(merged
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(a) if a.content == "a1")));
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|item| matches!(item, ConversationItem::ToolResult(_)))
+                .count(),
+            2
+        );
+        assert!(merged.iter().any(|item| item == &old_tool));
+        assert!(merged.iter().any(|item| item == &new_tool));
+        assert!(!merged.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+    }
+
+    #[test]
+    fn merge_rewind_history_overlaps_working_tail_suffix_without_duplicates() {
+        let (old_asst, old_tool) = tool_pair("old", "dropped prefix");
+        let (kept_asst, kept_tool) = tool_pair("kept", "working suffix");
+        let (new_asst, new_tool) = tool_pair("new", "after compact");
+        let archive = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::assistant("a1", vec![]),
+            ConversationItem::indexed_user("u2", 2),
+            old_asst.clone(),
+            old_tool.clone(),
+            kept_asst.clone(),
+            kept_tool.clone(),
+        ];
+        let live = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u2", 2),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+            kept_asst.clone(),
+            kept_tool.clone(),
+            new_asst.clone(),
+            new_tool.clone(),
+            ConversationItem::indexed_user("u3", 3),
+            ConversationItem::assistant("a3", vec![]),
+        ];
+        let merged = merge_rewind_history(&archive, &live);
+        assert_eq!(
+            tool_result_ids(&merged),
+            ["old", "kept", "new"],
+            "working-tail suffix must not duplicate kept tool results"
+        );
+        let cut = merged
+            .iter()
+            .position(|item| rewind_user_index(item) == Some(3))
+            .unwrap();
+        assert_eq!(tool_result_ids(&merged[..cut]), ["old", "kept", "new"]);
+        assert!(merged.iter().any(|item| item == &old_tool));
+        assert!(merged.iter().any(|item| item == &kept_tool));
+        assert!(merged.iter().any(|item| item == &new_tool));
+
+        let suffix_only = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u2", 2),
+            kept_asst,
+            kept_tool.clone(),
+        ];
+        let kept_archive = merge_rewind_history(&archive, &suffix_only);
+        assert_eq!(tool_result_ids(&kept_archive), ["old", "kept"]);
+    }
+
+    fn tool_result_ids(items: &[ConversationItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(result) => Some(result.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlay_live_envelope_replaces_system_env_and_session_meta() {
+        let env_old = ConversationItem::user(format!(
+            "{}<cwd>/old</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let env_new = ConversationItem::user(format!(
+            "{}<cwd>/new</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let archive = vec![
+            ConversationItem::system("sys-old"),
+            env_old,
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("old title".into()),
+                manual: true,
+            }),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::indexed_user("u2", 2),
+        ];
+        let live = vec![
+            ConversationItem::system("sys-new"),
+            env_new.clone(),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("renamed".into()),
+                manual: true,
+            }),
+            ConversationItem::indexed_user("u2", 2),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        let out = overlay_live_envelope(merge_rewind_history(&archive, &live), &live);
+        assert!(matches!(&out[0], ConversationItem::System(s) if s.content == "sys-new"));
+        assert!(out[1].is_environment_context());
+        assert!(matches!(
+            &out[1],
+            ConversationItem::User(u) if u.content.contains("/new")
+        ));
+        assert!(matches!(
+            &out[2],
+            ConversationItem::SessionMeta(m) if m.title.as_deref() == Some("renamed")
+        ));
+        assert!(!out.iter().any(|item| matches!(
+            item,
+            ConversationItem::System(s) if s.content == "sys-old"
+        )));
+        assert!(!out.iter().any(|item| matches!(
+            item,
+            ConversationItem::SessionMeta(m) if m.title.as_deref() == Some("old title")
+        )));
+        let users: Vec<_> = out.iter().filter_map(rewind_user_index).collect();
+        assert_eq!(users, [1, 2]);
+    }
+
+    #[test]
     fn drop_working_tail_keeps_continuation_and_user() {
         let (asst, tool) = tool_pair("t1", "out");
         let env = ConversationItem::user(format!(
@@ -665,10 +910,7 @@ mod tests {
             ConversationItem::system_reminder("RUNTIME_PREFIX: tasks"),
             ConversationItem::system_reminder("keep me"),
         ];
-        let out = drop_extra_compaction_reminders(
-            items,
-            &["AGENTS_PREFIX:", "RUNTIME_PREFIX:"],
-        );
+        let out = drop_extra_compaction_reminders(items, &["AGENTS_PREFIX:", "RUNTIME_PREFIX:"]);
         let reminders: Vec<&str> = out
             .iter()
             .filter_map(|i| match i {

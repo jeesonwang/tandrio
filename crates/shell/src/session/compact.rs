@@ -333,11 +333,12 @@ async fn compact_full_replace(
     }
     let request_tokens =
         estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
-    ctx.chat.replace_items(fitted).await?;
+    ctx.chat.replace_items(fitted.clone()).await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
-    ctx.bridge.restore_agents_md_reminded(agents_paths);
+    ctx.bridge
+        .restore_agents_md_reminded(agents_paths_to_restore(&fitted, agents_paths));
     ctx.emit_usage().await;
     let after_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     Ok(CompactOutcome::Compacted {
@@ -471,6 +472,24 @@ async fn recent_file_labels(ctx: &TurnCtx) -> Vec<String> {
     labels.sort();
     labels.dedup();
     labels
+}
+
+fn agents_paths_to_restore(
+    fitted: &[ConversationItem],
+    agents_paths: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let kept = fitted.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::SystemReminder(reminder)
+                if reminder.content.starts_with(AGENTS_MD_COMPACTION_PREFIX)
+        )
+    });
+    if kept {
+        agents_paths
+    } else {
+        Vec::new()
+    }
 }
 
 fn splice_session_meta(
@@ -734,6 +753,7 @@ fn lossy_copy(items: &[ConversationItem]) -> Vec<ConversationItem> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::time::Duration;
@@ -752,6 +772,22 @@ mod tests {
     use crate::{SessionCommand, TurnOutcome};
 
     use super::*;
+
+    #[test]
+    fn agents_paths_to_restore_empty_when_reminder_dropped() {
+        let paths = vec![PathBuf::from("/repo/nested/AGENTS.md")];
+        let fitted = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("last", 1),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        assert!(agents_paths_to_restore(&fitted, paths.clone()).is_empty());
+        let mut kept = fitted;
+        kept.push(ConversationItem::system_reminder(format!(
+            "{AGENTS_MD_COMPACTION_PREFIX}\n\n/repo/nested/AGENTS.md\nbody"
+        )));
+        assert_eq!(agents_paths_to_restore(&kept, paths.clone()), paths);
+    }
 
     #[test]
     fn fitted_prefix_keeps_recent_items_instead_of_large_oldest_item() {

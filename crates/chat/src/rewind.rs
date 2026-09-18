@@ -1057,6 +1057,7 @@ mod tests {
             &[],
             sidecar_suffix(&session, ".dummy-conv"),
             sidecar_suffix(&session, ".dummy-meta"),
+            sidecar_suffix(&session, ".dummy-hist"),
             &taints,
             None,
         )
@@ -1148,6 +1149,7 @@ mod tests {
             &[],
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1185,6 +1187,7 @@ mod tests {
             &[],
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1235,6 +1238,7 @@ mod tests {
             &[],
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1357,6 +1361,7 @@ mod tests {
             &remaining_points,
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1573,6 +1578,7 @@ mod tests {
             &[],
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1649,8 +1655,8 @@ mod tests {
         let before: RewindJournal =
             serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
         assert!(
-            before.conversation_applied && before.meta_applied,
-            "actor commit must persist both session artifact flags"
+            before.conversation_applied && before.meta_applied && before.history_applied,
+            "actor commit must persist conversation, meta, and history flags"
         );
         txn.mark_conversation_applied().unwrap();
         let after: RewindJournal =
@@ -1761,6 +1767,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_recovers_crash_after_meta_before_history_commit() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, plans) = two_file_session().await;
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let live = chat.items().await.unwrap();
+        chat.capture_rewind_history(&live).await.unwrap();
+        let sidecar = crate::persist::rewind_history_path(&session);
+        let sidecar_before = std::fs::read(&sidecar).unwrap();
+        let jsonl_before = std::fs::read(&session).unwrap();
+        let a_before = std::fs::read(&a).unwrap();
+        let b_before = std::fs::read(&b).unwrap();
+        let cut = live
+            .iter()
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = live[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-history".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-history".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        txn.apply_files().await.unwrap();
+        txn.apply_points().await.unwrap();
+        crate::rewind_txn::txn_fault::fail_history_rename();
+        let err = guard.commit().await.unwrap_err();
+        assert!(
+            err.to_string().contains("injected history rename failure"),
+            "{err}"
+        );
+        drop(chat);
+        drop(txn);
+
+        let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        assert_eq!(std::fs::read(&a).unwrap(), a_before);
+        assert_eq!(std::fs::read(&b).unwrap(), b_before);
+        assert!(!rewind_txn_path(&session).exists());
+        assert!(has_prompt(&loaded.items().await.unwrap(), 2));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
     async fn load_recovers_crash_after_files_before_conversation_commit() {
         let (dir, session, a, b, plans) = two_file_session().await;
         let jsonl_before = std::fs::read(&session).unwrap();
@@ -1792,6 +1864,7 @@ mod tests {
             &[],
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1889,6 +1962,7 @@ mod tests {
             &[],
             workspace.path().join("conversation.tmp"),
             workspace.path().join("meta.tmp"),
+            workspace.path().join("history.tmp"),
             &[],
             Some(&write_guard),
         )
@@ -1935,6 +2009,7 @@ mod tests {
             &[],
             guard.conversation_tmp().to_path_buf(),
             guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
             &[],
             None,
         )
@@ -1944,6 +2019,7 @@ mod tests {
         assert_eq!(mode_of(&rewind_txn_path(&session)), 0o600);
         assert_eq!(mode_of(guard.conversation_tmp()), 0o600);
         assert_eq!(mode_of(guard.meta_tmp()), 0o600);
+        assert_eq!(mode_of(guard.history_tmp()), 0o600);
         assert_eq!(mode_of(&txn.journal.points_tmp), 0o600);
         for op in &txn.journal.file_backups {
             if let Some(path) = &op.backup_path {

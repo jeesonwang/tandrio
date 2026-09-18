@@ -421,15 +421,40 @@ pub(crate) async fn rewrite_jsonl(
     path: &Path,
     items: &[ConversationItem],
 ) -> ChatResult<tokio::fs::File> {
+    write_jsonl_file_atomic(path, items).await?;
+    Ok(open_private_append(path).await?)
+}
+
+/// Write JSONL via a sibling `.tmp` file then `rename`, so a crash cannot leave
+/// a truncated destination. `write_jsonl_file` still truncates in place and is
+/// only for brand-new tmp paths.
+pub(crate) async fn write_jsonl_file_atomic(
+    path: &Path,
+    items: &[ConversationItem],
+) -> ChatResult<()> {
     let tmp = {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
         path.with_file_name(name)
     };
-    write_jsonl_file(&tmp, items).await?;
-    tokio::fs::rename(&tmp, path).await?;
-    tighten_file_mode(path)?;
-    Ok(open_private_append(path).await?)
+    let result = async {
+        write_jsonl_file(&tmp, items).await?;
+        #[cfg(test)]
+        if fault::take_fail_atomic_replace(path) {
+            return Err(ChatError::PersistenceFailed(
+                "injected atomic replace failure".into(),
+            ));
+        }
+        tokio::fs::rename(&tmp, path).await?;
+        tighten_file_mode(path)?;
+        sync_parent_dir(path)?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 pub(crate) async fn write_jsonl_file(path: &Path, items: &[ConversationItem]) -> ChatResult<()> {
@@ -894,6 +919,26 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(meta_mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn write_jsonl_file_atomic_keeps_original_on_replace_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl.rewind_history");
+        write_jsonl_file(&path, &[ConversationItem::system("keep")])
+            .await
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        fault::fail_atomic_replace_for(path.clone());
+        let err = write_jsonl_file_atomic(&path, &[ConversationItem::system("new")])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected atomic replace failure"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!dir.path().join("s.jsonl.rewind_history.tmp").exists());
     }
 
     #[tokio::test]

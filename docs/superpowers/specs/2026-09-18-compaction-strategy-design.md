@@ -48,9 +48,9 @@ LLM 摘要继续只走 `compact_chat`（当前会话模型，`tools = []`）。�
 ### 2.2 Layer 0.5 跨压 rewind（已交付）
 
 1. `compact_full_replace` 在拟合 / `replace_items` **之前**调用 `chat.capture_rewind_history(&items)`，`items` 是 compact **开始**时的完整 live，不是组装后的骨架，也不是拟合后的结果。
-2. `merge_rewind_history(archive, live)`：archive 空则整份 live；否则只追加 `prompt_index` 大于 archive 最后一条 User 的后续轮次；跳过 System / env / SessionMeta / 所有 SystemReminder。
-3. 原子写 sidecar；列入 `session_artifact_paths`。
-4. `/rewind` picker 与 `run_rewind` 查 `merge_rewind_history(archive, live)`。
+2. `merge_rewind_history(archive, live)`：archive 空则整份 live；否则保留到最后一条已归档 User，再按重叠合并同一 prompt 的 assistant/tool 增量以及更新的 User；跳过 System / env / SessionMeta / 所有 SystemReminder。working tail 是预算后缀，合并时取最长 `archive_suffix == live_prefix`，禁止盲拼接。
+3. sidecar 原子写（compact capture：tmp+rename）。`/rewind` 把 sidecar 当作 journal 一等文件（tmp + backup + `history_applied`）；未标记 applied 的崩溃恢复必须回滚，不能 `finish_committed`。列入 `session_artifact_paths`。
+4. `/rewind` picker 与 `run_rewind` 查 `overlay_live_envelope(merge_rewind_history(archive, live), live)`。
 5. 截到 target User 之前写回 live；`commit_rewind` 同步截断 sidecar。
 6. 工作区文件仍不恢复。
 

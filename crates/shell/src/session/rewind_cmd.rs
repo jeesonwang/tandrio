@@ -64,6 +64,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         &remaining_points,
         chat_guard.conversation_tmp().to_path_buf(),
         chat_guard.meta_tmp().to_path_buf(),
+        chat_guard.history_tmp().to_path_buf(),
         &[],
         None,
     )

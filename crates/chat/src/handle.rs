@@ -18,6 +18,7 @@ pub struct ChatRewindGuard {
     txn_id: String,
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
+    history_tmp: PathBuf,
     finished: bool,
 }
 
@@ -28,6 +29,10 @@ impl ChatRewindGuard {
 
     pub fn meta_tmp(&self) -> &Path {
         &self.meta_tmp
+    }
+
+    pub fn history_tmp(&self) -> &Path {
+        &self.history_tmp
     }
 
     pub fn txn_id(&self) -> &str {
@@ -363,6 +368,7 @@ impl ChatStateHandle {
             txn_id,
             conversation_tmp: info.conversation_tmp,
             meta_tmp: info.meta_tmp,
+            history_tmp: info.history_tmp,
             finished: false,
         })
     }
@@ -526,6 +532,149 @@ mod tests {
             crate::rewind::indexed_prompt_indices(&reloaded.rewind_history().await.unwrap()),
             vec![1, 2, 3]
         );
+    }
+
+    #[tokio::test]
+    async fn rewind_history_overlays_live_system_after_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path, "sys-old".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u1", 1))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant("a1", vec![]))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u2", 2))
+            .await
+            .unwrap();
+        let live = chat.items().await.unwrap();
+        chat.capture_rewind_history(&live).await.unwrap();
+        let mut skeleton = crate::assemble_compacted_history(&live, &"x".repeat(500)).unwrap();
+        if let ConversationItem::System(system) = &mut skeleton[0] {
+            system.content = "sys-new".into();
+        }
+        skeleton.insert(
+            1,
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("renamed".into()),
+                manual: true,
+            }),
+        );
+        chat.replace_items(skeleton).await.unwrap();
+        let history = chat.rewind_history().await.unwrap();
+        assert!(matches!(
+            &history[0],
+            ConversationItem::System(s) if s.content == "sys-new"
+        ));
+        assert!(history.iter().any(|item| matches!(
+            item,
+            ConversationItem::SessionMeta(m) if m.title.as_deref() == Some("renamed")
+        )));
+        assert_eq!(crate::rewind::indexed_prompt_indices(&history), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn capture_rewind_history_keeps_sidecar_when_atomic_replace_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u1", 1))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u2", 2))
+            .await
+            .unwrap();
+        let live = chat.items().await.unwrap();
+        chat.capture_rewind_history(&live).await.unwrap();
+        let sidecar = persist::rewind_history_path(&path);
+        let before = std::fs::read(&sidecar).unwrap();
+        persist::fault::fail_atomic_replace_for(sidecar.clone());
+        chat.push_item(ConversationItem::indexed_user("u3", 3))
+            .await
+            .unwrap();
+        let err = chat
+            .capture_rewind_history(&chat.items().await.unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected atomic replace failure"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("u2"));
+        assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("u3"));
+    }
+
+    #[tokio::test]
+    async fn rewind_commit_fails_when_history_sidecar_replace_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u1", 1))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u2", 2))
+            .await
+            .unwrap();
+        let live = chat.items().await.unwrap();
+        chat.capture_rewind_history(&live).await.unwrap();
+        let sidecar = persist::rewind_history_path(&path);
+        let before_sidecar = std::fs::read(&sidecar).unwrap();
+        let before_jsonl = std::fs::read(&path).unwrap();
+        let before_items = chat.items().await.unwrap();
+        let cut = live
+            .iter()
+            .position(
+                |item| matches!(item, ConversationItem::User(user) if user.prompt_index == Some(2)),
+            )
+            .unwrap();
+        let new_items = live[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-sidecar".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = crate::rewind_txn::prepare_rewind_transaction(
+            &path,
+            dir.path(),
+            "txn-sidecar".into(),
+            2,
+            &[],
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(crate::rewind::RewindPhase::Applying)
+            .await
+            .unwrap();
+        crate::rewind_txn::txn_fault::fail_history_rename();
+        let err = guard.commit().await.unwrap_err();
+        assert!(
+            err.to_string().contains("injected history rename failure"),
+            "{err}"
+        );
+        txn.rollback_live().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before_sidecar);
+        assert_eq!(std::fs::read(&path).unwrap(), before_jsonl);
+        assert_eq!(chat.items().await.unwrap(), before_items);
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("u2"));
     }
 
     #[tokio::test]
