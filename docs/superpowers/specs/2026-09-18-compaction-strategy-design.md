@@ -1,7 +1,7 @@
 # nanobuild 压缩策略：预采样闸 + 骨架拟合 + 会话 suppress
 
 日期：2026-09-18  
-状态：第 1 层已实现；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地（HEAD `fa627be`）。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
+状态：第 1 层已实现；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
 范围：何时压、压完怎么装得下、失败怎么停；第 2 层摘要请求形状与骨架结构化 fit。不改 full-replace 骨架语义、不改 85% 阈值、不做 two-pass / prefire、不把 5 节 prompt 扩到 9 节。  
 取代：`2026-09-09-compaction-full-replace-design.md` 里「每条 Prompt 最多成功 compact 一次」与「自动失败只 suppress 本轮 bool」两条；该文摘要阶梯已改为本文 §2 / 该文「输入降级」所述结构化三档。  
 参考：本仓 `crates/shell/src/session/compact_policy.rs` / `turn.rs` / `compact.rs`；`crates/chat/src/compact.rs`。不抄 Grok two-pass prefire、Codex token-budget。

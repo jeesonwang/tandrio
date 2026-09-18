@@ -1,4 +1,4 @@
-use protocol::ConversationItem;
+use protocol::{ConversationItem, ProviderRawItem};
 
 use crate::usage::estimate_items_tokens;
 
@@ -155,17 +155,16 @@ fn recover_truncated_tail_unit(
         Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty() => body.pop(),
         _ => None,
     };
-    let owner_cost = owner.as_ref().map(item_tokens).unwrap_or(0);
-    let result_budget = budget.saturating_sub(owner_cost);
-    let per = (result_budget / results.len() as u64).max(1);
+    let pieces = u64::from(owner.is_some()) + results.len() as u64;
+    let share = (budget / pieces.max(1)).max(1);
     let mut unit = Vec::new();
     if let Some(owner) = owner {
-        unit.push(owner);
+        unit.push(truncate_item_to_tokens(owner, share));
     }
     unit.extend(
         results
             .into_iter()
-            .map(|item| truncate_item_to_tokens(item, per)),
+            .map(|item| truncate_item_to_tokens(item, share)),
     );
     unit
 }
@@ -180,9 +179,7 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
             ConversationItem::ToolResult(item)
         }
         ConversationItem::Assistant(mut item) => {
-            if let Some(content) = truncate_text_to_bytes(&item.content, max_bytes) {
-                item.content = content;
-            }
+            truncate_assistant_to_bytes(&mut item, max_bytes);
             ConversationItem::Assistant(item)
         }
         ConversationItem::User(mut item) => {
@@ -191,7 +188,60 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
             }
             ConversationItem::User(item)
         }
+        ConversationItem::SystemReminder(mut item) => {
+            if let Some(content) = truncate_text_to_bytes(&item.content, max_bytes) {
+                item.content = content;
+            }
+            ConversationItem::SystemReminder(item)
+        }
+        ConversationItem::Reasoning(mut item) => {
+            item.raw = None;
+            item.encrypted = None;
+            if let Some(text) = item.text.as_mut() {
+                if let Some(truncated) = truncate_text_to_bytes(text, max_bytes) {
+                    *text = truncated;
+                }
+            }
+            ConversationItem::Reasoning(item)
+        }
+        ConversationItem::BackendToolCall(mut item) => {
+            if item.raw.byte_len() > max_bytes {
+                if let Ok(raw) = ProviderRawItem::new(r#"{"type":"truncated"}"#.into()) {
+                    item.raw = raw;
+                }
+            }
+            if let Some(summary) = item.summary.as_mut() {
+                if let Some(truncated) = truncate_text_to_bytes(summary, max_bytes) {
+                    *summary = truncated;
+                }
+            }
+            ConversationItem::BackendToolCall(item)
+        }
         other => other,
+    }
+}
+
+fn truncate_assistant_to_bytes(item: &mut protocol::AssistantItem, max_bytes: usize) {
+    let name_bytes: usize = item.tool_calls.iter().map(|call| call.name.len()).sum();
+    let mut remaining = max_bytes.saturating_sub(name_bytes);
+    if !item.content.is_empty() && !item.tool_calls.is_empty() {
+        let content_budget = (remaining / 2).max(1);
+        if let Some(content) = truncate_text_to_bytes(&item.content, content_budget) {
+            item.content = content;
+        }
+        remaining = remaining.saturating_sub(item.content.len());
+    } else if let Some(content) = truncate_text_to_bytes(&item.content, remaining) {
+        item.content = content;
+        remaining = remaining.saturating_sub(item.content.len());
+    } else {
+        remaining = remaining.saturating_sub(item.content.len());
+    }
+    let n = item.tool_calls.len().max(1);
+    let per = (remaining / n).max(1);
+    for call in &mut item.tool_calls {
+        if let Some(arguments) = truncate_text_to_bytes(&call.arguments, per) {
+            call.arguments = arguments;
+        }
     }
 }
 
@@ -1244,6 +1294,49 @@ mod tests {
             matches!(item, ConversationItem::Assistant(a) if !a.tool_calls.is_empty())
         }));
         assert!(matches!(&out[0], ConversationItem::System(_)));
+    }
+
+    #[test]
+    fn fit_truncates_last_turn_tool_call_arguments_when_nothing_else_fits() {
+        let sys = ConversationItem::system("sys");
+        let asst = ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "write_file".into(),
+                arguments: "a".repeat(40_000),
+            }],
+        );
+        let tool = ConversationItem::tool_result("c1", "ok");
+        let items = vec![
+            sys.clone(),
+            ConversationItem::indexed_user("old", 1),
+            ConversationItem::assistant("old answer", vec![]),
+            asst,
+            tool,
+        ];
+        let budget = 100;
+        let out = fit_conversation_to_budget(items, budget);
+        assert!(matches!(&out[0], ConversationItem::System(_)));
+        let args = out
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::Assistant(a) => {
+                    a.tool_calls.first().map(|call| call.arguments.clone())
+                }
+                _ => None,
+            })
+            .expect("assistant tool pair must still be present");
+        assert!(
+            args.contains("[... truncated ") && args.contains(" bytes ...]"),
+            "truncated arguments must carry the plan marker, got {args:?}"
+        );
+        assert!(args.len() < 40_000);
+        assert!(
+            estimate_items_tokens(&out) <= budget,
+            "fitted estimate {} exceeds budget {budget}",
+            estimate_items_tokens(&out)
+        );
     }
 
     #[test]
