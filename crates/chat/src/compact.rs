@@ -95,6 +95,234 @@ fn is_keepable_tail_item(item: &ConversationItem) -> bool {
     )
 }
 
+fn item_tokens(item: &ConversationItem) -> u64 {
+    estimate_items_tokens(std::slice::from_ref(item))
+}
+
+/// Shrink history to `max_tokens` by dropping oldest whole items. Keeps a leading
+/// System, does not start on an orphaned ToolResult, and truncates the last turn
+/// in place when nothing else fits.
+pub fn fit_conversation_to_budget(
+    conversation: Vec<ConversationItem>,
+    max_tokens: u64,
+) -> Vec<ConversationItem> {
+    if estimate_items_tokens(&conversation) <= max_tokens {
+        return conversation;
+    }
+    let mut head: Vec<ConversationItem> = Vec::new();
+    let mut body = conversation;
+    if matches!(body.first(), Some(ConversationItem::System(_))) {
+        head.push(body.remove(0));
+    }
+    let budget = max_tokens.saturating_sub(head.iter().map(item_tokens).sum::<u64>());
+    let mut remaining = budget;
+    let mut start = body.len();
+    for i in (0..body.len()).rev() {
+        let cost = item_tokens(&body[i]);
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        start = i;
+    }
+    while start < body.len() && matches!(body[start], ConversationItem::ToolResult(_)) {
+        start += 1;
+    }
+    if start < body.len() {
+        head.extend(body.into_iter().skip(start));
+    } else {
+        head.extend(recover_truncated_tail_unit(body, budget));
+    }
+    head
+}
+
+fn recover_truncated_tail_unit(
+    mut body: Vec<ConversationItem>,
+    budget: u64,
+) -> Vec<ConversationItem> {
+    let mut results = Vec::new();
+    while matches!(body.last(), Some(ConversationItem::ToolResult(_))) {
+        results.push(body.pop().expect("last() was Some"));
+    }
+    results.reverse();
+    if results.is_empty() {
+        return match body.pop() {
+            Some(item) => vec![truncate_item_to_tokens(item, budget)],
+            None => Vec::new(),
+        };
+    }
+    let owner = match body.last() {
+        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty() => body.pop(),
+        _ => None,
+    };
+    let owner_cost = owner.as_ref().map(item_tokens).unwrap_or(0);
+    let result_budget = budget.saturating_sub(owner_cost);
+    let per = (result_budget / results.len() as u64).max(1);
+    let mut unit = Vec::new();
+    if let Some(owner) = owner {
+        unit.push(owner);
+    }
+    unit.extend(
+        results
+            .into_iter()
+            .map(|item| truncate_item_to_tokens(item, per)),
+    );
+    unit
+}
+
+fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> ConversationItem {
+    let max_bytes = (max_tokens as usize).saturating_mul(4);
+    match item {
+        ConversationItem::ToolResult(mut item) => {
+            if let Some(content) = truncate_text_to_bytes(&item.content, max_bytes) {
+                item.content = content;
+            }
+            ConversationItem::ToolResult(item)
+        }
+        ConversationItem::Assistant(mut item) => {
+            if let Some(content) = truncate_text_to_bytes(&item.content, max_bytes) {
+                item.content = content;
+            }
+            ConversationItem::Assistant(item)
+        }
+        ConversationItem::User(mut item) => {
+            if let Some(content) = truncate_text_to_bytes(&item.content, max_bytes) {
+                item.content = content;
+            }
+            ConversationItem::User(item)
+        }
+        other => other,
+    }
+}
+
+fn truncate_text_to_bytes(s: &str, max_bytes: usize) -> Option<String> {
+    if s.len() <= max_bytes {
+        return None;
+    }
+    const MARKER_RESERVE: usize = 64;
+    let keep = max_bytes.saturating_sub(MARKER_RESERVE);
+    let mut end = keep.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let dropped = s.len() - end;
+    Some(format!(
+        "{}\n[... truncated {dropped} bytes ...]",
+        &s[..end]
+    ))
+}
+
+/// Drop SessionMeta, environment-context User, and Reasoning, then pop a trailing
+/// Assistant whose `tool_calls` have no following ToolResult.
+pub fn prepare_compact_history(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    let items: Vec<ConversationItem> = items
+        .into_iter()
+        .filter(|item| {
+            !item.is_environment_context()
+                && !matches!(
+                    item,
+                    ConversationItem::SessionMeta(_) | ConversationItem::Reasoning(_)
+                )
+        })
+        .collect();
+    truncate_trailing_incomplete_tool_call(items)
+}
+
+fn truncate_trailing_incomplete_tool_call(
+    mut items: Vec<ConversationItem>,
+) -> Vec<ConversationItem> {
+    while matches!(
+        items.last(),
+        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty()
+    ) {
+        items.pop();
+    }
+    items
+}
+
+/// Drop ToolResult and BackendToolCall; flatten assistant `tool_calls` into text.
+pub fn prepare_lossy_history(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(_) | ConversationItem::BackendToolCall(_) => None,
+            ConversationItem::Assistant(mut assistant) => {
+                if !assistant.tool_calls.is_empty() {
+                    let names: Vec<&str> = assistant
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.name.as_str())
+                        .collect();
+                    assistant
+                        .content
+                        .push_str(&format!("\n[Called tools: {}]", names.join(", ")));
+                    assistant.tool_calls.clear();
+                }
+                Some(ConversationItem::Assistant(assistant))
+            }
+            other => Some(other),
+        })
+        .collect()
+}
+
+fn is_continuation_reminder(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+    )
+}
+
+/// Shrink only the keepable working tail between the last real User and the
+/// continuation reminder. Protected envelope items are never dropped.
+pub fn fit_skeleton_working_tail(
+    items: Vec<ConversationItem>,
+    max_tokens: u64,
+) -> Vec<ConversationItem> {
+    if estimate_items_tokens(&items) <= max_tokens {
+        return items;
+    }
+    let Some(user_idx) = last_user_index(&items) else {
+        return items;
+    };
+    let Some(cont_idx) = items.iter().position(is_continuation_reminder) else {
+        return items;
+    };
+    if cont_idx <= user_idx {
+        return items;
+    }
+
+    let prefix = items[..=user_idx].to_vec();
+    let middle = &items[user_idx + 1..cont_idx];
+    let suffix = items[cont_idx..].to_vec();
+    let keepable: Vec<ConversationItem> = middle
+        .iter()
+        .filter(|item| is_keepable_tail_item(item))
+        .cloned()
+        .collect();
+    let protected = prefix
+        .iter()
+        .chain(suffix.iter())
+        .map(item_tokens)
+        .sum::<u64>()
+        + middle
+            .iter()
+            .filter(|item| !is_keepable_tail_item(item))
+            .map(item_tokens)
+            .sum::<u64>();
+    let fitted = fit_conversation_to_budget(keepable, max_tokens.saturating_sub(protected));
+
+    let mut out = prefix;
+    out.extend(
+        middle
+            .iter()
+            .filter(|item| !is_keepable_tail_item(item))
+            .cloned(),
+    );
+    out.extend(fitted);
+    out.extend(suffix);
+    out
+}
+
 pub fn select_working_tail(tail: &[ConversationItem], max_tokens: u64) -> Vec<ConversationItem> {
     let keepable: Vec<ConversationItem> = tail
         .iter()
@@ -923,5 +1151,278 @@ mod tests {
         assert_eq!(reminders[1], "keep me");
         assert!(matches!(&out[0], ConversationItem::System(_)));
         assert!(matches!(&out[1], ConversationItem::User(_)));
+    }
+
+    #[test]
+    fn fit_conversation_to_budget_keeps_system_and_recent_turns() {
+        let sys = ConversationItem::system("sys");
+        let recent_user = ConversationItem::indexed_user("recent question", 2);
+        let recent_asst = ConversationItem::assistant("recent answer", vec![]);
+        let items = vec![
+            sys.clone(),
+            ConversationItem::indexed_user("x".repeat(800), 1),
+            ConversationItem::assistant("y".repeat(800), vec![]),
+            recent_user.clone(),
+            recent_asst.clone(),
+        ];
+        let budget = [&sys, &recent_user, &recent_asst]
+            .into_iter()
+            .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+            .sum();
+        let out = fit_conversation_to_budget(items, budget);
+        assert!(matches!(&out[0], ConversationItem::System(s) if s.content == "sys"));
+        assert!(out.iter().any(
+            |item| matches!(item, ConversationItem::User(u) if u.content == "recent question")
+        ));
+        assert!(out.iter().any(
+            |item| matches!(item, ConversationItem::Assistant(a) if a.content == "recent answer")
+        ));
+        assert!(!out
+            .iter()
+            .any(|item| { matches!(item, ConversationItem::User(u) if u.content.len() > 100) }));
+        assert!(!out.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.content.len() > 100)
+        }));
+    }
+
+    #[test]
+    fn fit_does_not_start_on_orphaned_tool_result() {
+        let sys = ConversationItem::system("s");
+        let asst = ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "x".repeat(40),
+            }],
+        );
+        let tool = ConversationItem::tool_result("c1", "ok");
+        let user = ConversationItem::indexed_user("u", 1);
+        let budget = [&sys, &tool, &user]
+            .into_iter()
+            .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+            .sum();
+        let out = fit_conversation_to_budget(vec![sys, asst, tool, user], budget);
+        assert!(matches!(&out[0], ConversationItem::System(_)));
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u")));
+        assert!(!out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))));
+        assert!(!out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(_))));
+    }
+
+    #[test]
+    fn fit_truncates_last_turn_when_nothing_else_fits() {
+        let sys = ConversationItem::system("sys");
+        let (asst, tool) = tool_pair("c1", "z".repeat(40_000));
+        let items = vec![
+            sys.clone(),
+            ConversationItem::indexed_user("old", 1),
+            ConversationItem::assistant("old answer", vec![]),
+            asst,
+            tool,
+        ];
+        let out = fit_conversation_to_budget(items, 100);
+        let result = out
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(t) => Some(t),
+                _ => None,
+            })
+            .expect("tool pair must still be present");
+        assert!(
+            result.content.contains("[... truncated ") && result.content.contains(" bytes ...]"),
+            "truncated text must carry the plan marker, got {:?}",
+            result.content
+        );
+        assert!(result.content.len() < 40_000);
+        assert!(out.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if !a.tool_calls.is_empty())
+        }));
+        assert!(matches!(&out[0], ConversationItem::System(_)));
+    }
+
+    #[test]
+    fn prepare_compact_history_drops_env_meta_reasoning_and_dangling_tool_use() {
+        let env = ConversationItem::user(format!(
+            "{}<cwd>/repo</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::Messages,
+                "anthropic",
+                "claude-test",
+            ),
+            text: Some("think".into()),
+            encrypted: None,
+            id: None,
+            raw: None,
+        });
+        let (asst, tool) = tool_pair("kept", "out");
+        let dangling = ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "dangling".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let items = vec![
+            ConversationItem::system("sys"),
+            env,
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("title".into()),
+                manual: true,
+            }),
+            reasoning,
+            ConversationItem::indexed_user("u1", 1),
+            asst.clone(),
+            tool.clone(),
+            dangling,
+        ];
+        let out = prepare_compact_history(items);
+        assert!(matches!(&out[0], ConversationItem::System(s) if s.content == "sys"));
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")));
+        assert_eq!(out.iter().filter(|item| *item == &asst).count(), 1);
+        assert_eq!(out.iter().filter(|item| *item == &tool).count(), 1);
+        assert!(!out.iter().any(|item| item.is_environment_context()));
+        assert!(!out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::SessionMeta(_))));
+        assert!(!out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))));
+        assert!(!out.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id == "dangling"))
+        }));
+    }
+
+    #[test]
+    fn prepare_lossy_history_strips_tool_io_keeps_user_text() {
+        let (asst, tool) = tool_pair("c1", "secret output");
+        let backend = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
+            scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::Responses,
+                "openai",
+                "gpt-test",
+            ),
+            id: "ws_1".into(),
+            name: "web_search_call".into(),
+            raw: protocol::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.to_string())
+                .unwrap(),
+            summary: Some("searched".into()),
+        });
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("please do it", 1),
+            asst,
+            tool,
+            backend,
+            ConversationItem::assistant("done", vec![]),
+        ];
+        let out = prepare_lossy_history(items);
+        assert!(matches!(&out[0], ConversationItem::System(s) if s.content == "sys"));
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "please do it")));
+        assert!(!out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))));
+        assert!(!out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::BackendToolCall(_))));
+        let called = out
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::Assistant(a) if a.content.contains("[Called tools:") => Some(a),
+                _ => None,
+            })
+            .expect("assistant tool_calls should flatten into text");
+        assert!(called.tool_calls.is_empty());
+        assert!(called.content.contains("[Called tools: bash]"));
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(a) if a.content == "done")));
+    }
+
+    #[test]
+    fn fit_skeleton_tail_preserves_last_user_and_continuation() {
+        let sys = ConversationItem::system("sys");
+        let env = ConversationItem::user(format!(
+            "{}<cwd>/repo</cwd>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("title".into()),
+            manual: true,
+        });
+        let user = ConversationItem::indexed_user("last", 2);
+        let (old_asst, old_tool) = tool_pair("old", "x".repeat(800));
+        let (new_asst, new_tool) = tool_pair("new", "ok");
+        let continuation =
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}did work"));
+        let extra = ConversationItem::system_reminder("AGENTS.md body");
+        let kept = vec![
+            sys.clone(),
+            env.clone(),
+            meta.clone(),
+            user.clone(),
+            new_asst.clone(),
+            new_tool.clone(),
+            continuation.clone(),
+            extra.clone(),
+        ];
+        let budget = kept
+            .iter()
+            .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+            .sum();
+        let items = vec![
+            sys,
+            env,
+            meta,
+            user,
+            old_asst,
+            old_tool,
+            new_asst.clone(),
+            new_tool.clone(),
+            continuation,
+            extra,
+        ];
+        let out = fit_skeleton_working_tail(items, budget);
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "last")));
+        assert!(out.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+        )));
+        assert!(out.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content == "AGENTS.md body"
+        )));
+        assert!(!out.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(t) if t.tool_call_id == "old"
+        )));
+        assert!(out.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(t) if t.tool_call_id == "new"
+        )));
+        assert!(out
+            .first()
+            .is_some_and(|item| matches!(item, ConversationItem::System(_))));
+        assert!(out.iter().any(|item| item.is_environment_context()));
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::SessionMeta(_))));
     }
 }
