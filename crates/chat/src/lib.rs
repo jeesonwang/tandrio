@@ -10,13 +10,14 @@ mod session_preview;
 pub mod usage;
 
 pub use compact::{
-    assemble_compacted_history, is_compactable, last_user_index, CompactAssembleError,
-    CONTINUATION_PREFIX,
+    assemble_compacted_history, assemble_compacted_history_with, is_compactable, last_user_index,
+    merge_rewind_history, select_working_tail, CompactAssembleError, CompactAssembleOptions,
+    CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use persist::{
-    ensure_private_session_dir, remove_session_artifacts, session_artifact_paths,
-    validate_jsonl_items,
+    ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
+    session_artifact_paths, validate_jsonl_items,
 };
 pub use protocol::UsageCompleteness;
 pub use session_id::{

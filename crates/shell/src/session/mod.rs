@@ -31,7 +31,9 @@ use chat::ChatStateHandle;
 use mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use protocol::ProviderScope;
 use sampler::{SamplerHandle, SamplingEvent};
-use skills::{discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig};
+use skills::{
+    discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig,
+};
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

@@ -19,7 +19,7 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 ## 目标
 
 1. 有可丢掉的模型上下文（旧 User、assistant、tool、reasoning）时，手动 `/compact` 真正压缩，包括 **只有 1 个 User 但后面有一串工具** 的会话。
-2. 压缩成功后的 live history 固定为 `[System, 最后一条真实 User, SystemReminder(continuation 摘要)]`。不保留 tool 对、不保留 working tail。
+2. 压缩成功后的 live history 为 `[System, 最后一条真实 User, 预算内 working tail, SystemReminder(continuation 摘要), 可选 AGENTS.md / 运行时 reminder]`。working tail 默认 16k token（bytes/4）；装不下则整段丢掉，避免孤儿 ToolResult。
 3. 手动、85% 自动、采样超限三条入口共用这一套组装。
 4. 摘要失败不把 stub 写进历史冒充成功。
 5. summarizer 自己超窗时有降级阶梯，且不拆 tool 对。
@@ -95,8 +95,9 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
 
 1. `items[0]` 必须是 `System`，否则 compact 返回错误（不静默编造）。
 2. 若存在最后一条 `User`，原样 clone（含 `prompt_index`）。
-3. 追加一条 `SystemReminder`，正文为 continuation 前缀 + 清洗后的摘要。
-4. 不保留任何其它 item。
+3. 追加该 User 之后、预算内的 working tail（Assistant / ToolResult / Reasoning / BackendToolCall）。旧 SystemReminder 不进 tail。超预算或会留下孤儿 ToolResult 时丢掉整段 tail。
+4. 追加一条 `SystemReminder`，正文为 continuation 前缀 + 清洗后的摘要。
+5. 可选 extra reminders：启动链 + 动态发现的 `AGENTS.md` 正文，以及后台任务 / 最近改过的文件。
 
 Continuation 前缀（英文，与 grok-build 载体同语义）：
 
@@ -211,9 +212,9 @@ Incorporate this context into the relevant sections.
 
 ### Rewind 与 AGENTS.md
 
-- compact 成功后 live JSONL 里只剩最后一条 User（若有）。`/rewind` 到已被丢掉的 `prompt_index` 仍在确认前拒绝，文案不变。
-- 现测试 `parity_matrix::rewind_target_uses_prompt_index_not_user_ordinal`：三轮 `u1/u2/u3` compact 后 `user_indices == [3]`（不再是 `[2, 3]`）。对该仍存在的 `3` 做 rewind：截到该 User **之前**，live history 只剩 `System`（摘要也随 target 之后一起丢掉）。rewind `1` 或 `2` 在 compact 后必须拒绝。不放宽「缺失 target 拒绝」。
-- `on_agents_md_compaction()` 仍调用，让 tracker 在下一轮重新注入 discovery reminder。不要把 AGENTS.md 正文写进骨架。
+- compact 成功后 **live JSONL**（模型上下文）里只剩最后一条 User（若有）。压缩前把当时的 live items 合并进 sidecar `*.jsonl.rewind_history`。`/rewind` picker 和 target 查找走这份历史，因此压完仍可回到 u1/u2。
+- 现测试 `parity_matrix::rewind_target_uses_prompt_index_not_user_ordinal`：三轮 `u1/u2/u3` compact 后 live `user_indices == [3]`，rewind 历史仍是 `[1, 2, 3]`。`/rewind 2` 成功，live 截到 u2 之前（只剩 u1）。工作区文件仍不恢复。
+- `on_agents_md_compaction()` 仍调用，让 tracker 在下一轮重新注入 discovery reminder。
 
 ### UI 与文案
 
@@ -260,7 +261,7 @@ Incorporate this context into the relevant sections.
 9. 退化：三次返回 `"ok"`（&lt; 500 字）→ 手动 `Err`，JSONL 仍是压缩前 items。此条做成 `--lib` 单测（需 3 阶 × 3 attempt = 9 次短响应）。成功 compact 的 scripted 摘要清洗后必须 ≥ 500 字。
 10. overflow：第一次采样超限，compact 成功，第二次采样成功；同一 Prompt 不得 compact 两次。overflow 后 summarizer 也失败：用三阶 overflow（不要单条 Transport），历史不变，退回原超限错误。
 11. auto 85%：用量跨过阈值且可压则 compact；骨架且仍超阈值则不 compact、不报错。auto Failed 后本 Prompt 抑制再 auto，改用未压缩历史采样。
-12. rewind：三轮后 compact，live `prompt_index` 只剩 `3`；rewind `3` 成功且之后无 User；rewind `2` 拒绝。
+12. rewind：三轮后 compact，live `prompt_index` 只剩 `3`；rewind 历史仍含 `1/2/3`；rewind `2` 成功且 live 只剩 u1。
 
 现有依赖 `keep_user_turns=2` / `COMPACT_STUB` / prefix 非空 的测试一并改掉，不要留双语义。
 

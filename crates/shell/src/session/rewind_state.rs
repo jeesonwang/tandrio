@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chat::rewind::{
-    append_point, rewind_points_path, snapshot_file, snapshot_root_for, snapshot_target_path,
-    CheckpointTaint, RewindPersistError, RewindPoint, SnapshotOutcome,
+    append_point, load_points, rewind_points_path, snapshot_file, snapshot_root_for,
+    snapshot_target_path, CheckpointTaint, RewindPersistError, RewindPoint, SnapshotOutcome,
 };
 use tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
 
@@ -130,6 +131,40 @@ impl RewindState {
         rewind_points_path(&self.session_path)
     }
 
+    pub fn current_touched_paths(&self) -> Vec<PathBuf> {
+        let current = self.current.lock().expect("rewind point");
+        let Some(point) = current.as_ref() else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = point
+            .before
+            .keys()
+            .cloned()
+            .chain(point.after.keys().cloned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    pub async fn recently_touched_paths(&self) -> Vec<PathBuf> {
+        let mut paths: BTreeSet<PathBuf> = self.current_touched_paths().into_iter().collect();
+        if let Ok(points) = load_points(&self.points_path()).await {
+            for point in points {
+                for (path, after) in &point.after {
+                    let changed = match point.before.get(path) {
+                        Some(before) => before.content != after.content,
+                        None => after.content.is_some(),
+                    };
+                    if changed {
+                        paths.insert(path.clone());
+                    }
+                }
+            }
+        }
+        paths.into_iter().collect()
+    }
+
     pub async fn finalize(&self) -> Result<(), RewindPersistError> {
         let point = self.current.lock().expect("rewind point").take();
         let Some(mut point) = point else {
@@ -177,6 +212,24 @@ impl SnapshotObserver for RewindState {
 mod tests {
     use super::*;
     use chat::rewind::{load_points, MAX_SNAPSHOT_BYTES};
+
+    #[test]
+    fn current_touched_paths_lists_captured_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(1);
+        std::fs::write(dir.path().join("edited.rs"), "fn main() {}").unwrap();
+        assert!(matches!(
+            state.capture_before(dir.path(), "edited.rs"),
+            CaptureStatus::Captured { existed: true }
+        ));
+        let paths = state.current_touched_paths();
+        assert!(
+            paths.iter().any(|path| path.ends_with("edited.rs")),
+            "{paths:?}"
+        );
+    }
 
     #[tokio::test]
     async fn prompt_without_file_changes_still_persists_checkpoint() {

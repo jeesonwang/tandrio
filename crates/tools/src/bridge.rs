@@ -106,6 +106,19 @@ impl ToolBridge {
             .on_compaction();
     }
 
+    pub fn reminded_agents_md_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .agents_md
+            .lock()
+            .expect("agents md tracker")
+            .reminded_paths()
+            .iter()
+            .cloned()
+            .collect();
+        paths.sort();
+        paths
+    }
+
     pub fn restore_agents_md_reminded(&self, paths: impl IntoIterator<Item = PathBuf>) {
         self.agents_md
             .lock()

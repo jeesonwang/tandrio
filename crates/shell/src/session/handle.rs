@@ -145,6 +145,13 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
+    pub async fn rewind_history(&self) -> Result<Vec<ConversationItem>, String> {
+        if let Some(chat) = &self.chat {
+            return chat.rewind_history().await.map_err(|err| err.to_string());
+        }
+        self.items().await
+    }
+
     pub async fn push_item(&self, item: ConversationItem) -> Result<(), String> {
         let chat = self
             .chat
@@ -200,6 +207,11 @@ impl SessionHandle {
             .as_ref()
             .map(|bridge| bridge.tool_definitions())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_bridge(&self) -> Option<Arc<ToolBridge>> {
+        self.bridge.clone()
     }
 
     pub fn submit_skill(

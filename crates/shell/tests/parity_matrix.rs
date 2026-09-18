@@ -624,19 +624,21 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() {
     assert_eq!(compact_and_wait(&spawned.handle).await, Ok(true));
     let compacted = spawned.chat.items().await.unwrap();
     assert_eq!(user_indices(&compacted), vec![3]);
-    let rejected = rewind_and_wait(&spawned.handle, Some(2)).await;
-    assert_ne!(rejected.message, "rewound");
-    let report = rewind_and_wait(&spawned.handle, Some(3)).await;
-    assert!(
-        report.conflicts.is_empty() && report.taints.is_empty(),
-        "{report:?}"
+    assert_eq!(
+        user_indices(&spawned.chat.rewind_history().await.unwrap()),
+        vec![1, 2, 3]
     );
-    assert_eq!(report.target, Some(3));
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert_eq!(report.message, "rewound");
+    assert_eq!(report.target, Some(2));
     let rewound = spawned.chat.items().await.unwrap();
-    assert!(matches!(rewound.first(), Some(ConversationItem::System(_))));
-    assert!(!rewound
+    assert_eq!(user_indices(&rewound), vec![1]);
+    assert!(rewound
         .iter()
-        .any(|item| matches!(item, ConversationItem::User(_)) && !item.is_environment_context()));
+        .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")));
+    assert!(!rewound.iter().any(
+        |item| matches!(item, ConversationItem::User(u) if u.content == "u2" || u.content == "u3")
+    ));
 }
 
 #[tokio::test]

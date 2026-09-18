@@ -170,7 +170,7 @@ impl SessionRuntime {
                         }
                     },
                 };
-                let items = self.handle.items().await.unwrap_or_default();
+                let items = self.handle.rewind_history().await.unwrap_or_default();
                 let picks = rewind_picks_from_items(&items);
                 if picks.is_empty() {
                     view.system("no rewind points recorded yet", SystemKind::Error);

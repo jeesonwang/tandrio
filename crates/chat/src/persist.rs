@@ -45,12 +45,31 @@ pub fn ensure_private_session_dir(path: &Path) -> io::Result<()> {
     tighten_dir_mode(path)
 }
 
+/// Sidecar holding the pre-compaction conversation used by `/rewind`.
+pub fn rewind_history_path(session: &Path) -> PathBuf {
+    let mut name = session.file_name().unwrap_or_default().to_os_string();
+    name.push(".rewind_history");
+    session.with_file_name(name)
+}
+
+pub(crate) fn load_rewind_history(session: &Path) -> Vec<ConversationItem> {
+    match read_jsonl(&rewind_history_path(session)) {
+        Ok((_, items)) => items,
+        Err(ChatError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load rewind history sidecar");
+            Vec::new()
+        }
+    }
+}
+
 /// JSONL plus usage / rewind sidecars that belong to one session file.
-pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 4] {
+pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 5] {
     [
         crate::usage::meta_path_for(session_path),
         crate::rewind::rewind_points_path(session_path),
         crate::rewind_txn::rewind_txn_path(session_path),
+        rewind_history_path(session_path),
         session_path.to_path_buf(),
     ]
 }
@@ -885,6 +904,7 @@ mod tests {
         std::fs::write(crate::usage::meta_path_for(&path), "{}").unwrap();
         std::fs::write(crate::rewind::rewind_points_path(&path), "[]").unwrap();
         std::fs::write(crate::rewind_txn::rewind_txn_path(&path), "{}").unwrap();
+        std::fs::write(rewind_history_path(&path), "{\"schema_version\":2}\n").unwrap();
         remove_session_artifacts(&path).await.unwrap();
         for leftover in session_artifact_paths(&path) {
             assert!(!leftover.exists(), "{}", leftover.display());

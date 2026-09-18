@@ -25,7 +25,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
     let Some(target) = target.or_else(|| points.last().map(|point| point.prompt_index)) else {
         return RewindReport::error("no rewind points recorded yet");
     };
-    let items = match ctx.chat.items().await {
+    let items = match ctx.chat.rewind_history().await {
         Ok(items) => items,
         Err(error) => return RewindReport::error(error.to_string()),
     };

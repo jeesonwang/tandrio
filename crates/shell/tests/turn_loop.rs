@@ -1064,12 +1064,15 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         ConversationItem::SystemReminder(r)
             if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
     )));
+    assert!(skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "a5")));
+    assert!(!skeleton
+        .iter()
+        .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "a1")));
     assert!(!skeleton
         .iter()
         .any(|i| matches!(i, ConversationItem::ToolResult(_))));
-    assert!(!skeleton
-        .iter()
-        .any(|i| matches!(i, ConversationItem::Assistant(_))));
     let outcome = timeout(Duration::from_secs(5), prompt_rx)
         .await
         .expect("prompt oneshot timed out")
@@ -1129,18 +1132,19 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
         .unwrap();
     assert_eq!(compacted, Ok(true));
     let items = chat.items().await.unwrap();
-    assert_eq!(items.len(), 4);
     assert!(items[1].is_environment_context());
     assert!(matches!(
         &items[2],
         ConversationItem::User(u) if u.content == "only" && u.prompt_index == Some(1)
     ));
-    assert!(!items
-        .iter()
-        .any(|item| matches!(item, ConversationItem::ToolResult(_))));
-    assert!(!items
-        .iter()
-        .any(|item| matches!(item, ConversationItem::Assistant(_))));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::Assistant(a) if a.tool_calls.iter().any(|call| call.id == "c1")
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(result) if result.tool_call_id == "c1"
+    )));
 }
 
 #[tokio::test]

@@ -1,9 +1,17 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use chat::{assemble_compacted_history, is_compactable, ChatError, CompactAssembleError};
+use chat::{
+    assemble_compacted_history_with, is_compactable, ChatError, CompactAssembleError,
+    CompactAssembleOptions, WORKING_TAIL_TOKEN_BUDGET,
+};
 use protocol::{ConversationItem, ConversationRequest};
 use sampler::estimate_request_token_budget;
 use tokio_util::sync::CancellationToken;
+use tools::{
+    parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
+};
 
 use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
 use super::{
@@ -31,6 +39,11 @@ impl Drop for SessionOperationGuard {
 }
 
 pub(crate) const MIN_SUMMARY_SEED_CHARS: usize = 500;
+pub(crate) const AGENTS_MD_COMPACTION_PREFIX: &str =
+    "The following project instruction files still apply:";
+pub(crate) const RUNTIME_COMPACTION_PREFIX: &str = "Session state after compaction:";
+const MAX_RUNTIME_TASKS: usize = 20;
+const MAX_RUNTIME_FILES: usize = 32;
 pub(crate) const TOOL_OUTPUT_STUB: &str = "Output truncated for compaction";
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const COMPACT_INPUT_STEPS: [u64; 3] = [1, 2, 4];
@@ -246,7 +259,15 @@ async fn compact_full_replace(
     };
 
     let live_items = ctx.chat.items().await?;
-    let new_items = match assemble_compacted_history(&items, &cleaned) {
+    let (extra_reminders, agents_paths) = compact_skeleton_reminders(ctx, &items).await;
+    let new_items = match assemble_compacted_history_with(
+        &items,
+        &cleaned,
+        CompactAssembleOptions {
+            tail_token_budget: WORKING_TAIL_TOKEN_BUDGET,
+            extra_reminders,
+        },
+    ) {
         Ok(new_items) => {
             let mut new_items = splice_session_meta(new_items, &live_items);
             protocol::apply_environment_context(
@@ -261,16 +282,144 @@ async fn compact_full_replace(
             });
         }
     };
+    ctx.chat.capture_rewind_history(&items).await?;
     ctx.chat.replace_items(new_items).await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
+    ctx.bridge.restore_agents_md_reminded(agents_paths);
     ctx.emit_usage().await;
     let after_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     Ok(CompactOutcome::Compacted {
         before_tokens,
         after_tokens,
     })
+}
+
+async fn compact_skeleton_reminders(
+    ctx: &TurnCtx,
+    items: &[ConversationItem],
+) -> (Vec<String>, Vec<PathBuf>) {
+    let (agents_reminder, agents_paths) = agents_md_compaction_reminder(&ctx.cwd, ctx, items);
+    let runtime_reminder = runtime_compaction_reminder(ctx).await;
+    let mut reminders = Vec::new();
+    if let Some(agents) = agents_reminder {
+        reminders.push(agents);
+    }
+    if let Some(runtime) = runtime_reminder {
+        reminders.push(runtime);
+    }
+    (reminders, agents_paths)
+}
+
+fn agents_md_compaction_reminder(
+    cwd: &Path,
+    ctx: &TurnCtx,
+    items: &[ConversationItem],
+) -> (Option<String>, Vec<PathBuf>) {
+    let mut paths = BTreeSet::new();
+    for path in startup_agents_md_paths(cwd) {
+        paths.insert(path);
+    }
+    for path in ctx.bridge.reminded_agents_md_paths() {
+        paths.insert(path);
+    }
+    for item in items {
+        let ConversationItem::SystemReminder(reminder) = item else {
+            continue;
+        };
+        if let Some(discovered) = parse_agents_md_discovery_reminder(&reminder.content) {
+            paths.extend(discovered);
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut used = Vec::new();
+    for path in paths {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        chunks.push(format!("{}\n{content}", path.display()));
+        used.push(path);
+    }
+    if chunks.is_empty() {
+        (None, used)
+    } else {
+        (
+            Some(format!(
+                "{AGENTS_MD_COMPACTION_PREFIX}\n\n{}",
+                chunks.join("\n\n")
+            )),
+            used,
+        )
+    }
+}
+
+fn startup_agents_md_paths(cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = agent::nanobuild_user_dir() {
+        let path = dir.join(AGENTS_MD_FILENAME);
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+    let (_git_root, dirs) = tools::startup_dir_chain(cwd);
+    for dir in dirs {
+        let path = dir.join(AGENTS_MD_FILENAME);
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+async fn runtime_compaction_reminder(ctx: &TurnCtx) -> Option<String> {
+    format_runtime_compaction_reminder(
+        &ctx.bridge.tasks.snapshots(),
+        &recent_file_labels(ctx).await,
+    )
+}
+
+pub(crate) fn format_runtime_compaction_reminder(
+    tasks: &[TaskSnapshot],
+    files: &[String],
+) -> Option<String> {
+    let mut lines = Vec::new();
+    if !tasks.is_empty() {
+        lines.push("Background tasks:".to_string());
+        for task in tasks.iter().take(MAX_RUNTIME_TASKS) {
+            lines.push(format!(
+                "- `{}` {} (`{}`)",
+                task.id,
+                task.status.as_line(),
+                task.command
+            ));
+        }
+    }
+    if !files.is_empty() {
+        lines.push("Recently touched files:".to_string());
+        for path in files.iter().take(MAX_RUNTIME_FILES) {
+            lines.push(format!("- {path}"));
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("{RUNTIME_COMPACTION_PREFIX}\n{}", lines.join("\n")))
+    }
+}
+
+async fn recent_file_labels(ctx: &TurnCtx) -> Vec<String> {
+    let mut labels = Vec::new();
+    for path in ctx.rewind.recently_touched_paths().await {
+        let raw = path.to_string_lossy();
+        let label = workspace_display_path(&ctx.cwd, raw.as_ref());
+        if !label.is_empty() {
+            labels.push(label);
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    labels
 }
 
 fn splice_session_meta(
@@ -761,6 +910,108 @@ mod tests {
     }
 
     #[test]
+    fn runtime_reminder_lists_tasks_and_files() {
+        let tasks = vec![TaskSnapshot {
+            id: "b-1".into(),
+            command: "sleep 8".into(),
+            status: tools::TaskStatus::Running,
+            output: String::new(),
+        }];
+        let reminder =
+            format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
+        assert!(reminder.starts_with(RUNTIME_COMPACTION_PREFIX));
+        assert!(reminder.contains("`b-1` running (`sleep 8`)"));
+        assert!(reminder.contains("- src/main.rs"));
+        assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn compact_reinjects_startup_agents_md_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = "NANOB-COMPACT-AGENTS-BODY";
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            format!("{marker}\nprefer small diffs\n"),
+        )
+        .unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 1, "a1").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        let items = chat.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r)
+                if r.content.contains(AGENTS_MD_COMPACTION_PREFIX) && r.content.contains(marker)
+        )));
+    }
+
+    #[tokio::test]
+    async fn compact_reinjects_running_background_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let bridge = handle.test_bridge().expect("session bridge");
+        let id = bridge.tasks.insert(tools::BackgroundTask {
+            command: "cargo test".into(),
+            pgid: 1,
+            output: Arc::new(std::sync::Mutex::new(String::new())),
+            status: Arc::new(std::sync::Mutex::new(tools::TaskStatus::Running)),
+            notify: Arc::new(Notify::new()),
+            waiter: std::sync::Mutex::new(None),
+            pump: std::sync::Mutex::new(None),
+            completed_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            active_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        seed_user_turns(&chat, 1, "a1").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        let items = chat.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r)
+                if r.content.contains(RUNTIME_COMPACTION_PREFIX)
+                    && r.content.contains(&id)
+                    && r.content.contains("cargo test")
+        )));
+    }
+
+    #[test]
     fn summarizer_system_contains_five_sections_and_optional_focus() {
         let base = build_summarizer_system(None);
         assert!(base.contains("1. Primary Request and Intent"));
@@ -1037,11 +1288,19 @@ mod tests {
         );
         assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
         let items = chat.items().await.unwrap();
-        assert_eq!(items.len(), 4);
         assert!(items[1].is_environment_context());
-        assert!(
-            matches!(&items[3], ConversationItem::SystemReminder(r) if r.content.contains("valid summary"))
-        );
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(u) if u.content == "u2"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::Assistant(a) if a.content == "previous work"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.contains("valid summary")
+        )));
     }
 
     #[tokio::test]
@@ -1209,7 +1468,7 @@ mod tests {
             release: release.clone(),
             events: vec![SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse::assistant(&"valid summary ".repeat(50), vec![]),
+                response: ConversationResponse::assistant("valid summary ".repeat(50), vec![]),
             }],
         }]);
         let handle = crate::AgentHost::new_session_with_handles(

@@ -258,6 +258,25 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    pub async fn rewind_history(&self) -> ChatResult<Vec<ConversationItem>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::RewindHistory { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn capture_rewind_history(&self, live: &[ConversationItem]) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::CaptureRewindHistory {
+                live: live.to_vec(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn delete(&self) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -467,6 +486,46 @@ mod tests {
             completeness: UsageCompleteness::Complete,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn rewind_history_keeps_dropped_users_after_compact_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        for (index, text) in [(1, "u1"), (2, "u2"), (3, "u3")] {
+            chat.push_item(ConversationItem::indexed_user(text, index))
+                .await
+                .unwrap();
+            chat.push_item(ConversationItem::assistant(format!("a{index}"), vec![]))
+                .await
+                .unwrap();
+        }
+        let live = chat.items().await.unwrap();
+        chat.capture_rewind_history(&live).await.unwrap();
+        let skeleton = crate::assemble_compacted_history(&live, &"x".repeat(500)).unwrap();
+        chat.replace_items(skeleton).await.unwrap();
+        assert_eq!(
+            crate::rewind::indexed_prompt_indices(&chat.items().await.unwrap()),
+            vec![3]
+        );
+        assert_eq!(
+            crate::rewind::indexed_prompt_indices(&chat.rewind_history().await.unwrap()),
+            vec![1, 2, 3]
+        );
+
+        drop(chat);
+        let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert_eq!(
+            crate::rewind::indexed_prompt_indices(&reloaded.items().await.unwrap()),
+            vec![3]
+        );
+        assert_eq!(
+            crate::rewind::indexed_prompt_indices(&reloaded.rewind_history().await.unwrap()),
+            vec![1, 2, 3]
+        );
     }
 
     #[tokio::test]

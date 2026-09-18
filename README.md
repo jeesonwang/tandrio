@@ -18,8 +18,8 @@ nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to 
 - Permission prompt: `y` once / `a` this session / `n` deny
 - Mid-turn Enter queues; `/queue` or empty ↑ reviews (`e`/`d`/`j`/`k`/Enter); Ctrl-C drops the queue, Send now only cancels the current turn
 - `bash` keeps cwd and exports across calls; `background` / `block_until_ms`; streamed output
-- `/compact [focus]`; full-replace compaction keeps the system prompt, the latest user message, and a continuation summary (tool output is dropped). Auto-compacts at 85% of the context window, plus one compact-and-resample recovery on prompt overflow
-- `/rewind` opens a turn picker (latest selected); `/rewind [N]` confirms that prompt index; workspace files stay unchanged
+- `/compact [focus]`; full-replace compaction keeps the system prompt, the latest user message, a budgeted working tail from that turn (about 16k tokens of assistant/tool items), a fresh `AGENTS.md` reminder, and a continuation summary. Running background task ids and recently touched file paths are re-injected. Older tool output is dropped. Auto-compacts at 85% of the context window, plus one compact-and-resample recovery on prompt overflow
+- `/rewind` opens a turn picker (latest selected); `/rewind [N]` confirms that prompt index; compacted turns stay rewindable. Workspace files stay unchanged
 - `--resume` resumes the latest JSONL session for the current working directory that has a user turn
 - macOS / Linux (Windows is not a first-class target)
 
@@ -176,7 +176,7 @@ Token usage: only a **Complete** provider usage report establishes an authoritat
 
 Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
 
-`/rewind` opens a picker of remaining user prompts and defaults to the latest. `/rewind [N]` skips the picker and confirms that `User.prompt_index` (starting at 1), not “the Nth remaining user”. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. A missing or compacted target is refused before confirmation. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
+`/rewind` opens a picker of rewindable user prompts (including turns captured into a sidecar before compaction) and defaults to the latest. `/rewind [N]` skips the picker and confirms that `User.prompt_index` (starting at 1), not “the Nth remaining user”. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. A target missing from rewind history is refused before confirmation. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
 
 ### MCP
 

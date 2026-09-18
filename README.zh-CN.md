@@ -18,8 +18,8 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
 - turn 中 Enter 仍入队；`/queue` 或空输入 ↑ 查看（`e`/`d`/`j`/`k`/Enter）；Ctrl-C 丢整队，Send now 只取消当前 turn
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
-- `/compact [焦点]`：整段替换压缩，留下系统提示、最后一条用户消息和续做摘要（丢掉工具原文）；用量到窗口 85% 自动压，prompt 超限再压一次并重采样
-- `/rewind` 打开 turn picker（默认最近一轮），`/rewind [N]` 直接确认该 prompt index；工作区文件保持不变
+- `/compact [焦点]`：整段替换压缩，留下系统提示、最后一条用户消息、该轮预算内的 working tail（约 16k token 的 assistant/tool）、从磁盘重注的 `AGENTS.md` 正文，以及续做摘要。后台任务 id 和最近改过的文件路径也会写回 reminder。更早的工具原文丢掉。用量到窗口 85% 自动压，prompt 超限再压一次并重采样
+- `/rewind` 打开 turn picker（默认最近一轮），`/rewind [N]` 直接确认该 prompt index；压缩后仍可回到被丢掉的历史轮次。工作区文件保持不变
 - `--resume` 按当前工作目录续上最近一份有 User 回合的 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
 
@@ -176,7 +176,7 @@ Token usage：只有 **Complete** 的 provider 用量才建立权威上下文基
 
 Provider opaque state（Messages thinking signature、Responses 原始 output item）按原始词法字节持久化，且只对同一 provider scope（backend + provider id + model）回放。同 backend 换 provider 或 model 不会回放外来 reasoning。
 
-`/rewind` 列出剩余 user prompt，默认选最近一轮。`/rewind [N]` 跳过 picker，直接确认该 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。确认是卡片（`y` / `n` / Esc），不写入 transcript。缺失或已被 compact 的 target 在确认前拒绝。成功以 toast `rewound` 提示，只截断会话历史，工作区文件不变。未完成的 rewind 事务从 journal 恢复。
+`/rewind` 列出可回到的 user prompt（含压缩前写入 sidecar 的历史轮次），默认选最近一轮。`/rewind [N]` 跳过 picker，直接确认该 `User.prompt_index`（从 1 起），不是「剩下的第 N 个 user」。确认是卡片（`y` / `n` / Esc），不写入 transcript。target 不在 rewind 历史里时确认前拒绝。成功以 toast `rewound` 提示，只截断会话历史，工作区文件不变。未完成的 rewind 事务从 journal 恢复。
 
 ### MCP
 

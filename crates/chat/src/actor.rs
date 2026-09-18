@@ -6,6 +6,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
+use crate::compact::merge_rewind_history;
 use crate::persist;
 use crate::usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
@@ -90,6 +91,10 @@ pub(crate) async fn run(
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = String::new();
+    let mut rewind_history = persistence
+        .session_path()
+        .map(persist::load_rewind_history)
+        .unwrap_or_default();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -129,6 +134,24 @@ pub(crate) async fn run(
             }
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || items.clone()));
+            }
+            ChatCommand::RewindHistory { reply } => {
+                let _ = reply.send(snapshot(&failed, || {
+                    merge_rewind_history(&rewind_history, &items)
+                }));
+            }
+            ChatCommand::CaptureRewindHistory { live, reply } => {
+                let history_path = persistence.session_path().map(persist::rewind_history_path);
+                let _ = reply.send(
+                    capture_rewind_history(
+                        history_path,
+                        &mut rewind_history,
+                        &mut failed,
+                        &rewind_pause,
+                        live,
+                    )
+                    .await,
+                );
             }
             ChatCommand::Delete { reply } => {
                 let result = delete_session(&mut persistence, &rewind_pause).await;
@@ -224,6 +247,7 @@ pub(crate) async fn run(
                         &mut persistence,
                         &mut items,
                         &mut ledger,
+                        &mut rewind_history,
                         &mut failed,
                         &mut rewind_pause,
                         txn_id,
@@ -249,6 +273,31 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+async fn persist_rewind_history_sidecar(
+    path: Option<PathBuf>,
+    items: &[ConversationItem],
+) -> ChatResult<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    persist::write_jsonl_file(&path, items).await
+}
+
+async fn capture_rewind_history(
+    history_path: Option<PathBuf>,
+    rewind_history: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    live: Vec<ConversationItem>,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let merged = merge_rewind_history(rewind_history, &live);
+    persist_rewind_history_sidecar(history_path, &merged).await?;
+    *rewind_history = merged;
+    Ok(())
 }
 
 async fn delete_session(
@@ -532,6 +581,7 @@ async fn commit_rewind(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
     ledger: &mut TokenLedger,
+    rewind_history: &mut Vec<ConversationItem>,
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
     txn_id: String,
@@ -613,6 +663,13 @@ async fn commit_rewind(
     persist::sync_parent_dir(&session_path)?;
     *items = pause.new_items;
     *ledger = pause.new_ledger;
+    *rewind_history = items.clone();
+    if let Err(error) =
+        persist::write_jsonl_file(&persist::rewind_history_path(&session_path), rewind_history)
+            .await
+    {
+        tracing::error!(error = %error, "rewind history sidecar write failed after commit");
+    }
     Ok(())
 }
 

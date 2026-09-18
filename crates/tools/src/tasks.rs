@@ -121,6 +121,13 @@ impl TaskRegistry {
         ids
     }
 
+    pub fn snapshots(&self) -> Vec<TaskSnapshot> {
+        self.known_ids()
+            .into_iter()
+            .filter_map(|id| self.snapshot(&id))
+            .collect()
+    }
+
     pub fn not_found_message(&self, id: &str, bash_label: bool) -> String {
         let known = self.known_ids();
         if known.is_empty() {
