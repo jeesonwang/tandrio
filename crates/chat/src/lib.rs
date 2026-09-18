@@ -30,7 +30,10 @@ pub use session_preview::{
     TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
     TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
-pub use usage::{estimate_items_tokens, estimate_items_tokens_with_extension_context, TokenLedger};
+pub use usage::{
+    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
+    TokenLedger,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {

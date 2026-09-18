@@ -770,7 +770,7 @@ impl SessionActor {
             Ok(CompactOutcome::Compacted { .. }) => Ok(true),
             Ok(CompactOutcome::NothingToCompact) => Ok(false),
             Ok(CompactOutcome::Cancelled) => Err("compact cancelled".into()),
-            Ok(CompactOutcome::Failed { message }) => Err(message),
+            Ok(CompactOutcome::Failed { message, .. }) => Err(message),
             Err(error) => Err(error.to_string()),
         };
         let _ = respond_to.send(command_result);

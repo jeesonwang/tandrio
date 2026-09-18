@@ -111,7 +111,7 @@ pub fn estimate_items_tokens_with_extension_context(
     estimate_items_tokens(&items)
 }
 
-pub(crate) fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_context: &str) {
+pub fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_context: &str) {
     if extension_context.is_empty() {
         return;
     }

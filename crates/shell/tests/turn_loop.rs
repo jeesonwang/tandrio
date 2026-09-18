@@ -1148,6 +1148,76 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 }
 
 #[tokio::test]
+async fn fit_drops_working_tail_when_assembled_exceeds_window() {
+    let (h, _, chat) =
+        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 64).await;
+    chat.push_indexed_user_message("only".into(), 1)
+        .await
+        .unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c1", "bash", "{}")],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c1", "out"))
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compacted = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("compact oneshot timed out")
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(u) if u.content == "only" && u.prompt_index == Some(1)
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("sum")
+    )));
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            ConversationItem::Assistant(a) if a.tool_calls.iter().any(|call| call.id == "c1")
+        )),
+        "fit must drop last-user Assistant from live history: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(result) if result.tool_call_id == "c1"
+        )),
+        "fit must drop last-user ToolResult from live history: {items:?}"
+    );
+
+    let rewind = chat.rewind_history().await.unwrap();
+    assert!(
+        rewind.iter().any(|item| matches!(
+            item,
+            ConversationItem::Assistant(a) if a.tool_calls.iter().any(|call| call.id == "c1")
+        )),
+        "fit must not rewrite rewind sidecar Assistant: {rewind:?}"
+    );
+    assert!(
+        rewind.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(result) if result.tool_call_id == "c1"
+        )),
+        "fit must not rewrite rewind sidecar ToolResult: {rewind:?}"
+    );
+}
+
+#[tokio::test]
 async fn manual_compact_with_focus_succeeds_and_writes_continuation() {
     let (h, _, chat) = spawn_session_with_chat(vec![completed_compact_summary("sum")]).await;
     seed_user_turns(&chat, 1).await;

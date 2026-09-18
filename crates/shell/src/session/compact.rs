@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chat::{
-    assemble_compacted_history_with, is_compactable, ChatError, CompactAssembleError,
-    CompactAssembleOptions, WORKING_TAIL_TOKEN_BUDGET,
+    assemble_compacted_history_with, drop_extra_compaction_reminders, drop_working_tail,
+    is_compactable, ChatError, CompactAssembleError, CompactAssembleOptions,
+    WORKING_TAIL_TOKEN_BUDGET,
 };
-use protocol::{ConversationItem, ConversationRequest};
+use protocol::{ConversationItem, ConversationRequest, ProviderScope};
 use sampler::estimate_request_token_budget;
 use tokio_util::sync::CancellationToken;
 use tools::{
@@ -61,15 +62,22 @@ Do NOT emit a separate analysis block. Do NOT call tools. Output the final summa
 4. All User Messages: every real user message in order. Do not include this summarization instruction.
 5. Current Work and Next Step: what was in progress and the single next step that continues the latest explicit request."#;
 
+pub enum CompactFailKind {
+    Transient,
+    Size,
+}
+
 pub(crate) enum CompactOutcome {
     Compacted {
         before_tokens: u64,
         after_tokens: u64,
+        request_tokens: u64,
     },
     NothingToCompact,
     Cancelled,
     Failed {
         message: String,
+        kind: CompactFailKind,
     },
 }
 
@@ -87,6 +95,7 @@ pub async fn compact_chat(
     if !matches!(items.first(), Some(ConversationItem::System(_))) {
         return Ok(CompactOutcome::Failed {
             message: "compaction failed: no system message in conversation history".into(),
+            kind: CompactFailKind::Transient,
         });
     }
     let started_at = Instant::now();
@@ -106,6 +115,7 @@ pub async fn compact_chat(
     if let Ok(CompactOutcome::Compacted {
         before_tokens,
         after_tokens,
+        ..
     }) = &result
     {
         let _ = ctx.events.send(SessionEvent::CompactionCompleted {
@@ -136,6 +146,18 @@ async fn estimated_context_tokens(
         .effective_input_tokens(estimate.input_tokens()))
 }
 
+fn estimate_candidate_request_tokens(
+    items: &[ConversationItem],
+    tools: &tools::ToolSnapshot,
+    extension_context: &str,
+    provider_scope: &ProviderScope,
+) -> u64 {
+    let mut items = items.to_vec();
+    chat::attach_extension_context(&mut items, extension_context);
+    let request = ConversationRequest::new(provider_scope.clone(), items, tools.definitions());
+    estimate_request_token_budget(&request).input_tokens()
+}
+
 enum CompactLadder {
     ToolStub,
     Budget,
@@ -159,6 +181,7 @@ async fn compact_full_replace(
     let (quiet_events, _quiet_rx) = session_event_channel();
     let mut working = items.clone();
     let mut last_error: Option<String> = None;
+    let mut last_failure_was_overflow = false;
     let mut cleaned = None;
 
     'stages: for stage in [
@@ -220,12 +243,14 @@ async fn compact_full_replace(
                             continue;
                         }
                     }
+                    last_failure_was_overflow = true;
                     break;
                 }
                 SampleOut::Response(response) => {
                     let text = response.text();
                     if text.is_empty() || is_degenerate_summary(&text) {
                         last_error = Some("compaction failed: empty summary".into());
+                        last_failure_was_overflow = false;
                         tokio::time::sleep(compact_retry_delay()).await;
                         continue;
                     }
@@ -234,14 +259,17 @@ async fn compact_full_replace(
                 }
                 SampleOut::Error(error) => {
                     last_error = Some(error.to_string());
+                    last_failure_was_overflow = false;
                     tokio::time::sleep(compact_retry_delay()).await;
                 }
                 SampleOut::Outcome(TurnOutcome::Error { message }) => {
                     last_error = Some(message);
+                    last_failure_was_overflow = false;
                     tokio::time::sleep(compact_retry_delay()).await;
                 }
                 SampleOut::Outcome(_) => {
                     last_error = Some("compaction failed: empty summary".into());
+                    last_failure_was_overflow = false;
                     tokio::time::sleep(compact_retry_delay()).await;
                 }
             }
@@ -255,6 +283,11 @@ async fn compact_full_replace(
     let Some(cleaned) = cleaned else {
         return Ok(CompactOutcome::Failed {
             message: last_error.unwrap_or_else(|| "compaction failed: empty summary".into()),
+            kind: if last_failure_was_overflow {
+                CompactFailKind::Size
+            } else {
+                CompactFailKind::Transient
+            },
         });
     };
 
@@ -279,11 +312,28 @@ async fn compact_full_replace(
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
                 message: "compaction failed: no system message in conversation history".into(),
+                kind: CompactFailKind::Transient,
             });
         }
     };
     ctx.chat.capture_rewind_history(&items).await?;
-    ctx.chat.replace_items(new_items).await?;
+    let mut fitted = new_items;
+    if estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope)
+        > context_window
+    {
+        fitted = drop_working_tail(fitted);
+    }
+    if estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope)
+        > context_window
+    {
+        fitted = drop_extra_compaction_reminders(
+            fitted,
+            &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
+        );
+    }
+    let request_tokens =
+        estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
+    ctx.chat.replace_items(fitted).await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
@@ -293,6 +343,7 @@ async fn compact_full_replace(
     Ok(CompactOutcome::Compacted {
         before_tokens,
         after_tokens,
+        request_tokens,
     })
 }
 
