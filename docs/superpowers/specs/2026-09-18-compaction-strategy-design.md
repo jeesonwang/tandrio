@@ -189,3 +189,17 @@ pub fn allow(&self, trigger: CompactTrigger, suppressed: u8, current_estimate: u
 - 「确定性失败置本轮 `auto_compact_suppressed`」单 bool 语义
 
 该文的 full-replace 判定、骨架组装、working tail、摘要 prompt / 阶梯、跨压 rewind sidecar 合同仍然有效；读闸门与 suppress 时以本文为准。
+
+## 10. 测试合同（Layer 1，已落地）
+
+第 1 层闸门 / 拟合的回归钉（从执行方案蒸馏；名称以仓库现状为准）：
+
+1. `compact_turn_state_allow_table`（lib）：None+Auto 允许；Turn+Auto 拒、Turn+Hard 允；Sticky 全拒；`successful=2` 拒；`successful=1` 且 `after≥before` 拒；有进展且 `current>last_after` 时 Hard 允、Auto 拒；`current≤last_after` 时 Hard 拒。
+2. `auto_then_tool_overflow_compacts_second_time`：85% Auto 成功 → 工具写出超窗 → 同 Prompt 第二次 compact → Completed。
+3. `hard_preflight_without_413_when_estimate_exceeds_window`：估计 > window 则首次采样前 compact，不得先付 413。
+4. `fit_drops_working_tail_when_assembled_exceeds_window`（+ chat `drop_working_tail_*`）：拟合后 live 无 Assistant/Tool，保留 continuation 与 last User；**不得**改写 rewind sidecar 里的旧 assistant/tool。
+5. `sticky_size_failure_skips_auto_on_next_prompt`：Size 失败后下一条 Prompt 不再因 85% 打 summarizer；rewind / `SetModel` / 成功手动 compact 可清 sticky。
+6. `auto_compact_does_not_reenter_while_still_over_threshold`：85% compact 成功后骨架仍 ≥85% 但请求估计 ≤ 窗口且 estimate 未增长 → 下一次 loop 直接采样，不得立刻第二次 Auto。
+7. `context_overflow_compacts_once_then_resamples`：413 → 一次 compact → 再采样成功（仍只要一次 compact；另有「两次」用例，勿把本条改成两次）。
+
+另：`auto_failure_still_allows_hard_compact`（Turn suppress 后 Hard 仍可压）闸门逻辑已实现（`Failed{Transient}` → Turn；Hard 仍 `allow`），但 **integration 测试未加**：`--test turn_loop` 链的是非 `cfg(test)` lib，退化摘要重试每次睡 3s，无法在超时内构造。相关路径由 allow 表 + Transient suppress 单测覆盖。

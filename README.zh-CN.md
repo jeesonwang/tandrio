@@ -18,7 +18,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
 - turn 中 Enter 仍入队；`/queue` 或空输入 ↑ 查看（`e`/`d`/`j`/`k`/Enter）；Ctrl-C 丢整队，Send now 只取消当前 turn
 - `bash` 跨调用保留 cwd 与 export；`background` / `block_until_ms`；输出流式打印
-- `/compact [焦点]`：整段替换压缩，留下系统提示、最后一条用户消息、该轮预算内的 working tail（约 16k token 的 assistant/tool）、从磁盘重注的 `AGENTS.md` 正文，以及续做摘要。后台任务 id 和最近改过的文件路径也会写回 reminder。更早的工具原文丢掉。用量到窗口 85% 自动压缩。压缩后若工具输出再次超过窗口，同一轮最多再压一次。确定性压不瘦时本会话不再自动压缩，直到 rewind、换模型或手动 `/compact`。压缩只瘦模型上下文，`/rewind` 仍可回到压缩前的 user 轮次；工作区文件不变
+- `/compact [焦点]`：整段替换压缩，留下系统提示、最后一条用户消息、该轮预算内的 working tail（约 16k token 的 assistant/tool）、从磁盘重注的 `AGENTS.md` 正文，以及续做摘要。后台任务 id 和最近改过的文件路径也会写回 reminder。更早的工具原文丢掉。用量到窗口 85% 自动压缩。压缩后若工具输出再次超过窗口，同一轮最多再压一次。确定性压不瘦时本会话不再自动压缩，直到 rewind、换模型或手动 `/compact`。压缩只瘦模型上下文，`/rewind` 仍可回到压缩前的 user 轮次；工作区文件不变。
 - `/rewind` 打开 turn picker（默认最近一轮），`/rewind [N]` 直接确认该 prompt index；压缩后仍可回到被丢掉的历史轮次。工作区文件保持不变
 - `--resume` 按当前工作目录续上最近一份有 User 回合的 JSONL 会话
 - 目标平台：macOS / Linux（Windows 不是第一版目标）
