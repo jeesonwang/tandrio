@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::extensions::ExtensionRuntime;
 use crate::session::{
-    self, session_event_channel, ExtensionOps, RewindState, SessionHandle, TurnCtx,
+    self, session_event_channel, CompactPolicy, ExtensionOps, RewindState, SessionHandle, TurnCtx,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use chat::ChatStateHandle;
@@ -151,6 +151,7 @@ fn finish_session(
         events: event_tx,
         max_turns,
         rewind,
+        compact: CompactPolicy::new(),
         extensions,
     };
     session::spawn(built.agent, turn_ctx, event_rx)

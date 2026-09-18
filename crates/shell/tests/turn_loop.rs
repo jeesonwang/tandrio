@@ -287,6 +287,13 @@ async fn recv_until_ended(ev: &mut SessionEventReceiver) -> Vec<SessionEvent> {
     out
 }
 
+fn compaction_completed_count(events: &[SessionEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::CompactionCompleted { .. }))
+        .count()
+}
+
 #[tokio::test]
 async fn plain_text_returns_full_final_text() {
     let (h, _, _) = spawn_session(vec![ScriptedResponse::Events(vec![
@@ -821,6 +828,43 @@ async fn spawn_session_with_chat_context(
     (handle, probe, chat)
 }
 
+async fn spawn_session_with_chat_context_perm(
+    scripts: Vec<ScriptedResponse>,
+    context_window: u64,
+    permission: Arc<dyn PermissionHandle>,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle_with_limits(scripts, context_window, 8);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        permission,
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat, cwd)
+}
+
+async fn seed_user_turns_with(chat: &ChatStateHandle, n: usize, assistant_content: &str) {
+    for i in 1..=n {
+        chat.push_user_message(format!("u{i}")).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: assistant_content.to_string(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn preflight_budget_compacts_before_first_user_sample() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
@@ -855,6 +899,133 @@ async fn preflight_budget_compacts_before_first_user_sample() {
         .collect();
     assert!(users.contains(&"go"));
     assert!(!users.contains(&"u1"));
+}
+
+#[tokio::test]
+async fn auto_then_tool_overflow_compacts_second_time() {
+    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 2.4k–2.7k)
+    // and the post-tool estimate. Window 64 always sets sticky because builtin tool
+    // schemas alone exceed it (see fit_still_over_window_sets_sticky).
+    let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
+        vec![
+            completed_compact_summary("auto"),
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+            ),
+            completed_compact_summary("hard"),
+            completed_text("after two compacts"),
+        ],
+        3000,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    std::fs::write(cwd.join("README"), "x".repeat(8000)).unwrap();
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    let mut ev = handle.subscribe().unwrap();
+    let outcome = prompt_and_wait(&handle, "two-compacts", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after two compacts".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&events),
+        2,
+        "auto then tool-grown Hard compact must both succeed: {events:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 4);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains(CONTINUATION_PREFIX) && reminder.content.contains("hard")
+    )));
+}
+
+#[tokio::test]
+async fn hard_preflight_without_413_when_estimate_exceeds_window() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_compact_summary("hard-preflight"),
+            completed_text("after hard preflight"),
+        ],
+        64,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = handle.subscribe().unwrap();
+    let outcome = prompt_and_wait(&handle, "hard-preflight", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after hard preflight".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(compaction_completed_count(&events), 1);
+}
+
+#[tokio::test]
+async fn fit_still_over_window_sets_sticky() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_compact_summary("sum"),
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: context_overflow_error(),
+            }]),
+            completed_compact_summary("blocked"),
+            completed_text("should not sample"),
+        ],
+        64,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = handle.subscribe().unwrap();
+    let outcome = prompt_and_wait(&handle, "sticky", "go").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "413 after a still-over-window compact must return the original overflow, got {outcome:?}"
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&events),
+        1,
+        "sticky over-window compact must not compact again: {events:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn auto_compact_does_not_reenter_while_still_over_threshold() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_compact_summary("summary"),
+            completed_text("user completion"),
+        ],
+        64,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = handle.subscribe().unwrap();
+    let outcome = prompt_and_wait(&handle, "no-reenter", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "user completion".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&events),
+        1,
+        "Auto must not re-enter while still over threshold: {events:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

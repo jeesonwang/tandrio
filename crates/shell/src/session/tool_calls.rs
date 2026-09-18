@@ -1179,6 +1179,7 @@ mod tests {
             rewind: std::sync::Arc::new(crate::session::RewindState::new(
                 cwd.join("session.jsonl"),
             )),
+            compact: crate::session::CompactPolicy::new(),
             cwd,
             extensions: crate::session::ExtensionOps::disabled(),
         };

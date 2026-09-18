@@ -124,6 +124,7 @@ async fn loader_ctx(
         events,
         max_turns: None,
         rewind: Arc::new(shell::RewindState::new(session_path.clone())),
+        compact: shell::CompactPolicy::new(),
         cwd,
         extensions: shell::ExtensionOps::disabled(),
     };

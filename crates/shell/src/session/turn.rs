@@ -17,6 +17,8 @@ use tools::{
     TOOL_DISPLAY_VERSION,
 };
 
+use super::compact::{CompactFailKind, CompactOutcome};
+use super::compact_policy::{CompactTrigger, CompactTurnState};
 use super::mentions::{attach_mentions, AttachSkip};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
@@ -444,6 +446,7 @@ pub(crate) async fn process_conversation_turn(
         Err(error) => return persistence_outcome(&ctx.events, error),
     };
     ctx.rewind.begin_prompt(prompt_index);
+    ctx.compact.begin_prompt();
     let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
     if let Err(error) = ctx
         .chat
@@ -471,8 +474,11 @@ pub(crate) async fn process_conversation_turn(
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut tool_turn_count = 1u32;
-    let mut compacted = false;
-    let mut auto_compact_suppressed = false;
+    let mut turn = CompactTurnState {
+        successful: 0,
+        last_before: 0,
+        last_after: 0,
+    };
     loop {
         if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
             return TurnOutcome::StationarityEnded;
@@ -509,14 +515,17 @@ pub(crate) async fn process_conversation_turn(
         let estimated_input_tokens = chat_request
             .ledger
             .effective_input_tokens(token_estimate.input_tokens());
-        if !compacted
-            && !auto_compact_suppressed
+        let window = ctx.sampler.context_window();
+        let suppressed = ctx.compact.load();
+        let auto = turn.allow(CompactTrigger::Auto, suppressed, estimated_input_tokens)
             && super::compact::should_auto_compact(
                 estimated_input_tokens,
-                ctx.sampler.context_window(),
+                window,
                 ctx.sampler.auto_compact_threshold_percent(),
-            )
-        {
+            );
+        let hard = turn.allow(CompactTrigger::Hard, suppressed, estimated_input_tokens)
+            && estimated_input_tokens > window;
+        if auto || hard {
             match super::compact::compact_chat(
                 &ctx,
                 &cancel,
@@ -526,17 +535,27 @@ pub(crate) async fn process_conversation_turn(
             )
             .await
             {
-                Ok(super::compact::CompactOutcome::Compacted { .. }) => {
-                    compacted = true;
+                Ok(CompactOutcome::Compacted {
+                    before_tokens,
+                    after_tokens,
+                    request_tokens,
+                }) => {
+                    turn.record_success(before_tokens, after_tokens);
+                    if request_tokens > window {
+                        ctx.compact.suppress_sticky();
+                    }
                     continue;
                 }
-                Ok(super::compact::CompactOutcome::NothingToCompact) => {}
-                Ok(super::compact::CompactOutcome::Cancelled) => {
-                    return TurnOutcome::Cancelled;
+                Ok(CompactOutcome::NothingToCompact) => {
+                    if hard {
+                        ctx.compact.suppress_sticky();
+                    }
                 }
-                Ok(super::compact::CompactOutcome::Failed { .. }) => {
-                    auto_compact_suppressed = true;
-                }
+                Ok(CompactOutcome::Failed { kind, .. }) => match kind {
+                    CompactFailKind::Size => ctx.compact.suppress_sticky(),
+                    CompactFailKind::Transient => ctx.compact.suppress_turn(),
+                },
+                Ok(CompactOutcome::Cancelled) => return TurnOutcome::Cancelled,
                 Err(error) => return persistence_outcome(&ctx.events, error),
             }
         }
@@ -559,32 +578,49 @@ pub(crate) async fn process_conversation_turn(
             SampleOut::Response(response) => response,
             SampleOut::Outcome(outcome) => return outcome,
             SampleOut::Error(error) => {
-                let should_compact = !compacted && error.is_context_overflow_hint();
-                if !should_compact {
-                    return sample_error(&ctx.events, error).into_outcome();
-                }
-                match super::compact::compact_chat(
-                    &ctx,
-                    &cancel,
-                    None,
-                    &exec.tools,
-                    &exec.extension_context,
-                )
-                .await
+                if error.is_context_overflow_hint()
+                    && turn.allow(
+                        CompactTrigger::Hard,
+                        ctx.compact.load(),
+                        estimated_input_tokens,
+                    )
                 {
-                    Ok(super::compact::CompactOutcome::Compacted { .. }) => {
-                        compacted = true;
-                        continue;
+                    match super::compact::compact_chat(
+                        &ctx,
+                        &cancel,
+                        None,
+                        &exec.tools,
+                        &exec.extension_context,
+                    )
+                    .await
+                    {
+                        Ok(CompactOutcome::Compacted {
+                            before_tokens,
+                            after_tokens,
+                            request_tokens,
+                        }) => {
+                            turn.record_success(before_tokens, after_tokens);
+                            if request_tokens > window {
+                                ctx.compact.suppress_sticky();
+                            }
+                            continue;
+                        }
+                        Ok(CompactOutcome::NothingToCompact) => {
+                            ctx.compact.suppress_sticky();
+                            return sample_error(&ctx.events, error).into_outcome();
+                        }
+                        Ok(CompactOutcome::Failed { kind, .. }) => {
+                            match kind {
+                                CompactFailKind::Size => ctx.compact.suppress_sticky(),
+                                CompactFailKind::Transient => ctx.compact.suppress_turn(),
+                            }
+                            return sample_error(&ctx.events, error).into_outcome();
+                        }
+                        Ok(CompactOutcome::Cancelled) => return TurnOutcome::Cancelled,
+                        Err(error) => return persistence_outcome(&ctx.events, error),
                     }
-                    Ok(super::compact::CompactOutcome::NothingToCompact)
-                    | Ok(super::compact::CompactOutcome::Failed { .. }) => {
-                        return sample_error(&ctx.events, error).into_outcome();
-                    }
-                    Ok(super::compact::CompactOutcome::Cancelled) => {
-                        return TurnOutcome::Cancelled;
-                    }
-                    Err(error) => return persistence_outcome(&ctx.events, error),
                 }
+                return sample_error(&ctx.events, error).into_outcome();
             }
         };
         drop(_current);

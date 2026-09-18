@@ -264,6 +264,7 @@ async fn turn_ctx(
         events,
         max_turns: None,
         rewind: Arc::new(shell::RewindState::new(cwd.join("session.jsonl"))),
+        compact: shell::CompactPolicy::new(),
         cwd,
         extensions: shell::ExtensionOps::disabled(),
     };

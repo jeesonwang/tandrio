@@ -16,6 +16,7 @@ pub use commands::{
     ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
+pub use compact_policy::CompactPolicy;
 pub use events::{
     session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
     SessionEventSender, SessionOperation, SubscribeError,
@@ -69,6 +70,8 @@ pub struct TurnCtx {
     pub max_turns: Option<u32>,
     /// Shared state used to coordinate rewind operations.
     pub rewind: Arc<RewindState>,
+    /// Session-level compact suppress (Turn vs Sticky). Sticky is in-memory only.
+    pub compact: Arc<CompactPolicy>,
     /// Session-level MCP/Skill fixture. Disabled unless tests declare enabled servers.
     pub extensions: ExtensionOps,
 }
