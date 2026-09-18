@@ -125,6 +125,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
     let input = body["input"].as_array().unwrap();
@@ -173,6 +174,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         model: "model-b".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "model-b"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -201,9 +203,54 @@ fn empty_id_only_reasoning_is_skipped() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
     assert!(!rendered.contains("rs_empty"));
     assert!(rendered.contains("kept"));
+}
+
+fn tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "target_file": { "type": "string" } }
+        }),
+    }
+}
+
+#[test]
+fn tool_choice_none_encodes_as_string_none_when_tools_present() {
+    let mut req = ConversationRequest::new(
+        scope(ApiBackend::Responses, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![tool_spec()],
+    );
+    req.tool_choice = ToolChoice::None;
+    let body = encode_responses(&req).unwrap();
+    assert_eq!(body["tool_choice"], "none");
+}
+
+#[test]
+fn tool_choice_omitted_for_auto_or_empty_tools() {
+    let auto = ConversationRequest::new(
+        scope(ApiBackend::Responses, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![tool_spec()],
+    );
+    assert_eq!(auto.tool_choice, ToolChoice::Auto);
+    let body = encode_responses(&auto).unwrap();
+    assert!(body.get("tool_choice").is_none());
+
+    let mut empty_tools = ConversationRequest::new(
+        scope(ApiBackend::Responses, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    empty_tools.tool_choice = ToolChoice::None;
+    let body = encode_responses(&empty_tools).unwrap();
+    assert!(body.get("tool_choice").is_none());
 }

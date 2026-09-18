@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use super::{
     sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
-    ProviderStateError,
+    ProviderStateError, ToolChoice,
 };
 use crate::ApiBackend;
 
@@ -141,6 +141,9 @@ pub fn encode_messages_with_options(
                 "input_schema": t.parameters,
             }))
             .collect::<Vec<_>>());
+        if req.tool_choice == ToolChoice::None {
+            body["tool_choice"] = json!({"type": "none"});
+        }
     }
     apply_cache_control(&mut body);
     Ok(body)

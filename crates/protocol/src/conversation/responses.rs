@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use super::{
     sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
-    ProviderStateError,
+    ProviderStateError, ToolChoice,
 };
 use crate::ApiBackend;
 
@@ -112,6 +112,9 @@ pub fn encode_responses_with_options(
                 "parameters": t.parameters,
             }))
             .collect::<Vec<_>>());
+        if req.tool_choice == ToolChoice::None {
+            body["tool_choice"] = json!("none");
+        }
     }
     if let Some(max_tokens) = max_completion_tokens {
         body["max_output_tokens"] = json!(max_tokens);

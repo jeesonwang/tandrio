@@ -201,6 +201,7 @@ fn opaque_items_are_skipped_entirely() {
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -227,10 +228,55 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();
     assert!(!rendered.contains("secret-thought"));
     assert!(!rendered.contains("secret-enc"));
     assert!(rendered.contains("kept"));
+}
+
+fn tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "target_file": { "type": "string" } }
+        }),
+    }
+}
+
+#[test]
+fn tool_choice_none_encodes_as_string_none_when_tools_present() {
+    let mut req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![tool_spec()],
+    );
+    req.tool_choice = ToolChoice::None;
+    let body = encode_chat_completions(&req).unwrap();
+    assert_eq!(body["tool_choice"], "none");
+}
+
+#[test]
+fn tool_choice_omitted_for_auto_or_empty_tools() {
+    let auto = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![tool_spec()],
+    );
+    assert_eq!(auto.tool_choice, ToolChoice::Auto);
+    let body = encode_chat_completions(&auto).unwrap();
+    assert!(body.get("tool_choice").is_none());
+
+    let mut empty_tools = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    empty_tools.tool_choice = ToolChoice::None;
+    let body = encode_chat_completions(&empty_tools).unwrap();
+    assert!(body.get("tool_choice").is_none());
 }

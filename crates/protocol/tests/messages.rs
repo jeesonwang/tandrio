@@ -206,6 +206,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -236,6 +237,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -262,6 +264,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -287,6 +290,7 @@ fn text_only_reasoning_is_skipped() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -322,6 +326,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -365,6 +370,7 @@ fn user_images_encode_as_content_parts() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
     let content = body["messages"][0]["content"].as_array().unwrap();
@@ -374,4 +380,39 @@ fn user_images_encode_as_content_parts() {
     );
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["source"]["url"], "https://x/i.png");
+}
+
+fn tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "target_file": { "type": "string" } }
+        }),
+    }
+}
+
+#[test]
+fn tool_choice_none_encodes_as_type_none_object_when_tools_present() {
+    let mut req = make_req("grok-4", vec![ConversationItem::user("hi")], vec![tool_spec()]);
+    req.tool_choice = ToolChoice::None;
+    let body = encode_messages(&req).unwrap();
+    assert_eq!(
+        body["tool_choice"],
+        serde_json::json!({"type": "none"})
+    );
+}
+
+#[test]
+fn tool_choice_omitted_for_auto_or_empty_tools() {
+    let auto = make_req("grok-4", vec![ConversationItem::user("hi")], vec![tool_spec()]);
+    assert_eq!(auto.tool_choice, ToolChoice::Auto);
+    let body = encode_messages(&auto).unwrap();
+    assert!(body.get("tool_choice").is_none());
+
+    let mut empty_tools = make_req("grok-4", vec![ConversationItem::user("hi")], vec![]);
+    empty_tools.tool_choice = ToolChoice::None;
+    let body = encode_messages(&empty_tools).unwrap();
+    assert!(body.get("tool_choice").is_none());
 }

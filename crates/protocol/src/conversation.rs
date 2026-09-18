@@ -290,6 +290,13 @@ impl TokenUsage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationRequest {
     pub items: Vec<ConversationItem>,
@@ -299,6 +306,9 @@ pub struct ConversationRequest {
     /// Sticky routing key for prompt-cache reuse. Only the Responses mapping sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
+    /// Live turns keep Auto (omitted on the wire). Compact sets None with tools attached.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub tool_choice: ToolChoice,
 }
 
 impl ConversationRequest {
@@ -317,6 +327,7 @@ impl ConversationRequest {
             model: provider_scope.model.clone(),
             provider_scope,
             prompt_cache_key: None,
+            tool_choice: ToolChoice::Auto,
         }
     }
 

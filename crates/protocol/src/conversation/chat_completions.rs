@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use super::{
     sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
-    ProviderStateError,
+    ProviderStateError, ToolChoice,
 };
 
 pub fn encode_chat_completions(req: &ConversationRequest) -> Result<Value, ProviderStateError> {
@@ -40,6 +40,9 @@ fn encode_chat_completions_inner(
                 }
             }))
             .collect::<Vec<_>>());
+        if req.tool_choice == ToolChoice::None {
+            body["tool_choice"] = json!("none");
+        }
     }
     if let Some(max_tokens) = max_completion_tokens {
         body["max_tokens"] = json!(max_tokens);
