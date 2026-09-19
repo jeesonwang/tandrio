@@ -88,17 +88,23 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 - 强制 Steer 不把等待条目提前开成下一轮。
 - 它只把「这一条」标注入；其余 `inject == false` 仍等本轮（含注入后的续跑）全部结束。
 - 同一安全点 `TakePendingSteers` 抽出**当时所有** `inject == true` 的条目（穿过夹在中间的等待项），各写一组 reminder+User，然后 **一次** sample。不把正文合并。无 running 时 `QueueSteer` 忽略。
-- Send now 仍是插队：取消当前 turn；未 `push_item` 的注入条按 §3.5 降回等待（无信封），选中条作为新 turn。其余等待条目保留。
+- Send now 仍是插队：取消当前 turn；按 §3.5 **清掉整队 `inject`**，选中条作为普通新 turn。其余条目保留为等待。
 
 ### 2.6 中途 skill
 
 `/skill` 与技能 slash 只进等待队列（`inject == false`）。Ctrl+Enter / `QueueSteer` 打在技能行上：把 `original_input` 当普通文本注入，不在本轮做 skill 展开。
 
+今日 `submit_skill_turn` 在 `queue.busy()` 时仍立刻 `echo_skill_user`。必须改成和普通 prompt 一样：运行中提交 **不** echo；该 skill 真正 `start_turn` 时再 `echo_skill_user`（`PromptStarted` 带 skill 名）。注入技能行走原文，用 `echo_user` / `PromptSteered`，不画 skill 卡片。
+
 技能尚未 `start_turn`，注入时 **不要**走 `complete_queued` 的 `SkillInvocationUpdated` Failed/Cancelled（队列里的 skill 从未出现在 transcript）。只丢弃该条 `respond_to`。`d` / `e` 仍按队列卡 spec：Remove/Take 才是 Cancelled。
 
 ### 2.7 Overlay
 
-权限卡、slash/@、Help/status/model 等 modal 吞掉 Ctrl+Enter / Ctrl+O，不触发注入。队列卡除外（§2.4）。Ctrl+M 仍是 Enter（现有 TTY 测试），不能当 steer。
+权限卡、slash/@、Help/status/model 等 modal **不**把 Ctrl+Enter / Ctrl+O 当成注入。队列卡除外（§2.4）。
+
+权限卡今日 `KeyCode::Enter` 不看 Ctrl，Ctrl+Enter 会走 **确认允许**。必须改成：权限卡上 Ctrl+Enter 与 Ctrl+O 都是 **noop**（不确认、不拒绝、不注入）。Ctrl+O 已会被 `overlay_blocks_modified_char` 吞掉；Ctrl+Enter 要在 `submit_selection` 之前拦掉。
+
+Ctrl+M 仍是 Enter（现有 TTY 测试），不能当 steer。
 
 ### 2.8 `/steer`
 
@@ -145,8 +151,11 @@ TUI 只 `echo_user(原文)`。Reminder 不画成用户气泡。
 
 - 仍是同一 `prompt_id` / running turn，不发 `TurnEnded`。
 - `/rewind` picker 只列出带 `prompt_index` 的 User（opening user）；steer 不出现为独立槽。rewind 该 index 仍截到本轮 opening User 之前，steer 作为这轮后半段一起丢掉。
-- compact 的「最后一条真实 User」忽略 `prompt_index == None`，因此仍是本轮 opening User，**不是** steer。steer User 落在 opening User **之后**的 working tail，和 Assistant / ToolResult 一起参与 tail 预算。这样注入后自动压缩不会把正在做的工具史挤出 live。
-- `last_user_index` / `assemble_compacted_history` 必须跳过 `prompt_index == None` 的 User。禁止 `rposition(User)` 把 steer 当成骨架锚点。
+- compact 的「最后一条真实 User」= 最后一条 **`prompt_index.is_some()`** 的非 env User（本轮 opening User），**不是** steer。禁止 `rposition(User)` 把 `prompt_index == None` 当成骨架锚点。live JSONL 的开 turn 已走 `indexed_user`；改 `last_user_index` 时不要把仅用 `ConversationItem::user("…")` 当锚点的旧 compact 单测误改语义——那些夹具应改成 `indexed_user`，或测试显式覆盖「无 index 不是锚点」。
+- **今日 `is_keepable_tail_item` / `select_working_tail` 只留 Assistant / ToolResult / Reasoning / BackendToolCall。** 只改 `last_user_index` 会把 steer User 和注入 reminder **丢掉**。必须同时把下列项算进 working tail（参与 16k 预算，可被 fit 丢掉，但不能在 assemble 时无声消失）：
+  - 非 env、且 `prompt_index == None` 的 User（steer）
+  - 注入用的 `SystemReminder`（内容以 `The user sent a message while you were working:` 开头）
+- 这样注入后自动压缩：骨架锚点仍是 opening User（工具史还在 tail 里），steer 指令也还在 tail 里。
 - 不增加 `max_turns`；steer 续跑不是新的 tool turn。
 
 ### 3.4 @ 提及
@@ -165,7 +174,7 @@ TUI 只 `echo_user(原文)`。Reminder 不画成用户气泡。
 | 操作 | 尚未 `push_item` 的注入条 |
 | --- | --- |
 | Ctrl+C（`drop_queue=true`） | 与等待队列一起 `Cancelled` |
-| Send now / 只取消 running | **不丢**：清 `inject`，留在队列（Send now 选中条按队列卡 spec 移到队头）；随后当普通 prompt 开新 turn，无信封 |
+| Send now / 只取消 running（`drop_queue=false`） | **不丢**。对**队列里每一条**（含没被选中的）清 `inject = false`；选中条移到队头，作为**普通新 turn** 立刻开（无信封）。禁止残留 `inject == true` 在下一轮 loop 顶被注入进这条新 turn |
 | 本轮正常 Completed（注入槽已抽空） | 等待队列照旧 `start_next_queued` |
 | `/new`、`/exit`、Shutdown | 未写入的等待 + 注入随会话丢掉 |
 
@@ -242,18 +251,18 @@ README（中英）：turn 中 Enter 默认入等待队列且不立刻画用户�
 | 路径 | 何时 `echo_user` |
 | --- | --- |
 | 空闲提交 | `handle_line` 立刻 echo（今日行为） |
-| 运行中提交 | **不** echo |
-| 等待条被 `start_turn` | 事件（`prompt_id` + 原文）→ echo |
-| 注入 `push_item` 成功 | 事件（`prompt_id` + 原文）→ echo |
+| 运行中提交（prompt 或 skill） | **不** echo |
+| 等待条被 `start_turn` | 事件（`prompt_id` + 原文；skill 带 name）→ `echo_user` / `echo_skill_user` |
+| 注入 `push_item` 成功 | 事件（`prompt_id` + 原文）→ `echo_user`（含从技能行提升的原文） |
 
 TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画两次。`begin_turn`：空闲提交且当时不 busy 时与今日相同；等待条轮到时按现有「队列非空才开下一轮时钟」；注入不 `begin_turn`、不重置 worked 时钟。
 
-建议事件名（实现可合并，语义要有）：`PromptStarted { prompt_id, text }`（等待条开 turn）、`PromptSteered { prompt_id, text }`（注入成功）。`PromptQueueState` 仍广播整队（含 `inject`）。
+建议事件名（实现可合并，语义要有）：`PromptStarted { prompt_id, text, skill_name: Option<String> }`（等待条开 turn）、`PromptSteered { prompt_id, text }`（注入成功）。`PromptQueueState` 仍广播整队（含 `inject`）。
 
 ## 6. 边界
 
 - **busy：** `queued` 含注入条，`queue.busy()` 仍为真。`/compact`、`/rewind`、`/model`、skill enable 等继续拒绝。`/steer` 可在 busy 时切换。
-- **权限卡：** 工具批次未结束，不是安全点。Steer 只进队。权限键优先。
+- **权限卡：** 工具批次未结束，不是安全点。Steer 只进队。y/a/w/n 仍有效。Ctrl+Enter / Ctrl+O 在权限卡上是 noop。
 - **Compact：** 压缩过程中不注入；压完 loop 顶再取。注入后的下一次 sample 走现有预采样闸。骨架锚点仍是 opening User（§3.3）。
 - **队列卡 vs 输入框：** 卡开着时输入框不收键；Ctrl+Enter 只 `QueueSteer` 选中行。Steer 模式不改变卡内 Enter = Send now。
 - **重复提交：** 一条不会既等待又注入。已 `inject` 的行再 Ctrl+Enter：noop。
@@ -274,9 +283,10 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - 第二条 persist 失败：第一条留下，turn Error，未写的回等待。
 - 注入条的 `respond_to` 立即断开（RecvError），running 的 oneshot 仍在本轮真正结束时回复。技能行注入不发 `SkillInvocationUpdated`。
 - Ctrl+C `drop_queue`：等待 + 未写入注入都 `Cancelled`。
-- Send now：未写入的注入清标记留队；选中条无信封开新 turn。
+- Send now / `drop_queue=false`：队列里**所有**剩余条目 `inject == false`；选中条无信封开新 turn；下一轮 sample 不得出现未选中的 steer 信封。
+- 中途 skill：busy 时不 `echo_skill_user`；`PromptStarted` 才画 skill 气泡。
 - 原 turn 的 `@` 仍附在 opening User；steer 的 `@` 附在 steer User。
-- 注入后 compact：骨架 last User 仍是 opening User；steer 在 working tail。
+- 注入后 compact：骨架 last User 仍是 opening User；steer User 与注入 reminder 出现在 working tail（`select_working_tail` 不得丢它们）。
 - rewind picker 不出现 steer 行；同 index 不会变成两行。
 
 ### 7.2 TUI / session_ui / config
@@ -286,7 +296,7 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - `/steer` 写 `follow_up_behavior`、toast、footer `· steer`；再一次回到 queue；非法 toml 回落 `queue`；写回保留文件其它键。
 - Ctrl+Enter 与 Ctrl+O：有字进注入；空输入提升队头；面板提升选中行。
 - 队列卡：裸 Enter 仍 Send now（会取消 turn）；Ctrl+Enter 不触发 Send now；Ctrl+O 不是 noop。
-- 权限 / slash / @ overlay 吞掉 Ctrl+Enter；队列卡不吞。
+- 权限卡：Ctrl+Enter / Ctrl+O 不确认、不注入。slash/@ overlay 不触发注入。队列卡不吞这两键。
 - Help、队列 footer、`/status` 文案。
 - `mid_turn_can_submit` 仍为 true（运行中可提交，只是不 echo）。
 
@@ -300,7 +310,7 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - `crates/nanobuild/src/tui/app.rs`、`overlays/queue.rs`、`overlays/mod.rs`、`render.rs`：键、footer、面板标记；卡内 Ctrl+Enter ≠ Send now；Ctrl+O 绕过 `overlay_blocks_modified_char`
 - `crates/shell/src/session/commands.rs`、`actor.rs`、`events.rs`：`Prompt.inject`、`QueueSteer`、`TakePendingSteers`、`Requeue`、队列广播、start/steer 事件
 - `crates/shell/src/session/turn.rs`、`mentions.rs`：安全点（含 Empty / stationarity / max turns）、信封、附件绑定、注入后复位 stationarity
-- `crates/chat/src/compact.rs`：骨架 last User 忽略 `prompt_index == None`
+- `crates/chat/src/compact.rs`：`last_user_index` 忽略 `prompt_index == None`；`is_keepable_tail_item` / `select_working_tail` 保留 steer User 与注入 reminder
 - `README.md` / `README.zh-CN.md`
 
 现有队列卡 spec 的 Send now / Ctrl+C / `e`/`d`/`j`/`k` 仍然有效；本文覆盖「Enter 默认排队不 echo」和 Steer 注入。

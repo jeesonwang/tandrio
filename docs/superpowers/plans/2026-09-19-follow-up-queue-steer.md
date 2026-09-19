@@ -18,6 +18,9 @@
 - One cargo invocation, at most one TESTNAME: `cargo test -p <crate> --offline --lib <filter>` or `--test turn_loop <filter>`.
 - Stage explicit paths. Commit format `<type>: <description>`. No co-author trailer.
 - Queue pane Enter without Ctrl remains Send now even when steer mode is on.
+- `Cancel { drop_queue: false }` and `queue_send_now` set `inject = false` on **every remaining** queued row.
+- Permission overlay: Ctrl+Enter / Ctrl+O are noops (do not confirm).
+- Mid-turn skill must not `echo_skill_user` until `PromptStarted`.
 
 ## File map
 
@@ -26,13 +29,13 @@
 | `crates/nanobuild/src/config.rs` | `FollowUpBehavior`, load/write `follow_up_behavior` |
 | `crates/shell/src/session/events.rs` | `QueuedPromptView.inject`, `PromptStarted` / `PromptSteered` |
 | `crates/shell/src/session/commands.rs` | `Prompt.inject`, `QueueSteer`, `TakePendingSteers`, `Requeue`, `PendingSteer` |
-| `crates/shell/src/session/actor.rs` | Flag, take, requeue; drop oneshot on inject take |
+| `crates/shell/src/session/actor.rs` | Flag, take, requeue; Send now 清整队 `inject`；oneshot 在写入成功后才 drop |
 | `crates/shell/src/session/spawn.rs` | Put `cmd_tx` on `TurnCtx` |
 | `crates/shell/src/session/mod.rs` | `TurnCtx.cmd_tx` |
 | `crates/shell/src/session/steer.rs` | Reminder constants + `inject_pending_steers` |
 | `crates/shell/src/session/turn.rs` | Safe-point calls, mention bind |
 | `crates/shell/src/session/stationarity.rs` | `IdenticalToolCallRun::reset` |
-| `crates/chat/src/compact.rs` | `last_user_index` skips `prompt_index == None` |
+| `crates/chat/src/compact.rs` | `last_user_index` skips `prompt_index == None`; tail keeps steer User + inject reminder |
 | `crates/nanobuild/src/session_ui/*` | No mid-turn echo, `/steer`, dispatch SteerSubmit |
 | `crates/nanobuild/src/tui/*` | Keys, footer, queue badge, Help |
 | `README.md` / `README.zh-CN.md` | User-facing copy |
@@ -162,9 +165,13 @@ Requeue { items: Vec<PendingSteer>, inject: bool },
 
 `QueuedPrompt` in actor gains `inject: bool`. `enqueue_prompt(..., inject)`. Idle `Prompt` still `start_turn` even if `inject == true` (no envelope). `QueueSteer`: if `running` is `None`, ignore; else set that row's `inject = true` and `publish_queue_state`. Already true → noop.
 
-`take_pending_steers`: drain FIFO, collect `inject == true` as `PendingSteer` (do **not** send their oneshot yet), leave `inject == false` in place, publish. Compact mailbox: answer `Ok(vec![])` **without** taking.
+`take_pending_steers`: drain FIFO, collect `inject == true` as `PendingSteer` (oneshot still on the struct; **do not** drop until inject `push_item` succeeds in Task 3), leave `inject == false` in place, publish. Compact mailbox: answer `Ok(vec![])` **without** taking.
 
 `requeue`: append items with the given `inject` flag (persist-failure path uses `false`).
+
+`clear_queued_inject`: set `inject = false` on every queued row. Call it from `queue_send_now` (after moving the selected row to the front) and from `Cancel { drop_queue: false }` **before** `cancel_running`. `drop_queue: true` still `fail_queue` (cancels oneshots) and does not need this.
+
+Idle `start_turn` never looks at `inject` (no envelope).
 
 `TurnCtx` gains `pub cmd_tx: mpsc::UnboundedSender<SessionCommand>`. In `spawn`, create the channel **before** moving `turn_ctx` into the actor and assign `turn_ctx.cmd_tx = cmd_tx.clone()`.
 
@@ -173,28 +180,39 @@ Requeue { items: Vec<PendingSteer>, inject: bool },
 ```rust
 #[tokio::test]
 async fn queue_steer_marks_inject_without_starting() {
-    // Gate A. Enqueue B inject=false, QueueSteer B, PromptQueueState shows inject true.
-    // B oneshot still Empty. Release A; B then runs as a normal next turn (inject was only a mark;
-    // this test does not call TakePendingSteers).
+    // Gate A's first sample. Prompt B { inject: false }. QueueSteer { "B" }.
+    // Drain events until PromptQueueState { running: Some("A"), queued } has
+    // queued[0].prompt_id == "B" && queued[0].inject.
+    // assert!(matches!(b_rx.try_recv(), Err(TryRecvError::Empty)));
 }
 
 #[tokio::test]
 async fn take_pending_steers_extracts_inject_rows_in_arrival_order() {
-    // Running A. Enqueue wait W, steer S1, wait W2, steer S2.
-    // TakePendingSteers → [S1, S2]; remaining queue [W, W2].
+    // Gate A. Enqueue W (inject false), S1 (true), W2 (false), S2 (true).
+    // TakePendingSteers oneshot → ids [S1, S2].
+    // Next PromptQueueState queued ids == [W, W2], both inject == false.
 }
 
 #[tokio::test]
-async fn queue_steer_ignored_when_idle() { /* no running; flag stays false or command noops */ }
+async fn send_now_clears_inject_on_remaining_rows() {
+    // Gate A. Enqueue W (false), S (true). QueueSendNow { "W" } (cancels A).
+    // After TurnEnded A and PromptQueueState for W running:
+    // remaining queued must all have inject == false (S is waiting, not in W's first sample).
+}
+
+#[tokio::test]
+async fn queue_steer_ignored_when_idle() {
+    // No running turn. QueueSteer { "missing" } is a no-op (no panic, no queue).
+}
 ```
 
 - [ ] **Step 2: Run** `cargo test -p shell --offline --test turn_loop queue_steer_marks_inject_without_starting`
 
 Expected: FAIL (unknown field / command).
 
-- [ ] **Step 3: Implement** structs, actor methods, mailbox arms (main loop **and** compact inner loop). Fix every `Prompt {` literal: `inject: false`. Fix `QueuedPromptView {` literals: `inject: false`. Dummy `cmd_tx` in TurnCtx test fixtures.
+- [ ] **Step 3: Implement** structs, actor methods (`clear_queued_inject`, take, requeue, QueueSteer), mailbox arms (main loop **and** compact inner loop). Fix every `Prompt {` literal: `inject: false`. Fix `QueuedPromptView {` literals: `inject: false`. Dummy `cmd_tx` in TurnCtx test fixtures.
 
-- [ ] **Step 4: Run** `cargo test -p shell --offline --test turn_loop queue_steer` then `cargo test -p shell --offline --test turn_loop take_pending_steers` then `cargo check -p nanobuild --offline`
+- [ ] **Step 4: Run** separately: `queue_steer_marks_inject_without_starting`, `take_pending_steers_extracts_inject_rows_in_arrival_order`, `send_now_clears_inject_on_remaining_rows`, then `cargo check -p nanobuild --offline`
 
 Expected: PASS / clean.
 
@@ -209,7 +227,7 @@ Expected: PASS / clean.
 - Modify: `crates/shell/src/session/mod.rs` (`mod steer`)
 - Modify: `crates/shell/src/session/turn.rs`
 - Modify: `crates/shell/src/session/stationarity.rs`
-- Modify: `crates/shell/src/session/actor.rs` (drop oneshot only after successful inject — worker does this; on take, oneshots still live on `PendingSteer`)
+- Modify: `crates/shell/src/session/actor.rs` (oneshot stays on `PendingSteer` until Task 3 drops it after a successful `push_item`)
 - Test: `crates/shell/tests/turn_loop.rs`
 
 **Interfaces:**
@@ -253,23 +271,38 @@ Idle start_turn of a previously inject-marked row that was **not** taken (e.g. Q
 ```rust
 #[tokio::test]
 async fn steer_injects_after_tool_batch_not_during_sample() {
-    // A samples with a tool call; gate the tool or the second sample.
-    // While first sample gated, Prompt { inject: true, "steer-me" }.
-    // Assert first request items have no "steer-me".
-    // After tool Continue, second sample items contain reminder + User "steer-me".
-    // A's oneshot still completes the same turn (no TurnEnded for steer id).
-    // Steer oneshot is RecvError or disconnected.
+    // Script: first sample returns one bash tool_call; second sample returns text "after-steer".
+    // Gate the first sample. Prompt { id: "S", inject: true, text: "steer-me" } while gated.
+    // Probe the first ConversationRequest: no item content contains "steer-me".
+    // Release. Second request items contain reminder prefix and a User "steer-me"
+    // with prompt_index == None. No TurnEnded { prompt_id: "S" }.
+    // s_rx.await is RecvError. A's oneshot is Completed { "after-steer" }.
 }
 
 #[tokio::test]
 async fn steer_before_completed_continues_turn() {
-    // Text-only first sample. Inject waiting. Must sample again, not Completed yet.
+    // First sample text-only "draft", gated. Inject "steer-me". Release.
+    // Must sample a second time (script second response "done").
+    // Must not TurnEnded after the first sample.
 }
 
 #[tokio::test]
 async fn stationarity_hard_stop_injects_first() {
-    // Drive identical tools to the threshold with a pending steer; model must see steer
-    // instead of StationarityEnded swallowing it.
+    // Drive identical tool steps to IdenticalToolCallRun::hard_stop_threshold
+    // with Prompt { inject: true, "stop" } queued before the last tool return.
+    // Outcome is not StationarityEnded until the model has seen User "stop".
+}
+
+#[tokio::test]
+async fn inject_persist_failure_requeues_unwritten() {
+    // Two inject rows. Fail the second push_item (or fail chat after the first User).
+    // First reminder+User remain in items. Remaining row is back on queued with inject == false.
+}
+
+#[tokio::test]
+async fn skill_row_inject_does_not_emit_skill_failed() {
+    // Enqueue SkillPrompt while A runs. QueueSteer that id. After inject, no
+    // SkillInvocationUpdated { outcome: Failed | Cancelled } for that prompt_id.
 }
 ```
 
@@ -279,7 +312,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement** `steer.rs`, call sites, reset, mention bake-in for steer User content.
 
-- [ ] **Step 4: Run** each new test name separately, then `cargo test -p shell --offline --test turn_loop second_prompt_queues_and_runs_after_first`
+- [ ] **Step 4: Run** each new test name separately (`steer_injects_after_tool_batch_not_during_sample`, `steer_before_completed_continues_turn`, `stationarity_hard_stop_injects_first`, `inject_persist_failure_requeues_unwritten`, `skill_row_inject_does_not_emit_skill_failed`), then `cargo test -p shell --offline --test turn_loop second_prompt_queues_and_runs_after_first`
 
 Expected: PASS (queue path unchanged).
 
@@ -290,7 +323,7 @@ Expected: PASS (queue path unchanged).
 ### Task 4: Compact anchor and opening-user mentions
 
 **Files:**
-- Modify: `crates/chat/src/compact.rs` (`last_user_index`)
+- Modify: `crates/chat/src/compact.rs` (`last_user_index`, `is_keepable_tail_item`)
 - Modify: `crates/shell/src/session/turn.rs` (`apply_current_user_attachments`)
 - Test: `crates/chat/src/compact.rs` unit tests; `crates/shell/tests/turn_loop.rs` mention/compact if present
 
@@ -305,7 +338,29 @@ pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
             && !item.is_environment_context()
     })
 }
+
+fn is_keepable_tail_item(item: &ConversationItem) -> bool {
+    match item {
+        ConversationItem::Assistant(_)
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::User(user)
+            if user.prompt_index.is_none() && !item.is_environment_context() =>
+        {
+            true
+        }
+        ConversationItem::SystemReminder(r)
+            if r.content.starts_with("The user sent a message while you were working:") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
 ```
+
+Existing compact unit tests already use `indexed_user` for real turns. If any fixture used `ConversationItem::user("u")` as the compact **anchor**, change that fixture to `indexed_user`, do not weaken `last_user_index`.
 
 `apply_current_user_attachments`: find the **first** (not `rev()` last) `User` with `prompt_index == Some(prompt_index)` and append opening-turn blocks there. Steer mentions are already baked into that User at inject time (Task 3).
 
@@ -318,24 +373,32 @@ fn last_user_index_skips_unindexed_steer_user() {
         ConversationItem::system("sys"),
         ConversationItem::indexed_user("open", 1),
         ConversationItem::assistant("work", vec![]),
+        ConversationItem::system_reminder(
+            "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+        ),
         ConversationItem::user("steer"), // prompt_index None
     ];
     assert_eq!(last_user_index(&items), Some(1));
     let out = assemble_compacted_history(&items, "sum").unwrap();
     assert!(matches!(&out[1], ConversationItem::User(u) if u.content == "open"));
     assert!(out.iter().any(|i| matches!(i, ConversationItem::User(u) if u.content == "steer")));
+    assert!(out.iter().any(|i| matches!(
+        i,
+        ConversationItem::SystemReminder(r)
+            if r.content.starts_with("The user sent a message while you were working:")
+    )));
 }
 ```
 
-Working tail must keep the steer User because it sits after the opening user.
+Working tail must keep the steer User **and** the inject reminder. Today `select_working_tail` drops both; this test fails until `is_keepable_tail_item` changes. Also assert `out[1]` is still the opening user (`"open"`).
 
 - [ ] **Step 2: Run** `cargo test -p chat --offline --lib last_user_index_skips_unindexed_steer_user`
 
-Expected: FAIL (`Some(3)` today).
+Expected: FAIL (`last_user_index` is `Some(4)` today because the unindexed steer User is treated as the anchor).
 
-- [ ] **Step 3: Implement** `last_user_index` skip + `apply_current_user_attachments` first-match. Add a turn_loop test that opening `@` stays on indexed user and steer `@` is on the unindexed user.
+- [ ] **Step 3: Implement** `last_user_index` skip, `is_keepable_tail_item` keep steer User + inject reminder, `apply_current_user_attachments` first-match. Add a turn_loop test that opening `@` stays on the indexed user and steer `@` is on the unindexed user.
 
-- [ ] **Step 4: Run** `cargo test -p chat --offline --lib last_user_index` then `cargo test -p chat --offline --lib assemble`
+- [ ] **Step 4: Run** `cargo test -p chat --offline --lib last_user_index` then `cargo test -p chat --offline --lib assemble` then `cargo test -p chat --offline --lib last_user_index_skips_unindexed_steer_user`
 
 Expected: PASS. Then any new mentions test in `turn_loop` by exact name.
 
@@ -349,6 +412,7 @@ Expected: PASS. Then any new mentions test in `turn_loop` by exact name.
 - Modify: `crates/shell/src/session/events.rs`
 - Modify: `crates/shell/src/session/actor.rs` (`start_turn` emits `PromptStarted`)
 - Modify: `crates/nanobuild/src/session_ui/commands.rs` (`send_prompt(..., inject)`, skip `echo_user` when `queue.busy()`)
+- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs` (`submit_skill_turn`: skip `echo_skill_user` when `queue.busy()`)
 - Modify: `crates/nanobuild/src/session_ui/event_loop.rs` or `runtime.rs` (echoed id set)
 - Modify: `crates/nanobuild/src/session_ui/runtime.rs` (`echoed: HashSet<String>`)
 - Test: `crates/nanobuild/src/session_ui_tests.rs`
@@ -358,17 +422,23 @@ Expected: PASS. Then any new mentions test in `turn_loop` by exact name.
 - Produces:
 
 ```rust
-SessionEvent::PromptStarted { prompt_id: String, text: String },
+SessionEvent::PromptStarted {
+    prompt_id: String,
+    text: String,
+    skill_name: Option<String>,
+},
 SessionEvent::PromptSteered { prompt_id: String, text: String },
 ```
 
 `send_prompt(handle, text, inject: bool) -> String`. Idle: `echo_user` + insert id into `echoed`. Busy: no echo; `inject` is `self.follow_up == FollowUpBehavior::Steer`. Put `follow_up: FollowUpBehavior` on `SessionRuntime` here (default `Queue`); Task 6 loads it from config and `/steer` writes it.
 
-Event pump: on `PromptStarted` / `PromptSteered`, if `echoed.insert(prompt_id)` then `view.echo_user(&text)`. Idle start also emits `PromptStarted` — the set prevents double echo.
+Event pump: on `PromptStarted`, if `echoed.insert(prompt_id)` then `echo_skill_user` when `skill_name` is `Some`, else `echo_user`. On `PromptSteered`, if insert then `echo_user`. Idle start also emits `PromptStarted` — the set prevents double echo. `submit_skill_turn` must **not** call `echo_skill_user` when `queue.busy()`.
 
 `begin_turn`: unchanged idle path (`!queue.busy()`). Inject does not `begin_turn`.
 
-- [ ] **Step 1: Write failing test** `mid_turn_submit_does_not_echo_until_started` in `session_ui_tests.rs`: busy queue, `handle_line("later")`, dump users do not contain `later` until a `PromptStarted` / `PromptSteered` event is applied.
+- [ ] **Step 1: Write failing tests** in `session_ui_tests.rs`:
+  - `mid_turn_submit_does_not_echo_until_started`: busy queue, `handle_line("later")`, dump users do not contain `later` until `PromptStarted` / `PromptSteered`.
+  - `mid_turn_skill_does_not_echo_until_started`: busy queue, invoke a skill; no `echo_skill_user` until `PromptStarted { skill_name: Some(_) }`.
 
 Keep `mid_turn_can_submit` true.
 
@@ -378,7 +448,7 @@ Expected: FAIL (today echoes immediately).
 
 - [ ] **Step 3: Implement** events, `send_prompt` inject arg, skip echo, dedupe set. Update test `SessionCommand` matches with `inject` / new variants (`_ => {}` or explicit).
 
-- [ ] **Step 4: Run** `cargo test -p nanobuild --offline --lib mid_turn`
+- [ ] **Step 4: Run** `cargo test -p nanobuild --offline --lib mid_turn_submit_does_not_echo_until_started` then `cargo test -p nanobuild --offline --lib mid_turn_skill_does_not_echo_until_started`
 
 Expected: PASS.
 
@@ -435,6 +505,7 @@ Expected: FAIL.
 - Modify: `crates/nanobuild/src/ui/input_event.rs` (`SteerSubmit`, `QueueSteer(String)`)
 - Modify: `crates/nanobuild/src/tui/app.rs` (`handle_input_key`: Ctrl+Enter **before** bare Enter; `ctrl_char(..., 'o')` → `SteerSubmit`)
 - Modify: `crates/nanobuild/src/tui/overlays/queue.rs`
+- Modify: `crates/nanobuild/src/tui/overlays/permission.rs` (Ctrl+Enter noop)
 - Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (queue compact footer string)
 - Modify: `crates/nanobuild/src/session_ui/input.rs` (`dispatch_input`)
 - Modify: `crates/nanobuild/src/tui/app.rs` `footer_context_hint` queue line
@@ -472,12 +543,13 @@ README (EN + ZH): mid-turn Enter queues without drawing a user bubble; `/steer` 
   - `queue_pane_ctrl_enter_is_queue_steer_not_send_now`
   - `queue_pane_ctrl_o_is_queue_steer`
   - `queue_pane_bare_enter_still_send_now`
+  - `permission_ctrl_enter_does_not_confirm`
 
 - [ ] **Step 2: Run** `cargo test -p nanobuild --offline --lib queue_pane_ctrl_enter_is_queue_steer_not_send_now`
 
 Expected: FAIL (today Ctrl+Enter is Send now).
 
-- [ ] **Step 3: Implement** keys, dispatch, badge, hints, README. Permission/slash/@ overlays keep swallowing Ctrl+Enter (no change except queue pane). Ctrl+M remains Enter (`ctrl_char(..., 'm')` must not bind steer — existing test `ctrl_char(..., 'm') must not bind /model`).
+- [ ] **Step 3: Implement** keys, dispatch, badge, hints, README. Permission overlay: `KeyCode::Enter` with CONTROL is `None` (not `submit_selection`). slash/@ overlays still do not emit `SteerSubmit`. Ctrl+M remains Enter (`ctrl_char(..., 'm')` must not bind steer — existing test `ctrl_char(..., 'm') must not bind /model`).
 
 - [ ] **Step 4: Run** each new test name separately, plus `cargo test -p nanobuild --offline --lib empty_input_up_opens_queue_pane_when_queued`
 
@@ -497,11 +569,12 @@ Expected: PASS.
 | Safe points including Empty / stationarity / max turns | 3 |
 | Reminder + User, `prompt_index: None` | 3 |
 | Drop oneshot; no skill Failed on inject | 3 |
-| Compact opening user; steer in tail | 4 |
+| Compact opening user; tail keeps steer User + reminder | 4 |
 | Mentions per User | 3 (bake steer), 4 (opening first) |
-| No mid-turn echo | 5 |
+| No mid-turn echo (prompt and skill) | 5 |
+| Send now clears remaining `inject` | 2 |
 | Footer / Help / status | 6 |
-| Ctrl+Enter / Ctrl+O; pane ≠ Send now | 7 |
+| Ctrl+Enter / Ctrl+O; pane ≠ Send now; permission noop | 7 |
 | Send now still cancels; Ctrl+C drops queue | unchanged, regression in 3–7 |
 | README | 7 |
 
