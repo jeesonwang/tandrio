@@ -30,7 +30,8 @@ pub enum CompactAssembleError {
 
 pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
     items.iter().rposition(|item| {
-        matches!(item, ConversationItem::User(_)) && !item.is_environment_context()
+        matches!(item, ConversationItem::User(user) if !user.interjection)
+            && !item.is_environment_context()
     })
 }
 
@@ -86,13 +87,20 @@ pub fn assemble_compacted_history_with(
 }
 
 fn is_keepable_tail_item(item: &ConversationItem) -> bool {
-    matches!(
-        item,
+    match item {
         ConversationItem::Assistant(_)
-            | ConversationItem::ToolResult(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::BackendToolCall(_)
-    )
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
+        ConversationItem::SystemReminder(r)
+            if r.content
+                .starts_with("The user sent a message while you were working:") =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 fn item_tokens(item: &ConversationItem) -> u64 {
@@ -818,6 +826,57 @@ mod tests {
             ]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn last_user_index_skips_explicit_interjection_but_keeps_legacy_user() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("open", 1),
+            ConversationItem::assistant("work", vec![]),
+            ConversationItem::system_reminder(
+                "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+            ),
+            ConversationItem::interjection_user("steer"), // prompt_index None, interjection true
+        ];
+        assert_eq!(last_user_index(&items), Some(1));
+        let out = assemble_compacted_history(&items, "sum").unwrap();
+        assert!(matches!(&out[1], ConversationItem::User(u) if u.content == "open"));
+        assert!(out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::User(u) if u.content == "steer")));
+        assert!(out.iter().any(|i| matches!(
+            i,
+            ConversationItem::SystemReminder(r)
+                if r.content.starts_with("The user sent a message while you were working:")
+        )));
+
+        let legacy = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+            ConversationItem::assistant("a1", vec![]),
+            ConversationItem::user("u2"),
+            ConversationItem::assistant("a2", vec![]),
+            ConversationItem::system_reminder(
+                "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+            ),
+            ConversationItem::interjection_user("steer"),
+        ];
+        assert_eq!(last_user_index(&legacy), Some(3));
+        let out = assemble_compacted_history(&legacy, "sum").unwrap();
+        assert!(matches!(
+            &out[1],
+            ConversationItem::User(u)
+                if u.content == "u2" && !u.interjection && u.prompt_index.is_none()
+        ));
+        assert!(out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::User(u) if u.content == "steer")));
+        assert!(out.iter().any(|i| matches!(
+            i,
+            ConversationItem::SystemReminder(r)
+                if r.content.starts_with("The user sent a message while you were working:")
+        )));
     }
 
     #[test]

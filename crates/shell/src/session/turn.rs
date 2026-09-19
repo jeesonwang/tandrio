@@ -392,7 +392,7 @@ fn apply_current_user_attachments(
     if blocks.is_empty() {
         return;
     }
-    let Some(ConversationItem::User(user)) = items.iter_mut().rev().find(|item| {
+    let Some(ConversationItem::User(user)) = items.iter_mut().find(|item| {
         matches!(item, ConversationItem::User(user) if user.prompt_index == Some(prompt_index))
     }) else {
         return;

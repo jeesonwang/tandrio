@@ -3883,6 +3883,196 @@ async fn steer_injects_after_tool_batch_not_during_sample() {
 }
 
 #[tokio::test]
+async fn opening_mention_stays_on_indexed_user_steer_mention_on_interjection() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat, cwd) = spawn_session_with_chat_context_perm(
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "",
+                        vec![tool_call("c1", "bash", r#"{"command":"true"}"#)],
+                    ),
+                }],
+            },
+            completed_text("after-steer"),
+            completed_compact_summary("sum"),
+        ],
+        128_000,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    std::fs::write(cwd.join("open.txt"), "open-body\n").unwrap();
+    std::fs::write(cwd.join("steer.txt"), "steer-body\n").unwrap();
+
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "see @open.txt", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let first = probe.captured_requests();
+    assert_eq!(first.len(), 1);
+    let first_open = first[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::User(user) if user.prompt_index.is_some() && !user.interjection => {
+                Some(user)
+            }
+            _ => None,
+        })
+        .expect("indexed opening user on first sample");
+    assert!(
+        first_open
+            .content
+            .contains("<attached_file path=\"open.txt\">")
+            && first_open.content.contains("open-body"),
+        "opening @ must attach on the indexed user: {}",
+        first_open.content
+    );
+    assert!(
+        !first_open.content.contains("steer.txt"),
+        "first sample must not include the steer file"
+    );
+
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "also @steer.txt",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 1
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+    })
+    .await;
+
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "after-steer".into()
+        }
+    );
+    let s_outcome = timeout(Duration::from_secs(2), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+
+    let requests = probe.captured_requests();
+    assert!(
+        requests.len() >= 2,
+        "expected a second sample after inject, got {}",
+        requests.len()
+    );
+    let second = &requests[1];
+    let opening = second
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::User(user) if user.prompt_index.is_some() && !user.interjection => {
+                Some(user)
+            }
+            _ => None,
+        })
+        .expect("indexed opening user on second sample");
+    assert!(
+        opening.content.contains("see @open.txt")
+            && opening
+                .content
+                .contains("<attached_file path=\"open.txt\">")
+            && opening.content.contains("open-body"),
+        "opening @ must stay on the indexed user: {}",
+        opening.content
+    );
+    assert!(
+        !opening.content.contains("steer.txt"),
+        "opening user must not receive the steer attach: {}",
+        opening.content
+    );
+    let steer_user = second
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::User(user) if user.interjection => Some(user),
+            _ => None,
+        })
+        .expect("explicit interjection user");
+    assert_eq!(steer_user.prompt_index, None);
+    assert!(
+        steer_user.content.contains("@steer.txt")
+            && steer_user
+                .content
+                .contains("<attached_file path=\"steer.txt\">")
+            && steer_user.content.contains("steer-body"),
+        "steer @ must bind to the interjection user: {}",
+        steer_user.content
+    );
+    assert!(
+        !steer_user.content.contains("open.txt"),
+        "steer user must not receive the opening attach: {}",
+        steer_user.content
+    );
+
+    assert_eq!(compact_and_wait(&h).await, Ok(true));
+    let items = chat.items().await.unwrap();
+    let opening_idx = items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                ConversationItem::User(user)
+                    if user.prompt_index.is_some() && !user.interjection && !item.is_environment_context()
+            )
+        })
+        .expect("compact must keep the indexed opening user");
+    match &items[opening_idx] {
+        ConversationItem::User(user) => {
+            assert!(
+                user.content.contains("see @open.txt"),
+                "compacted opening user must keep the @ token: {}",
+                user.content
+            );
+            assert!(
+                !user.content.contains("<attached_file"),
+                "opening attach is sample-only: {}",
+                user.content
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user)
+            if user.interjection
+                && user.prompt_index.is_none()
+                && user.content.contains("<attached_file path=\"steer.txt\">")
+    )));
+    assert!(has_interjection_reminder(&items));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn steer_before_completed_continues_turn() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
