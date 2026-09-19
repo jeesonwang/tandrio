@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,7 +9,7 @@ use sampler::SamplerConfig;
 use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
 
-use crate::config::load_model_catalog;
+use crate::config::{load_model_catalog, FollowUpBehavior};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
@@ -178,6 +179,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             base_url: sampler.base_url.clone(),
         },
         catalog,
+        follow_up: FollowUpBehavior::Queue,
+        running_key: None,
+        echoed: HashSet::new(),
     };
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
@@ -195,7 +199,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         if !text.is_empty() {
             view.echo_user(&text);
             view.begin_turn();
-            let prompt_id = send_prompt(&rt.handle, text);
+            let prompt_id = send_prompt(&rt.handle, text, rt.route_for_submit(false));
+            rt.echoed.insert(prompt_id.clone());
             rt.queue.mark_submitted(prompt_id);
             view.set_queue(&rt.queue);
         }
@@ -217,6 +222,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             event = events.recv(), if rt.delete_rx.is_none() => match event {
                 Some(event) => {
                     view.apply_event(&event);
+                    rt.apply_prompt_lifecycle(&event, view);
                     if let SessionEvent::Usage { used_tokens } = &event {
                         rt.status.used_tokens = Some(*used_tokens);
                     }
@@ -502,6 +508,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             prepared,
                             branch.as_deref(),
                         );
+                        rt.echoed.clear();
+                        rt.running_key = None;
                         rt.status.used_tokens = None;
                     }
                     Err(err) => {

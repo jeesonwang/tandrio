@@ -1,12 +1,13 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use mcp::McpServerInfo;
-use shell::{RewindReport, SessionHandle};
+use shell::{RewindReport, SessionHandle, TurnKey};
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
-use crate::config::ModelCatalogLoad;
+use crate::config::{FollowUpBehavior, ModelCatalogLoad};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::ui::PromptQueueView;
 
@@ -53,4 +54,7 @@ pub(crate) struct SessionRuntime {
     pub replace_phase: Option<SessionReplacePhase>,
     pub status: StatusSnapshot,
     pub catalog: ModelCatalogLoad,
+    pub follow_up: FollowUpBehavior,
+    pub running_key: Option<TurnKey>,
+    pub echoed: HashSet<String>,
 }

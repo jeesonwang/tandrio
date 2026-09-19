@@ -1,6 +1,7 @@
-use shell::{FollowUpRoute, SessionCommand, SessionHandle};
+use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
+use crate::config::FollowUpBehavior;
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::tui::{permission_toggle_notice, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, OverlayOpen, SessionView};
@@ -20,13 +21,13 @@ use super::session_ops::{
 };
 use super::UiOperation;
 
-pub(crate) fn send_prompt(handle: &SessionHandle, text: String) -> String {
+pub(crate) fn send_prompt(handle: &SessionHandle, text: String, route: FollowUpRoute) -> String {
     let prompt_id = uuid::Uuid::now_v7().to_string();
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.clone(),
         text,
-        route: FollowUpRoute::Queue,
+        route,
         respond_to: tx,
     });
     tokio::spawn(async move {
@@ -36,6 +37,47 @@ pub(crate) fn send_prompt(handle: &SessionHandle, text: String) -> String {
 }
 
 impl SessionRuntime {
+    pub(crate) fn route_for_submit(&self, force_steer: bool) -> FollowUpRoute {
+        match &self.running_key {
+            Some(key) if force_steer || self.follow_up == FollowUpBehavior::Steer => {
+                FollowUpRoute::SteerCurrent {
+                    expected_target: key.clone(),
+                }
+            }
+            _ => FollowUpRoute::Queue,
+        }
+    }
+
+    pub(crate) fn apply_prompt_lifecycle(
+        &mut self,
+        event: &SessionEvent,
+        view: &mut dyn SessionView,
+    ) {
+        if let SessionEvent::PromptQueueState { running_key, .. } = event {
+            self.running_key = running_key.clone();
+        }
+        match event {
+            SessionEvent::PromptStarted {
+                prompt_id,
+                text,
+                skill_name,
+            } => {
+                if self.echoed.insert(prompt_id.clone()) {
+                    match skill_name {
+                        Some(name) => view.echo_skill_user(prompt_id, name, text),
+                        None => view.echo_user(text),
+                    }
+                }
+            }
+            SessionEvent::PromptSteered { prompt_id, text } => {
+                if self.echoed.insert(prompt_id.clone()) {
+                    view.echo_user(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) async fn handle_line(
         &mut self,
         line: String,
@@ -107,11 +149,15 @@ impl SessionRuntime {
                     view.system(reject_rewind_message(true), SystemKind::Error);
                     return None;
                 }
-                view.echo_user(&text);
-                if !self.queue.busy() {
+                let busy = self.queue.busy();
+                if !busy {
+                    view.echo_user(&text);
                     view.begin_turn();
                 }
-                let prompt_id = send_prompt(&self.handle, text);
+                let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(false));
+                if !busy {
+                    self.echoed.insert(prompt_id.clone());
+                }
                 self.queue.mark_submitted(prompt_id);
                 view.set_queue(&self.queue);
             }
@@ -283,6 +329,7 @@ impl SessionRuntime {
                 try_invoke_skill(
                     &self.handle,
                     &mut self.queue,
+                    &mut self.echoed,
                     &self.rewind_rx,
                     &self.skills_cache,
                     view,
@@ -334,6 +381,7 @@ impl SessionRuntime {
                         try_invoke_skill(
                             &self.handle,
                             &mut self.queue,
+                            &mut self.echoed,
                             &self.rewind_rx,
                             &self.skills_cache,
                             view,

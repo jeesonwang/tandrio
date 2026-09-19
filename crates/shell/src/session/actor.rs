@@ -400,6 +400,19 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
+        let (text, skill_name) = match &request {
+            TurnRequest::Prompt { text } => (text.clone(), None),
+            TurnRequest::Skill {
+                name,
+                original_input,
+                ..
+            } => (original_input.clone(), Some(name.clone())),
+        };
+        let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
+            prompt_id: prompt_id.clone(),
+            text,
+            skill_name,
+        });
         let generation = self.next_turn_generation;
         self.next_turn_generation = self.next_turn_generation.saturating_add(1);
         let key = TurnKey {

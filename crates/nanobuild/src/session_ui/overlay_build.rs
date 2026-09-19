@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -566,15 +566,18 @@ pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
 pub(crate) fn submit_skill_turn(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
+    echoed: &mut HashSet<String>,
     view: &mut dyn SessionView,
     name: String,
     args: String,
     original_input: String,
 ) {
     let submitted = handle.submit_skill(name.clone(), args, original_input.clone());
-    view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
-    if !queue.busy() {
+    let busy = queue.busy();
+    if !busy {
+        view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
         view.begin_turn();
+        echoed.insert(submitted.prompt_id.clone());
     }
     let prompt_id = submitted.prompt_id.clone();
     tokio::spawn(async move {
@@ -847,6 +850,7 @@ pub(crate) fn start_skills_reload(
 pub(crate) fn try_invoke_skill(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
+    echoed: &mut HashSet<String>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_cache: &[SkillInfo],
     view: &mut dyn SessionView,
@@ -868,7 +872,15 @@ pub(crate) fn try_invoke_skill(
             } else {
                 canonical
             };
-            submit_skill_turn(handle, queue, view, invoke_name, args, original_input);
+            submit_skill_turn(
+                handle,
+                queue,
+                echoed,
+                view,
+                invoke_name,
+                args,
+                original_input,
+            );
         }
         Err(err) => {
             let overlay_open = view.overlay_open(OverlayKind::Skills);

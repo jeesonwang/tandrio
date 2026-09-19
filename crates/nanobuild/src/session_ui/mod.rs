@@ -24,7 +24,7 @@ use shell::{RewindReport, SessionCommand, SessionEvent, SessionHandle};
 #[cfg(test)]
 use skills::SkillInfo;
 #[cfg(test)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
@@ -645,10 +645,12 @@ mod tests {
 
         let (handle, _cmd_rx) = dummy_session_handle();
         let mut queue = PromptQueueView::default();
+        let mut echoed = HashSet::new();
         let rewind_rx = None;
         try_invoke_skill(
             &handle,
             &mut queue,
+            &mut echoed,
             &rewind_rx,
             &[disabled],
             &mut view,
@@ -674,6 +676,7 @@ mod tests {
         try_invoke_skill(
             &handle,
             &mut queue,
+            &mut echoed,
             &rewind_rx,
             &[ready],
             &mut view,
@@ -823,9 +826,11 @@ mod tests {
         );
 
         let mut queue = PromptQueueView::default();
+        let mut echoed = HashSet::new();
         try_invoke_skill(
             &handle,
             &mut queue,
+            &mut echoed,
             &rewind_rx,
             &skills,
             &mut view,

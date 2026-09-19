@@ -105,6 +105,11 @@ pub enum SessionEvent {
         running_key: Option<TurnKey>,
         queued: Vec<QueuedPromptView>,
     },
+    PromptStarted {
+        prompt_id: String,
+        text: String,
+        skill_name: Option<String>,
+    },
     PromptSteered {
         prompt_id: String,
         text: String,

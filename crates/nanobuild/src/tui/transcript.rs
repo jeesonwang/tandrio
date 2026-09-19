@@ -320,6 +320,7 @@ impl TranscriptModel {
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }

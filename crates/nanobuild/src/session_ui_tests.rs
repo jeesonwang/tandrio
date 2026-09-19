@@ -1,15 +1,18 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::resolve_resume_path;
+use crate::config::{FollowUpBehavior, ModelCatalogLoad};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
-    run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
-    PromptQueueView, SessionFactory, SessionPickerEntry, TerminalEvents, UiOperation,
+    run_session_loop_with_factory, run_session_ui_with_input, AfterCancel, InputEvent,
+    PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime,
+    StatusSnapshot, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
@@ -27,7 +30,7 @@ use shell::{
     QueuedPromptView, RewindReport, SamplerConfig, SessionCommand, SessionEvent,
     SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
 };
-use skills::{discover, DiscoveryRoots, SkillsConfig};
+use skills::{discover, DiscoveryRoots, SkillInfo, SkillsConfig};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
 fn test_wiring() -> SessionWiring {
@@ -103,6 +106,8 @@ struct RecordingView {
     delete_overlay: Arc<Mutex<Option<()>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
     queue: Arc<Mutex<PromptQueueView>>,
+    users: Arc<Mutex<Vec<String>>>,
+    skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
 }
 
 impl RecordingView {
@@ -120,15 +125,23 @@ impl RecordingView {
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
             queue: Arc::new(Mutex::new(PromptQueueView::default())),
+            users: Arc::new(Mutex::new(Vec::new())),
+            skill_echoes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 impl SessionView for RecordingView {
     fn echo_user(&mut self, text: &str) {
+        self.users.lock().expect("users").push(text.to_string());
         self.inner.echo_user(text);
     }
     fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.skill_echoes.lock().expect("skill_echoes").push((
+            prompt_id.to_string(),
+            name.to_string(),
+            original_input.to_string(),
+        ));
         self.inner.echo_skill_user(prompt_id, name, original_input);
     }
     fn begin_turn(&mut self) {
@@ -316,6 +329,67 @@ fn dummy_handle() -> SessionHandle {
         PathBuf::from("/tmp/dummy.jsonl"),
         Arc::new(AtomicPermission::deny_by_default()),
     )
+}
+
+fn test_runtime() -> SessionRuntime {
+    let (permission, _asks) = InteractivePermission::pair();
+    SessionRuntime {
+        handle: dummy_handle(),
+        permission,
+        factory: hanging_factory(Arc::new(AtomicUsize::new(0))),
+        config_path: None,
+        skill_user_dir: None,
+        skill_home: None,
+        queue: PromptQueueView::default(),
+        active_ask: None,
+        cancel_ack: None,
+        compact_rx: None,
+        rewind_rx: None,
+        mcp_rx: None,
+        mcp_cache: Vec::new(),
+        skills_rx: None,
+        skill_toggle_rx: None,
+        skills_cache: Vec::new(),
+        delete_rx: None,
+        pending_delete: false,
+        pending_rewind: None,
+        after_cancel: AfterCancel::None,
+        pending_line: None,
+        replace_phase: None,
+        status: StatusSnapshot {
+            model: "grok-4".into(),
+            used_tokens: None,
+            context_window: 256_000,
+            auto_compact_threshold_percent: 85,
+            base_url: "https://example.invalid/v1".into(),
+        },
+        catalog: ModelCatalogLoad {
+            entries: Vec::new(),
+            warnings: Vec::new(),
+        },
+        follow_up: FollowUpBehavior::Queue,
+        running_key: None,
+        echoed: HashSet::new(),
+    }
+}
+
+fn review_skill() -> SkillInfo {
+    SkillInfo {
+        name: "review".into(),
+        description: "Review the diff.".into(),
+        path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
+        base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
+        source: "/repo/.nanobuild/skills".into(),
+        hash: "h".into(),
+        enabled: true,
+        user_invocable: true,
+        disable_model_invocation: false,
+        argument_hint: None,
+    }
+}
+
+fn dump_users(users: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    users.lock().expect("users").clone()
 }
 
 fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
@@ -1167,6 +1241,85 @@ fn mid_turn_can_submit() {
         turn_running: false
     }
     .can_submit());
+}
+
+#[tokio::test]
+async fn mid_turn_submit_does_not_echo_until_started() {
+    let mut rt = test_runtime();
+    rt.queue.running_prompt_id = Some("running".into());
+    assert!(rt.queue.busy());
+
+    let mut view = RecordingView::new();
+    let users = view.users.clone();
+    rt.handle_line("later".into(), &mut view).await;
+    let dumped = dump_users(&users);
+    assert!(
+        !dumped.iter().any(|text| text.contains("later")),
+        "queued follow-up must not echo immediately: {dumped:?}"
+    );
+
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptStarted {
+            prompt_id: "q1".into(),
+            text: "later".into(),
+            skill_name: None,
+        },
+        &mut view,
+    );
+    let dumped = dump_users(&users);
+    assert!(
+        dumped.iter().any(|text| text.contains("later")),
+        "PromptStarted must echo the queued user: {dumped:?}"
+    );
+
+    rt.handle_line("injected".into(), &mut view).await;
+    let dumped = dump_users(&users);
+    assert!(
+        !dumped.iter().any(|text| text.contains("injected")),
+        "busy submit must not echo before PromptSteered: {dumped:?}"
+    );
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptSteered {
+            prompt_id: "s1".into(),
+            text: "injected".into(),
+        },
+        &mut view,
+    );
+    let dumped = dump_users(&users);
+    assert!(
+        dumped.iter().any(|text| text.contains("injected")),
+        "PromptSteered must echo the injected user: {dumped:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_turn_skill_does_not_echo_until_started() {
+    let mut rt = test_runtime();
+    rt.queue.running_prompt_id = Some("running".into());
+    rt.skills_cache = vec![review_skill()];
+    let mut view = RecordingView::new();
+    let skill_echoes = view.skill_echoes.clone();
+
+    rt.handle_line("/skills review".into(), &mut view).await;
+    let dumped = skill_echoes.lock().expect("skill_echoes").clone();
+    assert!(
+        dumped.is_empty(),
+        "queued skill must not echo_skill_user immediately: {dumped:?}"
+    );
+
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptStarted {
+            prompt_id: "skill-1".into(),
+            text: "/skills review".into(),
+            skill_name: Some("review".into()),
+        },
+        &mut view,
+    );
+    let dumped = skill_echoes.lock().expect("skill_echoes").clone();
+    assert_eq!(
+        dumped,
+        vec![("skill-1".into(), "review".into(), "/skills review".into())]
+    );
 }
 
 #[test]
