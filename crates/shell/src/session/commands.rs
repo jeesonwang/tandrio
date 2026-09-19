@@ -63,22 +63,22 @@ pub enum SteerResolveReason {
     WorkerDropped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingTurnTransition {
     Shutdown,
     Delete,
     Cancel { drop_queue: bool },
-    QueueSendNow,
+    QueueSendNow { prompt_id: String },
     TerminalError,
     Finish,
 }
 
 impl PendingTurnTransition {
-    fn priority(self) -> u8 {
+    fn priority(&self) -> u8 {
         match self {
             Self::Shutdown | Self::Delete => 0,
             Self::Cancel { drop_queue: true } => 1,
-            Self::QueueSendNow => 2,
+            Self::QueueSendNow { .. } => 2,
             Self::Cancel { drop_queue: false } => 3,
             Self::TerminalError => 4,
             Self::Finish => 5,

@@ -83,6 +83,15 @@ impl SessionRuntime {
         line: String,
         view: &mut dyn SessionView,
     ) -> Option<i32> {
+        self.handle_line_with_route(line, view, false).await
+    }
+
+    pub(crate) async fn handle_line_with_route(
+        &mut self,
+        line: String,
+        view: &mut dyn SessionView,
+        force_steer: bool,
+    ) -> Option<i32> {
         if let Some(target) = self.pending_rewind {
             match line.trim() {
                 "y" | "Y" => {
@@ -154,7 +163,7 @@ impl SessionRuntime {
                     view.echo_user(&text);
                     view.begin_turn();
                 }
-                let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(false));
+                let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(force_steer));
                 if !busy {
                     self.echoed.insert(prompt_id.clone());
                 }

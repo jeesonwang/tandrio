@@ -175,7 +175,7 @@ impl SessionActor {
         let Some(run) = self.running.as_mut() else {
             return;
         };
-        run.pending = Some(merge_pending_transition(run.pending, incoming));
+        run.pending = Some(merge_pending_transition(run.pending.take(), incoming));
     }
 
     fn signal_cancel_worker(&mut self) {
@@ -304,7 +304,7 @@ impl SessionActor {
             .running
             .as_ref()
             .filter(|run| run.key == target)
-            .and_then(|run| run.pending);
+            .and_then(|run| run.pending.clone());
         for row in &mut self.queued {
             if row.lease_id == Some(lease_id) {
                 row.lease_id = None;
@@ -327,15 +327,18 @@ impl SessionActor {
             .running
             .as_ref()
             .filter(|run| run.key == *target)
-            .and_then(|run| run.pending);
+            .and_then(|run| run.pending.clone());
         match pending {
             Some(PendingTurnTransition::Cancel { drop_queue: true })
             | Some(PendingTurnTransition::Shutdown)
             | Some(PendingTurnTransition::Delete) => {
                 self.fail_queue(TurnOutcome::Cancelled);
             }
-            Some(PendingTurnTransition::QueueSendNow)
-            | Some(PendingTurnTransition::Cancel { drop_queue: false })
+            Some(PendingTurnTransition::QueueSendNow { prompt_id }) => {
+                self.move_queued_to_front(&prompt_id);
+                self.clear_target(target);
+            }
+            Some(PendingTurnTransition::Cancel { drop_queue: false })
             | Some(PendingTurnTransition::Finish)
             | Some(PendingTurnTransition::TerminalError) => {
                 self.clear_target(target);
@@ -553,24 +556,42 @@ impl SessionActor {
         if self.row_is_leased(&prompt_id) {
             return;
         }
-        if !self.move_queued_to_front(&prompt_id) {
+        if !self
+            .queued
+            .iter()
+            .any(|prompt| prompt.prompt_id == prompt_id)
+        {
             return;
         }
-        self.publish_queue_state();
         if self.running.is_some() {
             self.close_admission();
-            self.merge_running_pending(PendingTurnTransition::QueueSendNow);
+            self.merge_running_pending(PendingTurnTransition::QueueSendNow {
+                prompt_id: prompt_id.clone(),
+            });
             if !self.has_active_lease_for_running() {
-                if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
-                    self.clear_target(&key);
-                }
+                self.apply_pending_send_now_order();
             }
             let (tx, _rx) = oneshot::channel();
             self.cancel_running(tx);
         } else if start_if_idle {
+            self.move_queued_to_front(&prompt_id);
             self.start_next_queued();
             self.publish_queue_state();
         }
+    }
+
+    fn apply_pending_send_now_order(&mut self) {
+        let Some(prompt_id) = self.running.as_ref().and_then(|run| match &run.pending {
+            Some(PendingTurnTransition::QueueSendNow { prompt_id }) => Some(prompt_id.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.move_queued_to_front(&prompt_id);
+        if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
+            self.clear_target(&key);
+        }
+        self.publish_queue_state();
     }
 
     fn handle_cancel(&mut self, drop_queue: bool, respond_to: oneshot::Sender<()>) {
@@ -645,14 +666,17 @@ impl SessionActor {
             return false;
         };
         let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
-        match pending {
+        match &pending {
             PendingTurnTransition::Cancel { drop_queue: true }
             | PendingTurnTransition::Shutdown
             | PendingTurnTransition::Delete => {
                 self.fail_queue(TurnOutcome::Cancelled);
             }
-            PendingTurnTransition::QueueSendNow
-            | PendingTurnTransition::Cancel { drop_queue: false }
+            PendingTurnTransition::QueueSendNow { prompt_id } => {
+                self.move_queued_to_front(prompt_id);
+                self.clear_target(&run.key);
+            }
+            PendingTurnTransition::Cancel { drop_queue: false }
             | PendingTurnTransition::Finish
             | PendingTurnTransition::TerminalError => {
                 self.clear_target(&run.key);

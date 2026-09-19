@@ -1115,6 +1115,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn push_items_batch_post_commit_reopen_failure_keeps_memory_and_disk_aligned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("keep".into()).await.unwrap();
+        persist::fault::fail_reopen_after_rewrite_for(path.clone());
+        chat.push_items_batch(vec![
+            ConversationItem::system_reminder("The user sent a message while you were working:"),
+            ConversationItem::interjection_user("steer-me"),
+        ])
+        .await
+        .unwrap();
+        let items = chat.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-me" && user.interjection
+        )));
+        let disk = conversation_items_on_disk(&path);
+        assert!(disk.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-me" && user.interjection
+        )));
+        chat.push_user_message("after".into()).await.unwrap();
+        let disk = conversation_items_on_disk(&path);
+        assert!(
+            disk.iter().any(|item| matches!(
+                item,
+                ConversationItem::User(user) if user.content == "after"
+            )),
+            "post-commit reopen recovery must append to the current JSONL, got {disk:?}"
+        );
+        assert!(disk.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-me"
+        )));
+    }
+
+    #[tokio::test]
     async fn injected_writer_rejects_atomic_batch_before_writing() {
         use std::pin::Pin;
         use std::sync::{Arc, Mutex};

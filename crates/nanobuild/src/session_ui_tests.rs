@@ -1513,6 +1513,85 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
     assert_eq!(queued.route_for_submit(false), FollowUpRoute::Queue);
 }
 
+#[tokio::test]
+async fn steer_submit_parses_input_instead_of_raw_inject() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    rt.queue.running_prompt_id = Some("running".into());
+    rt.skills_cache = vec![review_skill()];
+
+    let mut view = RecordingView::new();
+    view.set_input("   ");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "whitespace-only SteerSubmit must not send a prompt"
+    );
+
+    view.set_input("/skills review src");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::SkillPrompt {
+            name,
+            original_input,
+            ..
+        }) => {
+            assert_eq!(name, "review");
+            assert_eq!(original_input, "/skills review src");
+        }
+        Ok(SessionCommand::Prompt { text, .. }) => {
+            panic!("expected SkillPrompt, got Prompt {text}");
+        }
+        Ok(_) => panic!("expected SkillPrompt"),
+        Err(_) => panic!("expected SkillPrompt"),
+    }
+
+    view.set_input("/skill review src");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt { text, .. }) => {
+            panic!("removed /skill must not inject as prompt text: {text}");
+        }
+        Ok(SessionCommand::SkillPrompt { .. }) => {
+            panic!("removed /skill must not start a skill turn");
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    view.set_input("steer-me");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt { text, route, .. }) => {
+            assert_eq!(text, "steer-me");
+            assert_eq!(
+                route,
+                FollowUpRoute::SteerCurrent {
+                    expected_target: TurnKey {
+                        prompt_id: "running".into(),
+                        generation: 7,
+                    }
+                }
+            );
+        }
+        Ok(_) => panic!("expected steered Prompt"),
+        Err(_) => panic!("expected steered Prompt"),
+    }
+}
+
 #[test]
 fn backslash_continues_line() {
     assert_eq!(split_continuation("hello\\"), Some("hello".into()));

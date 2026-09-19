@@ -173,7 +173,8 @@ struct FileConfig {
     mcp_servers: BTreeMap<String, toml::Value>,
     #[serde(default)]
     skills: SkillsConfig,
-    follow_up_behavior: Option<String>,
+    #[serde(default)]
+    follow_up_behavior: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -520,9 +521,7 @@ pub fn load_config_with_dir(
         mcp_servers,
         mcp_diagnostics,
         skills: file.skills,
-        follow_up_behavior: FollowUpBehavior::parse(
-            file.follow_up_behavior.as_deref().unwrap_or(""),
-        ),
+        follow_up_behavior: parse_follow_up_behavior(file.follow_up_behavior.as_ref()),
     })
 }
 
@@ -886,6 +885,13 @@ fn redact_config_error(text: &str) -> String {
     out
 }
 
+fn parse_follow_up_behavior(value: Option<&toml::Value>) -> FollowUpBehavior {
+    match value {
+        Some(toml::Value::String(raw)) => FollowUpBehavior::parse(raw),
+        _ => FollowUpBehavior::Queue,
+    }
+}
+
 fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
     match file {
         None => Ok(FileConfig::default()),
@@ -923,6 +929,7 @@ fn env_u8(key: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn follow_up_behavior_defaults_to_queue() {
@@ -943,5 +950,35 @@ mod tests {
         write_follow_up_behavior(&path, FollowUpBehavior::Queue).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("follow_up_behavior = \"queue\""));
+    }
+
+    #[test]
+    fn follow_up_behavior_non_string_toml_falls_back_to_queue() {
+        let cli = crate::cli::Cli::try_parse_from(["nanobuild"]).unwrap();
+        let env = EnvSnapshot {
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some("model = \"grok-4\"\nfollow_up_behavior = true\n"),
+        )
+        .expect("boolean follow_up_behavior must not fail config load");
+        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some("model = \"grok-4\"\nfollow_up_behavior = 1\n"),
+        )
+        .expect("integer follow_up_behavior must not fail config load");
+        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some("model = \"grok-4\"\nfollow_up_behavior = \"steer\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
     }
 }

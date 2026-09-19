@@ -3417,6 +3417,100 @@ async fn send_now_clears_inject_on_remaining_rows() {
 }
 
 #[tokio::test]
+async fn second_send_now_keeps_first_selected_prompt() {
+    let started_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_a.clone()),
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-c")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let b_rx = send_prompt(&h, "B", "first-send-now", FollowUpRoute::Queue);
+    let c_rx = send_prompt(&h, "C", "second-send-now", FollowUpRoute::Queue);
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 3
+            && queued[0].prompt_id == "B"
+            && queued[1].prompt_id == "C"
+            && queued[2].prompt_id == "S"
+            && queued[2].inject
+    })
+    .await;
+
+    let lease = lease_pending(&h, a_key.clone())
+        .await
+        .expect("S should lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued[2].leased).await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "C".into(),
+    });
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        Vec::new(),
+        SteerResolveReason::Cancelled,
+    );
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("first Send now selection B must start");
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "B")
+            && queued.iter().any(|row| row.prompt_id == "C")
+            && !queued.iter().any(|row| row.prompt_id == "B")
+    })
+    .await;
+    assert!(
+        timeout(Duration::from_millis(150), started_c.notified())
+            .await
+            .is_err(),
+        "second Send now must not start C over the first selection"
+    );
+    assert!(queued.iter().any(|row| row.prompt_id == "C"));
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(b_rx);
+    drop(c_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn queue_steer_ignored_when_idle() {
     let (h, _, _) = spawn_session(vec![]).await;
     let mut ev = h.subscribe().unwrap();
@@ -5198,28 +5292,30 @@ fn pending_transition_merge_is_monotonic() {
         PendingTurnTransition::Shutdown,
         PendingTurnTransition::Delete,
         PendingTurnTransition::Cancel { drop_queue: true },
-        PendingTurnTransition::QueueSendNow,
+        PendingTurnTransition::QueueSendNow {
+            prompt_id: "x".into(),
+        },
         PendingTurnTransition::Cancel { drop_queue: false },
         PendingTurnTransition::TerminalError,
         PendingTurnTransition::Finish,
     ];
-    fn rank(kind: PendingTurnTransition) -> u8 {
+    fn rank(kind: &PendingTurnTransition) -> u8 {
         match kind {
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => 0,
             PendingTurnTransition::Cancel { drop_queue: true } => 1,
-            PendingTurnTransition::QueueSendNow => 2,
+            PendingTurnTransition::QueueSendNow { .. } => 2,
             PendingTurnTransition::Cancel { drop_queue: false } => 3,
             PendingTurnTransition::TerminalError => 4,
             PendingTurnTransition::Finish => 5,
         }
     }
-    for incoming in all {
-        assert_eq!(merge_pending_transition(None, incoming), incoming);
+    for incoming in all.clone() {
+        assert_eq!(merge_pending_transition(None, incoming.clone()), incoming);
     }
-    for existing in all {
-        for incoming in all {
-            let merged = merge_pending_transition(Some(existing), incoming);
-            if rank(incoming) < rank(existing) {
+    for existing in all.clone() {
+        for incoming in all.clone() {
+            let merged = merge_pending_transition(Some(existing.clone()), incoming.clone());
+            if rank(&incoming) < rank(&existing) {
                 assert_eq!(
                     merged, incoming,
                     "higher-priority {incoming:?} must replace {existing:?}"
@@ -5232,4 +5328,18 @@ fn pending_transition_merge_is_monotonic() {
             }
         }
     }
+    assert_eq!(
+        merge_pending_transition(
+            Some(PendingTurnTransition::QueueSendNow {
+                prompt_id: "B".into()
+            }),
+            PendingTurnTransition::QueueSendNow {
+                prompt_id: "C".into()
+            },
+        ),
+        PendingTurnTransition::QueueSendNow {
+            prompt_id: "B".into()
+        },
+        "equal-priority Send now must keep the first selected prompt"
+    );
 }

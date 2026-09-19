@@ -445,8 +445,10 @@ pub(crate) async fn write_jsonl_file_atomic(
             ));
         }
         tokio::fs::rename(&tmp, path).await?;
-        tighten_file_mode(path)?;
-        sync_parent_dir(path)?;
+        // Rename is the commit point. Mode/dir-sync failures must not look
+        // like an uncommitted write: the destination already has the new bytes.
+        let _ = tighten_file_mode(path);
+        let _ = sync_parent_dir(path);
         Ok(())
     }
     .await;
@@ -522,9 +524,27 @@ pub mod fault {
     use std::sync::Mutex;
 
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn fail_atomic_replace_for(path: PathBuf) {
         fail_atomic_replace_after(path, 0);
+    }
+
+    pub fn fail_reopen_after_rewrite_for(path: PathBuf) {
+        FAIL_REOPEN_AFTER_REWRITE
+            .lock()
+            .expect("persist fault")
+            .push(path);
+    }
+
+    pub fn take_fail_reopen_after_rewrite(path: &Path) -> bool {
+        let mut pending = FAIL_REOPEN_AFTER_REWRITE.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn fail_atomic_replace_after(path: PathBuf, skip: usize) {

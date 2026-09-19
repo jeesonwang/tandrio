@@ -3,11 +3,10 @@ use std::time::Duration;
 use crate::permission_ui::PermissionAsk;
 use crate::tui::{cycle_permission_mode, permission_cycle_notice, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, SessionView};
-use shell::{FollowUpRoute, SessionCommand, SessionHandle};
+use shell::{SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 use tools::PermissionDecision;
 
-use super::commands::send_prompt;
 use super::overlay_build::{
     ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
 };
@@ -268,19 +267,8 @@ impl SessionRuntime {
                     }
                     return None;
                 }
-                match self.running_key.clone() {
-                    Some(expected_target) => {
-                        let prompt_id = send_prompt(
-                            &self.handle,
-                            text,
-                            FollowUpRoute::SteerCurrent { expected_target },
-                        );
-                        self.queue.mark_submitted(prompt_id);
-                        view.set_queue(&self.queue);
-                        None
-                    }
-                    None => self.handle_line(text, view).await,
-                }
+                self.handle_line_with_route(text, view, self.running_key.is_some())
+                    .await
             }
             InputEvent::CyclePermission => {
                 let (bypass, accept_edits) =
