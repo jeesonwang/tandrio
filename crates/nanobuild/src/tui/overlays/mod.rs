@@ -442,6 +442,18 @@ impl OverlayHost {
         }
         if self.queue.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
+            if !blocked
+                && matches!(key.code, KeyCode::Down)
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && self.queue.as_ref().is_some_and(|pane| {
+                    pane.selected == ctx.queued.len().saturating_sub(1)
+                })
+            {
+                if let Some(pane) = self.queue.as_mut() {
+                    pane.focused = false;
+                }
+                return None;
+            }
             let event = queue::handle_key(self.queue.as_mut().unwrap(), key, ctx);
             if !blocked
                 && (matches!(key.code, KeyCode::Esc)

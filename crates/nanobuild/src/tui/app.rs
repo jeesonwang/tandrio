@@ -2662,7 +2662,11 @@ impl TuiView {
                 self.toast("session operation in progress", Duration::from_secs(2));
                 None
             }
-            KeyCode::Enter => self.input.submit().map(InputEvent::Line),
+            KeyCode::Enter => self
+                .input
+                .submit()
+                .filter(|line| !line.is_empty())
+                .map(InputEvent::Line),
             KeyCode::Backspace => {
                 self.input.backspace();
                 None
@@ -8913,6 +8917,67 @@ mod tests {
             v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
             "↑ with a nonempty draft must not focus the auto-shown pane"
         );
+    }
+
+    #[test]
+    fn empty_up_focuses_auto_shown_queue() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| pane.focused));
+        assert!(v.modal_overlay_open());
+    }
+
+    #[test]
+    fn focused_esc_hides_and_next_enqueue_auto_shows() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.overlays.queue.is_none());
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("c", "gamma")],
+        });
+        let pane = v.overlays.queue.as_ref().expect("re-show");
+        assert!(!pane.focused);
+        assert_eq!(pane.selected, 0);
+    }
+
+    #[test]
+    fn unfocused_esc_does_not_hide_queue() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.overlays.queue.is_some());
+    }
+
+    #[test]
+    fn unfocused_empty_enter_is_not_send_now() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.input.is_empty());
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "unfocused empty Enter must not Send now"
+        );
+        assert!(v.overlays.queue.is_some());
+    }
+
+    #[test]
+    fn focused_down_on_last_row_returns_to_composer() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "Down off the last row must unfocus, not hide"
+        );
+        assert!(v.handle_crossterm(key('z')).is_none());
+        assert_eq!(v.input.buffer(), "z");
     }
 
     #[test]
