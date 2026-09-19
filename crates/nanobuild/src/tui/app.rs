@@ -8922,6 +8922,7 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
         assert!(v.modal_overlay_open());
         assert!(
             v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
