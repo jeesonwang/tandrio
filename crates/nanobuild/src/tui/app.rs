@@ -379,7 +379,7 @@ impl TuiView {
                 self.overlays.status = None;
                 self.overlays.model = None;
                 self.overlays.rename = None;
-                self.overlays.queue = None;
+                self.overlays.hide_queue();
                 Some(InputEvent::CtrlC)
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
@@ -458,7 +458,7 @@ impl TuiView {
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
                     || self.overlays.model.is_some()
-                    || self.overlays.queue.is_some() =>
+                    || self.overlays.queue_focused() =>
             {
                 None
             }
@@ -491,7 +491,7 @@ impl TuiView {
             && self.overlays.status.is_none()
             && self.overlays.model.is_none()
             && self.overlays.rename.is_none()
-            && self.overlays.queue.is_none()
+            && !self.overlays.queue_focused()
             && self.input.overlay_open()
     }
 
@@ -589,7 +589,7 @@ impl TuiView {
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
             || self.overlays.rename.is_some()
-            || self.overlays.queue.is_some()
+            || self.overlays.queue_focused()
     }
 
     fn overlay_page_step(&self) -> i32 {
@@ -623,7 +623,7 @@ impl TuiView {
             Some("↑/↓ · Enter · Esc")
         } else if self.overlays.rename.is_some() {
             Some("Enter · Esc")
-        } else if self.overlays.queue.is_some() {
+        } else if self.overlays.queue_focused() {
             Some(QUEUE_FOOTER_HINT)
         } else if self.mention_card_open() {
             Some("↑/↓ · Tab/Enter/→ insert · Esc")
@@ -786,7 +786,7 @@ impl TuiView {
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
             || self.overlays.rename.is_some()
-            || self.overlays.queue.is_some()
+            || self.overlays.queue_focused()
         {
             self.cancel_esc_arm();
             let replace_pending = self.replace_pending;
@@ -1138,7 +1138,7 @@ impl TuiView {
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
             || self.overlays.rename.is_some()
-            || self.overlays.queue.is_some()
+            || self.overlays.queue_focused()
             || self.slash_card_open()
         {
             return;
@@ -1283,7 +1283,7 @@ impl TuiView {
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
             || self.overlays.rename.is_some()
-            || self.overlays.queue.is_some()
+            || self.overlays.queue_focused()
         {
             let page_step = self.overlay_page_step();
             let ctx = OverlayCtx {
@@ -1442,7 +1442,7 @@ impl TuiView {
             footer = format!("↑/↓ select · ←/→ fold · Tab input · {footer}");
         }
         if UnicodeWidthStr::width(footer.as_str()) > width {
-            let compact = if self.overlays.queue.is_some() {
+            let compact = if self.overlays.queue_focused() {
                 QUEUE_FOOTER_COMPACT
             } else if self.permission.is_some() {
                 "Esc cancel · y/a/w allow"
@@ -1873,7 +1873,7 @@ impl TuiView {
             && self.overlays.status.is_none()
             && self.overlays.model.is_none()
             && self.overlays.rename.is_none()
-            && self.overlays.queue.is_none();
+            && !self.overlays.queue_focused();
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -8742,6 +8742,48 @@ mod tests {
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
         });
+    }
+
+    #[test]
+    fn unfocused_queue_does_not_steal_composer_keys() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").focused = false;
+        assert!(
+            !v.modal_overlay_open(),
+            "unfocused queue must not count as modal"
+        );
+        assert!(v.handle_crossterm(key('x')).is_none());
+        assert_eq!(
+            v.input.buffer(),
+            "x",
+            "unfocused queue must type into the composer"
+        );
+        assert!(
+            matches!(
+                v.handle_crossterm(key_enter()),
+                Some(InputEvent::Line(s)) if s == "x"
+            ),
+            "unfocused queue Enter must submit composer, not Send now"
+        );
+    }
+
+    #[test]
+    fn focused_queue_still_steals_keys() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        assert!(v.modal_overlay_open());
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
+            "Open(Queue) must focus"
+        );
+        assert!(matches!(
+            v.handle_crossterm(key('j')),
+            Some(InputEvent::QueueReorder { .. })
+        ));
+        assert!(v.input.is_empty(), "focused queue must not type into composer");
     }
 
     #[test]

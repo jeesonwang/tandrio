@@ -9,6 +9,7 @@ use shell::{QueuedKind, QueuedPromptView};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueState {
     pub selected: usize,
+    pub focused: bool,
 }
 
 pub(crate) fn handle_key(
@@ -203,7 +204,10 @@ mod tests {
         leased.leased = true;
         leased.inject = true;
         let queued = [leased, item("b", "beta")];
-        let mut state = QueueState { selected: 0 };
+        let mut state = QueueState {
+            selected: 0,
+            focused: true,
+        };
         assert!(handle_key(&mut state, key(KeyCode::Char('e')), ctx(&queued)).is_none());
         assert!(handle_key(&mut state, key(KeyCode::Char('d')), ctx(&queued)).is_none());
         assert!(handle_key(&mut state, key(KeyCode::Enter), ctx(&queued)).is_none());
@@ -226,7 +230,10 @@ mod tests {
         let mut leased = item("b", "beta");
         leased.leased = true;
         let queued = [item("a", "alpha"), leased];
-        let mut state = QueueState { selected: 0 };
+        let mut state = QueueState {
+            selected: 0,
+            focused: true,
+        };
         assert!(handle_key(&mut state, key(KeyCode::Char('j')), ctx(&queued)).is_none());
         assert_eq!(state.selected, 0);
         assert!(handle_key(&mut state, key(KeyCode::Char('k')), ctx(&queued)).is_none());
@@ -237,7 +244,10 @@ mod tests {
         let mut inject = item("a", "alpha");
         inject.inject = true;
         let queued = [inject];
-        let mut state = QueueState { selected: 0 };
+        let mut state = QueueState {
+            selected: 0,
+            focused: true,
+        };
         assert!(handle_key(
             &mut state,
             key_mod(KeyCode::Enter, KeyModifiers::CONTROL),
