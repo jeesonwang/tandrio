@@ -61,11 +61,7 @@ pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
         .map(|s| SkillSlashEntry {
             command: format!("/{}", s.name),
             help: truncate_ellipsis(&s.description, 60),
-            tab: if s.argument_hint.is_some() {
-                format!("/{} ", s.name)
-            } else {
-                format!("/{}", s.name)
-            },
+            tab: format!("/{} ", s.name),
         })
         .collect();
     rows.sort_by(|a, b| a.command.cmp(&b.command));
@@ -76,43 +72,43 @@ const COMMANDS: &[SlashEntry] = &[
     SlashEntry {
         command: "/help",
         help: "Browse commands and keyboard shortcuts",
-        tab: "/help",
+        tab: "/help ",
         ghost: "",
     },
     SlashEntry {
         command: "/always-approve",
         help: "Toggle always-approve mode (skip all permission prompts)",
-        tab: "/always-approve",
+        tab: "/always-approve ",
         ghost: "",
     },
     SlashEntry {
         command: "/accept-edits",
         help: "Toggle accept-edits mode (auto-approve file edits)",
-        tab: "/accept-edits",
+        tab: "/accept-edits ",
         ghost: "",
     },
     SlashEntry {
         command: "/new",
         help: "Start a new session",
-        tab: "/new",
+        tab: "/new ",
         ghost: "",
     },
     SlashEntry {
         command: "/resume",
         help: "Resume a previous session",
-        tab: "/resume",
+        tab: "/resume ",
         ghost: "",
     },
     SlashEntry {
         command: "/delete",
         help: "Delete this session",
-        tab: "/delete",
+        tab: "/delete ",
         ghost: "",
     },
     SlashEntry {
         command: "/compact",
         help: "Compact conversation [focus]",
-        tab: "/compact",
+        tab: "/compact ",
         ghost: " [focus]",
     },
     SlashEntry {
@@ -124,25 +120,25 @@ const COMMANDS: &[SlashEntry] = &[
     SlashEntry {
         command: "/mcps",
         help: "List MCP servers or reconnect one",
-        tab: "/mcps",
+        tab: "/mcps ",
         ghost: " [reconnect <server>]",
     },
     SlashEntry {
         command: "/skills",
         help: "List skills, reload, or invoke one",
-        tab: "/skills",
+        tab: "/skills ",
         ghost: " [reload | <name>]",
     },
     SlashEntry {
         command: "/copy",
         help: "Copy an assistant reply",
-        tab: "/copy",
+        tab: "/copy ",
         ghost: " [last]",
     },
     SlashEntry {
         command: "/status",
         help: "Show session status",
-        tab: "/status",
+        tab: "/status ",
         ghost: "",
     },
     SlashEntry {
@@ -160,7 +156,7 @@ const COMMANDS: &[SlashEntry] = &[
     SlashEntry {
         command: "/queue",
         help: "Review queued prompts",
-        tab: "/queue",
+        tab: "/queue ",
         ghost: "",
     },
     SlashEntry {
@@ -172,7 +168,7 @@ const COMMANDS: &[SlashEntry] = &[
     SlashEntry {
         command: "/exit",
         help: "Quit the application",
-        tab: "/exit",
+        tab: "/exit ",
         ghost: "",
     },
 ];
@@ -187,6 +183,31 @@ pub(crate) fn is_slash_prefix(buffer: &str) -> bool {
         return false;
     };
     rest.chars().all(|c| !c.is_whitespace())
+}
+
+/// `/name` on the first line, after a known command has a trailing separator
+/// and the cursor is not inside the name. The trailing space is not included.
+pub(crate) fn slash_completed_command_range(
+    buffer: &str,
+    cursor: usize,
+    is_known: impl Fn(&str) -> bool,
+) -> Option<(usize, usize)> {
+    let first_line_end = buffer.find('\n').unwrap_or(buffer.len());
+    let first_line = &buffer[..first_line_end];
+    let rest = first_line.strip_prefix('/')?;
+    let name_len = rest.find(char::is_whitespace)?;
+    if name_len == 0 {
+        return None;
+    }
+    let command_end = 1 + name_len;
+    let command = &first_line[..command_end];
+    if !is_known(command) {
+        return None;
+    }
+    if cursor < first_line_end && (1..command_end).contains(&cursor) {
+        return None;
+    }
+    Some((0, command_end))
 }
 
 fn is_subsequence(haystack: &str, needle: &str) -> bool {
@@ -363,6 +384,23 @@ mod tests {
     }
 
     #[test]
+    fn completed_slash_range_covers_command_not_trailing_space() {
+        let known = |cmd: &str| cmd == "/resume" || cmd == "/compact";
+        assert_eq!(
+            slash_completed_command_range("/resume ", "/resume ".len(), known),
+            Some((0, "/resume".len()))
+        );
+        assert_eq!(slash_completed_command_range("/res", 4, known), None);
+        assert_eq!(slash_completed_command_range("/resume", 7, known), None);
+        assert_eq!(slash_completed_command_range("/resume ", 3, known), None);
+        assert_eq!(slash_completed_command_range("/unknown ", 9, known), None);
+        assert_eq!(
+            slash_completed_command_range("/compact focus", "/compact focus".len(), known),
+            Some((0, "/compact".len()))
+        );
+    }
+
+    #[test]
     fn slash_matches_root_lists_copy_status_model_before_exit() {
         let names: Vec<_> = slash_matches("/").iter().map(|e| e.command).collect();
         let skills = names.iter().position(|c| *c == "/skills").expect("/skills");
@@ -508,45 +546,45 @@ mod tests {
                 (
                     "/help",
                     "Browse commands and keyboard shortcuts",
-                    "/help",
+                    "/help ",
                     ""
                 ),
                 (
                     "/always-approve",
                     "Toggle always-approve mode (skip all permission prompts)",
-                    "/always-approve",
+                    "/always-approve ",
                     ""
                 ),
                 (
                     "/accept-edits",
                     "Toggle accept-edits mode (auto-approve file edits)",
-                    "/accept-edits",
+                    "/accept-edits ",
                     ""
                 ),
-                ("/new", "Start a new session", "/new", ""),
-                ("/resume", "Resume a previous session", "/resume", ""),
-                ("/delete", "Delete this session", "/delete", ""),
+                ("/new", "Start a new session", "/new ", ""),
+                ("/resume", "Resume a previous session", "/resume ", ""),
+                ("/delete", "Delete this session", "/delete ", ""),
                 (
                     "/compact",
                     "Compact conversation [focus]",
-                    "/compact",
+                    "/compact ",
                     " [focus]"
                 ),
                 ("/rewind", "Rewind to a previous turn", "/rewind ", " [N]"),
                 (
                     "/mcps",
                     "List MCP servers or reconnect one",
-                    "/mcps",
+                    "/mcps ",
                     " [reconnect <server>]"
                 ),
                 (
                     "/skills",
                     "List skills, reload, or invoke one",
-                    "/skills",
+                    "/skills ",
                     " [reload | <name>]"
                 ),
-                ("/copy", "Copy an assistant reply", "/copy", " [last]"),
-                ("/status", "Show session status", "/status", ""),
+                ("/copy", "Copy an assistant reply", "/copy ", " [last]"),
+                ("/status", "Show session status", "/status ", ""),
                 (
                     "/model",
                     "Switch model for this session",
@@ -559,9 +597,9 @@ mod tests {
                     "/rename ",
                     " [title | --reset]"
                 ),
-                ("/queue", "Review queued prompts", "/queue", ""),
+                ("/queue", "Review queued prompts", "/queue ", ""),
                 ("/steer", "Toggle mid-turn queue vs steer", "/steer ", ""),
-                ("/exit", "Quit the application", "/exit", ""),
+                ("/exit", "Quit the application", "/exit ", ""),
             ]
         );
     }
@@ -755,6 +793,6 @@ mod tests {
         assert_eq!(commands, vec!["/review", "/zeta"]);
         assert_eq!(rows[0].tab, "/review ");
         assert_eq!(rows[0].help, "Review the diff.");
-        assert_eq!(rows[1].tab, "/zeta");
+        assert_eq!(rows[1].tab, "/zeta ");
     }
 }

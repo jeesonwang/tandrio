@@ -272,6 +272,7 @@ fn truncate_text_to_bytes(s: &str, max_bytes: usize) -> Option<String> {
 
 /// Drop SessionMeta, environment-context User, and Reasoning, then pop a trailing
 /// Assistant whose `tool_calls` have no following ToolResult.
+/// Mid-conversation unpaired calls stay; a turn-starting User push repairs live.
 pub fn prepare_compact_history(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
     let items: Vec<ConversationItem> = items
         .into_iter()
@@ -1504,6 +1505,33 @@ mod tests {
         assert!(!out.iter().any(|item| {
             matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id == "dangling"))
         }));
+    }
+
+    #[test]
+    fn prepare_compact_history_keeps_unpaired_tool_use_when_followed_by_user() {
+        let dangling = ConversationItem::assistant(
+            "working",
+            vec![ToolCall {
+                id: "mid".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let out = prepare_compact_history(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            dangling.clone(),
+            ConversationItem::indexed_user("u2", 2),
+        ]);
+        assert!(
+            out.iter().any(|item| {
+                matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id == "mid"))
+            }),
+            "compact must not drop a mid-conversation unpaired assistant; live push repairs it: {out:?}"
+        );
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u2")));
     }
 
     #[test]

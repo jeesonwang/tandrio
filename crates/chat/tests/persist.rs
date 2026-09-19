@@ -278,6 +278,87 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
 }
 
 #[tokio::test]
+async fn push_user_repairs_dangling_tool_calls_before_build_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("hi".into()).await.unwrap();
+    chat.push_assistant(AssistantItem {
+        content: "".into(),
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    chat.push_user_message("later".into()).await.unwrap();
+
+    let items = chat.items().await.unwrap();
+    match items.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.tool_call_id, "c1");
+            assert_eq!(tr.content, "interrupted");
+        }
+        other => panic!(
+            "turn-starting user must persist interrupted before build_request, got {other:?}"
+        ),
+    }
+    match items.get(4) {
+        Some(ConversationItem::User(user)) => assert_eq!(user.content, "later"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        conversation_items_on_disk(&path),
+        items,
+        "disk must match live after push-user repair"
+    );
+}
+
+#[tokio::test]
+async fn environment_context_user_does_not_repair_dangling_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("hi".into()).await.unwrap();
+    chat.push_assistant(AssistantItem {
+        content: "".into(),
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    let env = format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<cwd>/repo</cwd>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    );
+    chat.push_item(ConversationItem::user(env)).await.unwrap();
+
+    let items = chat.items().await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id == "c1"))),
+        "environment context is not a new prompt and must not synthesize interrupted: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|item| {
+            matches!(item, ConversationItem::ToolResult(tr) if tr.content == "interrupted")
+        }),
+        "environment context push must leave dangling tool calls unrepaired: {items:?}"
+    );
+}
+
+#[tokio::test]
 async fn consecutive_uuid_v7_sessions_use_distinct_paths() {
     let dir = tempfile::tempdir().unwrap();
     let (id1, p1) = create_session_file(dir.path()).unwrap();

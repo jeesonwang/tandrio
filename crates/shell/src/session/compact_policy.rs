@@ -75,7 +75,7 @@ impl CompactTurnState {
         if self.successful >= MAX_SUCCESSFUL_COMPACTS_PER_PROMPT {
             return false;
         }
-        if self.successful >= 1 && self.last_after >= self.last_before {
+        if self.successful >= 1 && !self.made_progress() {
             return false;
         }
         if trigger == CompactTrigger::Hard

@@ -179,7 +179,7 @@ pub fn allow(&self, trigger: CompactTrigger, suppressed: u8, current_estimate: u
 
 ## 8. 第 2 / 3 层
 
-**第 2 层（已落地）：** 结构化 verbatim / fitted / lossy 请求；末尾 User 挂 5 节指令（可选 `/compact` 焦点）；会话 tools + `tool_choice=none`；骨架 overflow 用 `fit_skeleton_working_tail` 再丢 extra reminder。细节见 `2026-09-09`「输入降级」与本文 §5。
+**第 2 层（已落地）：** 结构化 verbatim / fitted / lossy 请求；末尾 User 挂 5 节指令（可选 `/compact` 焦点）；会话 tools + `tool_choice=none`；骨架 overflow 用 `fit_skeleton_working_tail` 再丢 extra reminder。Fitted 预算 `window − 32_768 − tool_tokens`，Lossy `window×70% − tool_tokens`；一档一次 fit，不加档内循环。开启新一轮的 User 入列时先 `fill_missing_tool_results` 写回 live，再 append；compact 只 pop 末尾未完成的 Assistant `tool_calls`。细节见 `2026-09-09`「输入降级」与本文 §5。
 
 旧「在 5 节上加 Constraints and Decisions、Pending Work；输入阶梯第 4 刀」**不是**本层，仍延后；有「摘要丢约束」实测再开。
 

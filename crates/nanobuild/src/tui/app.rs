@@ -1384,6 +1384,7 @@ impl TuiView {
             6,
             &ghost,
             &self.input.file_ref_ranges(),
+            self.input.slash_paint_range(),
         );
         let status_line = self.turn_status.line(now, width, self.used_tokens);
         let cue_page = self.page.max(1) as usize;
@@ -1545,6 +1546,7 @@ impl TuiView {
             max_input_rows,
             &ghost,
             &self.input.file_ref_ranges(),
+            self.input.slash_paint_range(),
         );
         let follow = self.follow;
         let scroll = self.scroll;
@@ -3695,6 +3697,36 @@ fn mention_span_style(part: Option<MentionChipPart>) -> Style {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputPaint {
+    Plain,
+    Mention(MentionChipPart),
+    Slash,
+}
+
+fn input_paint_at(
+    buffer: &str,
+    chips: &[(usize, usize)],
+    slash_cmd: Option<(usize, usize)>,
+    index: usize,
+) -> InputPaint {
+    if let Some(part) = mention_part_at(buffer, chips, index) {
+        return InputPaint::Mention(part);
+    }
+    if slash_cmd.is_some_and(|(start, end)| index >= start && index < end) {
+        return InputPaint::Slash;
+    }
+    InputPaint::Plain
+}
+
+fn input_paint_style(paint: InputPaint) -> Style {
+    match paint {
+        InputPaint::Plain => Style::default(),
+        InputPaint::Mention(part) => mention_span_style(Some(part)),
+        InputPaint::Slash => Style::default().fg(rgb(BRANCH)),
+    }
+}
+
 pub(crate) fn layout_input(
     buffer: &str,
     cursor: usize,
@@ -3702,6 +3734,7 @@ pub(crate) fn layout_input(
     max_rows: usize,
     ghost: &str,
     file_refs: &[(usize, usize)],
+    slash_cmd: Option<(usize, usize)>,
 ) -> InputLayout {
     let inner_width = inner_width.max(1);
     let max_rows = max_rows.max(1);
@@ -3714,8 +3747,13 @@ pub(crate) fn layout_input(
 
     let stops = input_cursor_stops(buffer, content_width);
     let &(.., row, _) = stops.last().expect("end cursor position");
-    let mut rows: Vec<Vec<(String, Option<MentionChipPart>)>> = (0..=row)
-        .map(|r| vec![(if r == 0 { prefix } else { continuation }.to_string(), None)])
+    let mut rows: Vec<Vec<(String, InputPaint)>> = (0..=row)
+        .map(|r| {
+            vec![(
+                if r == 0 { prefix } else { continuation }.to_string(),
+                InputPaint::Plain,
+            )]
+        })
         .collect();
     for ((index, grapheme), &(_, row, col)) in buffer.grapheme_indices(true).zip(&stops) {
         if grapheme == "\n" {
@@ -3728,7 +3766,11 @@ pub(crate) fn layout_input(
         } else {
             grapheme.to_string()
         };
-        push_input_span(&mut rows[row], text, mention_part_at(buffer, &chips, index));
+        push_input_span(
+            &mut rows[row],
+            text,
+            input_paint_at(buffer, chips, slash_cmd, index),
+        );
     }
     let (_, cursor_row, col) = stops
         .iter()
@@ -3749,9 +3791,9 @@ pub(crate) fn layout_input(
             let mut line_spans: Vec<Span> = spans
                 .iter()
                 .filter(|(text, _)| !text.is_empty())
-                .map(|(text, part)| match part {
-                    None => Span::raw(text.clone()),
-                    Some(_) => Span::styled(text.clone(), mention_span_style(*part)),
+                .map(|(text, paint)| match paint {
+                    InputPaint::Plain => Span::raw(text.clone()),
+                    _ => Span::styled(text.clone(), input_paint_style(*paint)),
                 })
                 .collect();
             if show_ghost && abs_row == last_row {
@@ -3783,21 +3825,21 @@ pub(crate) fn layout_input(
 }
 
 fn push_input_span(
-    spans: &mut Vec<(String, Option<MentionChipPart>)>,
+    spans: &mut Vec<(String, InputPaint)>,
     text: impl Into<String>,
-    part: Option<MentionChipPart>,
+    paint: InputPaint,
 ) {
     let text = text.into();
     if text.is_empty() {
         return;
     }
-    if let Some((existing, existing_part)) = spans.last_mut() {
-        if *existing_part == part {
+    if let Some((existing, existing_paint)) = spans.last_mut() {
+        if *existing_paint == paint {
             existing.push_str(&text);
             return;
         }
     }
-    spans.push((text, part));
+    spans.push((text, paint));
 }
 
 fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
@@ -7105,7 +7147,7 @@ mod tests {
         rows: usize,
         refs: &[(usize, usize)],
     ) -> InputLayout {
-        layout_input(buf, buf.len(), inner, rows, "", refs)
+        layout_input(buf, buf.len(), inner, rows, "", refs, None)
     }
 
     fn line_text(line: &Line<'_>) -> String {
@@ -7235,18 +7277,46 @@ mod tests {
     }
 
     #[test]
+    fn input_layout_paints_completed_slash_command() {
+        let mut box_ = InputBox::default();
+        for c in "/res".chars() {
+            box_.insert(c);
+        }
+        box_.tab_complete();
+        let buf = box_.buffer().to_string();
+        let layout = layout_input(
+            &buf,
+            box_.cursor(),
+            40,
+            1,
+            "",
+            &[],
+            box_.slash_paint_range(),
+        );
+        let line = &layout.lines[0];
+        assert_fg_only(span_containing(line, "/resume"), BRANCH);
+        let space = line
+            .spans
+            .iter()
+            .find(|span| span.content == " ")
+            .expect("trailing space after command");
+        assert_ne!(space.style.fg, Some(rgb(BRANCH)), "{space:?}");
+        assert_no_input_focus_bg(&layout);
+    }
+
+    #[test]
     fn input_layout_paints_completed_file_ref_from_input_box() {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
         let buf = box_.buffer().to_string();
         let refs = box_.file_ref_ranges();
-        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs);
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None);
         assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
         box_.clear();
         box_.insert_str("@对吧");
         let buf = box_.buffer().to_string();
-        let layout = layout_input(&buf, buf.len(), 40, 1, "", &box_.file_ref_ranges());
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &box_.file_ref_ranges(), None);
         assert!(
             layout
                 .lines
@@ -7439,20 +7509,47 @@ mod tests {
             v.test_backend()
         );
         v.handle_crossterm(key_code(KeyCode::Tab));
-        assert!(matches!(
-            v.handle_crossterm(key_enter()),
-            Some(InputEvent::Line(s)) if s == "/help"
-        ));
-        v.handle_crossterm(key('/'));
-        v.handle_crossterm(key('e'));
-        v.handle_crossterm(key('x'));
+        assert_eq!(v.input.buffer(), "/help ");
+        assert!(!v.input.overlay_open());
         let _ = v.draw();
-        assert!(buffer_has(&v, "Commands"));
-        assert!(buffer_has(&v, "/exit"));
+        assert!(
+            !buffer_has(&v, "Commands"),
+            "Tab must close the slash card after completing the command with a trailing space\n{}",
+            v.test_backend()
+        );
         assert!(matches!(
             v.handle_crossterm(key_enter()),
-            Some(InputEvent::Line(s)) if s == "/exit"
+            Some(InputEvent::Line(s)) if s == "/help "
         ));
+    }
+
+    #[test]
+    fn completed_slash_command_paints_branch_in_composer() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for ch in "/res".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), "/resume ");
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "Commands"),
+            "completed command must close the slash card\n{}",
+            v.test_backend()
+        );
+        let row = find_row(&v, "/resume").expect("completed /resume in composer");
+        let text = buffer_row(&v, row);
+        let command_x = text.find("/resume").expect("command column") as u16;
+        let buffer = v.test_backend().buffer();
+        assert_eq!(buffer[(command_x, row)].fg, rgb(BRANCH));
+        assert_eq!(buffer[(command_x + 1, row)].fg, rgb(BRANCH));
+        let space_x = command_x + "/resume".len() as u16;
+        assert_ne!(
+            buffer[(space_x, row)].fg,
+            rgb(BRANCH),
+            "trailing space must stay default: {:?}",
+            buffer[(space_x, row)].fg
+        );
     }
 
     #[test]
@@ -9573,7 +9670,7 @@ mod tests {
 
     #[test]
     fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
-        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "", &[]);
+        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "", &[], None);
         let lines: Vec<String> = layout
             .lines
             .iter()
@@ -17257,7 +17354,7 @@ Untracked files:
     #[test]
     fn emoji_cursor_and_wrap_share_grapheme_widths() {
         for value in ["👩‍💻", "e\u{301}", "🇨🇳", "👍🏽", "中👩‍💻文"] {
-            let layout = layout_input(value, value.len(), 40, 6, "", &[]);
+            let layout = layout_input(value, value.len(), 40, 6, "", &[], None);
             assert_eq!(
                 layout.cursor_col as usize,
                 layout.lines[0].width(),
@@ -17273,7 +17370,7 @@ Untracked files:
             assert_eq!(input.cursor(), value.len());
         }
         let value = "👩‍💻👩‍💻";
-        let layout = layout_input(value, value.len(), 6, 6, "", &[]);
+        let layout = layout_input(value, value.len(), 6, 6, "", &[], None);
         assert_eq!(layout.lines.len(), 2, "full row reserves next-row caret");
         assert_eq!(layout.cursor_col, 2);
         assert_eq!(layout.cursor_row, 1);

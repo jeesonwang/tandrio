@@ -187,21 +187,36 @@ fn compact_stage_items(
     history: &[ConversationItem],
     prompt: &ConversationItem,
     context_window: u64,
+    tool_tokens: u64,
 ) -> Vec<ConversationItem> {
     match stage {
         CompactInputStage::Verbatim => with_prompt(history.to_vec(), prompt),
         CompactInputStage::Fitted => with_prompt(
-            fit_conversation_to_budget(history.to_vec(), compact_input_budget(context_window)),
+            fit_conversation_to_budget(
+                history.to_vec(),
+                compact_input_budget(context_window, tool_tokens),
+            ),
             prompt,
         ),
         CompactInputStage::Lossy => with_prompt(
             fit_conversation_to_budget(
                 prepare_lossy_history(history.to_vec()),
-                context_window.saturating_mul(7) / 10,
+                lossy_input_budget(context_window, tool_tokens),
             ),
             prompt,
         ),
     }
+}
+
+fn estimate_compaction_tool_tokens(
+    provider_scope: &ProviderScope,
+    tools: &[protocol::ToolSpec],
+) -> u64 {
+    if tools.is_empty() {
+        return 0;
+    }
+    let request = ConversationRequest::new(provider_scope.clone(), Vec::new(), tools.to_vec());
+    estimate_request_token_budget(&request).input_tokens()
 }
 
 fn compact_summarizer_request(
@@ -231,6 +246,7 @@ async fn compact_full_replace(
     let history = prepare_compact_history(items.clone());
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
     let tool_defs = tools.definitions();
+    let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let mut last_error: Option<String> = None;
     let mut last_failure_was_overflow = false;
     let mut cleaned = None;
@@ -240,7 +256,8 @@ async fn compact_full_replace(
         if cancel.is_cancelled() {
             return Ok(CompactOutcome::Cancelled);
         }
-        let request_items = compact_stage_items(current, &history, &prompt, context_window);
+        let request_items =
+            compact_stage_items(current, &history, &prompt, context_window, tool_tokens);
         let request =
             compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
         if estimate_request_token_budget(&request).input_tokens() > context_window {
@@ -570,9 +587,16 @@ fn compact_retry_delay() -> std::time::Duration {
     }
 }
 
-fn compact_input_budget(context_window: u64) -> u64 {
+fn compact_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
     context_window
         .saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS)
+        .saturating_sub(tool_tokens)
+        .max(1)
+}
+
+fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
+    (context_window.saturating_mul(7) / 10)
+        .saturating_sub(tool_tokens)
         .max(1)
 }
 
@@ -685,8 +709,43 @@ mod tests {
 
     #[test]
     fn compact_budget_uses_fixed_summary_reserve() {
-        assert_eq!(compact_input_budget(256_000), 223_232);
-        assert_eq!(compact_input_budget(32_768), 1);
+        assert_eq!(compact_input_budget(256_000, 0), 223_232);
+        assert_eq!(compact_input_budget(32_768, 0), 1);
+        assert_eq!(compact_input_budget(256_000, 1_000), 222_232);
+        assert_eq!(compact_input_budget(32_768, 10), 1);
+    }
+
+    #[test]
+    fn lossy_budget_is_seventy_percent_minus_tools() {
+        assert_eq!(lossy_input_budget(100_000, 0), 70_000);
+        assert_eq!(lossy_input_budget(100_000, 5_000), 65_000);
+        assert_eq!(lossy_input_budget(10, 100), 1);
+    }
+
+    #[test]
+    fn fitted_stage_uses_tighter_budget_when_tools_are_large() {
+        let history = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u", 1),
+            ConversationItem::assistant("x".repeat(8_000), vec![]),
+        ];
+        let prompt = ConversationItem::user("summarize");
+        let window = 40_000;
+        let fitted = compact_stage_items(CompactInputStage::Fitted, &history, &prompt, window, 0);
+        let fitted_tools =
+            compact_stage_items(CompactInputStage::Fitted, &history, &prompt, window, 20_000);
+        let assistant_len = |items: &[ConversationItem]| {
+            items.iter().find_map(|item| match item {
+                ConversationItem::Assistant(a) => Some(a.content.len()),
+                _ => None,
+            })
+        };
+        assert!(
+            assistant_len(&fitted_tools).unwrap_or(0) < assistant_len(&fitted).unwrap_or(0),
+            "Fitted must subtract tool tokens from the fit budget, got {} vs {}",
+            assistant_len(&fitted_tools).unwrap_or(0),
+            assistant_len(&fitted).unwrap_or(0)
+        );
     }
 
     #[test]

@@ -7,7 +7,10 @@ use super::text_element::{
     element_on_cursor, expand_range_to_elements, shift_elements_delete, shift_elements_insert,
     snap_cursor_left, snap_cursor_right, InputElement, InputElementKind,
 };
-use super::{is_slash_prefix, slash_matches_with, SkillSlashEntry, SlashEntryView};
+use super::{
+    is_slash_prefix, slash_commands, slash_completed_command_range, slash_matches_with,
+    SkillSlashEntry, SlashEntryView,
+};
 use crate::input::split_continuation;
 
 const HISTORY_CAP: usize = 256;
@@ -420,7 +423,7 @@ impl InputBox {
             return;
         };
         self.pre_mutate(MutationKind::Replace);
-        self.buffer = entry.tab;
+        self.buffer = format!("{} ", entry.command.trim_end());
         self.elements.clear();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
@@ -717,6 +720,13 @@ impl InputBox {
         !self.slash_dismissed && !self.slash_hits().is_empty()
     }
 
+    pub(crate) fn slash_paint_range(&self) -> Option<(usize, usize)> {
+        slash_completed_command_range(&self.buffer, self.cursor, |cmd| {
+            slash_commands().iter().any(|entry| entry.command == cmd)
+                || self.skill_slash.iter().any(|entry| entry.command == cmd)
+        })
+    }
+
     pub fn selected_slash(&self) -> Option<SlashEntryView> {
         if self.slash_dismissed {
             return None;
@@ -991,13 +1001,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tab_resume_completes_without_argument_space() {
+    fn tab_resume_completes_with_trailing_space_and_closes_overlay() {
         let mut box_ = InputBox::default();
         for c in "/res".chars() {
             box_.insert(c);
         }
+        assert!(box_.overlay_open());
         box_.tab_complete();
-        assert_eq!(box_.buffer(), "/resume");
+        assert_eq!(box_.buffer(), "/resume ");
+        assert!(!box_.overlay_open());
+        assert_eq!(box_.slash_paint_range(), Some((0, "/resume".len())));
+    }
+
+    #[test]
+    fn tab_on_full_command_still_appends_space_and_closes_overlay() {
+        let mut box_ = InputBox::default();
+        for c in "/resume".chars() {
+            box_.insert(c);
+        }
+        assert!(box_.overlay_open());
+        box_.tab_complete();
+        assert_eq!(box_.buffer(), "/resume ");
+        assert!(!box_.overlay_open());
     }
 
     #[test]

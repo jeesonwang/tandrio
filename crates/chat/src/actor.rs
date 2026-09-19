@@ -447,6 +447,10 @@ async fn push_batch(
     Ok(())
 }
 
+fn starts_prompt_user(item: &ConversationItem) -> bool {
+    matches!(item, ConversationItem::User(_)) && !item.is_environment_context()
+}
+
 async fn push(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -458,6 +462,15 @@ async fn push(
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    if starts_prompt_user(&item) {
+        let repaired = persist::fill_missing_tool_results(items);
+        if repaired > 0 {
+            if let Err(err) = persistence.rewrite(items).await {
+                *failed = Some(err.to_string());
+                return Err(err);
+            }
+        }
     }
     stamp_created_at(&mut item);
     match persistence.append(&item).await {

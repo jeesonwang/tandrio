@@ -176,15 +176,17 @@ Incorporate this context into the relevant sections.
 
 ### 输入降级
 
-`SUMMARY_BUDGET_RESERVE_TOKENS = 32_768` 保留。Fitted 基预算 = `context_window.saturating_sub(reserve).max(1)`。不换模型。每档先用整请求 `estimate_request_token_budget` 估点：已超窗则 **跳过该档采样**，直接降下一档。
+`SUMMARY_BUDGET_RESERVE_TOKENS = 32_768` 保留。`tool_tokens` 来自空 history + 会话 ToolSpec 的 `estimate_request_token_budget`（与 Grok `estimate_tool_definitions_tokens` 同职责）。Fitted 预算 = `context_window.saturating_sub(reserve).saturating_sub(tool_tokens).max(1)`。Lossy 预算 = `(context_window * 7/10).saturating_sub(tool_tokens).max(1)`。不换模型。一档一次 fit，**不加档内循环**。每档先用整请求 `estimate_request_token_budget` 估点：已超窗则 **跳过该档采样**，直接降下一档。
 
 三档结构化请求（`CompactInputStage`）：
 
 1. **Verbatim**：prepared history + 末尾 User 指令，原样发送。
-2. **Fitted**：对 prepared history 跑 `fit_conversation_to_budget`（保留 leading System；按整轮丢最旧 item；不拆 tool 对 / 不以孤儿 ToolResult 起头；装不下则末轮文本截断并加 `[... truncated N bytes ...]`），再挂末尾 User 指令。预算用上式基预算。
-3. **Lossy**：`prepare_lossy_history`——丢掉 `ToolResult` / `BackendToolCall`，assistant `tool_calls` 展平成正文 `[Called tools: …]`——再 `fit_conversation_to_budget` 到约 `context_window * 7/10`，挂末尾 User 指令。
+2. **Fitted**：对 prepared history 跑 `fit_conversation_to_budget`（保留 leading System；按整轮丢最旧 item；不拆 tool 对 / 不以孤儿 ToolResult 起头；装不下则末轮文本截断并加 `[... truncated N bytes ...]`），再挂末尾 User 指令。预算用上式 Fitted 预算。
+3. **Lossy**：`prepare_lossy_history`——丢掉 `ToolResult` / `BackendToolCall`，assistant `tool_calls` 展平成正文 `[Called tools: …]`——再 `fit_conversation_to_budget` 到上式 Lossy 预算，挂末尾 User 指令。
 
 413 / `is_context_overflow_hint()`：**降档**（换下一 stage），不计入该档瞬时重试。Lossy 仍 413，或三档估点均已超窗跳过：`CompactFailKind::Size`。
+
+未配对 `tool_use`：开启新一轮的 User 入列时先 `fill_missing_tool_results`（合成 `interrupted`）并 rewrite live，再 append User。`load` / `build_request` 的 repair 仍是幂等兜底。environment-context User 不触发。`prepare_compact_history` **只 pop 末尾**仍带着 `tool_calls` 的 Assistant（正在飞、还没有下一条 User 的那轮不编假 result 给摘要）；不在 compact 里丢掉中间 unpaired Assistant，也不只修 summarizer 副本。
 
 每个阶梯内，瞬时错误（空流、退化摘要清洗后 &lt; 500 字、5xx、timeout、**非空 tool_calls**）最多 `max_attempts = 3`，间隔 3s（`cfg!(test)` 为 0）。换档重置重试计数。最多 3 档 × 3 次采样。
 
