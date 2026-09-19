@@ -466,9 +466,13 @@ async fn push(
     if starts_prompt_user(&item) {
         let repaired = persist::fill_missing_tool_results(items);
         if repaired > 0 {
-            if let Err(err) = persistence.rewrite(items).await {
+            let rewrite = persistence.rewrite(items).await;
+            if let Err(err) = recover_committed_rewrite(persistence, rewrite, failed).await {
                 *failed = Some(err.to_string());
                 return Err(err);
+            }
+            if let Some(msg) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(msg.clone()));
             }
         }
     }
