@@ -28,8 +28,7 @@ pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use spawn::spawn;
 pub use steer::{
-    interjection_reminder, lock_inject_test_pause, set_inject_test_pause, InjectPauseLock,
-    InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
+    interjection_reminder, InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
 };
 
 use std::path::PathBuf;
@@ -83,6 +82,8 @@ pub struct TurnCtx {
     pub extensions: ExtensionOps,
     /// Session-command mailbox sender, cloned onto the turn worker for lease/resolve.
     pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    /// Per-session inject pause for tests. Production stays `None`.
+    pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
 }
 
 pub struct RunningTurn {
@@ -99,6 +100,10 @@ pub struct RunningTurn {
 }
 
 impl TurnCtx {
+    pub fn idle_inject_pause() -> Arc<Mutex<Option<InjectTestPause>>> {
+        Arc::new(Mutex::new(None))
+    }
+
     pub(crate) async fn emit_usage(&self) {
         let Ok(items) = self.chat.items().await else {
             return;

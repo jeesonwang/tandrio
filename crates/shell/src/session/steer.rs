@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use protocol::{ConversationItem, UserItem};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -24,30 +24,12 @@ pub struct InjectTestPause {
     pub resume: Arc<Notify>,
 }
 
-static INJECT_PAUSE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static INJECT_PAUSE: Mutex<Option<InjectTestPause>> = Mutex::new(None);
-
-pub struct InjectPauseLock(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
-
-impl Drop for InjectPauseLock {
-    fn drop(&mut self) {
-        *INJECT_PAUSE.lock().expect("inject pause") = None;
-    }
-}
-
-pub async fn lock_inject_test_pause() -> InjectPauseLock {
-    let guard = INJECT_PAUSE_LOCK.lock().await;
-    *INJECT_PAUSE.lock().expect("inject pause") = None;
-    InjectPauseLock(guard)
-}
-
-pub fn set_inject_test_pause(pause: InjectTestPause) {
-    *INJECT_PAUSE.lock().expect("inject pause") = Some(pause);
-}
-
-async fn await_inject_pause(select: impl Fn(&InjectTestPause) -> Option<Arc<Notify>>) {
+async fn await_inject_pause(
+    ctx: &TurnCtx,
+    select: impl Fn(&InjectTestPause) -> Option<Arc<Notify>>,
+) {
     let (started, resume) = {
-        let guard = INJECT_PAUSE.lock().expect("inject pause");
+        let guard = ctx.inject_pause.lock().expect("inject pause");
         match guard.as_ref() {
             Some(pause) => (select(pause), Some(pause.resume.clone())),
             None => (None, None),
@@ -130,7 +112,7 @@ pub(crate) async fn inject_pending_steers(
     }
 
     let mut guard = SteerLeaseGuard::new(ctx.cmd_tx.clone(), lease.lease_id);
-    await_inject_pause(|pause| pause.after_lease.clone()).await;
+    await_inject_pause(ctx, |pause| pause.after_lease.clone()).await;
 
     for item in lease.items {
         if cancel.is_cancelled() {
@@ -158,7 +140,7 @@ pub(crate) async fn inject_pending_steers(
         match ctx.chat.push_items_batch(batch).await {
             Ok(()) => {
                 guard.mark_persisted(item.prompt_id);
-                await_inject_pause(|pause| pause.after_persist.clone()).await;
+                await_inject_pause(ctx, |pause| pause.after_persist.clone()).await;
             }
             Err(error) => {
                 guard.resolve(SteerResolveReason::PersistenceError);

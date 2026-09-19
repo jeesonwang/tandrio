@@ -27,6 +27,7 @@ pub(crate) fn spawn(
     let policy = turn_ctx.policy.clone();
     let extensions = turn_ctx.extensions.clone();
     let bridge = turn_ctx.bridge.clone();
+    let inject_pause = turn_ctx.inject_pause.clone();
     tokio::spawn(
         SessionActor::new(
             agent,
@@ -43,4 +44,5 @@ pub(crate) fn spawn(
         .with_extensions(extensions)
         .with_bridge(bridge)
         .with_chat(chat)
+        .with_inject_pause(inject_pause)
 }

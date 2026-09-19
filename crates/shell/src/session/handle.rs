@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, oneshot};
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, SessionCommand, SessionEventReceiver, SubscribeError,
-    TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, InjectTestPause, SessionCommand, SessionEventReceiver,
+    SubscribeError, TurnOutcome,
 };
 
 pub struct SubmittedOperation {
@@ -35,6 +35,7 @@ pub struct SessionHandle {
     extensions: ExtensionOps,
     bridge: Option<Arc<ToolBridge>>,
     chat: Option<ChatStateHandle>,
+    inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -67,7 +68,20 @@ impl SessionHandle {
             extensions: ExtensionOps::disabled(),
             bridge: None,
             chat: None,
+            inject_pause: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn with_inject_pause(
+        mut self,
+        inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
+    ) -> Self {
+        self.inject_pause = inject_pause;
+        self
+    }
+
+    pub fn set_inject_test_pause(&self, pause: Option<InjectTestPause>) {
+        *self.inject_pause.lock().expect("inject pause") = pause;
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {

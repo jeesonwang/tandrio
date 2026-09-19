@@ -19,10 +19,10 @@ use sampler::{
     ScriptedResponse,
 };
 use shell::{
-    lock_inject_test_pause, merge_pending_transition, set_inject_test_pause, AgentHost,
-    FollowUpRoute, InjectTestPause, PendingTurnTransition, QueuedKind, QueuedPromptView,
-    RewindReport, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring,
-    SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, INTERJECTION_NOTE,
+    merge_pending_transition, AgentHost, FollowUpRoute, InjectTestPause, PendingTurnTransition,
+    QueuedKind, QueuedPromptView, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
+    SessionHandle, SessionWiring, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation,
+    INTERJECTION_NOTE,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -3996,14 +3996,8 @@ async fn stationarity_hard_stop_injects_first() {
 
 #[tokio::test]
 async fn inject_persist_failure_preserves_unwritten_in_place() {
-    let _pause = lock_inject_test_pause().await;
     let after_persist = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    set_inject_test_pause(InjectTestPause {
-        after_lease: None,
-        after_persist: Some(after_persist.clone()),
-        resume: resume.clone(),
-    });
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (h, _, chat) = spawn_session_with_chat(vec![
@@ -4015,6 +4009,11 @@ async fn inject_persist_failure_preserves_unwritten_in_place() {
         completed_text("should-not-run"),
     ])
     .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        resume: resume.clone(),
+    }));
     let mut ev = h.subscribe().unwrap();
     let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started.notified())
@@ -4193,14 +4192,8 @@ async fn atomic_batch_never_leaves_orphan_reminder() {
 
 #[tokio::test]
 async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
-    let _pause = lock_inject_test_pause().await;
     let after_lease = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    set_inject_test_pause(InjectTestPause {
-        after_lease: Some(after_lease.clone()),
-        after_persist: None,
-        resume: resume.clone(),
-    });
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
@@ -4209,6 +4202,11 @@ async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
         events: vec![completed_event("draft")],
     }])
     .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: Some(after_lease.clone()),
+        after_persist: None,
+        resume: resume.clone(),
+    }));
     let mut ev = h.subscribe().unwrap();
     let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started.notified())
@@ -4263,14 +4261,8 @@ async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
 
 #[tokio::test]
 async fn send_now_after_lease_does_not_inject_old_turn() {
-    let _pause = lock_inject_test_pause().await;
     let after_lease = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    set_inject_test_pause(InjectTestPause {
-        after_lease: Some(after_lease.clone()),
-        after_persist: None,
-        resume: resume.clone(),
-    });
     let started_a = Arc::new(Notify::new());
     let release_a = Arc::new(Notify::new());
     let started_w = Arc::new(Notify::new());
@@ -4288,6 +4280,11 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
         },
     ])
     .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: Some(after_lease.clone()),
+        after_persist: None,
+        resume: resume.clone(),
+    }));
     let mut ev = h.subscribe().unwrap();
     let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started_a.notified())
@@ -4376,14 +4373,8 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
 
 #[tokio::test]
 async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
-    let _pause = lock_inject_test_pause().await;
     let after_persist = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    set_inject_test_pause(InjectTestPause {
-        after_lease: None,
-        after_persist: Some(after_persist.clone()),
-        resume: resume.clone(),
-    });
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
@@ -4392,6 +4383,11 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
         events: vec![completed_event("draft")],
     }])
     .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        resume: resume.clone(),
+    }));
     let mut ev = h.subscribe().unwrap();
     let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started.notified())
@@ -4442,6 +4438,104 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
     assert!(find_user(&items, "steer-me").is_some());
     wait_queue_snapshot(&mut ev, |_, queued| queued.is_empty()).await;
     h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn inject_pause_is_session_local() {
+    let after_lease = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let release_b = Arc::new(Notify::new());
+    let (a, _, _) = spawn_session(vec![ScriptedResponse::Gated {
+        started: started_a.clone(),
+        release: release_a.clone(),
+        events: vec![completed_event("draft")],
+    }])
+    .await;
+    let (b, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: release_b.clone(),
+            events: vec![completed_event("draft")],
+        },
+        completed_text("b-done"),
+    ])
+    .await;
+    a.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: Some(after_lease.clone()),
+        after_persist: None,
+        resume: resume.clone(),
+    }));
+
+    let mut ev_a = a.subscribe().unwrap();
+    let mut ev_b = b.subscribe().unwrap();
+    let mut a_rx = send_prompt(&a, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev_a, "A").await;
+    let _sa_rx = send_prompt(
+        &a,
+        "SA",
+        "steer-a",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev_a, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "SA" && queued[0].inject
+    })
+    .await;
+    release_a.notify_one();
+    timeout(Duration::from_secs(2), after_lease.notified())
+        .await
+        .expect("A should pause after lease");
+
+    let b_rx = send_prompt(&b, "B", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("B sample should start");
+    let b_key = wait_running_key(&mut ev_b, "B").await;
+    let sb_rx = send_prompt(
+        &b,
+        "SB",
+        "steer-b",
+        FollowUpRoute::SteerCurrent {
+            expected_target: b_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev_b, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "SB" && queued[0].inject
+    })
+    .await;
+    release_b.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), b_rx)
+            .await
+            .expect("B must not wait for A's inject pause")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "b-done".into()
+        }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), sb_rx)
+            .await
+            .expect("SB oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "B".into()
+        }
+    );
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    resume.notify_one();
+    a.send(SessionCommand::Shutdown);
+    b.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]

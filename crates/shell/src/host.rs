@@ -155,6 +155,7 @@ fn finish_session(
         compact: CompactPolicy::new(),
         extensions,
         cmd_tx: mpsc::unbounded_channel().0,
+        inject_pause: TurnCtx::idle_inject_pause(),
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }
