@@ -852,6 +852,7 @@ impl TuiView {
                 _ => {}
             }
         }
+        let queue_was_focused = self.overlays.queue_focused();
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
             || self.overlays.mcps.is_some()
@@ -860,7 +861,7 @@ impl TuiView {
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
             || self.overlays.rename.is_some()
-            || self.overlays.queue_focused()
+            || queue_was_focused
         {
             self.cancel_esc_arm();
             let replace_pending = self.replace_pending;
@@ -878,6 +879,9 @@ impl TuiView {
             }
             if let Some(InputEvent::QueueReorder { prompt_id, delta }) = &event {
                 self.apply_local_queue_reorder(prompt_id, *delta);
+            }
+            if queue_was_focused && !self.overlays.queue_focused() {
+                self.focus = Focus::Input;
             }
             return match event {
                 Some(InputEvent::ResumeSession(_)) if replace_pending => {
@@ -2589,8 +2593,10 @@ impl TuiView {
                             if let Some(overlay) = self.overlays.queue.as_mut() {
                                 overlay.selected = idx;
                                 overlay.focused = true;
-                                self.dirty = true;
                             }
+                            self.cancel_esc_arm();
+                            self.focus = Focus::Input;
+                            self.dirty = true;
                         }
                     }
                 } else if self.slash_card_open() {
@@ -9408,6 +9414,55 @@ mod tests {
             v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
             "clicking a queue row must focus the card"
         );
+    }
+
+    #[test]
+    fn click_queue_row_from_scrollback_returns_composer_after_down() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_clickable_bash(&mut v);
+        seed_two_queued(&mut v);
+        let _ = v.draw();
+        let (header_col, header_row) = v
+            .header_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("tool header hit");
+        let card = v.card_layout.as_ref().expect("queue card");
+        let card_y = card.outer.y;
+        let (col, row) = card
+            .row_hits
+            .last()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("row hit");
+        assert!(
+            header_row < card_y,
+            "transcript click must be above the queue card ({header_row} < {card_y})"
+        );
+        assert!(v
+            .handle_crossterm(mouse_down(header_col, header_row))
+            .is_none());
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
+            "clicking a queue row must focus the card"
+        );
+        assert_eq!(
+            v.focus,
+            Focus::Input,
+            "clicking a queue row must return composer focus"
+        );
+        assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(1));
+        // Down-off-last must restore Input even if TuiView.focus was left on scrollback.
+        v.focus = Focus::Scrollback;
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "Down off the last row must unfocus, not hide"
+        );
+        assert_eq!(v.focus, Focus::Input);
+        assert!(v.handle_crossterm(key('z')).is_none());
+        assert_eq!(v.input.buffer(), "z");
     }
 
     #[test]
