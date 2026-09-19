@@ -48,7 +48,7 @@ use super::overlays::{
     model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
     queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
     rewind as rewind_overlay, skills as skills_overlay, status as status_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, RewindState, QUEUE_FOOTER_COMPACT, QUEUE_FOOTER_HINT,
+    OverlayHost, OverlayLayout, QueueState, RewindState, QUEUE_FOOTER_COMPACT, QUEUE_FOOTER_HINT,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -590,6 +590,22 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.queue_focused()
+    }
+
+    fn card_slot_occupied(&self) -> bool {
+        self.permission.is_some()
+            || self.overlays.delete.is_some()
+            || self.overlays.rewind.is_some()
+            || self.overlays.resume.is_some()
+            || self.overlays.help.is_some()
+            || self.overlays.mcps.is_some()
+            || self.overlays.skills.is_some()
+            || self.overlays.copy.is_some()
+            || self.overlays.status.is_some()
+            || self.overlays.model.is_some()
+            || self.overlays.rename.is_some()
+            || self.slash_card_open()
+            || self.mention_card_open()
     }
 
     fn overlay_page_step(&self) -> i32 {
@@ -3297,10 +3313,29 @@ impl SessionView for TuiView {
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
         self.queued = queue.queued.clone();
-        if self.queued.is_empty() {
-            self.overlays.queue = None;
-        } else if let Some(pane) = self.overlays.queue.as_mut() {
-            pane.selected = pane.selected.min(self.queued.len() - 1);
+        let new_len = self.queued.len();
+        if new_len == 0 {
+            self.overlays.hide_queue();
+        } else if self.overlays.queue.is_some() {
+            let prev_len = self.overlays.queue_prev_len;
+            if let Some(pane) = self.overlays.queue.as_mut() {
+                pane.selected = pane.selected.min(new_len - 1);
+                if new_len > prev_len {
+                    pane.selected = new_len - 1;
+                }
+            }
+            self.overlays.queue_prev_len = new_len;
+        } else if (self.overlays.queue_prev_len == 0 || new_len > self.overlays.queue_prev_len)
+            && !self.card_slot_occupied()
+        {
+            self.overlays.queue = Some(QueueState {
+                selected: new_len - 1,
+                focused: false,
+            });
+            self.overlays.queue_yielded = false;
+            self.overlays.queue_prev_len = new_len;
+        } else {
+            self.overlays.queue_prev_len = new_len;
         }
         self.transcript
             .set_running_prompt_id(queue.running_prompt_id.clone());
@@ -8745,6 +8780,53 @@ mod tests {
     }
 
     #[test]
+    fn set_queue_auto_shows_unfocused() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        let pane = v.overlays.queue.as_ref().expect("auto-show");
+        assert!(!pane.focused, "auto-show must not steal focus");
+        assert_eq!(pane.selected, 1, "select the last enqueued row");
+        assert!(!v.modal_overlay_open());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Queue"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "beta"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "Enter send now"),
+            "unfocused footer must not use the queue hint\n{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "queued 2"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn set_queue_growth_keeps_unfocused_and_selects_newest() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("a", "alpha")],
+        });
+        v.overlays.queue.as_mut().expect("pane").focused = false;
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
+        });
+        let pane = v.overlays.queue.as_ref().expect("still visible");
+        assert!(!pane.focused);
+        assert_eq!(pane.selected, 1);
+    }
+
+    #[test]
+    fn set_queue_empty_hides_pane() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![],
+        });
+        assert!(v.overlays.queue.is_none());
+    }
+
+    #[test]
     fn unfocused_queue_does_not_steal_composer_keys() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
@@ -8796,10 +8878,10 @@ mod tests {
         assert!(!v.modal_overlay_open());
         assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
         assert!(
-            v.overlays.queue.is_some(),
-            "empty ↑ with queued prompts must open the queue pane"
+            v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
+            "empty ↑ with queued prompts must focus the auto-shown queue pane"
         );
-        assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(0));
+        assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(1));
         assert!(
             v.input.is_empty(),
             "opening the queue pane must not load input history"
@@ -8828,8 +8910,8 @@ mod tests {
         v.handle_crossterm(key('x'));
         assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
         assert!(
-            v.overlays.queue.is_none(),
-            "↑ with a nonempty draft must keep input history / cursor behavior"
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "↑ with a nonempty draft must not focus the auto-shown pane"
         );
     }
 
@@ -8845,6 +8927,7 @@ mod tests {
             ],
         });
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
         assert!(matches!(
             v.handle_crossterm(key('j')),
             Some(InputEvent::QueueReorder { ref prompt_id, delta })
@@ -8879,6 +8962,7 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
         assert!(matches!(
             v.handle_crossterm(key('j')),
             Some(InputEvent::QueueReorder { ref prompt_id, delta })
@@ -8916,6 +9000,7 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
         assert!(matches!(
             v.handle_crossterm(key('d')),
             Some(InputEvent::QueueRemove(ref id)) if id == "a"
