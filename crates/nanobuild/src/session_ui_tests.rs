@@ -12,7 +12,7 @@ use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
     run_session_loop_with_factory, run_session_ui_with_input, AfterCancel, InputEvent,
     PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime,
-    StatusSnapshot, TerminalEvents, UiOperation,
+    SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
@@ -28,7 +28,7 @@ use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
     session_event_channel, AgentHost, ExtensionOps, FollowUpRoute, HostError, QueuedKind,
     QueuedPromptView, RewindReport, SamplerConfig, SessionCommand, SessionEvent,
-    SessionEventSender, SessionHandle, SessionWiring, TurnOutcome,
+    SessionEventSender, SessionHandle, SessionWiring, TurnKey, TurnOutcome,
 };
 use skills::{discover, DiscoveryRoots, SkillInfo, SkillsConfig};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
@@ -108,6 +108,7 @@ struct RecordingView {
     queue: Arc<Mutex<PromptQueueView>>,
     users: Arc<Mutex<Vec<String>>>,
     skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
+    hosted: bool,
 }
 
 impl RecordingView {
@@ -127,6 +128,7 @@ impl RecordingView {
             queue: Arc::new(Mutex::new(PromptQueueView::default())),
             users: Arc::new(Mutex::new(Vec::new())),
             skill_echoes: Arc::new(Mutex::new(Vec::new())),
+            hosted: false,
         }
     }
 }
@@ -269,6 +271,9 @@ impl SessionView for RecordingView {
             }
             other => self.inner.overlay(other),
         }
+    }
+    fn hosts_overlays(&self) -> bool {
+        self.hosted
     }
 }
 
@@ -1378,6 +1383,125 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         turn_running: false
     }
     .can_submit());
+}
+
+#[tokio::test]
+async fn steer_slash_writes_config_and_toasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+
+    let mut rt = test_runtime();
+    rt.config_path = Some(path.clone());
+    rt.queue.running_prompt_id = Some("busy".into());
+    assert!(rt.queue.busy());
+
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    let toasts = view.toasts.clone();
+    let systems = view.systems.clone();
+
+    rt.handle_line("/steer extra".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert!(
+        systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .any(|text| text.contains("invalid usage for /steer") && text.contains("/steer")),
+        "args must be InvalidUsage: {:?}",
+        systems.lock().expect("systems")
+    );
+    assert!(
+        toasts.lock().expect("toasts").is_empty(),
+        "InvalidUsage must not toast: {:?}",
+        toasts.lock().expect("toasts")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "model = \"grok-4\"\n"
+    );
+
+    rt.handle_line("/steer".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
+    assert_eq!(
+        toasts.lock().expect("toasts").as_slice(),
+        ["steer on · inject follow-ups mid-turn"]
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("model = \"grok-4\""), "{text}");
+    assert!(text.contains("follow_up_behavior = \"steer\""), "{text}");
+
+    rt.handle_line("/steer".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(
+        toasts.lock().expect("toasts").as_slice(),
+        [
+            "steer on · inject follow-ups mid-turn",
+            "steer off · queue until turn ends"
+        ]
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("follow_up_behavior = \"queue\""), "{text}");
+}
+
+#[tokio::test]
+async fn session_ui_options_threads_initial_follow_up_behavior() {
+    let options = SessionUiOptions {
+        resume_path: None,
+        first_prompt: None,
+        max_turns: None,
+        wiring: test_wiring(),
+        config_path: None,
+        follow_up_behavior: FollowUpBehavior::Steer,
+    };
+    assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt.follow_up = options.follow_up_behavior;
+    rt.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    rt.queue.running_prompt_id = Some("running".into());
+
+    let mut view = RecordingView::new();
+    rt.handle_line("later".into(), &mut view).await;
+
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt { text, route, .. }) => {
+            assert_eq!(text, "later");
+            assert_eq!(
+                route,
+                FollowUpRoute::SteerCurrent {
+                    expected_target: TurnKey {
+                        prompt_id: "running".into(),
+                        generation: 7,
+                    }
+                }
+            );
+        }
+        _ => panic!("expected steered Prompt"),
+    }
+
+    let mut queued = test_runtime();
+    queued.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    assert_eq!(queued.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(queued.route_for_submit(false), FollowUpRoute::Queue);
 }
 
 #[test]

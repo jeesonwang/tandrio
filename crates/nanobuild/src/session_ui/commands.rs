@@ -1,7 +1,7 @@
 use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
-use crate::config::FollowUpBehavior;
+use crate::config::{write_follow_up_behavior, FollowUpBehavior};
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::tui::{permission_toggle_notice, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, OverlayOpen, SessionView};
@@ -342,7 +342,13 @@ impl SessionRuntime {
                 handle_copy_command(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::Status) => {
-                handle_status_command(&self.handle, &self.permission, &self.status, view);
+                handle_status_command(
+                    &self.handle,
+                    &self.permission,
+                    &self.status,
+                    self.follow_up,
+                    view,
+                );
             }
             ParsedInput::Slash(SlashCommand::Model { id }) => {
                 handle_model_command(
@@ -364,6 +370,27 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Queue) => {
                 handle_queue_command(&self.queue, view);
+            }
+            ParsedInput::Slash(SlashCommand::Steer) => {
+                let next = match self.follow_up {
+                    FollowUpBehavior::Queue => FollowUpBehavior::Steer,
+                    FollowUpBehavior::Steer => FollowUpBehavior::Queue,
+                };
+                if let Some(path) = self.config_path.as_deref() {
+                    if let Err(err) = write_follow_up_behavior(path, next) {
+                        view.system(&err.to_string(), SystemKind::Error);
+                        return None;
+                    }
+                }
+                self.follow_up = next;
+                view.set_follow_up_behavior(next);
+                ephemeral_info(
+                    view,
+                    match next {
+                        FollowUpBehavior::Steer => "steer on · inject follow-ups mid-turn",
+                        FollowUpBehavior::Queue => "steer off · queue until turn ends",
+                    },
+                );
             }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
                 view.system(

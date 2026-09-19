@@ -9,7 +9,8 @@ use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_model_catalog, write_skills_disabled, ModelCatalogEntry, ModelCatalogLoad,
+    load_model_catalog, write_skills_disabled, FollowUpBehavior, ModelCatalogEntry,
+    ModelCatalogLoad,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
@@ -80,6 +81,7 @@ pub(crate) fn status_overlay_from(
     cwd: &Path,
     home: Option<&Path>,
     base_url: &str,
+    follow_up: FollowUpBehavior,
 ) -> Vec<(String, String)> {
     let used = used_tokens
         .map(fmt_tokens)
@@ -90,6 +92,7 @@ pub(crate) fn status_overlay_from(
             "permission".into(),
             permission_label(bypass, accept_edits).to_string(),
         ),
+        ("follow-up".into(), follow_up.as_str().to_string()),
         (
             "tokens".into(),
             format!(
@@ -213,6 +216,7 @@ pub(crate) fn handle_status_command(
     handle: &SessionHandle,
     permission: &InteractivePermission,
     snapshot: &StatusSnapshot,
+    follow_up: FollowUpBehavior,
     view: &mut dyn SessionView,
 ) {
     let lines = status_overlay_from(
@@ -226,6 +230,7 @@ pub(crate) fn handle_status_command(
         &handle.cwd(),
         dirs::home_dir().as_deref(),
         &snapshot.base_url,
+        follow_up,
     );
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: lines.clone(),

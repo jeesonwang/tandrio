@@ -6,6 +6,7 @@ use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
 use tokio::sync::mpsc;
 
+use crate::config::FollowUpBehavior;
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, NullView, SessionView, TuiView};
 
@@ -96,6 +97,7 @@ pub struct SessionUiOptions {
     pub max_turns: Option<u32>,
     pub wiring: SessionWiring,
     pub config_path: Option<PathBuf>,
+    pub follow_up_behavior: FollowUpBehavior,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,6 +123,7 @@ pub async fn run_session_ui(
             max_turns: None,
             wiring,
             config_path: None,
+            follow_up_behavior: FollowUpBehavior::Queue,
         },
     )
     .await
@@ -162,6 +165,7 @@ pub async fn run_session_ui_with_input(
             max_turns: None,
             wiring,
             config_path: None,
+            follow_up_behavior: FollowUpBehavior::Queue,
         },
         input_rx,
     )
@@ -183,6 +187,7 @@ pub async fn run_session_ui_with_input_options(
         max_turns,
         wiring,
         config_path,
+        follow_up_behavior,
     } = options;
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
@@ -235,6 +240,7 @@ pub async fn run_session_ui_with_input_options(
             branch,
             factory,
             config_path,
+            follow_up_behavior,
             wiring.skill_user_dir,
             wiring.skill_home,
             &mut view,
@@ -265,6 +271,7 @@ pub async fn run_session_ui_with_input_options(
             branch,
             factory,
             config_path,
+            follow_up_behavior,
             wiring.skill_user_dir,
             wiring.skill_home,
             &mut view,
@@ -1462,10 +1469,12 @@ id = "grok-3"
             Path::new("/tmp/work"),
             None,
             "not a url https://user:secret@api.example.com/v1",
+            FollowUpBehavior::Queue,
         );
         assert_eq!(overlay[1].1, "always-approve");
-        assert_eq!(overlay[2].1, "12K / 256K (compact 85%)");
-        assert_eq!(overlay[5].1, "not a url https://api.example.com/v1");
+        assert_eq!(overlay[2], ("follow-up".into(), "queue".into()));
+        assert_eq!(overlay[3].1, "12K / 256K (compact 85%)");
+        assert_eq!(overlay[6].1, "not a url https://api.example.com/v1");
         let blob = overlay
             .iter()
             .map(|(_, value)| value.as_str())
@@ -1483,6 +1492,7 @@ id = "grok-3"
             Path::new("/Users/me/work"),
             Some(Path::new("/Users/me")),
             "https://user:secret@api.example.com/v1",
+            FollowUpBehavior::Steer,
         );
         assert_eq!(
             defaulted
@@ -1492,6 +1502,7 @@ id = "grok-3"
             [
                 "model",
                 "permission",
+                "follow-up",
                 "tokens",
                 "session",
                 "cwd",
@@ -1499,9 +1510,10 @@ id = "grok-3"
             ]
         );
         assert_eq!(defaulted[1].1, "default");
-        assert!(defaulted[2].1.contains('—'), "{}", defaulted[2].1);
-        assert_eq!(defaulted[4].1, "~/work");
-        assert_eq!(defaulted[5].1, "api.example.com");
+        assert_eq!(defaulted[2].1, "steer");
+        assert!(defaulted[3].1.contains('—'), "{}", defaulted[3].1);
+        assert_eq!(defaulted[5].1, "~/work");
+        assert_eq!(defaulted[6].1, "api.example.com");
         let blob: String = defaulted
             .iter()
             .flat_map(|(label, value)| [label.as_str(), value.as_str()])

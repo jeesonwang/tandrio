@@ -9,7 +9,7 @@ use mcp::{fixture_server_bin, McpServerStatus};
 use nanobuild::{
     handle_clear, load_config, load_config_with_dir, run_session_ui_with_input_options,
     session_wiring_from_app_config, write_config_atomic, ApiBackend, AuthScheme, Cli, EnvSnapshot,
-    HeadlessPermission, InputEvent, InteractivePermission, SessionUiOptions,
+    FollowUpBehavior, HeadlessPermission, InputEvent, InteractivePermission, SessionUiOptions,
 };
 use protocol::{ConversationResponse, ProviderScope, ToolCall};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
@@ -402,6 +402,7 @@ async fn interactive_new_wires_mcp_and_spawns_fixture() {
             max_turns: None,
             wiring,
             config_path: None,
+            follow_up_behavior: FollowUpBehavior::Queue,
         },
         Some(input_rx),
     ));
@@ -435,6 +436,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             max_turns: None,
             wiring,
             config_path: None,
+            follow_up_behavior: FollowUpBehavior::Queue,
         },
         Some(input_rx),
     ));

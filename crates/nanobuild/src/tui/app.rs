@@ -65,6 +65,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
+use crate::config::FollowUpBehavior;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
     InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
@@ -177,6 +178,7 @@ pub struct TuiView {
     cwd_disp: String,
     bypass: bool,
     accept_edits: bool,
+    steer: bool,
     queued: Vec<QueuedPromptView>,
     pub(crate) permission: Option<PermissionCardState>,
     pub(crate) overlays: OverlayHost,
@@ -286,6 +288,7 @@ impl TuiView {
             cwd_disp: String::new(),
             bypass: false,
             accept_edits: false,
+            steer: false,
             queued: Vec::new(),
             permission: None,
             overlays: OverlayHost::default(),
@@ -1430,6 +1433,7 @@ impl TuiView {
             self.bypass,
             self.accept_edits,
             self.queued.len(),
+            self.steer,
         );
         if let Some(hint) = self.footer_context_hint(slash_open) {
             footer = format!("{hint} · {footer}");
@@ -3259,6 +3263,11 @@ impl SessionView for TuiView {
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
         self.bypass = bypass;
         self.accept_edits = accept_edits;
+        self.dirty = true;
+    }
+
+    fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
+        self.steer = behavior == FollowUpBehavior::Steer;
         self.dirty = true;
     }
 

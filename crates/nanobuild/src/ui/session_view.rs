@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use protocol::ConversationItem;
 use shell::SessionEvent;
 
+use crate::config::FollowUpBehavior;
 use crate::ui::{
     OverlayAck, OverlayCommand, OverlayKind, PromptQueueView, SkillSlashEntry, SystemKind,
     UiOperation,
@@ -24,6 +25,9 @@ pub trait SessionView: Send {
     }
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
+    fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
+        let _ = behavior;
+    }
     fn set_cancelling(&mut self);
     fn set_queue(&mut self, queue: &PromptQueueView);
     fn set_model(&mut self, model: &str);

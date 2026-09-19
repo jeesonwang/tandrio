@@ -32,6 +32,7 @@ pub enum SlashCommand {
         reset: bool,
     },
     Queue,
+    Steer,
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -121,6 +122,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/queue",
                 usage: "/queue",
             },
+            "/steer" if parts.next().is_none() => SlashCommand::Steer,
+            "/steer" => SlashCommand::InvalidUsage {
+                command: "/steer",
+                usage: "/steer",
+            },
             "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
@@ -153,6 +159,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "model",
     "rename",
     "queue",
+    "steer",
     "quit",
 ];
 
@@ -322,6 +329,7 @@ mod tests {
                 "model",
                 "rename",
                 "queue",
+                "steer",
                 "quit",
             ]
         );
@@ -536,6 +544,25 @@ mod tests {
         assert!(matches!(
             parse_input("/queued"),
             ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/queued"
+        ));
+    }
+
+    #[test]
+    fn parse_steer_toggle() {
+        assert!(matches!(
+            parse_input("/steer"),
+            ParsedInput::Slash(SlashCommand::Steer)
+        ));
+        assert!(matches!(
+            parse_input("/steer extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/steer",
+                usage: "/steer"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/steered"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/steered"
         ));
     }
 }
