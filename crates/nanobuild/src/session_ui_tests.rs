@@ -216,6 +216,15 @@ impl SessionView for RecordingView {
         *self.input_text.lock().expect("input_text") = Some(text.to_string());
         self.inner.set_input(text);
     }
+    fn take_input(&mut self) -> Option<String> {
+        Some(
+            self.input_text
+                .lock()
+                .expect("input_text")
+                .take()
+                .unwrap_or_default(),
+        )
+    }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
         self.ui_ops.lock().expect("ui_ops").push(operation);
         self.inner.set_ui_operation(operation);

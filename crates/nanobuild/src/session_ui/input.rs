@@ -3,10 +3,11 @@ use std::time::Duration;
 use crate::permission_ui::PermissionAsk;
 use crate::tui::{cycle_permission_mode, permission_cycle_notice, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, SessionView};
-use shell::{SessionCommand, SessionHandle};
+use shell::{FollowUpRoute, SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 use tools::PermissionDecision;
 
+use super::commands::send_prompt;
 use super::overlay_build::{
     ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
 };
@@ -236,6 +237,50 @@ impl SessionRuntime {
                 self.handle.queue_send_now(prompt_id);
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
                 None
+            }
+            InputEvent::QueueSteer(prompt_id) => {
+                if let Some(expected_target) = self.running_key.clone() {
+                    self.handle.send(SessionCommand::QueueSteer {
+                        prompt_id,
+                        expected_target,
+                    });
+                }
+                None
+            }
+            InputEvent::SteerSubmit => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast("session operation in progress", Duration::from_secs(2));
+                    return None;
+                }
+                let Some(text) = view.take_input() else {
+                    return None;
+                };
+                if text.is_empty() {
+                    if let Some(expected_target) = self.running_key.clone() {
+                        if let Some(head) = self.queue.queued.first() {
+                            self.handle.send(SessionCommand::QueueSteer {
+                                prompt_id: head.prompt_id.clone(),
+                                expected_target,
+                            });
+                        }
+                    }
+                    return None;
+                }
+                match self.running_key.clone() {
+                    Some(expected_target) => {
+                        let prompt_id = send_prompt(
+                            &self.handle,
+                            text,
+                            FollowUpRoute::SteerCurrent { expected_target },
+                        );
+                        self.queue.mark_submitted(prompt_id);
+                        view.set_queue(&self.queue);
+                        None
+                    }
+                    None => self.handle_line(text, view).await,
+                }
             }
             InputEvent::CyclePermission => {
                 let (bypass, accept_edits) =

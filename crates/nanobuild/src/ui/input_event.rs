@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+#[derive(Debug)]
 pub enum InputEvent {
     Line(String),
     ResumeSession(PathBuf),
@@ -15,6 +16,8 @@ pub enum InputEvent {
     QueueReorder { prompt_id: String, delta: i32 },
     QueueTake(String),
     QueueSendNow(String),
+    QueueSteer(String),
+    SteerSubmit,
     CyclePermission,
     CtrlC,
     Eof,

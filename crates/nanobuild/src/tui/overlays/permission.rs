@@ -83,6 +83,7 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
             move_selection(view, 1);
             None
         }
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => None,
         KeyCode::Enter => submit_selection(view),
         KeyCode::Esc => Some(InputEvent::Line("n".into())),
         KeyCode::Char(ch) => {
