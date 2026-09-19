@@ -21,6 +21,7 @@ pub fn interjection_reminder() -> String {
 pub struct InjectTestPause {
     pub after_lease: Option<Arc<Notify>>,
     pub after_persist: Option<Arc<Notify>>,
+    pub after_empty_lease: Option<Arc<Notify>>,
     pub resume: Arc<Notify>,
 }
 
@@ -108,6 +109,7 @@ pub(crate) async fn inject_pending_steers(
         return Ok(false);
     };
     if lease.items.is_empty() {
+        await_inject_pause(ctx, |pause| pause.after_empty_lease.clone()).await;
         return Ok(false);
     }
 

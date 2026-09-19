@@ -3284,7 +3284,9 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     let started_a = Arc::new(Notify::new());
     let release_a = Arc::new(Notify::new());
     let started_b = Arc::new(Notify::new());
-    let (h, _, _) = spawn_session(vec![
+    let after_empty = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: started_a.clone(),
             release: release_a.clone(),
@@ -3311,8 +3313,16 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     })
     .await;
 
-    let lease = lease_pending(&h, a_key.clone()).await;
-    assert!(lease.as_ref().is_some_and(|lease| lease.items.is_empty()));
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: Some(after_empty.clone()),
+        resume: resume.clone(),
+    }));
+    release_a.notify_one();
+    timeout(Duration::from_secs(2), after_empty.notified())
+        .await
+        .expect("Completed empty lease should pause");
 
     let mut s_rx = send_prompt(
         &h,
@@ -3330,7 +3340,8 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     })
     .await;
 
-    release_a.notify_one();
+    h.set_inject_test_pause(None);
+    resume.notify_one();
     let a_outcome = timeout(Duration::from_secs(5), a_rx)
         .await
         .expect("A oneshot timed out")
@@ -3358,6 +3369,13 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
         s_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
+    let requests = probe.captured_requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request_has_text(request, "late-steer")),
+        "S must not be injected into A or B: {requests:?}"
+    );
     drop(b_rx);
     h.send(SessionCommand::Shutdown);
 }
@@ -4012,6 +4030,7 @@ async fn inject_persist_failure_preserves_unwritten_in_place() {
     h.set_inject_test_pause(Some(InjectTestPause {
         after_lease: None,
         after_persist: Some(after_persist.clone()),
+        after_empty_lease: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -4205,6 +4224,7 @@ async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
     h.set_inject_test_pause(Some(InjectTestPause {
         after_lease: Some(after_lease.clone()),
         after_persist: None,
+        after_empty_lease: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -4283,6 +4303,7 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
     h.set_inject_test_pause(Some(InjectTestPause {
         after_lease: Some(after_lease.clone()),
         after_persist: None,
+        after_empty_lease: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -4386,6 +4407,7 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
     h.set_inject_test_pause(Some(InjectTestPause {
         after_lease: None,
         after_persist: Some(after_persist.clone()),
+        after_empty_lease: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -4466,6 +4488,7 @@ async fn inject_pause_is_session_local() {
     a.set_inject_test_pause(Some(InjectTestPause {
         after_lease: Some(after_lease.clone()),
         after_persist: None,
+        after_empty_lease: None,
         resume: resume.clone(),
     }));
 
