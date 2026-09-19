@@ -10,7 +10,7 @@
 
 ### 目标
 
-- `/queue` 与「空输入 ↑ 且队列非空」打开 8 行队列卡。
+- `/queue` 与「空输入 ↑ 且队列非空」**聚焦**打开 8 行队列卡。运行中入队自动亮卡但不抢焦点，见 `2026-09-20-queue-pane-unfocused-auto-show-design.md`。
 - 卡内每行一条 preview；`e` 把全文取回输入框、`d` 删、`j`/`k` 重排、Enter Send now。
 - Send now 打断当前 turn，但**保留其余队列**。
 - Ctrl+C 语义不变：取消当前 turn **并清空整队**。
@@ -25,16 +25,16 @@
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 打开 | `/queue` + 空输入 ↑ | 对齐 Grok；↑ 在空队列时仍是输入历史 |
+| 打开 | 入队自动 Unfocused；`/queue` + 空输入 ↑ 聚焦 | 对齐 Grok auto-show 不抢 composer；↑ 在空队列时仍是输入历史 |
 | Send now | 新取消路径：停 running，**不** `fail_queue`；把选中条移到队头，turn 结束后立刻跑它 | 与 Ctrl+C 的丢队分开 |
 | `e` | 条目移出队列，全文写入输入框；输入非空也替换并 toast `replaced draft` | 8 行卡里原地编辑太挤 |
 | 队列空 | 自动关卡 | 避免空卡 |
 
 ## 3. 共享叠层
 
-与 copy/status/model/rename 同一组互斥卡，计入 `modal_overlay_open`。优先级见 copy-status-model spec §3。Paste 吞掉（改文案走 `e` 回到输入框）。
+与 copy/status/model/rename 同一组互斥卡。**仅 VisibleFocused** 计入 `modal_overlay_open`；Unfocused 亮卡不抢键、不挡 Ctrl+D。优先级见 copy-status-model spec §3。Focused 时 Paste 吞掉（改文案走 `e` 回到输入框）。Unfocused 时 Paste 进 composer。
 
-空输入 ↑：仅当 `input.is_empty()`、`queued_count > 0`、没有更高优先级叠层、焦点在 Input。否则保持今日「输入历史 / 光标」行为。
+空输入 ↑：仅当 `input.is_empty()`、`queued_count > 0`、没有更高优先级叠层、焦点在 Input。已 Unfocused 可见则改为 Focused。否则保持今日「输入历史 / 光标」行为。细节见 `2026-09-20-queue-pane-unfocused-auto-show-design.md`。
 
 Turn 结束且 `queued_count == 0`：若队列卡开着则关闭。
 

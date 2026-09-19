@@ -4,7 +4,7 @@
 状态：已修订，待实现
 范围：Turn 进行中的 follow-up 默认排队；可持久化切到 Steer；Ctrl+Enter / Ctrl+O 在下一个安全点注入当前 turn（不取消）。修正排队时立刻 `echo_user` 的观感。  
 参考：Grok `FollowUpBehavior`（默认 queue）与 mid-turn interjection；本仓 `crates/shell/src/session/actor.rs`、`turn.rs`、`events.rs`；`crates/nanobuild/src/session_ui/commands.rs`、`tui/overlays/queue.rs`。  
-姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`/queue` 卡、`e`/`d`/`j`/`k`、Send now、Ctrl+C 丢队）。本文改的是「Enter 进哪条通道、何时 echo、如何注入」；队列卡打开方式与 Send now 取消语义保持该文。  
+姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`/queue` 卡、`e`/`d`/`j`/`k`、Send now、Ctrl+C 丢队）；`2026-09-20-queue-pane-unfocused-auto-show-design.md`（入队自动亮卡、Unfocused 不抢 composer）。本文改的是「Enter 进哪条通道、何时 echo、如何注入」。Send now 取消语义保持队列卡 spec。  
 不抄：Grok 本地/服务双队列、combine follow-ups、ACP/leader、第一次排队教学 toast、设置弹窗、`<user_query>` 包装。
 
 ## 1. 目标与架构
@@ -64,12 +64,12 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 
 | 操作 | 行为 |
 | --- | --- |
-| Enter | 不发送。队列卡已打开时，Enter **永远是 Send now**（取消当前 turn），**即使** steer 模式开着 |
+| Enter | 不发送。队列卡 **Focused** 时，Enter **永远是 Send now**（取消当前 turn），**即使** steer 模式开着。Unfocused 自动亮卡时 Enter 仍是 composer：空则不发送 |
 | Ctrl+Enter / Ctrl+O | `QueueSteer { expected_target }` 队列头；队列空或 UI 没有 running key 则 noop |
 
 ### 2.4 队列面板
 
-打开方式不变：`/queue` 或空输入 ↑。按键：
+打开：运行中入队自动 VisibleUnfocused（不抢 composer）；`/queue` 或空输入 ↑ 为 VisibleFocused。按键（仅 Focused；Unfocused 键进输入框）：
 
 | 键 | 行为 |
 | --- | --- |
@@ -81,7 +81,7 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 | Ctrl+O | 同上 `QueueSteer`。必须在 `overlay_blocks_modified_char` **之前**处理：该守卫会吞掉 `Ctrl+Char`，否则卡内 Ctrl+O 是 noop |
 | Esc | 关卡 |
 
-队列卡打开时 **composer 不收键**（与今日 overlay 抢键一致）。此时 Ctrl+Enter / Ctrl+O 只作用于选中行，不提交输入框里的草稿。
+队列卡 **Focused** 时 composer 不收键；Ctrl+Enter / Ctrl+O 只作用于选中行。**Unfocused**（入队自动亮卡）时 composer 收键，空 Ctrl+Enter 仍提升队头。见 `2026-09-20-queue-pane-unfocused-auto-show-design.md`。
 
 面板顺序 = actor 当前 deque 顺序。`QueuedPromptView` 增加 `inject: bool`（由 `inject_target.is_some()` 派生）与 `leased: bool`。行标记：`inject` 时标 `steer`；lease 后的极短窗口标 `steering`。leased 行不可 `d`/`e`/Send now/重复 steer；只要任一行 leased，整队 `j`/`k` 暂停，防止已复制 payload 的顺序与 UI 顺序分叉。锁定必须由 actor 再校验，不能只靠可能落后的 UI view。仅 skill 且未注入时标 `skill`；同时是 skill 又强制注入时只标 `steer`（注入走 `original_input` 原文，本轮不再 skill 展开）。
 
@@ -301,7 +301,7 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - **busy：** `queued` 含注入条，`queue.busy()` 仍为真。`/compact`、`/rewind`、`/model`、skill enable 等继续拒绝。`/steer` 可在 busy 时切换。
 - **权限卡：** 工具批次未结束，不是安全点。Steer 只进队。y/a/w/n 仍有效。Ctrl+Enter / Ctrl+O 在权限卡上是 noop。
 - **Compact：** 压缩过程中不注入；压完 loop 顶再取。注入后的下一次 sample 走现有预采样闸。骨架锚点仍是 opening User（§3.3）。
-- **队列卡 vs 输入框：** 卡开着时输入框不收键；Ctrl+Enter 只用当前 `running_key` 发 `QueueSteer` 选中行。key 已过期时 actor noop。Steer 模式不改变卡内 Enter = Send now。
+- **队列卡 vs 输入框：** 仅 Focused 时输入框不收键；Unfocused 亮卡时输入框收键。Focused 时 Ctrl+Enter 只用当前 `running_key` 发 `QueueSteer` 选中行。key 已过期时 actor noop。Steer 模式不改变 Focused 卡内 Enter = Send now。
 - **重复提交：** 一条不会既等待又注入。已绑定 `inject_target` 或已 lease 的行再 Ctrl+Enter：noop。
 - **空白：** 与今日一样不发送。空 composer 的 Ctrl+Enter 只提升队头。
 - **Headless `-p`：** 单发，无中途第二句。配置仍可读。
