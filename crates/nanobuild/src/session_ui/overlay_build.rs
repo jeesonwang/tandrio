@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +9,8 @@ use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_model_catalog, write_skills_disabled, ModelCatalogEntry, ModelCatalogLoad,
+    load_model_catalog, write_skills_disabled, FollowUpBehavior, ModelCatalogEntry,
+    ModelCatalogLoad,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
@@ -80,6 +81,7 @@ pub(crate) fn status_overlay_from(
     cwd: &Path,
     home: Option<&Path>,
     base_url: &str,
+    follow_up: FollowUpBehavior,
 ) -> Vec<(String, String)> {
     let used = used_tokens
         .map(fmt_tokens)
@@ -90,6 +92,7 @@ pub(crate) fn status_overlay_from(
             "permission".into(),
             permission_label(bypass, accept_edits).to_string(),
         ),
+        ("follow-up".into(), follow_up.as_str().to_string()),
         (
             "tokens".into(),
             format!(
@@ -213,6 +216,7 @@ pub(crate) fn handle_status_command(
     handle: &SessionHandle,
     permission: &InteractivePermission,
     snapshot: &StatusSnapshot,
+    follow_up: FollowUpBehavior,
     view: &mut dyn SessionView,
 ) {
     let lines = status_overlay_from(
@@ -226,6 +230,7 @@ pub(crate) fn handle_status_command(
         &handle.cwd(),
         dirs::home_dir().as_deref(),
         &snapshot.base_url,
+        follow_up,
     );
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: lines.clone(),
@@ -566,15 +571,18 @@ pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
 pub(crate) fn submit_skill_turn(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
+    echoed: &mut HashSet<String>,
     view: &mut dyn SessionView,
     name: String,
     args: String,
     original_input: String,
 ) {
     let submitted = handle.submit_skill(name.clone(), args, original_input.clone());
-    view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
-    if !queue.busy() {
+    let busy = queue.busy();
+    if !busy {
+        view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
         view.begin_turn();
+        echoed.insert(submitted.prompt_id.clone());
     }
     let prompt_id = submitted.prompt_id.clone();
     tokio::spawn(async move {
@@ -847,6 +855,7 @@ pub(crate) fn start_skills_reload(
 pub(crate) fn try_invoke_skill(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
+    echoed: &mut HashSet<String>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_cache: &[SkillInfo],
     view: &mut dyn SessionView,
@@ -868,7 +877,15 @@ pub(crate) fn try_invoke_skill(
             } else {
                 canonical
             };
-            submit_skill_turn(handle, queue, view, invoke_name, args, original_input);
+            submit_skill_turn(
+                handle,
+                queue,
+                echoed,
+                view,
+                invoke_name,
+                args,
+                original_input,
+            );
         }
         Err(err) => {
             let overlay_open = view.overlay_open(OverlayKind::Skills);

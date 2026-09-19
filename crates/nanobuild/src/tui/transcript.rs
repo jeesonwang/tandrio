@@ -320,6 +320,8 @@ impl TranscriptModel {
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptStarted { .. }
+            | SessionEvent::PromptSteered { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. }
@@ -1148,6 +1150,12 @@ impl TranscriptModel {
                 self.system(&format!("max turns reached ({limit})"), SystemKind::Info);
             }
             TurnOutcome::Error { .. } => {}
+            TurnOutcome::Steered { .. } => {
+                self.system(
+                    "internal protocol error: steered outcome on turn end",
+                    SystemKind::Error,
+                );
+            }
         }
     }
 }
@@ -2997,6 +3005,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: None,
+                running_key: None,
                 queued: vec![],
             },
             now(),
@@ -4625,6 +4634,7 @@ mod tests {
             prompt_index: Some(1),
             skill_invocation: Some(invocation),
             created_at: None,
+            interjection: false,
         })
     }
 
@@ -4964,6 +4974,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
+                running_key: None,
                 queued: vec![],
             },
             now(),
@@ -5049,6 +5060,7 @@ mod tests {
         only.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
+                running_key: None,
                 queued: vec![],
             },
             now(),
@@ -5136,6 +5148,7 @@ mod tests {
                 prompt_index: None,
                 skill_invocation: None,
                 created_at: Some(raw.clone()),
+                interjection: false,
             }),
             ConversationItem::Assistant(protocol::AssistantItem {
                 content: "hello".into(),

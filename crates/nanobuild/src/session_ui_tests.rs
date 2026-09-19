@@ -1,15 +1,18 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::resolve_resume_path;
+use crate::config::{FollowUpBehavior, ModelCatalogLoad};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
-    run_session_loop_with_factory, run_session_ui_with_input, InputEvent, PreparedSession,
-    PromptQueueView, SessionFactory, SessionPickerEntry, TerminalEvents, UiOperation,
+    run_session_loop_with_factory, run_session_ui_with_input, AfterCancel, InputEvent,
+    PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime,
+    SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
@@ -23,11 +26,11 @@ use protocol::{
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    session_event_channel, AgentHost, ExtensionOps, HostError, QueuedKind, QueuedPromptView,
-    RewindReport, SamplerConfig, SessionCommand, SessionEvent, SessionEventSender, SessionHandle,
-    SessionWiring, TurnOutcome,
+    session_event_channel, AgentHost, ExtensionOps, FollowUpRoute, HostError, QueuedKind,
+    QueuedPromptView, RewindReport, SamplerConfig, SessionCommand, SessionEvent,
+    SessionEventSender, SessionHandle, SessionWiring, TurnKey, TurnOutcome,
 };
-use skills::{discover, DiscoveryRoots, SkillsConfig};
+use skills::{discover, DiscoveryRoots, SkillInfo, SkillsConfig};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
 fn test_wiring() -> SessionWiring {
@@ -103,6 +106,9 @@ struct RecordingView {
     delete_overlay: Arc<Mutex<Option<()>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
     queue: Arc<Mutex<PromptQueueView>>,
+    users: Arc<Mutex<Vec<String>>>,
+    skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
+    hosted: bool,
 }
 
 impl RecordingView {
@@ -120,15 +126,24 @@ impl RecordingView {
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
             queue: Arc::new(Mutex::new(PromptQueueView::default())),
+            users: Arc::new(Mutex::new(Vec::new())),
+            skill_echoes: Arc::new(Mutex::new(Vec::new())),
+            hosted: false,
         }
     }
 }
 
 impl SessionView for RecordingView {
     fn echo_user(&mut self, text: &str) {
+        self.users.lock().expect("users").push(text.to_string());
         self.inner.echo_user(text);
     }
     fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.skill_echoes.lock().expect("skill_echoes").push((
+            prompt_id.to_string(),
+            name.to_string(),
+            original_input.to_string(),
+        ));
         self.inner.echo_skill_user(prompt_id, name, original_input);
     }
     fn begin_turn(&mut self) {
@@ -201,6 +216,15 @@ impl SessionView for RecordingView {
         *self.input_text.lock().expect("input_text") = Some(text.to_string());
         self.inner.set_input(text);
     }
+    fn take_input(&mut self) -> Option<String> {
+        Some(
+            self.input_text
+                .lock()
+                .expect("input_text")
+                .take()
+                .unwrap_or_default(),
+        )
+    }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
         self.ui_ops.lock().expect("ui_ops").push(operation);
         self.inner.set_ui_operation(operation);
@@ -256,6 +280,9 @@ impl SessionView for RecordingView {
             }
             other => self.inner.overlay(other),
         }
+    }
+    fn hosts_overlays(&self) -> bool {
+        self.hosted
     }
 }
 
@@ -318,6 +345,67 @@ fn dummy_handle() -> SessionHandle {
     )
 }
 
+fn test_runtime() -> SessionRuntime {
+    let (permission, _asks) = InteractivePermission::pair();
+    SessionRuntime {
+        handle: dummy_handle(),
+        permission,
+        factory: hanging_factory(Arc::new(AtomicUsize::new(0))),
+        config_path: None,
+        skill_user_dir: None,
+        skill_home: None,
+        queue: PromptQueueView::default(),
+        active_ask: None,
+        cancel_ack: None,
+        compact_rx: None,
+        rewind_rx: None,
+        mcp_rx: None,
+        mcp_cache: Vec::new(),
+        skills_rx: None,
+        skill_toggle_rx: None,
+        skills_cache: Vec::new(),
+        delete_rx: None,
+        pending_delete: false,
+        pending_rewind: None,
+        after_cancel: AfterCancel::None,
+        pending_line: None,
+        replace_phase: None,
+        status: StatusSnapshot {
+            model: "grok-4".into(),
+            used_tokens: None,
+            context_window: 256_000,
+            auto_compact_threshold_percent: 85,
+            base_url: "https://example.invalid/v1".into(),
+        },
+        catalog: ModelCatalogLoad {
+            entries: Vec::new(),
+            warnings: Vec::new(),
+        },
+        follow_up: FollowUpBehavior::Queue,
+        running_key: None,
+        echoed: HashSet::new(),
+    }
+}
+
+fn review_skill() -> SkillInfo {
+    SkillInfo {
+        name: "review".into(),
+        description: "Review the diff.".into(),
+        path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
+        base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
+        source: "/repo/.nanobuild/skills".into(),
+        hash: "h".into(),
+        enabled: true,
+        user_invocable: true,
+        disable_model_invocation: false,
+        argument_hint: None,
+    }
+}
+
+fn dump_users(users: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    users.lock().expect("users").clone()
+}
+
 fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
     let cwd = session_path
         .parent()
@@ -360,7 +448,12 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -424,11 +517,14 @@ fn spawn_latched_handle_at(
                     if emit_queued {
                         let _ = event_tx.send(SessionEvent::PromptQueueState {
                             running_prompt_id: Some(prompt_id),
+                            running_key: None,
                             queued: vec![QueuedPromptView {
                                 prompt_id: "queued".into(),
                                 preview: "queued".into(),
                                 text: "queued".into(),
                                 kind: QueuedKind::Prompt,
+                                inject: false,
+                                leased: false,
                             }],
                         });
                     }
@@ -452,7 +548,12 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -1156,23 +1257,107 @@ fn mid_turn_can_submit() {
     .can_submit());
 }
 
+#[tokio::test]
+async fn mid_turn_submit_does_not_echo_until_started() {
+    let mut rt = test_runtime();
+    rt.queue.running_prompt_id = Some("running".into());
+    assert!(rt.queue.busy());
+
+    let mut view = RecordingView::new();
+    let users = view.users.clone();
+    rt.handle_line("later".into(), &mut view).await;
+    let dumped = dump_users(&users);
+    assert!(
+        !dumped.iter().any(|text| text.contains("later")),
+        "queued follow-up must not echo immediately: {dumped:?}"
+    );
+
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptStarted {
+            prompt_id: "q1".into(),
+            text: "later".into(),
+            skill_name: None,
+        },
+        &mut view,
+    );
+    let dumped = dump_users(&users);
+    assert!(
+        dumped.iter().any(|text| text.contains("later")),
+        "PromptStarted must echo the queued user: {dumped:?}"
+    );
+
+    rt.handle_line("injected".into(), &mut view).await;
+    let dumped = dump_users(&users);
+    assert!(
+        !dumped.iter().any(|text| text.contains("injected")),
+        "busy submit must not echo before PromptSteered: {dumped:?}"
+    );
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptSteered {
+            prompt_id: "s1".into(),
+            text: "injected".into(),
+        },
+        &mut view,
+    );
+    let dumped = dump_users(&users);
+    assert!(
+        dumped.iter().any(|text| text.contains("injected")),
+        "PromptSteered must echo the injected user: {dumped:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_turn_skill_does_not_echo_until_started() {
+    let mut rt = test_runtime();
+    rt.queue.running_prompt_id = Some("running".into());
+    rt.skills_cache = vec![review_skill()];
+    let mut view = RecordingView::new();
+    let skill_echoes = view.skill_echoes.clone();
+
+    rt.handle_line("/skills review".into(), &mut view).await;
+    let dumped = skill_echoes.lock().expect("skill_echoes").clone();
+    assert!(
+        dumped.is_empty(),
+        "queued skill must not echo_skill_user immediately: {dumped:?}"
+    );
+
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptStarted {
+            prompt_id: "skill-1".into(),
+            text: "/skills review".into(),
+            skill_name: Some("review".into()),
+        },
+        &mut view,
+    );
+    let dumped = skill_echoes.lock().expect("skill_echoes").clone();
+    assert_eq!(
+        dumped,
+        vec![("skill-1".into(), "review".into(), "/skills review".into())]
+    );
+}
+
 #[test]
 fn authoritative_queue_state_recovers_after_ctrl_c() {
     let mut queue = PromptQueueView::default();
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: Some("A".into()),
+        running_key: None,
         queued: vec![
             QueuedPromptView {
                 prompt_id: "B".into(),
                 preview: "b".into(),
                 text: "b".into(),
                 kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
             },
             QueuedPromptView {
                 prompt_id: "C".into(),
                 preview: "c".into(),
                 text: "c".into(),
                 kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
             },
         ],
     });
@@ -1192,12 +1377,14 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
 
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: Some("A".into()),
+        running_key: None,
         queued: vec![],
     });
     assert!(queue.busy());
 
     queue.apply(&SessionEvent::PromptQueueState {
         running_prompt_id: None,
+        running_key: None,
         queued: vec![],
     });
     assert!(!queue.busy());
@@ -1205,6 +1392,204 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         turn_running: false
     }
     .can_submit());
+}
+
+#[tokio::test]
+async fn steer_slash_writes_config_and_toasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+
+    let mut rt = test_runtime();
+    rt.config_path = Some(path.clone());
+    rt.queue.running_prompt_id = Some("busy".into());
+    assert!(rt.queue.busy());
+
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    let toasts = view.toasts.clone();
+    let systems = view.systems.clone();
+
+    rt.handle_line("/steer extra".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert!(
+        systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .any(|text| text.contains("invalid usage for /steer") && text.contains("/steer")),
+        "args must be InvalidUsage: {:?}",
+        systems.lock().expect("systems")
+    );
+    assert!(
+        toasts.lock().expect("toasts").is_empty(),
+        "InvalidUsage must not toast: {:?}",
+        toasts.lock().expect("toasts")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "model = \"grok-4\"\n"
+    );
+
+    rt.handle_line("/steer".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
+    assert_eq!(
+        toasts.lock().expect("toasts").as_slice(),
+        ["steer on · inject follow-ups mid-turn"]
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("model = \"grok-4\""), "{text}");
+    assert!(text.contains("follow_up_behavior = \"steer\""), "{text}");
+
+    rt.handle_line("/steer".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(
+        toasts.lock().expect("toasts").as_slice(),
+        [
+            "steer on · inject follow-ups mid-turn",
+            "steer off · queue until turn ends"
+        ]
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("follow_up_behavior = \"queue\""), "{text}");
+}
+
+#[tokio::test]
+async fn session_ui_options_threads_initial_follow_up_behavior() {
+    let options = SessionUiOptions {
+        resume_path: None,
+        first_prompt: None,
+        max_turns: None,
+        wiring: test_wiring(),
+        config_path: None,
+        follow_up_behavior: FollowUpBehavior::Steer,
+    };
+    assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt.follow_up = options.follow_up_behavior;
+    rt.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    rt.queue.running_prompt_id = Some("running".into());
+
+    let mut view = RecordingView::new();
+    rt.handle_line("later".into(), &mut view).await;
+
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt { text, route, .. }) => {
+            assert_eq!(text, "later");
+            assert_eq!(
+                route,
+                FollowUpRoute::SteerCurrent {
+                    expected_target: TurnKey {
+                        prompt_id: "running".into(),
+                        generation: 7,
+                    }
+                }
+            );
+        }
+        _ => panic!("expected steered Prompt"),
+    }
+
+    let mut queued = test_runtime();
+    queued.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    assert_eq!(queued.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(queued.route_for_submit(false), FollowUpRoute::Queue);
+}
+
+#[tokio::test]
+async fn steer_submit_parses_input_instead_of_raw_inject() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    rt.queue.running_prompt_id = Some("running".into());
+    rt.skills_cache = vec![review_skill()];
+
+    let mut view = RecordingView::new();
+    view.set_input("   ");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "whitespace-only SteerSubmit must not send a prompt"
+    );
+
+    view.set_input("/skills review src");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::SkillPrompt {
+            name,
+            original_input,
+            ..
+        }) => {
+            assert_eq!(name, "review");
+            assert_eq!(original_input, "/skills review src");
+        }
+        Ok(SessionCommand::Prompt { text, .. }) => {
+            panic!("expected SkillPrompt, got Prompt {text}");
+        }
+        Ok(_) => panic!("expected SkillPrompt"),
+        Err(_) => panic!("expected SkillPrompt"),
+    }
+
+    view.set_input("/skill review src");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt { text, .. }) => {
+            panic!("removed /skill must not inject as prompt text: {text}");
+        }
+        Ok(SessionCommand::SkillPrompt { .. }) => {
+            panic!("removed /skill must not start a skill turn");
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    view.set_input("steer-me");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt { text, route, .. }) => {
+            assert_eq!(text, "steer-me");
+            assert_eq!(
+                route,
+                FollowUpRoute::SteerCurrent {
+                    expected_target: TurnKey {
+                        prompt_id: "running".into(),
+                        generation: 7,
+                    }
+                }
+            );
+        }
+        Ok(_) => panic!("expected steered Prompt"),
+        Err(_) => panic!("expected steered Prompt"),
+    }
 }
 
 #[test]
@@ -1553,6 +1938,7 @@ async fn clear_creation_failure_keeps_old_session_alive() {
     handle.send(SessionCommand::Prompt {
         prompt_id: "after-clear-fail".into(),
         text: "hello".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     let outcome = timeout(Duration::from_secs(2), rx)
@@ -2468,7 +2854,12 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -2723,7 +3114,12 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -3399,7 +3795,12 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -3475,7 +3876,12 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -3548,7 +3954,12 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -3609,7 +4020,12 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -3674,7 +4090,12 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -4041,7 +4462,12 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -4200,7 +4626,12 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
@@ -4558,7 +4989,12 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueReorder { .. }
-                | SessionCommand::QueueSendNow { .. } => {}
+                | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueSteer { .. }
+                | SessionCommand::ResolveSteerLease { .. } => {}
+                SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                    let _ = respond_to.send(None);
+                }
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }

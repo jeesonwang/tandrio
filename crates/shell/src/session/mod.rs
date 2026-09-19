@@ -9,11 +9,14 @@ mod rewind_cmd;
 pub mod rewind_state;
 mod spawn;
 mod stationarity;
+mod steer;
 pub mod tool_calls;
 pub mod turn;
 
 pub use commands::{
-    ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, PendingTurnTransition,
+    RewindReport, SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use compact_policy::CompactPolicy;
@@ -24,6 +27,9 @@ pub use events::{
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use spawn::spawn;
+pub use steer::{
+    interjection_reminder, InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
+};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,7 +42,7 @@ use sampler::{SamplerHandle, SamplingEvent};
 use skills::{
     discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig,
 };
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
@@ -74,18 +80,30 @@ pub struct TurnCtx {
     pub compact: Arc<CompactPolicy>,
     /// Session-level MCP/Skill fixture. Disabled unless tests declare enabled servers.
     pub extensions: ExtensionOps,
+    /// Session-command mailbox sender, cloned onto the turn worker for lease/resolve.
+    pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    /// Per-session inject pause for tests. Production stays `None`.
+    pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
 }
 
 pub struct RunningTurn {
     pub prompt_id: String,
+    pub key: TurnKey,
     pub prompt_reply: Option<oneshot::Sender<TurnOutcome>>,
     pub cancel: CancellationToken,
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<()>>,
+    pub admission_open: bool,
+    pub pending: Option<PendingTurnTransition>,
+    pub finished_outcome: Option<TurnOutcome>,
 }
 
 impl TurnCtx {
+    pub fn idle_inject_pause() -> Arc<Mutex<Option<InjectTestPause>>> {
+        Arc::new(Mutex::new(None))
+    }
+
     pub(crate) async fn emit_usage(&self) {
         let Ok(items) = self.chat.items().await else {
             return;

@@ -231,6 +231,8 @@ async fn turn_ctx(
         compact: shell::CompactPolicy::new(),
         cwd,
         extensions: shell::ExtensionOps::disabled(),
+        cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+        inject_pause: shell::TurnCtx::idle_inject_pause(),
     };
     (ctx, chat, rx)
 }

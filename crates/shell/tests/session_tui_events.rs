@@ -6,8 +6,8 @@ use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationResponse, ProviderScope, TokenUsage, UsageCompleteness};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionOperation,
-    SessionWiring, TurnOutcome,
+    AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
+    SessionOperation, SessionWiring, TurnOutcome,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -82,6 +82,7 @@ async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
     handle.send(SessionCommand::Prompt {
         prompt_id: id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     rx.await.unwrap()
@@ -140,6 +141,7 @@ async fn get_items_answers_while_turn_hangs() {
     handle.send(SessionCommand::Prompt {
         prompt_id: "hang".into(),
         text: "wait".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -433,6 +435,7 @@ async fn operation_rewind_busy_emits_no_operation_events() {
     handle.send(SessionCommand::Prompt {
         prompt_id: "hang".into(),
         text: "wait".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), started.notified())

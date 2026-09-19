@@ -19,14 +19,14 @@ use tools::{
 
 use super::compact::{CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
-use super::mentions::{attach_mentions, AttachSkip};
+use super::mentions::{attach_mentions, emit_attach_skip_notices};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
 use super::tool_calls::{execute_tool_calls, ToolBatch};
 use super::{
-    RewindState, SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnOutcome,
-    TurnPreparation, TurnRequest,
+    RewindState, SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest,
 };
 
 pub(crate) struct TurnFinished {
@@ -384,17 +384,6 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
     TurnOutcome::Error { message }
 }
 
-fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, AttachSkip)]) {
-    for (path, skip) in skips {
-        let text = match skip {
-            AttachSkip::Binary => format!("skipped binary: {path}"),
-            AttachSkip::TooLarge => format!("skipped (too large): {path}"),
-            AttachSkip::Denied => format!("skipped (denied): {path}"),
-        };
-        let _ = events.send(SessionEvent::Notice { text });
-    }
-}
-
 fn apply_current_user_attachments(
     items: &mut [ConversationItem],
     prompt_index: u64,
@@ -403,7 +392,7 @@ fn apply_current_user_attachments(
     if blocks.is_empty() {
         return;
     }
-    let Some(ConversationItem::User(user)) = items.iter_mut().rev().find(|item| {
+    let Some(ConversationItem::User(user)) = items.iter_mut().find(|item| {
         matches!(item, ConversationItem::User(user) if user.prompt_index == Some(prompt_index))
     }) else {
         return;
@@ -445,11 +434,25 @@ pub(crate) struct PreparedTurnInput {
     skill_invocation: Option<SkillInvocationDisplay>,
 }
 
+async fn inject_at_safe_point(
+    ctx: &TurnCtx,
+    target: &TurnKey,
+    cancel: &CancellationToken,
+    identical_tool_calls: &mut IdenticalToolCallRun,
+) -> Result<bool, TurnOutcome> {
+    let injected = super::steer::inject_pending_steers(ctx, target, cancel).await?;
+    if injected {
+        identical_tool_calls.reset();
+    }
+    Ok(injected)
+}
+
 pub(crate) async fn process_conversation_turn(
     input: PreparedTurnInput,
     cancel: CancellationToken,
     ctx: TurnCtx,
     exec: TurnExecution,
+    target: TurnKey,
 ) -> TurnOutcome {
     let prompt_index = match ctx.chat.reserve_prompt_index().await {
         Ok(index) => index,
@@ -466,6 +469,7 @@ pub(crate) async fn process_conversation_turn(
             prompt_index: Some(prompt_index),
             skill_invocation: input.skill_invocation,
             created_at: None,
+            interjection: false,
         }))
         .await
     {
@@ -490,6 +494,10 @@ pub(crate) async fn process_conversation_turn(
         last_after: 0,
     };
     loop {
+        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+            Ok(_) => {}
+            Err(outcome) => return outcome,
+        }
         if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
             return TurnOutcome::StationarityEnded;
         }
@@ -651,13 +659,21 @@ pub(crate) async fn process_conversation_turn(
         // while a response containing only Reasoning items is Completed.
         // Do not also check final_text.is_empty(), which would misclassify an empty Assistant.
         if response.items.is_empty() {
-            return TurnOutcome::Empty;
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+                Ok(true) => continue,
+                Ok(false) => return TurnOutcome::Empty,
+                Err(outcome) => return outcome,
+            }
         }
         if let Err(error) = persist_sample_response(&ctx, response).await {
             return persistence_outcome(&ctx.events, error);
         }
         if tool_calls.is_empty() {
-            return TurnOutcome::Completed { final_text };
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+                Ok(true) => continue,
+                Ok(false) => return TurnOutcome::Completed { final_text },
+                Err(outcome) => return outcome,
+            }
         }
 
         let step_tool_name = tool_calls
@@ -672,7 +688,18 @@ pub(crate) async fn process_conversation_turn(
                 let next_turn = tool_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
                     if next_turn > limit {
-                        return TurnOutcome::MaxTurnsReached { limit };
+                        match inject_at_safe_point(
+                            &ctx,
+                            &target,
+                            &cancel,
+                            &mut identical_tool_calls,
+                        )
+                        .await
+                        {
+                            Ok(true) => continue,
+                            Ok(false) => return TurnOutcome::MaxTurnsReached { limit },
+                            Err(outcome) => return outcome,
+                        }
                     }
                 }
                 tool_turn_count = next_turn;
@@ -826,6 +853,7 @@ impl Drop for FinishGuard {
 
 pub(crate) fn spawn_turn_supervisor(
     prompt_id: String,
+    key: TurnKey,
     request: TurnRequest,
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
@@ -880,7 +908,7 @@ pub(crate) fn spawn_turn_supervisor(
             tools: snapshot.tools,
             extension_context: snapshot.extension_context,
         };
-        process_conversation_turn(input, cancel, ctx, exec).await
+        process_conversation_turn(input, cancel, ctx, exec, key).await
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {
@@ -923,7 +951,9 @@ mod tests {
     use tokio::time::timeout;
     use tools::AtomicPermission;
 
-    use crate::{AgentHost, SessionCommand, SessionEvent, SessionWiring, TurnOutcome};
+    use crate::{
+        AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionWiring, TurnOutcome,
+    };
 
     fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
         ProviderScope::new(backend, provider_id, model)
@@ -999,6 +1029,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "panic-1".into(),
             text: "__panic__".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
@@ -1016,6 +1047,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "after-panic".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx2,
         });
         assert_eq!(
@@ -1055,6 +1087,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1108,6 +1141,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1152,6 +1186,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1189,6 +1224,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1235,6 +1271,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
@@ -1301,6 +1338,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         match timeout(Duration::from_secs(5), rx).await.unwrap().unwrap() {
@@ -1323,6 +1361,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p2".into(),
             text: "again".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1360,6 +1399,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1377,6 +1417,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p2".into(),
             text: "more".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1435,6 +1476,7 @@ mod tests {
             handle.send(SessionCommand::Prompt {
                 prompt_id: "p1".into(),
                 text: "hi".into(),
+                route: FollowUpRoute::Queue,
                 respond_to: tx,
             });
             assert_eq!(
@@ -1454,6 +1496,7 @@ mod tests {
             handle.send(SessionCommand::Prompt {
                 prompt_id: "p2".into(),
                 text: "go".into(),
+                route: FollowUpRoute::Queue,
                 respond_to: tx,
             });
             assert_eq!(
@@ -1505,6 +1548,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1567,6 +1611,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "@src/a.rs".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1620,6 +1665,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p2".into(),
             text: "next".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1666,6 +1712,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "@bin.dat".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(

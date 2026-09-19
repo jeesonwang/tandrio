@@ -15,7 +15,10 @@ use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome};
+use shell::{
+    AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
+    TurnOutcome,
+};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
 fn test_wiring() -> SessionWiring {
@@ -235,6 +238,7 @@ async fn cancel_during_http() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "http-1".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -266,6 +270,7 @@ async fn cancel_immediately_after_prompt_cannot_miss_sampler_submit() {
         h.send(SessionCommand::Prompt {
             prompt_id: format!("race-{i}"),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: ptx,
         });
         let (ctx, crx) = oneshot::channel();
@@ -294,6 +299,7 @@ async fn cancel_during_retry_backoff_completes_promptly() {
     h.send(SessionCommand::Prompt {
         prompt_id: "retry-1".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -330,6 +336,7 @@ async fn cancel_during_permission() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "perm-1".into(),
         text: "write".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     timeout(Duration::from_secs(2), async {
@@ -373,6 +380,7 @@ async fn cancel_during_bash() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "bash-1".into(),
         text: "sleep".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     timeout(Duration::from_secs(2), async {
@@ -420,6 +428,7 @@ async fn remaining_calls_get_cancelled_results() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "remain-1".into(),
         text: "write two".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     assert_eq!(
@@ -469,6 +478,7 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "persist-fail-1".into(),
         text: "write".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     timeout(Duration::from_secs(2), async {
@@ -534,6 +544,7 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "idle-bg".into(),
         text: "bg".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
 
@@ -598,6 +609,7 @@ async fn cancel_drops_queued_prompt() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -608,6 +620,7 @@ async fn cancel_drops_queued_prompt() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -645,6 +658,7 @@ async fn cancel_drops_queued_prompt() {
             SessionEvent::PromptQueueState {
                 running_prompt_id,
                 queued,
+                ..
             } => states.push((running_prompt_id, queued.len())),
             SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "B" => {
                 saw_turn_ended_b = true;

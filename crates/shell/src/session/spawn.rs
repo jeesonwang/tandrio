@@ -12,6 +12,8 @@ pub(crate) fn spawn(
 ) -> SessionHandle {
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+    let mut turn_ctx = turn_ctx;
+    turn_ctx.cmd_tx = cmd_tx.clone();
     let (finished_tx, finished_rx) = mpsc::unbounded_channel();
     let chat = turn_ctx.chat.clone();
     let session_path = turn_ctx.chat.path();
@@ -25,6 +27,7 @@ pub(crate) fn spawn(
     let policy = turn_ctx.policy.clone();
     let extensions = turn_ctx.extensions.clone();
     let bridge = turn_ctx.bridge.clone();
+    let inject_pause = turn_ctx.inject_pause.clone();
     tokio::spawn(
         SessionActor::new(
             agent,
@@ -41,4 +44,5 @@ pub(crate) fn spawn(
         .with_extensions(extensions)
         .with_bridge(bridge)
         .with_chat(chat)
+        .with_inject_pause(inject_pause)
 }

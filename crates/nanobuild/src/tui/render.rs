@@ -222,8 +222,17 @@ pub fn render_header(
     line
 }
 
-pub fn render_footer(model: &str, bypass: bool, accept_edits: bool, queued: usize) -> String {
+pub fn render_footer(
+    model: &str,
+    bypass: bool,
+    accept_edits: bool,
+    queued: usize,
+    steer: bool,
+) -> String {
     let mut s = format!("{model} · {}", permission_label(bypass, accept_edits));
+    if steer {
+        s.push_str(" · steer");
+    }
     if queued > 0 {
         s.push_str(&format!(" · queued {queued}"));
     }
@@ -2698,14 +2707,37 @@ mod tests {
     }
 
     #[test]
-    fn footer_queued_and_modes() {
-        assert_eq!(render_footer("grok-4", false, false, 0), "grok-4 · default");
+    fn footer_includes_steer_mode() {
         assert_eq!(
-            render_footer("grok-4", false, true, 2),
+            render_footer("grok-4", false, false, 2, true),
+            "grok-4 · default · steer · queued 2"
+        );
+        assert_eq!(
+            render_footer("grok-4", false, false, 2, false),
+            "grok-4 · default · queued 2"
+        );
+        assert_eq!(
+            render_footer("grok-4", false, false, 0, true),
+            "grok-4 · default · steer"
+        );
+        assert_eq!(
+            render_footer("grok-4", false, false, 0, false),
+            "grok-4 · default"
+        );
+    }
+
+    #[test]
+    fn footer_queued_and_modes() {
+        assert_eq!(
+            render_footer("grok-4", false, false, 0, false),
+            "grok-4 · default"
+        );
+        assert_eq!(
+            render_footer("grok-4", false, true, 2, false),
             "grok-4 · accept-edits · queued 2"
         );
         assert_eq!(
-            render_footer("grok-4", true, true, 0),
+            render_footer("grok-4", true, true, 0, false),
             "grok-4 · always-approve"
         );
         assert_eq!(
@@ -4885,6 +4917,7 @@ diff --git a/script.sql b/script.sql
                 body_truncated: false,
             }),
             created_at: None,
+            interjection: false,
         })]);
         assert_eq!(t.entries().len(), 2);
         let painted = render_entry_painted(&t.entries()[0], 80);

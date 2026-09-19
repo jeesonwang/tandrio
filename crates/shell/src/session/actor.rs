@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use agent::Agent;
@@ -8,6 +8,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::commands::{
+    merge_pending_transition, FollowUpRoute, PendingTurnTransition, SteerLease, SteerPayload,
+    SteerResolveReason, TurnKey,
+};
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
@@ -22,6 +26,8 @@ struct QueuedPrompt {
     prompt_id: String,
     request: TurnRequest,
     respond_to: oneshot::Sender<TurnOutcome>,
+    inject_target: Option<TurnKey>,
+    lease_id: Option<u64>,
 }
 
 struct InFlightExtension {
@@ -65,6 +71,11 @@ pub(crate) struct SessionActor {
     epoch: u64,
     extension_op: Option<InFlightExtension>,
     skills_reload: Option<InFlightSkillsReload>,
+    next_turn_generation: u64,
+    next_lease_id: u64,
+    active_leases: HashMap<u64, TurnKey>,
+    delete_reply: Option<oneshot::Sender<Result<(), String>>>,
+    exit_after_transition: bool,
 }
 
 impl SessionActor {
@@ -88,16 +99,271 @@ impl SessionActor {
             epoch: 1,
             extension_op: None,
             skills_reload: None,
+            next_turn_generation: 1,
+            next_lease_id: 1,
+            active_leases: HashMap::new(),
+            delete_reply: None,
+            exit_after_transition: false,
         };
         actor.prime_initialize();
         actor
     }
 
     fn publish_queue_state(&self) {
+        let running_key = self
+            .running
+            .as_ref()
+            .filter(|run| run.admission_open)
+            .map(|run| run.key.clone());
+        let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
-            running_prompt_id: self.running.as_ref().map(|run| run.prompt_id.clone()),
+            running_prompt_id,
+            running_key,
             queued: self.queued.iter().map(queued_prompt_view).collect(),
         });
+    }
+
+    fn admit_steer_target(&self, expected: &TurnKey) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|run| run.admission_open && run.key == *expected)
+    }
+
+    fn close_admission(&mut self) {
+        let Some(run) = self.running.as_mut() else {
+            return;
+        };
+        if !run.admission_open {
+            return;
+        }
+        run.admission_open = false;
+        self.publish_queue_state();
+    }
+
+    fn row_is_leased(&self, prompt_id: &str) -> bool {
+        self.queued
+            .iter()
+            .any(|prompt| prompt.prompt_id == prompt_id && prompt.lease_id.is_some())
+    }
+
+    fn any_lease_active(&self) -> bool {
+        !self.active_leases.is_empty() || self.queued.iter().any(|prompt| prompt.lease_id.is_some())
+    }
+
+    fn has_active_lease_for_key(&self, key: &TurnKey) -> bool {
+        self.active_leases.values().any(|target| target == key)
+            || self.queued.iter().any(|prompt| {
+                prompt.lease_id.is_some() && prompt.inject_target.as_ref() == Some(key)
+            })
+    }
+
+    fn has_active_lease_for_running(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|run| self.has_active_lease_for_key(&run.key))
+    }
+
+    fn clear_target(&mut self, target: &TurnKey) {
+        for prompt in &mut self.queued {
+            if prompt.inject_target.as_ref() == Some(target) {
+                prompt.inject_target = None;
+            }
+        }
+    }
+
+    fn merge_running_pending(&mut self, incoming: PendingTurnTransition) {
+        let Some(run) = self.running.as_mut() else {
+            return;
+        };
+        run.pending = Some(merge_pending_transition(run.pending.take(), incoming));
+    }
+
+    fn signal_cancel_worker(&mut self) {
+        if let Some(run) = self.running.as_mut() {
+            run.cancel.cancel();
+            if let Ok(guard) = self.turn_ctx.current_request_id.lock() {
+                if let Some(request_id) = guard.as_ref() {
+                    self.turn_ctx.sampler.cancel(request_id);
+                }
+            }
+            self.turn_ctx.bridge.kill_foreground_bash();
+        }
+        self.cancel_skills_reload();
+    }
+
+    fn handle_prompt(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        route: FollowUpRoute,
+        respond_to: oneshot::Sender<TurnOutcome>,
+        start_if_idle: bool,
+    ) {
+        let inject_target = match route {
+            FollowUpRoute::Queue => None,
+            FollowUpRoute::SteerCurrent { expected_target } => self
+                .admit_steer_target(&expected_target)
+                .then_some(expected_target),
+        };
+        let request = TurnRequest::Prompt { text };
+        if self.running.is_some() || !start_if_idle {
+            self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
+            return;
+        }
+        self.start_turn(prompt_id, request, respond_to);
+        self.publish_queue_state();
+    }
+
+    fn queue_steer(&mut self, prompt_id: String, expected_target: TurnKey) {
+        if !self.admit_steer_target(&expected_target) {
+            return;
+        }
+        let Some(row) = self
+            .queued
+            .iter_mut()
+            .find(|prompt| prompt.prompt_id == prompt_id)
+        else {
+            return;
+        };
+        if row.lease_id.is_some() || row.inject_target.is_some() {
+            return;
+        }
+        row.inject_target = Some(expected_target);
+        self.publish_queue_state();
+    }
+
+    fn lease_pending_steers(
+        &mut self,
+        target: TurnKey,
+        respond_to: oneshot::Sender<Option<SteerLease>>,
+        allow: bool,
+    ) {
+        if !allow || !self.admit_steer_target(&target) {
+            let _ = respond_to.send(None);
+            return;
+        }
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.saturating_add(1);
+        let mut items = Vec::new();
+        for row in &mut self.queued {
+            if row.inject_target.as_ref() == Some(&target) && row.lease_id.is_none() {
+                row.lease_id = Some(lease_id);
+                items.push(SteerPayload {
+                    prompt_id: row.prompt_id.clone(),
+                    text: queued_text(row),
+                });
+            }
+        }
+        if items.is_empty() {
+            let _ = respond_to.send(Some(SteerLease {
+                lease_id,
+                target,
+                items,
+            }));
+            return;
+        }
+        self.active_leases.insert(lease_id, target.clone());
+        self.publish_queue_state();
+        let _ = respond_to.send(Some(SteerLease {
+            lease_id,
+            target,
+            items,
+        }));
+    }
+
+    async fn resolve_steer_lease(
+        &mut self,
+        lease_id: u64,
+        persisted_prompt_ids: Vec<String>,
+        _reason: SteerResolveReason,
+    ) -> bool {
+        let Some(target) = self.active_leases.remove(&lease_id) else {
+            return false;
+        };
+        let persisted: std::collections::HashSet<String> =
+            persisted_prompt_ids.into_iter().collect();
+        let target_prompt_id = target.prompt_id.clone();
+        let mut index = 0;
+        while index < self.queued.len() {
+            let is_lease_row = self.queued[index].lease_id == Some(lease_id);
+            if is_lease_row && persisted.contains(&self.queued[index].prompt_id) {
+                let row = self.queued.remove(index).expect("leased row");
+                let text = queued_text(&row);
+                let _ = self.turn_ctx.events.send(SessionEvent::PromptSteered {
+                    prompt_id: row.prompt_id.clone(),
+                    text,
+                });
+                let _ = row.respond_to.send(TurnOutcome::Steered {
+                    target_prompt_id: target_prompt_id.clone(),
+                });
+            } else {
+                index += 1;
+            }
+        }
+        let pending = self
+            .running
+            .as_ref()
+            .filter(|run| run.key == target)
+            .and_then(|run| run.pending.clone());
+        for row in &mut self.queued {
+            if row.lease_id == Some(lease_id) {
+                row.lease_id = None;
+                if pending.is_none() {
+                    row.inject_target = None;
+                }
+            }
+        }
+        if self.has_active_lease_for_key(&target) {
+            self.publish_queue_state();
+            return false;
+        }
+        self.apply_resolved_target(&target);
+        self.publish_queue_state();
+        self.complete_running_if_ready().await
+    }
+
+    fn apply_resolved_target(&mut self, target: &TurnKey) {
+        let pending = self
+            .running
+            .as_ref()
+            .filter(|run| run.key == *target)
+            .and_then(|run| run.pending.clone());
+        match pending {
+            Some(PendingTurnTransition::Cancel { drop_queue: true })
+            | Some(PendingTurnTransition::Shutdown)
+            | Some(PendingTurnTransition::Delete) => {
+                self.fail_queue(TurnOutcome::Cancelled);
+            }
+            Some(PendingTurnTransition::QueueSendNow { prompt_id }) => {
+                self.move_queued_to_front(&prompt_id);
+                self.clear_target(target);
+            }
+            Some(PendingTurnTransition::Cancel { drop_queue: false })
+            | Some(PendingTurnTransition::Finish)
+            | Some(PendingTurnTransition::TerminalError) => {
+                self.clear_target(target);
+            }
+            None => {}
+        }
+    }
+
+    fn ready_to_complete_running(&self) -> bool {
+        let Some(run) = self.running.as_ref() else {
+            return false;
+        };
+        run.finished_outcome.is_some() && !self.has_active_lease_for_key(&run.key)
+    }
+
+    fn reject_steered_turn_ended(outcome: TurnOutcome) -> TurnOutcome {
+        match outcome {
+            TurnOutcome::Steered { .. } => {
+                debug_assert!(false, "TurnEnded must never carry TurnOutcome::Steered");
+                TurnOutcome::Error {
+                    message: "internal protocol error: steered outcome on turn end".into(),
+                }
+            }
+            other => other,
+        }
     }
 
     fn complete_queued(&mut self, queued: QueuedPrompt, outcome: TurnOutcome) {
@@ -137,10 +403,30 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
+        let (text, skill_name) = match &request {
+            TurnRequest::Prompt { text } => (text.clone(), None),
+            TurnRequest::Skill {
+                name,
+                original_input,
+                ..
+            } => (original_input.clone(), Some(name.clone())),
+        };
+        let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
+            prompt_id: prompt_id.clone(),
+            text,
+            skill_name,
+        });
+        let generation = self.next_turn_generation;
+        self.next_turn_generation = self.next_turn_generation.saturating_add(1);
+        let key = TurnKey {
+            prompt_id: prompt_id.clone(),
+            generation,
+        };
         let cancel = CancellationToken::new();
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             prompt_id.clone(),
+            key.clone(),
             request,
             cancel.clone(),
             self.finished_tx.clone(),
@@ -150,11 +436,15 @@ impl SessionActor {
         );
         self.running = Some(RunningTurn {
             prompt_id,
+            key,
             prompt_reply: Some(respond_to),
             cancel,
             supervisor_join,
             worker_abort,
             cancel_acks: Vec::new(),
+            admission_open: true,
+            pending: None,
+            finished_outcome: None,
         });
         let _ = start_tx.send(());
     }
@@ -170,6 +460,7 @@ impl SessionActor {
         prompt_id: String,
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
+        inject_target: Option<TurnKey>,
     ) {
         let preview = match &request {
             TurnRequest::Prompt { text } => first_line_truncated(text, 80),
@@ -183,6 +474,8 @@ impl SessionActor {
             prompt_id,
             request,
             respond_to,
+            inject_target,
+            lease_id: None,
         });
         self.publish_queue_state();
     }
@@ -196,6 +489,9 @@ impl SessionActor {
     }
 
     fn queue_remove(&mut self, prompt_id: String) {
+        if self.row_is_leased(&prompt_id) {
+            return;
+        }
         if let Some(queued) = self.take_queued(&prompt_id) {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
@@ -203,6 +499,10 @@ impl SessionActor {
     }
 
     fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
+        if self.row_is_leased(&prompt_id) {
+            let _ = respond_to.send(None);
+            return;
+        }
         if let Some(queued) = self.take_queued(&prompt_id) {
             let text = queued_text(&queued);
             self.complete_queued(queued, TurnOutcome::Cancelled);
@@ -214,6 +514,9 @@ impl SessionActor {
     }
 
     fn queue_reorder(&mut self, prompt_id: String, delta: i32) {
+        if self.any_lease_active() {
+            return;
+        }
         let Some(idx) = self
             .queued
             .iter()
@@ -250,17 +553,68 @@ impl SessionActor {
     }
 
     fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
-        if !self.move_queued_to_front(&prompt_id) {
+        if self.row_is_leased(&prompt_id) {
             return;
         }
-        self.publish_queue_state();
+        if !self
+            .queued
+            .iter()
+            .any(|prompt| prompt.prompt_id == prompt_id)
+        {
+            return;
+        }
         if self.running.is_some() {
+            self.close_admission();
+            self.merge_running_pending(PendingTurnTransition::QueueSendNow {
+                prompt_id: prompt_id.clone(),
+            });
+            if !self.has_active_lease_for_running() {
+                self.apply_pending_send_now_order();
+            }
             let (tx, _rx) = oneshot::channel();
             self.cancel_running(tx);
         } else if start_if_idle {
+            self.move_queued_to_front(&prompt_id);
             self.start_next_queued();
             self.publish_queue_state();
         }
+    }
+
+    fn apply_pending_send_now_order(&mut self) {
+        let Some(prompt_id) = self.running.as_ref().and_then(|run| match &run.pending {
+            Some(PendingTurnTransition::QueueSendNow { prompt_id }) => Some(prompt_id.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.move_queued_to_front(&prompt_id);
+        if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
+            self.clear_target(&key);
+        }
+        self.publish_queue_state();
+    }
+
+    fn handle_cancel(&mut self, drop_queue: bool, respond_to: oneshot::Sender<()>) {
+        if self.running.is_none() {
+            if drop_queue {
+                self.fail_queue(TurnOutcome::Cancelled);
+                self.publish_queue_state();
+            }
+            self.cancel_running(respond_to);
+            return;
+        }
+        self.close_admission();
+        self.merge_running_pending(PendingTurnTransition::Cancel { drop_queue });
+        if drop_queue && !self.has_active_lease_for_running() {
+            self.fail_queue(TurnOutcome::Cancelled);
+            self.publish_queue_state();
+        }
+        if !drop_queue && !self.has_active_lease_for_running() {
+            if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
+                self.clear_target(&key);
+            }
+        }
+        self.cancel_running(respond_to);
     }
 
     fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
@@ -280,6 +634,136 @@ impl SessionActor {
         self.cancel_skills_reload();
     }
 
+    async fn handle_turn_finished(&mut self, prompt_id: String, outcome: TurnOutcome) -> bool {
+        let Some(run) = self.running.as_mut() else {
+            return false;
+        };
+        if run.prompt_id != prompt_id {
+            return false;
+        }
+        self.close_admission();
+        let kind = if matches!(outcome, TurnOutcome::Error { .. }) {
+            PendingTurnTransition::TerminalError
+        } else {
+            PendingTurnTransition::Finish
+        };
+        self.merge_running_pending(kind);
+        if let Some(run) = self.running.as_mut() {
+            run.finished_outcome = Some(outcome);
+        }
+        self.complete_running_if_ready().await
+    }
+
+    async fn complete_running_if_ready(&mut self) -> bool {
+        if !self.ready_to_complete_running() {
+            return false;
+        }
+        self.complete_running_turn().await
+    }
+
+    async fn complete_running_turn(&mut self) -> bool {
+        let Some(mut run) = self.running.take() else {
+            return false;
+        };
+        let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
+        match &pending {
+            PendingTurnTransition::Cancel { drop_queue: true }
+            | PendingTurnTransition::Shutdown
+            | PendingTurnTransition::Delete => {
+                self.fail_queue(TurnOutcome::Cancelled);
+            }
+            PendingTurnTransition::QueueSendNow { prompt_id } => {
+                self.move_queued_to_front(prompt_id);
+                self.clear_target(&run.key);
+            }
+            PendingTurnTransition::Cancel { drop_queue: false }
+            | PendingTurnTransition::Finish
+            | PendingTurnTransition::TerminalError => {
+                self.clear_target(&run.key);
+            }
+        }
+        let outcome = Self::reject_steered_turn_ended(
+            run.finished_outcome
+                .take()
+                .unwrap_or(TurnOutcome::Cancelled),
+        );
+        self.turn_ctx.emit_usage().await;
+        let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+            prompt_id: run.prompt_id,
+            outcome: outcome.clone(),
+        });
+        if let Some(reply) = run.prompt_reply.take() {
+            let _ = reply.send(outcome);
+        }
+        for ack in run.cancel_acks.drain(..) {
+            let _ = ack.send(());
+        }
+        if matches!(
+            pending,
+            PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
+        ) || self.exit_after_transition
+        {
+            self.fail_queue(TurnOutcome::Cancelled);
+            self.publish_queue_state();
+            self.cancel_skills_reload();
+            if let Some(op) = self.skills_reload.take() {
+                let _ = op.respond_to.send(Err("cancelled".into()));
+            }
+            self.shutdown_extension_op().await;
+            self.turn_ctx.bridge.kill_all_background().await;
+            if let Some(reply) = self.delete_reply.take() {
+                let result = self
+                    .turn_ctx
+                    .chat
+                    .delete()
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(result);
+            }
+            self.publish_queue_state();
+            return true;
+        }
+        self.flush_pending_skills_reload();
+        self.start_next_queued();
+        self.publish_queue_state();
+        false
+    }
+
+    async fn begin_shutdown_or_delete(
+        &mut self,
+        delete_reply: Option<oneshot::Sender<Result<(), String>>>,
+    ) -> bool {
+        let incoming = if delete_reply.is_some() {
+            PendingTurnTransition::Delete
+        } else {
+            PendingTurnTransition::Shutdown
+        };
+        if self.has_active_lease_for_running() {
+            self.close_admission();
+            self.merge_running_pending(incoming);
+            if let Some(reply) = delete_reply {
+                self.delete_reply = Some(reply);
+            }
+            self.exit_after_transition = true;
+            self.signal_cancel_worker();
+            return false;
+        }
+        if let Some(reply) = delete_reply {
+            self.delete_reply = Some(reply);
+        }
+        self.shutdown_session().await;
+        if let Some(reply) = self.delete_reply.take() {
+            let result = self
+                .turn_ctx
+                .chat
+                .delete()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = reply.send(result);
+        }
+        true
+    }
+
     async fn shutdown_running(&mut self) {
         let Some(mut run) = self.running.take() else {
             return;
@@ -291,8 +775,11 @@ impl SessionActor {
             }
         }
         self.turn_ctx.bridge.kill_foreground_bash();
-        run.worker_abort.abort();
-        run.supervisor_join.abort();
+        let defer_abort = self.active_leases.values().any(|target| *target == run.key);
+        if !defer_abort {
+            run.worker_abort.abort();
+            run.supervisor_join.abort();
+        }
         let _ = run.supervisor_join.await;
         let outcome = TurnOutcome::Error {
             message: "session shut down".into(),
@@ -699,8 +1186,24 @@ impl SessionActor {
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, false);
                     }
-                    Some(SessionCommand::Prompt { prompt_id, text, respond_to }) => {
-                        self.enqueue_prompt(prompt_id, TurnRequest::Prompt { text }, respond_to);
+                    Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
+                        self.queue_steer(prompt_id, expected_target);
+                    }
+                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
+                        self.lease_pending_steers(target, respond_to, false);
+                    }
+                    Some(SessionCommand::ResolveSteerLease {
+                        lease_id,
+                        persisted_prompt_ids,
+                        reason,
+                    }) => {
+                        if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
+                            shutting_down = true;
+                            cancel.cancel();
+                        }
+                    }
+                    Some(SessionCommand::Prompt { prompt_id, text, route, respond_to }) => {
+                        self.handle_prompt(prompt_id, text, route, respond_to, false);
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
@@ -717,6 +1220,7 @@ impl SessionActor {
                                 original_input,
                             },
                             respond_to,
+                            None,
                         );
                     }
                     Some(SessionCommand::Compact { focus: _, respond_to }) => {
@@ -826,15 +1330,10 @@ impl SessionActor {
                     Some(SessionCommand::Prompt {
                         prompt_id,
                         text,
+                        route,
                         respond_to,
                     }) => {
-                        let request = TurnRequest::Prompt { text };
-                        if self.running.is_some() {
-                            self.enqueue_prompt(prompt_id, request, respond_to);
-                            continue;
-                        }
-                        self.start_turn(prompt_id, request, respond_to);
-                        self.publish_queue_state();
+                        self.handle_prompt(prompt_id, text, route, respond_to, true);
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
@@ -849,7 +1348,7 @@ impl SessionActor {
                             original_input,
                         };
                         if self.running.is_some() {
-                            self.enqueue_prompt(prompt_id, request, respond_to);
+                            self.enqueue_prompt(prompt_id, request, respond_to, None);
                             continue;
                         }
                         self.start_turn(prompt_id, request, respond_to);
@@ -898,22 +1397,12 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Delete { respond_to }) => {
-                        self.shutdown_session().await;
-                        let result = self
-                            .turn_ctx
-                            .chat
-                            .delete()
-                            .await
-                            .map_err(|err| err.to_string());
-                        let _ = respond_to.send(result);
-                        break;
+                        if self.begin_shutdown_or_delete(Some(respond_to)).await {
+                            break;
+                        }
                     }
                     Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
-                        if drop_queue {
-                            self.fail_queue(TurnOutcome::Cancelled);
-                            self.publish_queue_state();
-                        }
-                        self.cancel_running(respond_to);
+                        self.handle_cancel(drop_queue, respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id);
@@ -926,6 +1415,21 @@ impl SessionActor {
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, true);
+                    }
+                    Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
+                        self.queue_steer(prompt_id, expected_target);
+                    }
+                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
+                        self.lease_pending_steers(target, respond_to, true);
+                    }
+                    Some(SessionCommand::ResolveSteerLease {
+                        lease_id,
+                        persisted_prompt_ids,
+                        reason,
+                    }) => {
+                        if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
+                            break;
+                        }
                     }
                     Some(SessionCommand::Reconnect {
                         operation_id,
@@ -1011,34 +1515,20 @@ impl SessionActor {
                         );
                     }
                     Some(SessionCommand::Shutdown) => {
-                        self.shutdown_session().await;
-                        break;
+                        if self.begin_shutdown_or_delete(None).await {
+                            break;
+                        }
                     }
                 },
                 fin = self.finished_rx.recv() => {
                     let Some(TurnFinished { prompt_id, outcome }) = fin else {
-                        self.shutdown_session().await;
-                        break;
+                        if self.begin_shutdown_or_delete(None).await {
+                            break;
+                        }
+                        continue;
                     };
-                    if let Some(mut run) = self.running.take() {
-                        if run.prompt_id != prompt_id {
-                            self.running = Some(run);
-                            continue;
-                        }
-                        self.turn_ctx.emit_usage().await;
-                        let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
-                            prompt_id,
-                            outcome: outcome.clone(),
-                        });
-                        if let Some(reply) = run.prompt_reply.take() {
-                            let _ = reply.send(outcome);
-                        }
-                        for ack in run.cancel_acks.drain(..) {
-                            let _ = ack.send(());
-                        }
-                        self.flush_pending_skills_reload();
-                        self.start_next_queued();
-                        self.publish_queue_state();
+                    if self.handle_turn_finished(prompt_id, outcome).await {
+                        break;
                     }
                 }
             }
@@ -1064,6 +1554,8 @@ fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
         preview: first_line_truncated(&text, 80),
         text,
         kind,
+        inject: prompt.inject_target.is_some(),
+        leased: prompt.lease_id.is_some(),
     }
 }
 
@@ -1089,6 +1581,8 @@ mod tests {
                 prompt_id: "B".into(),
                 request: TurnRequest::Prompt { text: long.clone() },
                 respond_to: b_tx,
+                inject_target: None,
+                lease_id: None,
             },
             QueuedPrompt {
                 prompt_id: "C".into(),
@@ -1098,6 +1592,8 @@ mod tests {
                     original_input: "/skill review src".into(),
                 },
                 respond_to: c_tx,
+                inject_target: None,
+                lease_id: None,
             },
         ]);
         let views: Vec<_> = queued.iter().map(queued_prompt_view).collect();
@@ -1109,12 +1605,16 @@ mod tests {
                     preview: "x".repeat(80),
                     text: long,
                     kind: QueuedKind::Prompt,
+                    inject: false,
+                    leased: false,
                 },
                 QueuedPromptView {
                     prompt_id: "C".into(),
                     preview: "/skill review src".into(),
                     text: "/skill review src".into(),
                     kind: QueuedKind::Skill,
+                    inject: false,
+                    leased: false,
                 },
             ]
         );

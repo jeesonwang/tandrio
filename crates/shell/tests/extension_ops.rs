@@ -9,8 +9,8 @@ use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
 use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
-    AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, SessionCommand,
-    SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+    AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, FollowUpRoute,
+    SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -215,6 +215,7 @@ async fn immediate_prompt_waits_for_in_flight_initialize_instead_of_sampling() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     let mut saw_running = false;
@@ -268,6 +269,7 @@ async fn cancel_during_turn_preparation_does_not_sample() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "prep-cancel".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -319,6 +321,7 @@ async fn dirty_catalog_with_no_in_flight_refresh_is_started_by_next_turn() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "dirty-1".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
 
@@ -418,6 +421,7 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh-cancel".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -455,6 +459,7 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh-again".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx2,
     });
     recv_until(&mut spawned.events, |event| {
@@ -486,6 +491,7 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh-fail".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -512,6 +518,7 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh-fail-2".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx2,
     });
     recv_until(&mut spawned.events, |event| {
@@ -852,6 +859,7 @@ async fn skills_reload_completion_during_running_turn_does_not_publish_until_idl
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "live-turn".into(),
         text: "hello".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -922,6 +930,7 @@ async fn cancel_during_turn_does_not_publish_held_skills_reload() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "cancel-turn".into(),
         text: "hello".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), started.notified())

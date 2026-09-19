@@ -167,6 +167,8 @@ impl TurnStatus {
             | SessionEvent::OperationFinished { .. } => unreachable!(),
             SessionEvent::ToolOutputDelta { .. }
             | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptStarted { .. }
+            | SessionEvent::PromptSteered { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::CompactionCompleted { .. }

@@ -48,6 +48,31 @@ pub struct AppConfig {
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub mcp_diagnostics: Vec<ConfigDiagnostic>,
     pub skills: SkillsConfig,
+    pub follow_up_behavior: FollowUpBehavior,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowUpBehavior {
+    #[default]
+    Queue,
+    Steer,
+}
+
+impl FollowUpBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("steer") {
+            Self::Steer
+        } else {
+            Self::Queue
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +173,8 @@ struct FileConfig {
     mcp_servers: BTreeMap<String, toml::Value>,
     #[serde(default)]
     skills: SkillsConfig,
+    #[serde(default)]
+    follow_up_behavior: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -281,7 +308,7 @@ pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::i
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum SkillsDisabledError {
+pub enum ConfigWriteError {
     #[error("{0}")]
     Io(String),
     #[error("config is not valid TOML")]
@@ -290,37 +317,37 @@ pub enum SkillsDisabledError {
     DisabledNotArray,
 }
 
+pub type SkillsDisabledError = ConfigWriteError;
+
 pub fn write_skills_disabled(
     path: &Path,
     name: &str,
     enabled: bool,
-) -> Result<(), SkillsDisabledError> {
+) -> Result<(), ConfigWriteError> {
     let original = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(SkillsDisabledError::Io(err.to_string())),
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
     };
     let mut doc = match original.as_deref() {
         None => toml_edit::DocumentMut::new(),
         Some(text) => text
             .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| SkillsDisabledError::InvalidToml)?,
+            .map_err(|_| ConfigWriteError::InvalidToml)?,
     };
     let skills = doc
         .entry("skills")
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let table = skills
-        .as_table_mut()
-        .ok_or(SkillsDisabledError::InvalidToml)?;
+    let table = skills.as_table_mut().ok_or(ConfigWriteError::InvalidToml)?;
     if table.contains_key("disabled") && !table["disabled"].is_array() {
-        return Err(SkillsDisabledError::DisabledNotArray);
+        return Err(ConfigWriteError::DisabledNotArray);
     }
     let disabled = table
         .entry("disabled")
         .or_insert(toml_edit::value(toml_edit::Array::new()));
     let arr = disabled
         .as_array_mut()
-        .ok_or(SkillsDisabledError::DisabledNotArray)?;
+        .ok_or(ConfigWriteError::DisabledNotArray)?;
     let key = {
         let normalized = skills::normalize_skill_name(name);
         if normalized.is_empty() {
@@ -356,7 +383,29 @@ pub fn write_skills_disabled(
     let has_key =
         original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
     write_config_atomic(path, &doc.to_string(), has_key)
-        .map_err(|err| SkillsDisabledError::Io(err.to_string()))
+        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+}
+
+pub fn write_follow_up_behavior(
+    path: &Path,
+    behavior: FollowUpBehavior,
+) -> Result<(), ConfigWriteError> {
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let mut doc = match original.as_deref() {
+        None => toml_edit::DocumentMut::new(),
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| ConfigWriteError::InvalidToml)?,
+    };
+    doc["follow_up_behavior"] = toml_edit::value(behavior.as_str());
+    let has_key =
+        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    write_config_atomic(path, &doc.to_string(), has_key)
+        .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
 
 /// Priority: CLI flags > `NANOBUILD_*` env > toml > built-in defaults.
@@ -472,6 +521,7 @@ pub fn load_config_with_dir(
         mcp_servers,
         mcp_diagnostics,
         skills: file.skills,
+        follow_up_behavior: parse_follow_up_behavior(file.follow_up_behavior.as_ref()),
     })
 }
 
@@ -835,6 +885,13 @@ fn redact_config_error(text: &str) -> String {
     out
 }
 
+fn parse_follow_up_behavior(value: Option<&toml::Value>) -> FollowUpBehavior {
+    match value {
+        Some(toml::Value::String(raw)) => FollowUpBehavior::parse(raw),
+        _ => FollowUpBehavior::Queue,
+    }
+}
+
 fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
     match file {
         None => Ok(FileConfig::default()),
@@ -867,4 +924,61 @@ fn env_u32(key: &str) -> Option<u32> {
 
 fn env_u8(key: &str) -> Option<u8> {
     std::env::var(key).ok()?.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn follow_up_behavior_defaults_to_queue() {
+        assert_eq!(FollowUpBehavior::parse(""), FollowUpBehavior::Queue);
+        assert_eq!(FollowUpBehavior::parse("nope"), FollowUpBehavior::Queue);
+        assert_eq!(FollowUpBehavior::parse("steer"), FollowUpBehavior::Steer);
+    }
+
+    #[test]
+    fn write_follow_up_behavior_roundtrip_preserves_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+        write_follow_up_behavior(&path, FollowUpBehavior::Steer).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("model = \"grok-4\""));
+        assert!(text.contains("follow_up_behavior = \"steer\""));
+        write_follow_up_behavior(&path, FollowUpBehavior::Queue).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("follow_up_behavior = \"queue\""));
+    }
+
+    #[test]
+    fn follow_up_behavior_non_string_toml_falls_back_to_queue() {
+        let cli = crate::cli::Cli::try_parse_from(["nanobuild"]).unwrap();
+        let env = EnvSnapshot {
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some("model = \"grok-4\"\nfollow_up_behavior = true\n"),
+        )
+        .expect("boolean follow_up_behavior must not fail config load");
+        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some("model = \"grok-4\"\nfollow_up_behavior = 1\n"),
+        )
+        .expect("integer follow_up_behavior must not fail config load");
+        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some("model = \"grok-4\"\nfollow_up_behavior = \"steer\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
+    }
 }

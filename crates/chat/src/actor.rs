@@ -56,19 +56,44 @@ impl ChatPersistence {
         }
     }
 
-    async fn rewrite(&mut self, items: &[ConversationItem]) -> ChatResult<()> {
+    async fn rewrite(&mut self, items: &[ConversationItem]) -> Result<(), BatchRewriteError> {
         match self {
             Self::File {
                 path,
                 writer,
                 format,
             } => {
-                *writer = persist::rewrite_jsonl(path, items).await?;
+                persist::write_jsonl_file_atomic(path, items)
+                    .await
+                    .map_err(BatchRewriteError::Uncommitted)?;
                 *format = persist::PersistenceFormat::SchemaV2;
+                if persist::fault::take_fail_reopen_after_rewrite(path) {
+                    return Err(BatchRewriteError::Committed(ChatError::PersistenceFailed(
+                        "injected reopen after rewrite".into(),
+                    )));
+                }
+                match persist::open_private_append(path).await {
+                    Ok(file) => {
+                        *writer = file;
+                        Ok(())
+                    }
+                    Err(err) => Err(BatchRewriteError::Committed(err.into())),
+                }
+            }
+            Self::Injected(_) => Err(BatchRewriteError::Uncommitted(
+                ChatError::AtomicBatchUnsupported,
+            )),
+        }
+    }
+
+    async fn reopen_file_writer(&mut self) -> ChatResult<()> {
+        match self {
+            Self::File { path, writer, .. } => {
+                *writer = persist::open_private_append(path).await?;
                 Ok(())
             }
             Self::Injected(_) => Err(ChatError::PersistenceFailed(
-                "cannot rewrite an injected append-only writer".into(),
+                "cannot reopen an injected append-only writer".into(),
             )),
         }
     }
@@ -108,6 +133,22 @@ pub(crate) async fn run(
                         &mut failed,
                         &rewind_pause,
                         item,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::PushBatch {
+                items: batch,
+                reply,
+            } => {
+                let _ = reply.send(
+                    push_batch(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        batch,
                     )
                     .await,
                 );
@@ -336,6 +377,29 @@ fn rewind_blocked(pause: &Option<RewindPause>) -> ChatResult<()> {
     }
 }
 
+enum BatchRewriteError {
+    Uncommitted(ChatError),
+    Committed(ChatError),
+}
+
+async fn recover_committed_rewrite(
+    persistence: &mut ChatPersistence,
+    rewrite: Result<(), BatchRewriteError>,
+    failed: &mut Option<String>,
+) -> ChatResult<bool> {
+    match rewrite {
+        Ok(()) => Ok(true),
+        Err(BatchRewriteError::Committed(err)) => {
+            if persistence.reopen_file_writer().await.is_err() {
+                *failed = Some(err.to_string());
+                *persistence = ChatPersistence::Injected(Box::new(tokio::io::sink()));
+            }
+            Ok(true)
+        }
+        Err(BatchRewriteError::Uncommitted(err)) => Err(err),
+    }
+}
+
 fn stamp_created_at(item: &mut ConversationItem) {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     match item {
@@ -343,6 +407,44 @@ fn stamp_created_at(item: &mut ConversationItem) {
         ConversationItem::Assistant(a) if a.created_at.is_none() => a.created_at = Some(now),
         _ => {}
     }
+}
+
+async fn push_batch(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    mut batch: Vec<ConversationItem>,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    if let Some(msg) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    if matches!(persistence, ChatPersistence::Injected(_)) {
+        return Err(ChatError::AtomicBatchUnsupported);
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    for item in &mut batch {
+        stamp_created_at(item);
+    }
+    persist::validate_jsonl_items(&batch)?;
+    let mut next = items.clone();
+    next.extend(batch.iter().cloned());
+    let rewrite = persistence.rewrite(&next).await;
+    if recover_committed_rewrite(persistence, rewrite, failed).await? {
+        for item in &batch {
+            if !is_provider_output_item(item) {
+                ledger.estimated_since_model = ledger
+                    .estimated_since_model
+                    .saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+            }
+        }
+        *items = next;
+    }
+    Ok(())
 }
 
 async fn push(
@@ -385,11 +487,13 @@ async fn replace(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    match persistence.rewrite(&next).await {
-        Ok(()) => {
+    let rewrite = persistence.rewrite(&next).await;
+    match recover_committed_rewrite(persistence, rewrite, failed).await {
+        Ok(true) => {
             *items = next;
             Ok(())
         }
+        Ok(false) => Ok(()),
         Err(err) => {
             *failed = Some(err.to_string());
             Err(err)
@@ -420,10 +524,8 @@ async fn repair_and_build(
     snapshot(failed, || ())?;
     let repaired = persist::fill_missing_tool_results(items);
     if repaired > 0 {
-        if let Err(err) = persistence.rewrite(items).await {
-            *failed = Some(err.to_string());
-            return Err(err);
-        }
+        let rewrite = persistence.rewrite(items).await;
+        recover_committed_rewrite(persistence, rewrite, failed).await?;
     }
     let mut request_items = items.clone();
     attach_extension_context(&mut request_items, &extension_context);

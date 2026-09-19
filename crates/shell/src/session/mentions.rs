@@ -2,6 +2,8 @@ use std::path::{Component, Path};
 
 use tools::{resolve_path, workspace_display_path, ReadGuardPhase, ReadPathGuard, SessionPolicy};
 
+use super::events::{SessionEvent, SessionEventSender};
+
 const MAX_ATTACH_BYTES: usize = 256 * 1024;
 const NUL_SCAN_BYTES: usize = 8 * 1024;
 
@@ -88,6 +90,17 @@ fn parse_line_number(s: &str) -> Option<u32> {
         return None;
     }
     s.parse().ok()
+}
+
+pub fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, AttachSkip)]) {
+    for (path, skip) in skips {
+        let text = match skip {
+            AttachSkip::Binary => format!("skipped binary: {path}"),
+            AttachSkip::TooLarge => format!("skipped (too large): {path}"),
+            AttachSkip::Denied => format!("skipped (denied): {path}"),
+        };
+        let _ = events.send(SessionEvent::Notice { text });
+    }
 }
 
 pub fn attach_mentions(cwd: &Path, policy: &SessionPolicy, text: &str) -> AttachResult {

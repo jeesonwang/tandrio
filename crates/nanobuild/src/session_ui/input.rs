@@ -237,6 +237,39 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
                 None
             }
+            InputEvent::QueueSteer(prompt_id) => {
+                if let Some(expected_target) = self.running_key.clone() {
+                    self.handle.send(SessionCommand::QueueSteer {
+                        prompt_id,
+                        expected_target,
+                    });
+                }
+                None
+            }
+            InputEvent::SteerSubmit => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast("session operation in progress", Duration::from_secs(2));
+                    return None;
+                }
+                let Some(text) = view.take_input() else {
+                    return None;
+                };
+                if text.is_empty() {
+                    if let Some(expected_target) = self.running_key.clone() {
+                        if let Some(head) = self.queue.queued.first() {
+                            self.handle.send(SessionCommand::QueueSteer {
+                                prompt_id: head.prompt_id.clone(),
+                                expected_target,
+                            });
+                        }
+                    }
+                    return None;
+                }
+                self.handle_line_with_route(text, view, self.running_key.is_some())
+                    .await
+            }
             InputEvent::CyclePermission => {
                 let (bypass, accept_edits) =
                     cycle_permission_mode(self.permission.bypass(), self.permission.accept_edits());

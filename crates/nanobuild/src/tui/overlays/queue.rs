@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
@@ -16,6 +16,9 @@ pub(crate) fn handle_key(
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
 ) -> Option<InputEvent> {
+    if is_ctrl_enter(&key) || is_ctrl_o(&key) {
+        return steer_selected(state, ctx);
+    }
     if overlay_blocks_modified_char(&key) {
         return None;
     }
@@ -36,11 +39,13 @@ pub(crate) fn handle_key(
             move_selection(state, ctx.page_step, ctx.queued.len());
             None
         }
+        KeyCode::Char('j' | 'J') if any_leased(ctx) => None,
+        KeyCode::Char('k' | 'K') if any_leased(ctx) => None,
         KeyCode::Char('j' | 'J') => reorder(state, 1, ctx),
         KeyCode::Char('k' | 'K') => reorder(state, -1, ctx),
-        KeyCode::Char('d' | 'D') => selected_id(state, ctx).map(InputEvent::QueueRemove),
-        KeyCode::Char('e' | 'E') => selected_id(state, ctx).map(InputEvent::QueueTake),
-        KeyCode::Enter => selected_id(state, ctx).map(InputEvent::QueueSendNow),
+        KeyCode::Char('d' | 'D') => unlocked_id(state, ctx).map(InputEvent::QueueRemove),
+        KeyCode::Char('e' | 'E') => unlocked_id(state, ctx).map(InputEvent::QueueTake),
+        KeyCode::Enter => unlocked_id(state, ctx).map(InputEvent::QueueSendNow),
         KeyCode::Esc => None,
         _ => None,
     }
@@ -51,10 +56,47 @@ pub(crate) fn move_selection(state: &mut QueueState, delta: i32, queued_len: usi
     state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
 }
 
-fn selected_id(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<String> {
-    ctx.queued
-        .get(state.selected)
+fn is_ctrl_enter(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn is_ctrl_o(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'o'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn any_leased(ctx: OverlayCtx<'_>) -> bool {
+    ctx.queued.iter().any(|item| item.leased)
+}
+
+fn selected_item<'a>(state: &QueueState, ctx: OverlayCtx<'a>) -> Option<&'a QueuedPromptView> {
+    ctx.queued.get(state.selected)
+}
+
+fn unlocked_id(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<String> {
+    selected_item(state, ctx)
+        .filter(|item| !item.leased)
         .map(|item| item.prompt_id.clone())
+}
+
+fn steer_selected(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
+    let item = selected_item(state, ctx)?;
+    if item.leased || item.inject {
+        return None;
+    }
+    Some(InputEvent::QueueSteer(item.prompt_id.clone()))
+}
+
+fn row_detail(item: &QueuedPromptView) -> &'static str {
+    if item.leased {
+        "steering"
+    } else if item.inject {
+        "steer"
+    } else if item.kind == QueuedKind::Skill {
+        "skill"
+    } else {
+        ""
+    }
 }
 
 fn reorder(state: &mut QueueState, delta: i32, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
@@ -73,13 +115,141 @@ pub(crate) fn render(queued: &[QueuedPromptView], content_w: usize) -> Vec<Line<
     queued
         .iter()
         .map(|item| {
-            let skill = item.kind == QueuedKind::Skill;
-            plain_selection_row_with_detail(
-                &item.preview,
-                if skill { "skill" } else { "" },
-                content_w,
-                skill,
-            )
+            let detail = row_detail(item);
+            plain_selection_row_with_detail(&item.preview, detail, content_w, !detail.is_empty())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{handle_key, render, QueueState};
+    use crate::tui::overlays::OverlayCtx;
+    use crate::ui::InputEvent;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use shell::{QueuedKind, QueuedPromptView};
+    use std::path::Path;
+
+    fn item(id: &str, preview: &str) -> QueuedPromptView {
+        QueuedPromptView {
+            prompt_id: id.into(),
+            preview: preview.into(),
+            text: preview.into(),
+            kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
+        }
+    }
+
+    fn ctx<'a>(queued: &'a [QueuedPromptView]) -> OverlayCtx<'a> {
+        OverlayCtx {
+            width: 80,
+            height: 24,
+            page_step: 8,
+            queued,
+            cwd: Path::new("/"),
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn line_text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn queue_row_leased_badge_is_steering() {
+        let mut leased = item("a", "alpha");
+        leased.leased = true;
+        leased.inject = true;
+        leased.kind = QueuedKind::Skill;
+        let text = line_text(&render(&[leased], 40)[0]);
+        assert!(
+            text.contains("steering"),
+            "leased rows must badge steering: {text}"
+        );
+        assert!(!text.contains("skill"), "leased wins over skill: {text}");
+    }
+
+    #[test]
+    fn queue_row_inject_badge_is_steer_over_skill() {
+        let mut inject = item("a", "alpha");
+        inject.inject = true;
+        inject.kind = QueuedKind::Skill;
+        let text = line_text(&render(&[inject], 40)[0]);
+        assert!(
+            text.contains("steer"),
+            "inject rows must badge steer: {text}"
+        );
+        assert!(!text.contains("skill"), "inject wins over skill: {text}");
+        assert!(
+            !text.contains("steering"),
+            "unleased inject is steer, not steering: {text}"
+        );
+    }
+
+    #[test]
+    fn queue_leased_row_ignores_mutating_keys() {
+        let mut leased = item("a", "alpha");
+        leased.leased = true;
+        leased.inject = true;
+        let queued = [leased, item("b", "beta")];
+        let mut state = QueueState { selected: 0 };
+        assert!(handle_key(&mut state, key(KeyCode::Char('e')), ctx(&queued)).is_none());
+        assert!(handle_key(&mut state, key(KeyCode::Char('d')), ctx(&queued)).is_none());
+        assert!(handle_key(&mut state, key(KeyCode::Enter), ctx(&queued)).is_none());
+        assert!(handle_key(
+            &mut state,
+            key_mod(KeyCode::Enter, KeyModifiers::CONTROL),
+            ctx(&queued)
+        )
+        .is_none());
+        assert!(handle_key(
+            &mut state,
+            key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            ctx(&queued)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn queue_any_lease_blocks_reorder() {
+        let mut leased = item("b", "beta");
+        leased.leased = true;
+        let queued = [item("a", "alpha"), leased];
+        let mut state = QueueState { selected: 0 };
+        assert!(handle_key(&mut state, key(KeyCode::Char('j')), ctx(&queued)).is_none());
+        assert_eq!(state.selected, 0);
+        assert!(handle_key(&mut state, key(KeyCode::Char('k')), ctx(&queued)).is_none());
+    }
+
+    #[test]
+    fn queue_inject_row_ignores_duplicate_steer() {
+        let mut inject = item("a", "alpha");
+        inject.inject = true;
+        let queued = [inject];
+        let mut state = QueueState { selected: 0 };
+        assert!(handle_key(
+            &mut state,
+            key_mod(KeyCode::Enter, KeyModifiers::CONTROL),
+            ctx(&queued)
+        )
+        .is_none());
+        assert!(
+            matches!(
+                handle_key(&mut state, key(KeyCode::Enter), ctx(&queued)),
+                Some(InputEvent::QueueSendNow(ref id)) if id == "a"
+            ),
+            "unleased inject can still Send now"
+        );
+    }
 }

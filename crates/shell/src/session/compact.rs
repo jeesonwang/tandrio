@@ -663,7 +663,7 @@ mod tests {
     use tokio::time::timeout;
     use tools::AtomicPermission;
 
-    use crate::{SessionCommand, TurnOutcome};
+    use crate::{FollowUpRoute, SessionCommand, TurnOutcome};
 
     use super::*;
 
@@ -1095,6 +1095,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "go".into(),
             text: "go".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(

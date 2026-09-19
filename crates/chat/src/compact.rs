@@ -30,7 +30,8 @@ pub enum CompactAssembleError {
 
 pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
     items.iter().rposition(|item| {
-        matches!(item, ConversationItem::User(_)) && !item.is_environment_context()
+        matches!(item, ConversationItem::User(user) if !user.interjection)
+            && !item.is_environment_context()
     })
 }
 
@@ -86,13 +87,20 @@ pub fn assemble_compacted_history_with(
 }
 
 fn is_keepable_tail_item(item: &ConversationItem) -> bool {
-    matches!(
-        item,
+    match item {
         ConversationItem::Assistant(_)
-            | ConversationItem::ToolResult(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::BackendToolCall(_)
-    )
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
+        ConversationItem::SystemReminder(r)
+            if r.content
+                .starts_with("The user sent a message while you were working:") =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 fn item_tokens(item: &ConversationItem) -> u64 {
@@ -818,6 +826,106 @@ mod tests {
             ]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn last_user_index_skips_explicit_interjection_but_keeps_legacy_user() {
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("open", 1),
+            ConversationItem::assistant("work", vec![]),
+            ConversationItem::system_reminder(
+                "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+            ),
+            ConversationItem::interjection_user("steer"), // prompt_index None, interjection true
+        ];
+        assert_eq!(last_user_index(&items), Some(1));
+        let out = assemble_compacted_history(&items, "sum").unwrap();
+        assert!(matches!(&out[1], ConversationItem::User(u) if u.content == "open"));
+        assert!(out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::User(u) if u.content == "steer")));
+        assert!(out.iter().any(|i| matches!(
+            i,
+            ConversationItem::SystemReminder(r)
+                if r.content.starts_with("The user sent a message while you were working:")
+        )));
+
+        let legacy = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+            ConversationItem::assistant("a1", vec![]),
+            ConversationItem::user("u2"),
+            ConversationItem::assistant("a2", vec![]),
+            ConversationItem::system_reminder(
+                "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+            ),
+            ConversationItem::interjection_user("steer"),
+        ];
+        assert_eq!(last_user_index(&legacy), Some(3));
+        let out = assemble_compacted_history(&legacy, "sum").unwrap();
+        assert!(matches!(
+            &out[1],
+            ConversationItem::User(u)
+                if u.content == "u2" && !u.interjection && u.prompt_index.is_none()
+        ));
+        assert!(out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::User(u) if u.content == "steer")));
+        assert!(out.iter().any(|i| matches!(
+            i,
+            ConversationItem::SystemReminder(r)
+                if r.content.starts_with("The user sent a message while you were working:")
+        )));
+    }
+
+    fn jsonl_items(jsonl: &str) -> Vec<ConversationItem> {
+        jsonl
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with(r#"{"schema_version""#))
+            .map(|line| serde_json::from_str(line).expect("jsonl item"))
+            .collect()
+    }
+
+    #[test]
+    fn last_user_index_keeps_unindexed_user_loaded_from_schema_v1_and_v2_jsonl() {
+        let reminder = ConversationItem::system_reminder(
+            "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+        );
+        let body = [
+            serde_json::to_string(&ConversationItem::system("sys")).unwrap(),
+            r#"{"type":"user","content":"legacy-open"}"#.to_string(),
+            serde_json::to_string(&ConversationItem::assistant("work", vec![])).unwrap(),
+            serde_json::to_string(&reminder).unwrap(),
+            serde_json::to_string(&ConversationItem::interjection_user("steer")).unwrap(),
+        ]
+        .join("\n");
+        let v1_headerless = format!("{body}\n");
+        let v1_header = format!("{{\"schema_version\":1}}\n{body}\n");
+        let v2_header = format!("{{\"schema_version\":2}}\n{body}\n");
+        for jsonl in [v1_headerless, v1_header, v2_header] {
+            let items = jsonl_items(&jsonl);
+            assert_eq!(last_user_index(&items), Some(1), "{jsonl}");
+            let out = assemble_compacted_history(&items, "sum").unwrap();
+            assert!(
+                matches!(
+                    &out[1],
+                    ConversationItem::User(user)
+                        if user.content == "legacy-open"
+                            && !user.interjection
+                            && user.prompt_index.is_none()
+                ),
+                "unindexed JSONL user must remain the compact anchor: {out:?}"
+            );
+            assert!(out.iter().any(
+                |item| matches!(item, ConversationItem::User(user) if user.content == "steer")
+            ));
+            assert!(out.iter().any(|item| matches!(
+                item,
+                ConversationItem::SystemReminder(r)
+                    if r.content.starts_with("The user sent a message while you were working:")
+            )));
+        }
     }
 
     #[test]

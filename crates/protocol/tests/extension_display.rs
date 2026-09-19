@@ -53,6 +53,7 @@ fn extension_fields_roundtrip_through_jsonl() {
         prompt_index: Some(3),
         skill_invocation: Some(sample_skill_invocation()),
         created_at: None,
+        interjection: false,
     });
     let user_line = serde_json::to_string(&user).unwrap();
     assert!(user_line.contains(r#""skill_invocation""#));
@@ -130,6 +131,7 @@ fn provider_encoders_do_not_leak_extension_fields() {
                 prompt_index: Some(1),
                 skill_invocation: Some(sample_skill_invocation()),
                 created_at: None,
+                interjection: false,
             }),
             ConversationItem::assistant(
                 "",

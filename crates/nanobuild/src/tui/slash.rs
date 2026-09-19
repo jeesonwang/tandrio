@@ -164,6 +164,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/steer",
+        help: "Toggle mid-turn queue vs steer",
+        tab: "/steer ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit",
@@ -277,7 +283,8 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             "dismiss overlay; draft arms clear; empty input arms rewind",
         ),
         ("Esc Esc", "rewind or clear draft"),
-        ("Enter", "submit; insert highlighted @ mention"),
+        ("Enter", "submit; queue or steer while turn running"),
+        ("Ctrl+Enter / Ctrl+O", "steer into current turn"),
         ("Shift+Enter", "newline"),
         ("Tab", "complete slash or @ / focus scrollback"),
         ("Shift+Tab", "cycle default / accept-edits / always-approve"),
@@ -352,7 +359,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 16);
+        assert_eq!(slash_matches("/").len(), 17);
     }
 
     #[test]
@@ -364,6 +371,7 @@ mod tests {
         let model = names.iter().position(|c| *c == "/model").expect("/model");
         let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
         let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
+        let steer = names.iter().position(|c| *c == "/steer").expect("/steer");
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
             skills < copy
@@ -371,10 +379,11 @@ mod tests {
                 && status < model
                 && model < rename
                 && rename < queue
-                && queue < exit,
+                && queue < steer
+                && steer < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 17);
     }
 
     #[test]
@@ -551,6 +560,7 @@ mod tests {
                     " [title | --reset]"
                 ),
                 ("/queue", "Review queued prompts", "/queue", ""),
+                ("/steer", "Toggle mid-turn queue vs steer", "/steer ", ""),
                 ("/exit", "Quit the application", "/exit", ""),
             ]
         );
@@ -592,12 +602,16 @@ mod tests {
             .iter()
             .find(|row| row.label == "Enter")
             .expect("Enter help row");
-        assert!(
-            enter.detail.contains("submit")
-                && enter.detail.to_ascii_lowercase().contains("mention"),
-            "Enter must mention @ accept vs submit: {}",
+        assert_eq!(
+            enter.detail, "submit; queue or steer while turn running",
+            "Enter must describe queue/steer while running: {}",
             enter.detail
         );
+        let ctrl_enter = rows
+            .iter()
+            .find(|row| row.label == "Ctrl+Enter / Ctrl+O")
+            .expect("Ctrl+Enter / Ctrl+O help row");
+        assert_eq!(ctrl_enter.detail, "steer into current turn");
         let tab = rows
             .iter()
             .find(|row| row.label == "Tab")
@@ -661,6 +675,9 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.label == "/queue" && row.detail.contains("queued prompts")));
+        assert!(rows.iter().any(|row| {
+            row.label == "/steer" && row.detail.contains("Toggle mid-turn queue vs steer")
+        }));
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
@@ -729,6 +746,7 @@ mod tests {
             sample_skill("model", true, true, None, "must not collide"),
             sample_skill("rename", true, true, None, "must not collide"),
             sample_skill("queue", true, true, None, "must not collide"),
+            sample_skill("steer", true, true, None, "must not collide"),
             sample_skill("off", false, true, None, "disabled"),
             sample_skill("silent", true, false, None, "model only"),
         ];

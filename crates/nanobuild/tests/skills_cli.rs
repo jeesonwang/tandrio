@@ -10,7 +10,7 @@ use nanobuild::{
 };
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SessionCommand, SessionHandle, TurnOutcome};
+use shell::{AgentHost, FollowUpRoute, SessionCommand, SessionHandle, TurnOutcome};
 use skills::{SkillDiagnosticKind, MAX_SKILL_DEPTH};
 use tokio::time::timeout;
 
@@ -368,6 +368,7 @@ async fn reload_busy_while_turn_running() {
     handle.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: "hang".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(5), async {
@@ -455,6 +456,7 @@ async fn set_skill_enabled_busy_during_turn() {
     handle.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: "hang".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(5), async {

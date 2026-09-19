@@ -7,12 +7,12 @@ use clap::Parser;
 use nanobuild::{
     handle_clear, launch_plan, load_config, load_model_catalog, lookup_resume_path,
     resolve_resume_path, run, session_policy_from_app_config, write_config_atomic,
-    write_skills_disabled, ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot,
+    write_skills_disabled, ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot, FollowUpBehavior,
     ModelCatalogEntry, ResumeError, SkillsDisabledError,
 };
 use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
+use shell::{AgentHost, FollowUpRoute, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
@@ -683,6 +683,7 @@ fn empty_cfg() -> nanobuild::AppConfig {
 #[test]
 fn empty_config_defaults_sensitive_deny_and_write_boundary() {
     let cfg = empty_cfg();
+    assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
     assert!(!cfg.disable_default_deny);
     assert!(cfg.enforce_workspace_boundary);
     assert!(!cfg.bash_requires_sandbox);
@@ -894,6 +895,7 @@ async fn prompt_and_wait(
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

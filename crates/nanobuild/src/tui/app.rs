@@ -48,7 +48,7 @@ use super::overlays::{
     model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
     queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
     rewind as rewind_overlay, skills as skills_overlay, status as status_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, RewindState,
+    OverlayHost, OverlayLayout, RewindState, QUEUE_FOOTER_COMPACT, QUEUE_FOOTER_HINT,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -65,6 +65,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
+use crate::config::FollowUpBehavior;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
     InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
@@ -177,6 +178,7 @@ pub struct TuiView {
     cwd_disp: String,
     bypass: bool,
     accept_edits: bool,
+    steer: bool,
     queued: Vec<QueuedPromptView>,
     pub(crate) permission: Option<PermissionCardState>,
     pub(crate) overlays: OverlayHost,
@@ -286,6 +288,7 @@ impl TuiView {
             cwd_disp: String::new(),
             bypass: false,
             accept_edits: false,
+            steer: false,
             queued: Vec::new(),
             permission: None,
             overlays: OverlayHost::default(),
@@ -621,7 +624,7 @@ impl TuiView {
         } else if self.overlays.rename.is_some() {
             Some("Enter · Esc")
         } else if self.overlays.queue.is_some() {
-            Some("↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc")
+            Some(QUEUE_FOOTER_HINT)
         } else if self.mention_card_open() {
             Some("↑/↓ · Tab/Enter/→ insert · Esc")
         } else if slash_open {
@@ -1430,6 +1433,7 @@ impl TuiView {
             self.bypass,
             self.accept_edits,
             self.queued.len(),
+            self.steer,
         );
         if let Some(hint) = self.footer_context_hint(slash_open) {
             footer = format!("{hint} · {footer}");
@@ -1438,7 +1442,7 @@ impl TuiView {
         }
         if UnicodeWidthStr::width(footer.as_str()) > width {
             let compact = if self.overlays.queue.is_some() {
-                "Enter send · Esc close · ↑↓ · j/k · e · d"
+                QUEUE_FOOTER_COMPACT
             } else if self.permission.is_some() {
                 "Esc cancel · y/a/w allow"
             } else if self.overlays.delete.is_some() {
@@ -2621,6 +2625,9 @@ impl TuiView {
         if self.apply_readline_key(&key) {
             return None;
         }
+        if ctrl_char(&key, 'o') {
+            return self.steer_submit_from_composer();
+        }
         match key.code {
             KeyCode::Enter
                 if key
@@ -2629,6 +2636,9 @@ impl TuiView {
             {
                 self.input.insert('\n');
                 None
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.steer_submit_from_composer()
             }
             KeyCode::Enter if self.replace_pending => {
                 self.toast("session operation in progress", Duration::from_secs(2));
@@ -2681,6 +2691,17 @@ impl TuiView {
             }
             _ => None,
         }
+    }
+
+    fn steer_submit_from_composer(&mut self) -> Option<InputEvent> {
+        if self.slash_card_open() || self.mention_card_open() {
+            return None;
+        }
+        if self.replace_pending {
+            self.toast("session operation in progress", Duration::from_secs(2));
+            return None;
+        }
+        Some(InputEvent::SteerSubmit)
     }
 
     fn apply_readline_key(&mut self, key: &KeyEvent) -> bool {
@@ -3262,6 +3283,11 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
+        self.steer = behavior == FollowUpBehavior::Steer;
+        self.dirty = true;
+    }
+
     fn set_cancelling(&mut self) {
         self.turn_status.set_cancelling(Instant::now());
         self.dirty = true;
@@ -3368,6 +3394,14 @@ impl SessionView for TuiView {
         self.focus = Focus::Input;
         self.sync_mention_list();
         self.dirty = true;
+    }
+
+    fn take_input(&mut self) -> Option<String> {
+        self.cancel_esc_arm();
+        let text = self.input.submit();
+        self.sync_mention_list();
+        self.dirty = true;
+        text
     }
 
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
@@ -6643,6 +6677,18 @@ mod tests {
     }
 
     #[test]
+    fn permission_ctrl_enter_does_not_confirm() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", "echo")));
+        assert!(
+            v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL))
+                .is_none(),
+            "permission Ctrl+Enter must be a noop, not confirm"
+        );
+        assert!(v.permission.is_some());
+    }
+
+    #[test]
     fn ctrl_z_undoes_typed_text() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.handle_crossterm(key('a'));
@@ -8279,6 +8325,38 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_enter_while_running_is_steer_submit() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![],
+        });
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key('i'));
+        assert!(
+            matches!(
+                v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+                Some(InputEvent::SteerSubmit)
+            ),
+            "composer Ctrl+Enter while a turn is running must emit SteerSubmit"
+        );
+    }
+
+    #[test]
+    fn ctrl_o_is_steer_submit() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('h'));
+        v.handle_crossterm(key('i'));
+        assert!(
+            matches!(
+                v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+                Some(InputEvent::SteerSubmit)
+            ),
+            "composer Ctrl+O must emit SteerSubmit"
+        );
+    }
+
+    #[test]
     fn rename_overlay_empty_enter_does_not_append() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
@@ -8541,6 +8619,8 @@ mod tests {
             preview: "hello".into(),
             text: "hello\nworld".into(),
             kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
         };
         v.set_queue(&PromptQueueView {
             running_prompt_id: Some("r1".into()),
@@ -8555,6 +8635,8 @@ mod tests {
             preview: text.into(),
             text: text.into(),
             kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
         }
     }
 
@@ -8586,7 +8668,7 @@ mod tests {
         let _ = v.draw();
         assert!(buffer_has(&v, "Queue"), "{}", v.test_backend());
         assert!(buffer_has(&v, "alpha"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "j/k reorder"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Ctrl+Enter steer"), "{}", v.test_backend());
     }
 
     #[test]
@@ -8748,6 +8830,62 @@ mod tests {
             Some(InputEvent::QueueSendNow(ref id)) if id == "b"
         ));
         assert!(v.overlays.queue.is_none(), "Enter send-now closes the pane");
+    }
+
+    #[test]
+    fn queue_pane_ctrl_enter_is_queue_steer_not_send_now() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        let event = v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            matches!(event, Some(InputEvent::QueueSteer(ref id)) if id == "b"),
+            "queue pane Ctrl+Enter must steer the selected row, not Send now: {event:?}"
+        );
+        assert!(
+            !matches!(event, Some(InputEvent::QueueSendNow(_))),
+            "queue pane Ctrl+Enter must not emit Send now"
+        );
+        assert!(
+            v.overlays.queue.is_some(),
+            "Ctrl+Enter steer must not close the pane like Send now"
+        );
+    }
+
+    #[test]
+    fn queue_pane_ctrl_o_is_queue_steer() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(
+            matches!(
+                v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+                Some(InputEvent::QueueSteer(ref id)) if id == "b"
+            ),
+            "queue pane Ctrl+O must steer the selected row"
+        );
+        assert!(
+            v.overlays.queue.is_some(),
+            "Ctrl+O steer must keep the pane open"
+        );
+    }
+
+    #[test]
+    fn queue_pane_bare_enter_still_send_now() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueSendNow(ref id)) if id == "b"
+        ));
+        assert!(
+            v.overlays.queue.is_none(),
+            "bare Enter remains Send now and closes the pane"
+        );
     }
 
     #[test]
@@ -16809,6 +16947,7 @@ Untracked files:
                 body_truncated: false,
             }),
             created_at: None,
+            interjection: false,
         })]);
         assert!(v.selection.is_none(), "rewind/replace must clear focus");
         assert!(v.anchor.is_none());

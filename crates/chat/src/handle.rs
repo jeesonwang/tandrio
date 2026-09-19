@@ -220,6 +220,14 @@ impl ChatStateHandle {
         self.push(item).await
     }
 
+    pub async fn push_items_batch(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PushBatch { items, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn push_assistant(&self, item: AssistantItem) -> ChatResult<()> {
         self.push(ConversationItem::Assistant(item)).await
     }
@@ -1017,5 +1025,200 @@ mod tests {
             .unwrap();
         assert_eq!(chat_request.ledger.authoritative_total, Some(42));
         assert_eq!(chat_request.request.model, "m");
+    }
+
+    fn conversation_items_on_disk(path: &std::path::Path) -> Vec<ConversationItem> {
+        let text = std::fs::read_to_string(path).unwrap();
+        text.lines()
+            .filter(|line| !line.is_empty() && !line.starts_with(r#"{"schema_version""#))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn push_items_batch_commits_file_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let before = chat.items().await.unwrap();
+        chat.push_items_batch(vec![
+            ConversationItem::system_reminder("The user sent a message while you were working:"),
+            ConversationItem::interjection_user("steer-me"),
+        ])
+        .await
+        .unwrap();
+        let items = chat.items().await.unwrap();
+        assert_eq!(items.len(), before.len() + 2);
+        assert!(matches!(
+            &items[items.len() - 2],
+            ConversationItem::SystemReminder(reminder)
+                if reminder.content.contains("The user sent a message while you were working:")
+        ));
+        match &items[items.len() - 1] {
+            ConversationItem::User(user) => {
+                assert_eq!(user.content, "steer-me");
+                assert_eq!(user.prompt_index, None);
+                assert!(user.interjection);
+            }
+            other => panic!("{other:?}"),
+        }
+        let disk = conversation_items_on_disk(&path);
+        assert_eq!(disk.len(), items.len());
+        assert!(matches!(
+            disk.last(),
+            Some(ConversationItem::User(user))
+                if user.content == "steer-me" && user.interjection
+        ));
+    }
+
+    #[tokio::test]
+    async fn push_items_batch_rewrite_failure_exposes_neither_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("keep".into()).await.unwrap();
+        let before_items = chat.items().await.unwrap();
+        let before_disk = std::fs::read(&path).unwrap();
+        persist::fault::fail_atomic_replace_for(path.clone());
+        let err = chat
+            .push_items_batch(vec![
+                ConversationItem::system_reminder(
+                    "The user sent a message while you were working:",
+                ),
+                ConversationItem::interjection_user("orphan"),
+            ])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected atomic replace failure"),
+            "{err}"
+        );
+        let after_items = chat.items().await.unwrap();
+        assert_eq!(after_items, before_items);
+        assert!(!after_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(reminder)
+                if reminder.content.contains("The user sent a message while you were working:")
+        )));
+        assert!(!after_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "orphan"
+        )));
+        assert_eq!(std::fs::read(&path).unwrap(), before_disk);
+        let disk_text = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk_text.contains("orphan"));
+        assert!(!disk_text.contains("The user sent a message while you were working:"));
+    }
+
+    #[tokio::test]
+    async fn push_items_batch_post_commit_reopen_failure_keeps_memory_and_disk_aligned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("keep".into()).await.unwrap();
+        persist::fault::fail_reopen_after_rewrite_for(path.clone());
+        chat.push_items_batch(vec![
+            ConversationItem::system_reminder("The user sent a message while you were working:"),
+            ConversationItem::interjection_user("steer-me"),
+        ])
+        .await
+        .unwrap();
+        let items = chat.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-me" && user.interjection
+        )));
+        let disk = conversation_items_on_disk(&path);
+        assert!(disk.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-me" && user.interjection
+        )));
+        chat.push_user_message("after".into()).await.unwrap();
+        let disk = conversation_items_on_disk(&path);
+        assert!(
+            disk.iter().any(|item| matches!(
+                item,
+                ConversationItem::User(user) if user.content == "after"
+            )),
+            "post-commit reopen recovery must append to the current JSONL, got {disk:?}"
+        );
+        assert!(disk.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-me"
+        )));
+    }
+
+    #[tokio::test]
+    async fn injected_writer_rejects_atomic_batch_before_writing() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+
+        use tokio::io::AsyncWrite;
+
+        struct RecordingWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl AsyncWrite for RecordingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.buf
+                    .lock()
+                    .expect("recording writer")
+                    .extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let chat = ChatStateHandle::spawn_with_writer(
+            std::path::PathBuf::from("/tmp/unused-batch.jsonl"),
+            RecordingWriter {
+                buf: written.clone(),
+            },
+            "sys".into(),
+        )
+        .await
+        .unwrap();
+        let before_len = written.lock().expect("recording writer").len();
+        let before_items = chat.items().await.unwrap();
+        let err = chat
+            .push_items_batch(vec![
+                ConversationItem::system_reminder("reminder"),
+                ConversationItem::interjection_user("steer-me"),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::ChatError::AtomicBatchUnsupported));
+        assert_eq!(
+            written.lock().expect("recording writer").len(),
+            before_len,
+            "atomic batch must not write any bytes to an injected writer"
+        );
+        assert_eq!(chat.items().await.unwrap(), before_items);
     }
 }

@@ -30,10 +30,78 @@ pub enum TurnRequest {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnKey {
+    pub prompt_id: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowUpRoute {
+    Queue,
+    SteerCurrent { expected_target: TurnKey },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerPayload {
+    pub prompt_id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerLease {
+    pub lease_id: u64,
+    pub target: TurnKey,
+    pub items: Vec<SteerPayload>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerResolveReason {
+    Completed,
+    Cancelled,
+    PersistenceError,
+    WorkerDropped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingTurnTransition {
+    Shutdown,
+    Delete,
+    Cancel { drop_queue: bool },
+    QueueSendNow { prompt_id: String },
+    TerminalError,
+    Finish,
+}
+
+impl PendingTurnTransition {
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Shutdown | Self::Delete => 0,
+            Self::Cancel { drop_queue: true } => 1,
+            Self::QueueSendNow { .. } => 2,
+            Self::Cancel { drop_queue: false } => 3,
+            Self::TerminalError => 4,
+            Self::Finish => 5,
+        }
+    }
+}
+
+pub fn merge_pending_transition(
+    current: Option<PendingTurnTransition>,
+    incoming: PendingTurnTransition,
+) -> PendingTurnTransition {
+    match current {
+        None => incoming,
+        Some(existing) if incoming.priority() < existing.priority() => incoming,
+        Some(existing) => existing,
+    }
+}
+
 pub enum SessionCommand {
     Prompt {
         prompt_id: String,
         text: String,
+        route: FollowUpRoute,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
     SkillPrompt {
@@ -60,6 +128,19 @@ pub enum SessionCommand {
     },
     QueueSendNow {
         prompt_id: String,
+    },
+    QueueSteer {
+        prompt_id: String,
+        expected_target: TurnKey,
+    },
+    LeasePendingSteers {
+        target: TurnKey,
+        respond_to: oneshot::Sender<Option<SteerLease>>,
+    },
+    ResolveSteerLease {
+        lease_id: u64,
+        persisted_prompt_ids: Vec<String>,
+        reason: SteerResolveReason,
     },
     Compact {
         focus: Option<String>,
@@ -154,4 +235,5 @@ pub enum TurnOutcome {
     Error { message: String },
     StationarityEnded,
     MaxTurnsReached { limit: u32 },
+    Steered { target_prompt_id: String },
 }

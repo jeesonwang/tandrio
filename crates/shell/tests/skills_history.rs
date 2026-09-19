@@ -15,7 +15,8 @@ use protocol::{
 };
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    session_event_channel, AgentHost, SessionCommand, SessionWiring, TurnCtx, TurnOutcome,
+    session_event_channel, AgentHost, FollowUpRoute, SessionCommand, SessionWiring, TurnCtx,
+    TurnOutcome,
 };
 use skills::{discover, DiscoveryRoots, SkillCatalog, SkillsConfig};
 use tokio::sync::oneshot;
@@ -127,6 +128,8 @@ async fn loader_ctx(
         compact: shell::CompactPolicy::new(),
         cwd,
         extensions: shell::ExtensionOps::disabled(),
+        cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+        inject_pause: shell::TurnCtx::idle_inject_pause(),
     };
     (ctx, chat, session_path, rx)
 }
@@ -233,6 +236,7 @@ async fn prompt_and_wait(
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)
@@ -485,6 +489,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         prompt_index: Some(1),
         skill_invocation: Some(sample_invocation()),
         created_at: None,
+        interjection: false,
     });
     chat.push_item(user.clone()).await.unwrap();
     chat.push_assistant(AssistantItem {
@@ -585,6 +590,7 @@ async fn user_slash_keeps_full_content_and_uses_saved_snapshot() {
         prompt_index: Some(1),
         skill_invocation: Some(sample_invocation()),
         created_at: None,
+        interjection: false,
     }))
     .await
     .unwrap();

@@ -24,6 +24,10 @@ pub(crate) enum ChatCommand {
         item: ConversationItem,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    PushBatch {
+        items: Vec<ConversationItem>,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     BuildRequest {
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,

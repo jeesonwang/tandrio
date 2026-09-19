@@ -7,11 +7,13 @@ pub use host::{AgentHost, HostError, SessionWiring};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
-    session_event_channel, CompactPolicy, ExtensionOperationKind, ExtensionOps,
-    ExtensionServerStatus, ExtensionSnapshot, QueuedKind, QueuedPromptView, RewindReport,
+    interjection_reminder, merge_pending_transition, session_event_channel, CompactPolicy,
+    ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute,
+    InjectTestPause, PendingTurnTransition, QueuedKind, QueuedPromptView, RewindReport,
     RewindState, RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionEventSender, SessionHandle, SessionOperation, SharedSamplerEvents, SubmittedOperation,
-    SubmittedSkill, SubscribeError, TurnCtx, TurnOutcome, TurnPreparation, TurnRequest,
-    SUMMARY_BUDGET_RESERVE_TOKENS,
+    SessionEventSender, SessionHandle, SessionOperation, SharedSamplerEvents, SteerLease,
+    SteerPayload, SteerResolveReason, SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx,
+    TurnKey, TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE,
+    SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};

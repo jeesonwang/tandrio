@@ -439,15 +439,16 @@ pub(crate) async fn write_jsonl_file_atomic(
     };
     let result = async {
         write_jsonl_file(&tmp, items).await?;
-        #[cfg(test)]
         if fault::take_fail_atomic_replace(path) {
             return Err(ChatError::PersistenceFailed(
                 "injected atomic replace failure".into(),
             ));
         }
         tokio::fs::rename(&tmp, path).await?;
-        tighten_file_mode(path)?;
-        sync_parent_dir(path)?;
+        // Rename is the commit point. Mode/dir-sync failures must not look
+        // like an uncommitted write: the destination already has the new bytes.
+        let _ = tighten_file_mode(path);
+        let _ = sync_parent_dir(path);
         Ok(())
     }
     .await;
@@ -491,7 +492,6 @@ pub(crate) fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Resul
         file.flush()?;
         file.sync_all()?;
         tighten_file_mode(&tmp)?;
-        #[cfg(test)]
         if fault::take_fail_atomic_replace(path) {
             return Err(io::Error::other("injected atomic replace failure"));
         }
@@ -519,25 +519,51 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     dir.sync_all()
 }
 
-#[cfg(test)]
-pub(crate) mod fault {
+pub mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    static FAIL_ATOMIC_REPLACE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn fail_atomic_replace_for(path: PathBuf) {
-        FAIL_ATOMIC_REPLACE
+        fail_atomic_replace_after(path, 0);
+    }
+
+    pub fn fail_reopen_after_rewrite_for(path: PathBuf) {
+        FAIL_REOPEN_AFTER_REWRITE
             .lock()
             .expect("persist fault")
             .push(path);
     }
 
-    pub fn take_fail_atomic_replace(path: &Path) -> bool {
-        let mut pending = FAIL_ATOMIC_REPLACE.lock().expect("persist fault");
+    pub fn take_fail_reopen_after_rewrite(path: &Path) -> bool {
+        let mut pending = FAIL_REOPEN_AFTER_REWRITE.lock().expect("persist fault");
         if let Some(index) = pending.iter().position(|candidate| candidate == path) {
             pending.remove(index);
             true
+        } else {
+            false
+        }
+    }
+
+    pub fn fail_atomic_replace_after(path: PathBuf, skip: usize) {
+        FAIL_ATOMIC_REPLACE
+            .lock()
+            .expect("persist fault")
+            .push((path, skip));
+    }
+
+    pub fn take_fail_atomic_replace(path: &Path) -> bool {
+        let mut pending = FAIL_ATOMIC_REPLACE.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|(candidate, _)| candidate == path) {
+            if pending[index].1 == 0 {
+                pending.remove(index);
+                true
+            } else {
+                pending[index].1 -= 1;
+                false
+            }
         } else {
             false
         }
