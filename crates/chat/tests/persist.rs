@@ -1,4 +1,6 @@
-use chat::{create_session_file, cwd_hash, ChatStateHandle};
+use chat::{
+    assemble_compacted_history, create_session_file, cwd_hash, last_user_index, ChatStateHandle,
+};
 use protocol::conversation::messages::encode_messages;
 use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
@@ -517,4 +519,60 @@ async fn different_provider_scope_skips_opaque_but_keeps_history() {
     assert!(!rendered.contains("secret-enc"));
     assert!(rendered.contains("hi"));
     assert!(rendered.contains("done"));
+}
+
+async fn load_unindexed_user_jsonl(header: Option<u32>) -> Vec<ConversationItem> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let reminder = ConversationItem::system_reminder(
+        "The user sent a message while you were working:\n\nMake sure to complete any unfinished tasks from previous turns.",
+    );
+    let mut body = String::new();
+    if let Some(version) = header {
+        body.push_str(&format!("{{\"schema_version\":{version}}}\n"));
+    }
+    body.push_str(&serde_json::to_string(&ConversationItem::system("sys")).unwrap());
+    body.push('\n');
+    body.push_str(r#"{"type":"user","content":"legacy-open"}"#);
+    body.push('\n');
+    body.push_str(&serde_json::to_string(&ConversationItem::assistant("work", vec![])).unwrap());
+    body.push('\n');
+    body.push_str(&serde_json::to_string(&reminder).unwrap());
+    body.push('\n');
+    body.push_str(&serde_json::to_string(&ConversationItem::interjection_user("steer")).unwrap());
+    body.push('\n');
+    std::fs::write(&path, body).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    chat.items().await.unwrap()
+}
+
+#[tokio::test]
+async fn load_schema_v1_and_v2_jsonl_keeps_unindexed_user_as_compact_anchor() {
+    for header in [None, Some(1), Some(2)] {
+        let items = load_unindexed_user_jsonl(header).await;
+        assert!(
+            items.iter().all(|item| match item {
+                ConversationItem::User(user) if user.content == "legacy-open" => {
+                    !user.interjection && user.prompt_index.is_none()
+                }
+                _ => true,
+            }),
+            "load must not index the legacy user: {items:?}"
+        );
+        assert_eq!(last_user_index(&items), Some(1), "header={header:?}");
+        let out = assemble_compacted_history(&items, "sum").unwrap();
+        assert!(
+            matches!(
+                &out[1],
+                ConversationItem::User(user)
+                    if user.content == "legacy-open"
+                        && !user.interjection
+                        && user.prompt_index.is_none()
+            ),
+            "compact before a new indexed prompt must keep the loaded user: {out:?}"
+        );
+        assert!(out
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(user) if user.content == "steer")));
+    }
 }

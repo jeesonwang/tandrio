@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::io::AsyncWrite;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
@@ -12,7 +15,7 @@ use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ConversationResponse,
-    InvocationOutcome, ProviderScope, ToolCall, ToolChoice,
+    InvocationOutcome, ProviderScope, ReasoningItem, ToolCall, ToolChoice, MAX_PROVIDER_ITEM_BYTES,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
@@ -891,6 +894,59 @@ async fn spawn_session_with_chat(
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat)
+}
+
+struct FailAfterNWriter {
+    remaining_ok: usize,
+}
+
+impl AsyncWrite for FailAfterNWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.remaining_ok == 0 {
+            return Poll::Ready(Err(std::io::Error::other("injected write failure")));
+        }
+        self.remaining_ok -= 1;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.remaining_ok == 0 {
+            return Poll::Ready(Err(std::io::Error::other("injected flush failure")));
+        }
+        self.remaining_ok -= 1;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn spawn_session_with_injected_writer(
+    scripts: Vec<ScriptedResponse>,
+    writer: FailAfterNWriter,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn_with_writer(cwd.join("session.jsonl"), writer, "sys".into())
         .await
         .unwrap();
     let (sampler, probe) = scripted_handle(scripts);
@@ -2961,6 +3017,107 @@ fn has_interjection_reminder(items: &[ConversationItem]) -> bool {
     ))
 }
 
+fn assert_steer_absent_from_turn(probe: &ScriptedProbe, turn_text: &str, steer_text: &str) {
+    let requests: Vec<_> = probe
+        .captured_requests()
+        .into_iter()
+        .filter(|request| request_has_text(request, turn_text))
+        .collect();
+    assert!(
+        !requests.is_empty(),
+        "{turn_text:?} must sample as a new turn"
+    );
+    assert!(
+        requests.iter().all(|request| {
+            !request_has_text(request, steer_text) && !has_interjection_reminder(&request.items)
+        }),
+        "steer {steer_text:?} must be absent from {turn_text:?}'s first sample: {requests:?}"
+    );
+}
+
+fn oversized_provider_state_completed() -> SamplingEvent {
+    SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::with_items(vec![ConversationItem::Reasoning(
+            ReasoningItem {
+                scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+                text: Some("visible".into()),
+                encrypted: Some("x".repeat(MAX_PROVIDER_ITEM_BYTES + 1)),
+                id: Some("r-oversize".into()),
+                raw: None,
+            },
+        )]),
+    }
+}
+
+async fn assert_terminal_error_downgrades_steer(
+    h: SessionHandle,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    a_rx: oneshot::Receiver<TurnOutcome>,
+    error_needle: &str,
+) {
+    let mut ev = h.subscribe().unwrap();
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "keep-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key,
+        },
+    );
+    let w_rx = send_prompt(&h, "W", "wait", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "W"
+            && !queued[1].inject
+    })
+    .await;
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    match &a_outcome {
+        TurnOutcome::Error { message } => {
+            assert!(
+                message.contains(error_needle),
+                "expected {error_needle:?} in {a_outcome:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("S")
+            && queued
+                .iter()
+                .any(|row| row.prompt_id == "W" && !row.inject && !row.leased)
+            && queued.iter().all(|row| !row.inject && !row.leased)
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("S"));
+    assert_eq!(queued[0].prompt_id, "W");
+    assert!(!queued[0].inject && !queued[0].leased);
+    let s_outcome = timeout(Duration::from_secs(5), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-s".into()
+        }
+    );
+    drop(w_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
 #[tokio::test]
 async fn queue_steer_binds_to_running_turn_without_starting() {
     let started = Arc::new(Notify::new());
@@ -3376,6 +3533,7 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
             .all(|request| !request_has_text(request, "late-steer")),
         "S must not be injected into A or B: {requests:?}"
     );
+    assert_steer_absent_from_turn(&probe, "next", "late-steer");
     drop(b_rx);
     h.send(SessionCommand::Shutdown);
 }
@@ -3385,7 +3543,7 @@ async fn stale_expected_target_never_rebinds_to_next_turn() {
     let started_a = Arc::new(Notify::new());
     let release_a = Arc::new(Notify::new());
     let started_b = Arc::new(Notify::new());
-    let (h, _, _) = spawn_session(vec![
+    let (h, probe, _) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: started_a.clone(),
             release: release_a.clone(),
@@ -3456,6 +3614,7 @@ async fn stale_expected_target_never_rebinds_to_next_turn() {
         s_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
+    assert_steer_absent_from_turn(&probe, "next", "stale-steer");
     drop(b_rx);
     h.send(SessionCommand::Shutdown);
 }
@@ -3557,8 +3716,48 @@ async fn terminal_error_preserves_targeted_steer_as_waiting() {
         completed_text("from-s"),
     ])
     .await;
-    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
+    assert_terminal_error_downgrades_steer(h, started, release, a_rx, "provider exploded").await;
+}
 
+#[tokio::test]
+async fn terminal_error_provider_state_preserves_targeted_steer_as_waiting() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![oversized_provider_state_completed()],
+        },
+        completed_text("from-s"),
+    ])
+    .await;
+    let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
+    assert_terminal_error_downgrades_steer(h, started, release, a_rx, "provider item too large")
+        .await;
+}
+
+#[tokio::test]
+async fn terminal_error_tool_stop_preserves_targeted_steer_as_waiting() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session_with_injected_writer(
+        vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                ),
+            }],
+        }],
+        FailAfterNWriter { remaining_ok: 6 },
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
     let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -3572,11 +3771,15 @@ async fn terminal_error_preserves_targeted_steer_as_waiting() {
             expected_target: a_key,
         },
     );
+    let w_rx = send_prompt(&h, "W", "wait", FollowUpRoute::Queue);
     wait_queue_snapshot(&mut ev, |_, queued| {
-        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+        queued.len() == 2
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "W"
+            && !queued[1].inject
     })
     .await;
-
     release.notify_one();
     let a_outcome = timeout(Duration::from_secs(5), a_rx)
         .await
@@ -3584,20 +3787,35 @@ async fn terminal_error_preserves_targeted_steer_as_waiting() {
         .unwrap();
     match &a_outcome {
         TurnOutcome::Error { message } => {
-            assert!(message.contains("provider exploded"), "{a_outcome:?}");
+            assert!(message.contains("injected"), "{a_outcome:?}");
         }
         other => panic!("{other:?}"),
     }
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        queued.iter().all(|row| !row.inject && !row.leased)
+            && ((running.as_deref() == Some("S") && queued.iter().any(|row| row.prompt_id == "W"))
+                || queued
+                    .windows(2)
+                    .any(|pair| pair[0].prompt_id == "S" && pair[1].prompt_id == "W"))
+    })
+    .await;
+    assert!(
+        running.as_deref() == Some("S") || queued.iter().any(|row| row.prompt_id == "S"),
+        "S must keep its deque slot after tool-stop error, running={running:?} queued={queued:?}"
+    );
+    assert!(
+        queued.iter().any(|row| row.prompt_id == "W") || running.as_deref() == Some("W"),
+        "W must remain after S: running={running:?} queued={queued:?}"
+    );
     let s_outcome = timeout(Duration::from_secs(5), s_rx)
         .await
         .expect("S oneshot timed out")
         .unwrap();
-    assert_eq!(
-        s_outcome,
-        TurnOutcome::Completed {
-            final_text: "from-s".into()
-        }
+    assert!(
+        !matches!(s_outcome, TurnOutcome::Steered { .. }),
+        "tool-stop must not consume S as Steered: {s_outcome:?}"
     );
+    drop(w_rx);
     h.send(SessionCommand::Shutdown);
 }
 
@@ -4649,6 +4867,135 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
     let items = chat.items().await.unwrap();
     assert!(find_user(&items, "steer-me").is_some());
     wait_queue_snapshot(&mut ev, |_, queued| queued.is_empty()).await;
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_after_batch_commit_before_resolve_keeps_steered_once() {
+    let after_persist = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let started_w = Arc::new(Notify::new());
+    let release_w = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: release_a.clone(),
+            events: vec![completed_event("draft")],
+        },
+        ScriptedResponse::Gated {
+            started: started_w.clone(),
+            release: release_w.clone(),
+            events: vec![completed_event("from-w")],
+        },
+    ])
+    .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        after_empty_lease: None,
+        resume: resume.clone(),
+    }));
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S"
+            && queued[1].inject
+    })
+    .await;
+    release_a.notify_one();
+    timeout(Duration::from_secs(2), after_persist.notified())
+        .await
+        .expect("batch should persist before resolve");
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    wait_queue_full(&mut ev, |_, running_key, queued| {
+        running_key.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S"
+            && queued[1].leased
+    })
+    .await;
+    resume.notify_one();
+    let s_outcome = timeout(Duration::from_secs(5), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), started_w.notified())
+        .await
+        .expect("W should start after send-now");
+    let w_requests: Vec<_> = probe
+        .captured_requests()
+        .into_iter()
+        .filter(|request| request_has_text(request, "send-now"))
+        .collect();
+    assert!(!w_requests.is_empty(), "W must sample as a new turn");
+    assert!(
+        w_requests.iter().any(|request| {
+            request.items.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::User(user)
+                        if user.content == "steer-me" && user.interjection
+                )
+            })
+        }),
+        "persisted S must remain in history for W: {w_requests:?}"
+    );
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "W")
+            && queued.iter().all(|row| row.prompt_id != "S")
+    })
+    .await;
+    assert!(
+        queued.iter().all(|row| row.prompt_id != "S"),
+        "persisted S must not be requeued: {queued:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(find_user(&items, "steer-me").is_some());
+    let disk = jsonl_conversation_items(&h.session_path());
+    assert!(find_user(&disk, "steer-me").is_some());
+    release_w.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), w_rx)
+            .await
+            .expect("W oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-w".into()
+        }
+    );
     h.send(SessionCommand::Shutdown);
 }
 

@@ -1084,7 +1084,7 @@ mod tests {
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/help")
         );
-        box_.select_slash(15);
+        box_.select_slash(16);
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/exit")
