@@ -63,6 +63,10 @@ pub struct SkillInvocationDisplay {
     pub body_truncated: bool,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserItem {
     pub content: String,
@@ -74,6 +78,8 @@ pub struct UserItem {
     pub skill_invocation: Option<SkillInvocationDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interjection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -530,6 +536,7 @@ impl ConversationItem {
             prompt_index: None,
             skill_invocation: None,
             created_at: None,
+            interjection: false,
         })
     }
     pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
@@ -539,6 +546,17 @@ impl ConversationItem {
             prompt_index: Some(prompt_index),
             skill_invocation: None,
             created_at: None,
+            interjection: false,
+        })
+    }
+    pub fn interjection_user(content: impl Into<String>) -> Self {
+        Self::User(UserItem {
+            content: content.into(),
+            images: Vec::new(),
+            prompt_index: None,
+            skill_invocation: None,
+            created_at: None,
+            interjection: true,
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -958,8 +976,36 @@ mod tests {
         let line = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
         assert!(!line.contains("images"));
         assert!(!line.contains("prompt_index"));
+        assert!(
+            !line.contains("interjection"),
+            "false interjection must be omitted: {line}"
+        );
         match legacy {
-            ConversationItem::User(u) => assert_eq!(u.prompt_index, None),
+            ConversationItem::User(u) => {
+                assert_eq!(u.prompt_index, None);
+                assert!(!u.interjection);
+            }
+            other => panic!("{other:?}"),
+        }
+        let steered = ConversationItem::interjection_user("steer");
+        let steered_line = serde_json::to_string(&steered).unwrap();
+        assert!(
+            steered_line.contains(r#""interjection":true"#),
+            "{steered_line}"
+        );
+        let steered_back: ConversationItem = serde_json::from_str(&steered_line).unwrap();
+        match steered_back {
+            ConversationItem::User(u) => {
+                assert!(u.interjection);
+                assert_eq!(u.content, "steer");
+                assert_eq!(u.prompt_index, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        let explicit: ConversationItem =
+            serde_json::from_str(r#"{"type":"user","content":"x","interjection":true}"#).unwrap();
+        match explicit {
+            ConversationItem::User(u) => assert!(u.interjection),
             other => panic!("{other:?}"),
         }
     }

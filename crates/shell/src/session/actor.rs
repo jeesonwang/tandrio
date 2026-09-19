@@ -410,6 +410,7 @@ impl SessionActor {
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             prompt_id.clone(),
+            key.clone(),
             request,
             cancel.clone(),
             self.finished_tx.clone(),
@@ -737,8 +738,11 @@ impl SessionActor {
             }
         }
         self.turn_ctx.bridge.kill_foreground_bash();
-        run.worker_abort.abort();
-        run.supervisor_join.abort();
+        let defer_abort = self.active_leases.values().any(|target| *target == run.key);
+        if !defer_abort {
+            run.worker_abort.abort();
+            run.supervisor_join.abort();
+        }
         let _ = run.supervisor_join.await;
         let outcome = TurnOutcome::Error {
             message: "session shut down".into(),

@@ -12,16 +12,17 @@ use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
     ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ConversationResponse,
-    ProviderScope, ToolCall, ToolChoice,
+    InvocationOutcome, ProviderScope, ToolCall, ToolChoice,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
     ScriptedResponse,
 };
 use shell::{
-    merge_pending_transition, AgentHost, FollowUpRoute, PendingTurnTransition, QueuedKind,
-    QueuedPromptView, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionWiring, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation,
+    lock_inject_test_pause, merge_pending_transition, set_inject_test_pause, AgentHost,
+    FollowUpRoute, InjectTestPause, PendingTurnTransition, QueuedKind, QueuedPromptView,
+    RewindReport, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring,
+    SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, INTERJECTION_NOTE,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -2923,6 +2924,43 @@ fn resolve_lease(
     });
 }
 
+fn item_has_text(item: &ConversationItem, needle: &str) -> bool {
+    match item {
+        ConversationItem::User(user) => user.content.contains(needle),
+        ConversationItem::SystemReminder(reminder) => reminder.content.contains(needle),
+        ConversationItem::Assistant(assistant) => assistant.content.contains(needle),
+        ConversationItem::System(system) => system.content.contains(needle),
+        ConversationItem::ToolResult(result) => result.content.contains(needle),
+        _ => false,
+    }
+}
+
+fn request_has_text(request: &ConversationRequest, needle: &str) -> bool {
+    request.items.iter().any(|item| item_has_text(item, needle))
+}
+
+fn find_user<'a>(items: &'a [ConversationItem], content: &str) -> Option<&'a protocol::UserItem> {
+    items.iter().find_map(|item| match item {
+        ConversationItem::User(user) if user.content == content => Some(user),
+        _ => None,
+    })
+}
+
+fn jsonl_conversation_items(path: &std::path::Path) -> Vec<ConversationItem> {
+    let text = std::fs::read_to_string(path).unwrap();
+    text.lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(r#"{"schema_version""#))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn has_interjection_reminder(items: &[ConversationItem]) -> bool {
+    items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content.starts_with(INTERJECTION_NOTE)
+    ))
+}
+
 #[tokio::test]
 async fn queue_steer_binds_to_running_turn_without_starting() {
     let started = Arc::new(Notify::new());
@@ -3726,6 +3764,777 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
         Vec::new(),
         SteerResolveReason::Cancelled,
     );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn steer_injects_after_tool_batch_not_during_sample() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session_with(
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "",
+                        vec![tool_call("c1", "bash", r#"{"command":"true"}"#)],
+                    ),
+                }],
+            },
+            completed_text("after-steer"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let first = probe.captured_requests();
+    assert_eq!(first.len(), 1);
+    assert!(
+        !request_has_text(&first[0], "steer-me"),
+        "first sample must not include the steer"
+    );
+
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 1
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+    })
+    .await;
+
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "after-steer".into()
+        }
+    );
+    let s_outcome = timeout(Duration::from_secs(2), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+
+    let requests = probe.captured_requests();
+    assert!(
+        requests.len() >= 2,
+        "expected a second sample after inject, got {}",
+        requests.len()
+    );
+    let second = &requests[1];
+    assert!(
+        has_interjection_reminder(&second.items),
+        "second sample must include the interjection reminder: {:?}",
+        second.items
+    );
+    let steer_user = find_user(&second.items, "steer-me").expect("User steer-me");
+    assert_eq!(steer_user.prompt_index, None);
+    assert!(steer_user.interjection);
+
+    while let Ok(Some(event)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        if let SessionEvent::TurnEnded { prompt_id, .. } = &event {
+            assert_ne!(prompt_id, "S", "S must not TurnEnded");
+        }
+    }
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn steer_before_completed_continues_turn() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("draft")],
+        },
+        completed_text("done"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), s_rx)
+            .await
+            .expect("S oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2, "must sample a second time after inject");
+    assert!(find_user(&requests[1].items, "steer-me").is_some());
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn stationarity_hard_stop_injects_first() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session_with(
+        vec![
+            bash_true("c1", "true"),
+            bash_true("c2", "true"),
+            bash_true("c3", "true"),
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "",
+                        vec![tool_call("c4", "bash", r#"{"command":"true"}"#)],
+                    ),
+                }],
+            },
+            completed_text("stopped"),
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "loop", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("fourth identical sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "stop",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_ne!(a_outcome, TurnOutcome::StationarityEnded);
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "stopped".into()
+        }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), s_rx)
+            .await
+            .expect("S oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    let last = requests.last().expect("sample after inject");
+    let stop_user = find_user(&last.items, "stop").expect("model must see User stop");
+    assert_eq!(stop_user.prompt_index, None);
+    assert!(stop_user.interjection);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn inject_persist_failure_preserves_unwritten_in_place() {
+    let _pause = lock_inject_test_pause().await;
+    let after_persist = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    set_inject_test_pause(InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        resume: resume.clone(),
+    });
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("draft")],
+        },
+        completed_text("should-not-run"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s1_rx = send_prompt(
+        &h,
+        "S1",
+        "steer-one",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    let mut s2_rx = send_prompt(
+        &h,
+        "S2",
+        "steer-two",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    let mut w_rx = send_prompt(&h, "W", "wait", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 3
+            && queued[0].prompt_id == "S1"
+            && queued[1].prompt_id == "S2"
+            && queued[2].prompt_id == "W"
+            && queued[0].inject
+            && queued[1].inject
+            && !queued[2].inject
+    })
+    .await;
+    release.notify_one();
+    timeout(Duration::from_secs(2), after_persist.notified())
+        .await
+        .expect("S1 batch should persist");
+    chat::persist_fault::fail_atomic_replace_for(h.session_path());
+    resume.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert!(
+        matches!(a_outcome, TurnOutcome::Error { .. }),
+        "{a_outcome:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), s1_rx)
+            .await
+            .expect("S1 oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    assert!(
+        !matches!(s2_rx.try_recv(), Ok(TurnOutcome::Steered { .. })),
+        "S2 must not be Steered after a failed batch"
+    );
+    assert!(matches!(
+        w_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let items = chat.items().await.unwrap();
+    assert!(find_user(&items, "steer-one").is_some());
+    assert!(has_interjection_reminder(&items));
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-two" && user.interjection
+        )),
+        "S2 inject User must not be visible: {items:?}"
+    );
+    let reminder_count = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::SystemReminder(reminder)
+                    if reminder.content.starts_with(INTERJECTION_NOTE)
+            )
+        })
+        .count();
+    assert_eq!(reminder_count, 1, "S2 reminder must not be visible");
+    let disk = jsonl_conversation_items(&h.session_path());
+    assert!(find_user(&disk, "steer-one").is_some());
+    assert!(
+        !disk.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "steer-two" && user.interjection
+        )),
+        "S2 inject User must not appear in JSONL"
+    );
+
+    let (running_id, queued) = wait_queue_state(&mut ev, |running, queued| {
+        queued.iter().any(|row| row.prompt_id == "W" && !row.inject)
+            && (running.as_deref() == Some("S2")
+                || queued
+                    .iter()
+                    .any(|row| row.prompt_id == "S2" && !row.inject))
+    })
+    .await;
+    assert!(
+        queued.iter().all(|row| !row.inject && !row.leased),
+        "failed/unwritten rows must be ordinary waiting: {queued:?}"
+    );
+    assert!(
+        running_id.as_deref() == Some("S2") || queued.iter().any(|row| row.prompt_id == "S2"),
+        "S2 must stay in place as waiting or start as a normal turn, running={running_id:?} queued={queued:?}"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn atomic_batch_never_leaves_orphan_reminder() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![completed_event("draft")],
+    }])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "orphan-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+    chat::persist_fault::fail_atomic_replace_for(h.session_path());
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert!(
+        matches!(a_outcome, TurnOutcome::Error { .. }),
+        "{a_outcome:?}"
+    );
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let items = chat.items().await.unwrap();
+    assert!(!has_interjection_reminder(&items), "{items:?}");
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "orphan-me" && user.interjection
+        )),
+        "batch must not expose an interjection User: {items:?}"
+    );
+    let disk = jsonl_conversation_items(&h.session_path());
+    assert!(!has_interjection_reminder(&disk));
+    assert!(!disk.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user) if user.content == "orphan-me" && user.interjection
+    )));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
+    let _pause = lock_inject_test_pause().await;
+    let after_lease = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    set_inject_test_pause(InjectTestPause {
+        after_lease: Some(after_lease.clone()),
+        after_persist: None,
+        resume: resume.clone(),
+    });
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![completed_event("draft")],
+    }])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+    release.notify_one();
+    timeout(Duration::from_secs(2), after_lease.notified())
+        .await
+        .expect("lease should pause before batch");
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: cancel_tx,
+    });
+    wait_queue_full(&mut ev, |_, running_key, queued| {
+        running_key.is_none() && queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].leased
+    })
+    .await;
+    resume.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), s_rx)
+            .await
+            .expect("S oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+    let items = chat.items().await.unwrap();
+    assert!(!has_interjection_reminder(&items));
+    assert!(find_user(&items, "steer-me").is_none());
+    let disk = jsonl_conversation_items(&h.session_path());
+    assert!(find_user(&disk, "steer-me").is_none());
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_after_lease_does_not_inject_old_turn() {
+    let _pause = lock_inject_test_pause().await;
+    let after_lease = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    set_inject_test_pause(InjectTestPause {
+        after_lease: Some(after_lease.clone()),
+        after_persist: None,
+        resume: resume.clone(),
+    });
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let started_w = Arc::new(Notify::new());
+    let release_w = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: release_a.clone(),
+            events: vec![completed_event("draft")],
+        },
+        ScriptedResponse::Gated {
+            started: started_w.clone(),
+            release: release_w.clone(),
+            events: vec![completed_event("from-w")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S"
+            && queued[1].inject
+    })
+    .await;
+    release_a.notify_one();
+    timeout(Duration::from_secs(2), after_lease.notified())
+        .await
+        .expect("lease should pause before batch");
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    wait_queue_full(&mut ev, |_, running_key, queued| {
+        running_key.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S"
+            && queued[1].leased
+    })
+    .await;
+    resume.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), started_w.notified())
+        .await
+        .expect("W should start");
+    let w_requests: Vec<_> = probe
+        .captured_requests()
+        .into_iter()
+        .filter(|request| request_has_text(request, "send-now"))
+        .collect();
+    assert!(!w_requests.is_empty(), "W must sample as a new turn");
+    assert!(
+        w_requests
+            .iter()
+            .all(|request| !request_has_text(request, "steer-me")
+                && !has_interjection_reminder(&request.items)),
+        "S must be absent from W's first request"
+    );
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "W")
+            && queued.len() == 1
+            && queued[0].prompt_id == "S"
+            && !queued[0].inject
+    })
+    .await;
+    assert!(!queued[0].inject && !queued[0].leased);
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    release_w.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), w_rx)
+            .await
+            .expect("W oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-w".into()
+        }
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
+    let _pause = lock_inject_test_pause().await;
+    let after_persist = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    set_inject_test_pause(InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        resume: resume.clone(),
+    });
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![completed_event("draft")],
+    }])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+    release.notify_one();
+    timeout(Duration::from_secs(2), after_persist.notified())
+        .await
+        .expect("batch should persist before resolve");
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: cancel_tx,
+    });
+    wait_queue_full(&mut ev, |_, running_key, queued| {
+        running_key.is_none() && queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].leased
+    })
+    .await;
+    resume.notify_one();
+    let s_outcome = timeout(Duration::from_secs(5), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(find_user(&items, "steer-me").is_some());
+    wait_queue_snapshot(&mut ev, |_, queued| queued.is_empty()).await;
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn skill_row_inject_does_not_emit_skill_failed() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("draft")],
+        },
+        completed_text("after-skill-steer"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let (s_tx, s_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s_tx,
+    });
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].kind == QueuedKind::Skill
+    })
+    .await;
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "S".into(),
+        expected_target: a_key.clone(),
+    });
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+    release.notify_one();
+    let mut skill_events = Vec::new();
+    let s_outcome = loop {
+        let event = timeout(Duration::from_secs(5), ev.recv())
+            .await
+            .expect("event timed out")
+            .expect("event channel closed");
+        if let SessionEvent::SkillInvocationUpdated { prompt_id, .. } = &event {
+            if prompt_id == "S" {
+                skill_events.push(event.clone());
+            }
+        }
+        if let SessionEvent::TurnEnded { prompt_id, .. } = &event {
+            if prompt_id == "A" {
+                break timeout(Duration::from_secs(2), s_rx)
+                    .await
+                    .expect("S oneshot timed out")
+                    .unwrap();
+            }
+        }
+    };
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "after-skill-steer".into()
+        }
+    );
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    assert!(
+        !skill_events.iter().any(|event| matches!(
+            event,
+            SessionEvent::SkillInvocationUpdated {
+                prompt_id,
+                outcome: Some(InvocationOutcome::Failed | InvocationOutcome::Cancelled),
+                ..
+            } if prompt_id == "S"
+        )),
+        "skill inject must not emit Failed/Cancelled: {skill_events:?}"
+    );
+    let last = probe
+        .captured_requests()
+        .pop()
+        .expect("sample after inject");
+    assert!(find_user(&last.items, "/skill review src").is_some());
     h.send(SessionCommand::Shutdown);
 }
 

@@ -17,6 +17,7 @@ pub use compact::{
     CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
+pub use persist::fault as persist_fault;
 pub use persist::{
     ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
     session_artifact_paths, validate_jsonl_items,
@@ -57,6 +58,8 @@ pub enum ChatError {
     Rewind(#[from] rewind::RewindLoadError),
     #[error("rewind recovery failed: {0}")]
     RewindRecovery(String),
+    #[error("atomic batch is unsupported for this chat persistence backend")]
+    AtomicBatchUnsupported,
 }
 
 pub type ChatResult<T> = Result<T, ChatError>;

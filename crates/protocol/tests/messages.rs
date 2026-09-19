@@ -365,6 +365,7 @@ fn user_images_encode_as_content_parts() {
             prompt_index: None,
             skill_invocation: None,
             created_at: None,
+            interjection: false,
         })],
         tools: vec![],
         model: "claude-test".into(),
@@ -395,18 +396,23 @@ fn tool_spec() -> ToolSpec {
 
 #[test]
 fn tool_choice_none_encodes_as_type_none_object_when_tools_present() {
-    let mut req = make_req("grok-4", vec![ConversationItem::user("hi")], vec![tool_spec()]);
+    let mut req = make_req(
+        "grok-4",
+        vec![ConversationItem::user("hi")],
+        vec![tool_spec()],
+    );
     req.tool_choice = ToolChoice::None;
     let body = encode_messages(&req).unwrap();
-    assert_eq!(
-        body["tool_choice"],
-        serde_json::json!({"type": "none"})
-    );
+    assert_eq!(body["tool_choice"], serde_json::json!({"type": "none"}));
 }
 
 #[test]
 fn tool_choice_omitted_for_auto_or_empty_tools() {
-    let auto = make_req("grok-4", vec![ConversationItem::user("hi")], vec![tool_spec()]);
+    let auto = make_req(
+        "grok-4",
+        vec![ConversationItem::user("hi")],
+        vec![tool_spec()],
+    );
     assert_eq!(auto.tool_choice, ToolChoice::Auto);
     let body = encode_messages(&auto).unwrap();
     assert!(body.get("tool_choice").is_none());

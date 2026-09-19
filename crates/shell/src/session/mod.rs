@@ -9,6 +9,7 @@ mod rewind_cmd;
 pub mod rewind_state;
 mod spawn;
 mod stationarity;
+mod steer;
 pub mod tool_calls;
 pub mod turn;
 
@@ -26,6 +27,10 @@ pub use events::{
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use spawn::spawn;
+pub use steer::{
+    interjection_reminder, lock_inject_test_pause, set_inject_test_pause, InjectPauseLock,
+    InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
+};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

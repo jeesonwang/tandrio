@@ -53,6 +53,10 @@ impl IdenticalToolCallRun {
             MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
         }
     }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 pub(crate) fn step_signature(calls: &[ToolCall]) -> String {

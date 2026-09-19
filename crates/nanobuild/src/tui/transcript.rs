@@ -4633,6 +4633,7 @@ mod tests {
             prompt_index: Some(1),
             skill_invocation: Some(invocation),
             created_at: None,
+            interjection: false,
         })
     }
 
@@ -5146,6 +5147,7 @@ mod tests {
                 prompt_index: None,
                 skill_invocation: None,
                 created_at: Some(raw.clone()),
+                interjection: false,
             }),
             ConversationItem::Assistant(protocol::AssistantItem {
                 content: "hello".into(),

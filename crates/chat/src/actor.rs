@@ -112,6 +112,22 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::PushBatch {
+                items: batch,
+                reply,
+            } => {
+                let _ = reply.send(
+                    push_batch(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        batch,
+                    )
+                    .await,
+                );
+            }
             ChatCommand::BuildRequest {
                 tools,
                 provider_scope,
@@ -342,6 +358,46 @@ fn stamp_created_at(item: &mut ConversationItem) {
         ConversationItem::User(u) if u.created_at.is_none() => u.created_at = Some(now),
         ConversationItem::Assistant(a) if a.created_at.is_none() => a.created_at = Some(now),
         _ => {}
+    }
+}
+
+async fn push_batch(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    mut batch: Vec<ConversationItem>,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    if let Some(msg) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    if matches!(persistence, ChatPersistence::Injected(_)) {
+        return Err(ChatError::AtomicBatchUnsupported);
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    for item in &mut batch {
+        stamp_created_at(item);
+    }
+    persist::validate_jsonl_items(&batch)?;
+    let mut next = items.clone();
+    next.extend(batch.iter().cloned());
+    match persistence.rewrite(&next).await {
+        Ok(()) => {
+            for item in &batch {
+                if !is_provider_output_item(item) {
+                    ledger.estimated_since_model = ledger
+                        .estimated_since_model
+                        .saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+                }
+            }
+            *items = next;
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
