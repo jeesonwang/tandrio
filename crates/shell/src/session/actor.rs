@@ -115,7 +115,7 @@ impl SessionActor {
             .as_ref()
             .filter(|run| run.admission_open)
             .map(|run| run.key.clone());
-        let running_prompt_id = running_key.as_ref().map(|key| key.prompt_id.clone());
+        let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
             running_prompt_id,
             running_key,
@@ -300,9 +300,17 @@ impl SessionActor {
                 index += 1;
             }
         }
+        let pending = self
+            .running
+            .as_ref()
+            .filter(|run| run.key == target)
+            .and_then(|run| run.pending);
         for row in &mut self.queued {
             if row.lease_id == Some(lease_id) {
                 row.lease_id = None;
+                if pending.is_none() {
+                    row.inject_target = None;
+                }
             }
         }
         if self.has_active_lease_for_key(&target) {
@@ -329,10 +337,10 @@ impl SessionActor {
             Some(PendingTurnTransition::QueueSendNow)
             | Some(PendingTurnTransition::Cancel { drop_queue: false })
             | Some(PendingTurnTransition::Finish)
-            | Some(PendingTurnTransition::TerminalError)
-            | None => {
+            | Some(PendingTurnTransition::TerminalError) => {
                 self.clear_target(target);
             }
+            None => {}
         }
     }
 

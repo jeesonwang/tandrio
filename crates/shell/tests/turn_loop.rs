@@ -2871,19 +2871,28 @@ async fn wait_queue_snapshot(
     ev: &mut SessionEventReceiver,
     pred: impl Fn(&Option<TurnKey>, &[QueuedPromptView]) -> bool,
 ) -> (Option<TurnKey>, Vec<QueuedPromptView>) {
+    let (_, running_key, queued) =
+        wait_queue_full(ev, |_, running_key, queued| pred(running_key, queued)).await;
+    (running_key, queued)
+}
+
+async fn wait_queue_full(
+    ev: &mut SessionEventReceiver,
+    pred: impl Fn(&Option<String>, &Option<TurnKey>, &[QueuedPromptView]) -> bool,
+) -> (Option<String>, Option<TurnKey>, Vec<QueuedPromptView>) {
     loop {
         let event = timeout(Duration::from_secs(2), ev.recv())
             .await
             .expect("queue snapshot timed out")
             .expect("event channel closed");
         if let SessionEvent::PromptQueueState {
+            running_prompt_id,
             running_key,
             queued,
-            ..
         } = event
         {
-            if pred(&running_key, &queued) {
-                return (running_key, queued);
+            if pred(&running_prompt_id, &running_key, &queued) {
+                return (running_prompt_id, running_key, queued);
             }
         }
     }
@@ -3040,6 +3049,91 @@ async fn lease_pending_steers_marks_rows_and_preserves_arrival_order() {
         Vec::new(),
         SteerResolveReason::Cancelled,
     );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn late_steer_during_lease_stays_bound_after_resolve() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let mut a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let s1_rx = send_prompt(
+        &h,
+        "S1",
+        "steer-1",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S1" && queued[0].inject
+    })
+    .await;
+    let lease = lease_pending(&h, a_key.clone())
+        .await
+        .expect("S1 should lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].leased).await;
+
+    let mut s3_rx = send_prompt(
+        &h,
+        "S3",
+        "late-steer",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 2
+            && queued[0].prompt_id == "S1"
+            && queued[0].leased
+            && queued[1].prompt_id == "S3"
+            && queued[1].inject
+            && !queued[1].leased
+    })
+    .await;
+
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        vec!["S1".into()],
+        SteerResolveReason::Completed,
+    );
+    let s1_outcome = timeout(Duration::from_secs(2), s1_rx)
+        .await
+        .expect("S1 oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s1_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    let (running_key, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 1
+            && queued[0].prompt_id == "S3"
+            && queued[0].inject
+            && !queued[0].leased
+    })
+    .await;
+    assert_eq!(running_key, Some(a_key));
+    assert!(queued[0].inject && !queued[0].leased);
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        s3_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     h.send(SessionCommand::Shutdown);
 }
 
@@ -3341,20 +3435,27 @@ async fn closing_admission_publishes_no_running_key_while_still_busy() {
         drop_queue: false,
         respond_to: cancel_tx,
     });
-    let (running_key, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
-        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].leased
+    let (running_prompt_id, running_key, queued) = wait_queue_full(&mut ev, |_, key, queued| {
+        key.is_none() && queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].leased
     })
     .await;
     assert!(running_key.is_none());
+    assert_eq!(
+        running_prompt_id.as_deref(),
+        Some("A"),
+        "running_prompt_id stays on the actual running turn while admission is closed"
+    );
     assert!(!queued.is_empty(), "busy remains true via queued rows");
 
     let mut e_rx = send_prompt(&h, "E", "enter-while-closing", FollowUpRoute::Queue);
-    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
-        running.is_none()
+    let (running_prompt_id, running_key, queued) = wait_queue_full(&mut ev, |_, key, queued| {
+        key.is_none()
             && queued.iter().any(|row| row.prompt_id == "E")
             && queued.iter().any(|row| row.prompt_id == "S" && row.leased)
     })
     .await;
+    assert!(running_key.is_none());
+    assert_eq!(running_prompt_id.as_deref(), Some("A"));
     assert!(queued.iter().any(|row| row.prompt_id == "E"));
     assert!(matches!(
         e_rx.try_recv(),
