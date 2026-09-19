@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SessionCommand, SessionHandle, SessionWiring, TurnOutcome};
+use shell::{AgentHost, FollowUpRoute, SessionCommand, SessionHandle, SessionWiring, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tools::{
@@ -52,6 +52,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
     h.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

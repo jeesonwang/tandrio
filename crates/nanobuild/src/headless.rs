@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use shell::{SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
+use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -17,6 +17,7 @@ pub async fn run_headless(
     handle.send(SessionCommand::Prompt {
         prompt_id: Uuid::now_v7().to_string(),
         text: prompt,
+        route: FollowUpRoute::Queue,
         respond_to: reply_tx,
     });
 
@@ -89,6 +90,13 @@ pub async fn run_headless(
         }
         TurnOutcome::Error { message } => {
             let _ = writeln!(stderr, "{message}");
+            1
+        }
+        TurnOutcome::Steered { .. } => {
+            let _ = writeln!(
+                stderr,
+                "internal protocol error: steered outcome on turn end"
+            );
             1
         }
     }

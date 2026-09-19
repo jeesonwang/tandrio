@@ -10,8 +10,8 @@ use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus, SESSION_STARTUP_
 use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
-    AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, SessionCommand,
-    SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+    AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, FollowUpRoute,
+    SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -141,6 +141,7 @@ async fn immediate_prompt_waits_for_initialize_instead_of_sampling() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -188,6 +189,7 @@ async fn cancel_hanging_initialize_without_prompt() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "after-cancel".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     let outcome = timeout(Duration::from_secs(5), rx)
@@ -214,6 +216,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "prep".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -230,6 +233,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "queued".into(),
         text: "queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: queued_tx,
     });
     let (ack_tx, ack_rx) = oneshot::channel();
@@ -270,6 +274,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "resume".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     let outcome = timeout(Duration::from_secs(5), rx)
@@ -300,6 +305,7 @@ async fn cancel_hanging_list_changed_refresh() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -333,6 +339,7 @@ async fn cancel_hanging_list_changed_refresh() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "resume".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -370,6 +377,7 @@ async fn notify_during_refresh_does_not_block_sampling() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "notify".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -421,6 +429,7 @@ async fn next_prompt_after_idle_dirty_refreshes_generation() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "dirty".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -483,6 +492,7 @@ async fn failed_refresh_removes_that_server_and_keeps_others() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh-fail".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {
@@ -706,6 +716,7 @@ async fn prompt_during_reconnect_waits_for_extensions() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "during-reconnect".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {

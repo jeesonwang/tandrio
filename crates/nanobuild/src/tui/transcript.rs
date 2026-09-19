@@ -320,6 +320,7 @@ impl TranscriptModel {
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptSteered { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. }
@@ -1148,6 +1149,12 @@ impl TranscriptModel {
                 self.system(&format!("max turns reached ({limit})"), SystemKind::Info);
             }
             TurnOutcome::Error { .. } => {}
+            TurnOutcome::Steered { .. } => {
+                self.system(
+                    "internal protocol error: steered outcome on turn end",
+                    SystemKind::Error,
+                );
+            }
         }
     }
 }
@@ -2997,6 +3004,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: None,
+                running_key: None,
                 queued: vec![],
             },
             now(),
@@ -4964,6 +4972,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
+                running_key: None,
                 queued: vec![],
             },
             now(),
@@ -5049,6 +5058,7 @@ mod tests {
         only.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: Some("pA".into()),
+                running_key: None,
                 queued: vec![],
             },
             now(),

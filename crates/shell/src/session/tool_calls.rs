@@ -1182,6 +1182,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             cwd,
             extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
         };
         (ctx, chat)
     }

@@ -16,7 +16,10 @@ use protocol::{
     ConversationResponse, ProviderScope, ToolCall,
 };
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome};
+use shell::{
+    AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
+    TurnOutcome,
+};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
 fn test_wiring() -> SessionWiring {
@@ -151,6 +154,7 @@ async fn prompt_and_wait(h: &SessionHandle, text: &str) -> TurnOutcome {
     h.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(5), rx)
@@ -427,6 +431,7 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
     h.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: "read then write".into(),
+        route: FollowUpRoute::Queue,
         respond_to: ptx,
     });
     timeout(Duration::from_secs(2), async {

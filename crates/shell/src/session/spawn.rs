@@ -12,6 +12,8 @@ pub(crate) fn spawn(
 ) -> SessionHandle {
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+    let mut turn_ctx = turn_ctx;
+    turn_ctx.cmd_tx = cmd_tx.clone();
     let (finished_tx, finished_rx) = mpsc::unbounded_channel();
     let chat = turn_ctx.chat.clone();
     let session_path = turn_ctx.chat.path();

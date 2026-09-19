@@ -10,8 +10,8 @@ use chat::{list_session_paths, ChatStateHandle};
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, RewindReport, SessionCommand, SessionEvent, SessionOperation, SessionWiring,
-    TurnOutcome,
+    AgentHost, FollowUpRoute, RewindReport, SessionCommand, SessionEvent, SessionOperation,
+    SessionWiring, TurnOutcome,
 };
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -82,6 +82,7 @@ async fn prompt_and_wait(
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

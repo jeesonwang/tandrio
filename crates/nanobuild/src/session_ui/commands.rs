@@ -1,4 +1,4 @@
-use shell::{SessionCommand, SessionHandle};
+use shell::{FollowUpRoute, SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
@@ -26,6 +26,7 @@ pub(crate) fn send_prompt(handle: &SessionHandle, text: String) -> String {
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.clone(),
         text,
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     tokio::spawn(async move {

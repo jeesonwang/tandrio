@@ -18,8 +18,8 @@ use protocol::{
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use serde_json::{json, Value};
 use shell::{
-    AgentHost, ExtensionOperationKind, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
-    TurnOutcome, TurnPreparation,
+    AgentHost, ExtensionOperationKind, FollowUpRoute, SessionCommand, SessionEvent, SessionHandle,
+    SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -372,6 +372,7 @@ async fn prompt(handle: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutc
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     match timeout(Duration::from_secs(12), rx).await {
@@ -940,6 +941,7 @@ async fn tool_cancel_does_not_retry_rpc() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "hang".into(),
         text: "call".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(
@@ -1022,6 +1024,7 @@ async fn stale_refresh_generation_stays_until_next_turn() {
     spawned.handle.send(SessionCommand::Prompt {
         prompt_id: "refresh".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     recv_until(&mut spawned.events, |event| {

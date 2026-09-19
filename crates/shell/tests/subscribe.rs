@@ -11,8 +11,8 @@ use protocol::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
-    AgentHost, HostError, SamplerConfig, SessionCommand, SessionEvent, SessionHandle,
-    SessionWiring, SubscribeError, TurnOutcome,
+    AgentHost, FollowUpRoute, HostError, SamplerConfig, SessionCommand, SessionEvent,
+    SessionHandle, SessionWiring, SubscribeError, TurnOutcome,
 };
 use tools::AtomicPermission;
 
@@ -58,6 +58,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
     h.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     rx.await.unwrap()
@@ -136,6 +137,7 @@ async fn shutdown_aborts_running_worker_and_resolves_prompt() {
     h.send(SessionCommand::Prompt {
         prompt_id: "hang-1".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -172,6 +174,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -181,6 +184,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
     h.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;

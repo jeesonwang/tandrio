@@ -267,6 +267,7 @@ async fn turn_ctx(
         compact: shell::CompactPolicy::new(),
         cwd,
         extensions: shell::ExtensionOps::disabled(),
+        cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
     };
     (ctx, chat, rx)
 }

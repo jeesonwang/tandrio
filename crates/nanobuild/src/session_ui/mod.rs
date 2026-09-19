@@ -1521,6 +1521,8 @@ id = "grok-3"
                 preview: "next".into(),
                 text: "next".into(),
                 kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
             }],
         };
         assert!(should_begin_turn_after_ended(&queued));

@@ -19,8 +19,9 @@ use sampler::{
     ScriptedResponse,
 };
 use shell::{
-    AgentHost, QueuedKind, QueuedPromptView, RewindReport, SessionCommand, SessionEvent,
-    SessionEventReceiver, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+    merge_pending_transition, AgentHost, FollowUpRoute, PendingTurnTransition, QueuedKind,
+    QueuedPromptView, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
+    SessionHandle, SessionWiring, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -246,6 +247,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
     h.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(5), rx)
@@ -274,6 +276,7 @@ async fn wait_queue_state(
         if let SessionEvent::PromptQueueState {
             running_prompt_id,
             queued,
+            ..
         } = event
         {
             if pred(&running_prompt_id, &queued) {
@@ -1448,6 +1451,7 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
     h.send(SessionCommand::Prompt {
         prompt_id: "after-compact".into(),
         text: "go".into(),
+        route: FollowUpRoute::Queue,
         respond_to: prompt_tx,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1928,6 +1932,7 @@ async fn delete_during_compact_cancels_queued_prompt() {
     h.send(SessionCommand::Prompt {
         prompt_id: "queued-during-compact".into(),
         text: "go".into(),
+        route: FollowUpRoute::Queue,
         respond_to: prompt_tx,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1991,6 +1996,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
     h.send(SessionCommand::Prompt {
         prompt_id: "p1".into(),
         text: "go".into(),
+        route: FollowUpRoute::Queue,
         respond_to: prompt_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -2074,6 +2080,7 @@ async fn second_prompt_queues_and_runs_after_first() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -2084,6 +2091,7 @@ async fn second_prompt_queues_and_runs_after_first() {
     h.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2126,6 +2134,7 @@ async fn second_prompt_queues_and_runs_after_first() {
         if let SessionEvent::PromptQueueState {
             running_prompt_id,
             queued,
+            ..
         } = &event
         {
             queue_states.push((running_prompt_id.clone(), queued.len()));
@@ -2192,6 +2201,7 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -2202,12 +2212,14 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
     h.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     let (c_tx, c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
         prompt_id: "C".into(),
         text: "third".into(),
+        route: FollowUpRoute::Queue,
         respond_to: c_tx,
     });
 
@@ -2216,6 +2228,7 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
         if let SessionEvent::PromptQueueState {
             running_prompt_id,
             queued,
+            ..
         } = &event
         {
             if running_prompt_id.as_deref() == Some("A") && queued.len() == 2 {
@@ -2260,6 +2273,7 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
     h.send(SessionCommand::Prompt {
         prompt_id: "C".into(),
         text: "running".into(),
+        route: FollowUpRoute::Queue,
         respond_to: c_tx,
     });
     timeout(Duration::from_secs(2), started_c.notified())
@@ -2270,12 +2284,14 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     wait_queue_state(&mut ev, |running, queued| {
@@ -2326,6 +2342,7 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
     h.send(SessionCommand::Prompt {
         prompt_id: "C".into(),
         text: "running".into(),
+        route: FollowUpRoute::Queue,
         respond_to: c_tx,
     });
     timeout(Duration::from_secs(2), started_c.notified())
@@ -2336,12 +2353,14 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     let (b_tx, b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     wait_queue_state(&mut ev, |running, queued| {
@@ -2396,6 +2415,7 @@ async fn queue_take_returns_text_and_decrements_count() {
     h.send(SessionCommand::Prompt {
         prompt_id: "C".into(),
         text: "running".into(),
+        route: FollowUpRoute::Queue,
         respond_to: c_tx,
     });
     timeout(Duration::from_secs(2), started_c.notified())
@@ -2406,12 +2426,14 @@ async fn queue_take_returns_text_and_decrements_count() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
         prompt_id: "B".into(),
         text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
         respond_to: b_tx,
     });
     wait_queue_state(&mut ev, |running, queued| {
@@ -2463,6 +2485,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
     h.send(SessionCommand::Prompt {
         prompt_id: "C".into(),
         text: "running".into(),
+        route: FollowUpRoute::Queue,
         respond_to: c_tx,
     });
     timeout(Duration::from_secs(2), started_c.notified())
@@ -2481,6 +2504,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "plain".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a_tx,
     });
     let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
@@ -2569,6 +2593,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
     h.send(SessionCommand::Prompt {
         prompt_id: "A2".into(),
         text: "after-skill".into(),
+        route: FollowUpRoute::Queue,
         respond_to: a2_tx,
     });
     wait_queue_state(&mut ev, |_, queued| {
@@ -2602,6 +2627,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
             SessionEvent::PromptQueueState {
                 running_prompt_id,
                 queued,
+                ..
             } if running_prompt_id.as_deref() == Some("S2") => {
                 a2_still_queued = queued.iter().any(|item| item.prompt_id == "A2");
             }
@@ -2778,6 +2804,7 @@ async fn set_model_returns_busy_while_turn_is_running() {
     h.send(SessionCommand::Prompt {
         prompt_id: "p-busy".into(),
         text: "hi".into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), started.notified())
@@ -2804,4 +2831,841 @@ async fn set_model_returns_busy_while_turn_is_running() {
     assert!(requests
         .iter()
         .all(|request| request.model == "grok-4" && request.provider_scope.model == "grok-4"));
+}
+
+fn send_prompt(
+    h: &SessionHandle,
+    prompt_id: &str,
+    text: &str,
+    route: FollowUpRoute,
+) -> oneshot::Receiver<TurnOutcome> {
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: prompt_id.into(),
+        text: text.into(),
+        route,
+        respond_to: tx,
+    });
+    rx
+}
+
+async fn wait_running_key(ev: &mut SessionEventReceiver, prompt_id: &str) -> TurnKey {
+    loop {
+        let event = timeout(Duration::from_secs(2), ev.recv())
+            .await
+            .expect("running key timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptQueueState {
+            running_key: Some(key),
+            ..
+        } = event
+        {
+            if key.prompt_id == prompt_id {
+                return key;
+            }
+        }
+    }
+}
+
+async fn wait_queue_snapshot(
+    ev: &mut SessionEventReceiver,
+    pred: impl Fn(&Option<TurnKey>, &[QueuedPromptView]) -> bool,
+) -> (Option<TurnKey>, Vec<QueuedPromptView>) {
+    loop {
+        let event = timeout(Duration::from_secs(2), ev.recv())
+            .await
+            .expect("queue snapshot timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptQueueState {
+            running_key,
+            queued,
+            ..
+        } = event
+        {
+            if pred(&running_key, &queued) {
+                return (running_key, queued);
+            }
+        }
+    }
+}
+
+async fn lease_pending(h: &SessionHandle, target: TurnKey) -> Option<shell::SteerLease> {
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::LeasePendingSteers {
+        target,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("lease oneshot timed out")
+        .expect("lease oneshot dropped")
+}
+
+fn resolve_lease(
+    h: &SessionHandle,
+    lease_id: u64,
+    persisted_prompt_ids: Vec<String>,
+    reason: SteerResolveReason,
+) {
+    h.send(SessionCommand::ResolveSteerLease {
+        lease_id,
+        persisted_prompt_ids,
+        reason,
+    });
+}
+
+#[tokio::test]
+async fn queue_steer_binds_to_running_turn_without_starting() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![completed_event("one")],
+    }])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let mut b_rx = send_prompt(&h, "B", "second", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 1
+            && queued[0].prompt_id == "B"
+            && !queued[0].inject
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "B".into(),
+        expected_target: a_key.clone(),
+    });
+    let (running_key, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 1
+            && queued[0].prompt_id == "B"
+            && queued[0].inject
+    })
+    .await;
+    assert_eq!(running_key, Some(a_key));
+    assert!(queued[0].inject);
+    assert!(!queued[0].leased);
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(a_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn lease_pending_steers_marks_rows_and_preserves_arrival_order() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A sample should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let _w_rx = send_prompt(&h, "W", "wait-1", FollowUpRoute::Queue);
+    let _s1_rx = send_prompt(
+        &h,
+        "S1",
+        "steer-1",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    let _w2_rx = send_prompt(&h, "W2", "wait-2", FollowUpRoute::Queue);
+    let _s2_rx = send_prompt(&h, "S2", "steer-2", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 4
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S1"
+            && queued[2].prompt_id == "W2"
+            && queued[3].prompt_id == "S2"
+    })
+    .await;
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "S2".into(),
+        expected_target: a_key.clone(),
+    });
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 4
+            && queued[1].inject
+            && queued[3].inject
+            && !queued[0].inject
+            && !queued[2].inject
+    })
+    .await;
+
+    let lease = lease_pending(&h, a_key.clone())
+        .await
+        .expect("open target should return a lease");
+    assert_eq!(
+        lease
+            .items
+            .iter()
+            .map(|item| item.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["S1", "S2"]
+    );
+
+    let (_, queued) = wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 4 && queued[1].leased && queued[3].leased
+    })
+    .await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|row| row.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["W", "S1", "W2", "S2"]
+    );
+    assert!(!queued[0].inject && !queued[0].leased);
+    assert!(queued[1].inject && queued[1].leased);
+    assert!(!queued[2].inject && !queued[2].leased);
+    assert!(queued[3].inject && queued[3].leased);
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        Vec::new(),
+        SteerResolveReason::Cancelled,
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_clears_inject_on_remaining_rows() {
+    let started_a = Arc::new(Notify::new());
+    let started_w = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_a.clone()),
+        ScriptedResponse::Gated {
+            started: started_w.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-w")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S"
+            && queued[1].inject
+    })
+    .await;
+
+    let lease = lease_pending(&h, a_key.clone())
+        .await
+        .expect("S should lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 2 && queued[1].leased).await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        Vec::new(),
+        SteerResolveReason::Cancelled,
+    );
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), started_w.notified())
+        .await
+        .expect("W should start after send-now");
+    let (running_key, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "W")
+            && queued.len() == 1
+            && queued[0].prompt_id == "S"
+            && !queued[0].inject
+            && !queued[0].leased
+    })
+    .await;
+    assert_eq!(
+        running_key.as_ref().map(|key| key.prompt_id.as_str()),
+        Some("W")
+    );
+    assert_eq!(queued[0].prompt_id, "S");
+    assert!(!queued[0].inject);
+    assert!(!queued[0].leased);
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(w_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_steer_ignored_when_idle() {
+    let (h, _, _) = spawn_session(vec![]).await;
+    let mut ev = h.subscribe().unwrap();
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "missing".into(),
+        expected_target: TurnKey {
+            prompt_id: "stale".into(),
+            generation: 1,
+        },
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(event) = ev.try_recv() {
+        if let SessionEvent::PromptQueueState { queued, .. } = event {
+            assert!(queued.is_empty(), "idle QueueSteer must not enqueue");
+        }
+    }
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn late_steer_after_final_lease_downgrades_at_finish() {
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: release_a.clone(),
+            events: vec![completed_event("from-a")],
+        },
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "B"
+    })
+    .await;
+
+    let lease = lease_pending(&h, a_key.clone()).await;
+    assert!(lease.as_ref().is_some_and(|lease| lease.items.is_empty()));
+
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "late-steer",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&a_key)
+            && queued.len() == 2
+            && queued[1].prompt_id == "S"
+            && queued[1].inject
+    })
+    .await;
+
+    release_a.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-a".into()
+        }
+    );
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("B should start as the next ordinary turn");
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "B")
+            && queued.len() == 1
+            && queued[0].prompt_id == "S"
+            && !queued[0].inject
+            && !queued[0].leased
+    })
+    .await;
+    assert_eq!(queued[0].prompt_id, "S");
+    assert!(!queued[0].inject);
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(b_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn stale_expected_target_never_rebinds_to_next_turn() {
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: release_a.clone(),
+            events: vec![completed_event("from-a")],
+        },
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "B"
+    })
+    .await;
+    release_a.notify_one();
+    timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("B should start before stale S is handled");
+    let b_key = wait_running_key(&mut ev, "B").await;
+    assert_ne!(a_key, b_key);
+
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "stale-steer",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&b_key)
+            && queued.len() == 1
+            && queued[0].prompt_id == "S"
+            && !queued[0].inject
+    })
+    .await;
+    assert!(!queued[0].inject);
+
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "S".into(),
+        expected_target: a_key,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(event) = ev.try_recv() {
+        if let SessionEvent::PromptQueueState { queued, .. } = event {
+            assert!(
+                queued.iter().all(|row| row.prompt_id != "S" || !row.inject),
+                "QueueSteer with stale A must not bind B: {queued:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(b_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn closing_admission_publishes_no_running_key_while_still_busy() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
+    let lease = lease_pending(&h, a_key)
+        .await
+        .expect("active steer should lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].leased).await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: cancel_tx,
+    });
+    let (running_key, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].leased
+    })
+    .await;
+    assert!(running_key.is_none());
+    assert!(!queued.is_empty(), "busy remains true via queued rows");
+
+    let mut e_rx = send_prompt(&h, "E", "enter-while-closing", FollowUpRoute::Queue);
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.iter().any(|row| row.prompt_id == "E")
+            && queued.iter().any(|row| row.prompt_id == "S" && row.leased)
+    })
+    .await;
+    assert!(queued.iter().any(|row| row.prompt_id == "E"));
+    assert!(matches!(
+        e_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        Vec::new(),
+        SteerResolveReason::Cancelled,
+    );
+    timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    drop(s_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn terminal_error_preserves_targeted_steer_as_waiting() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: SamplingError::Api {
+                    status: 500,
+                    message: "provider exploded".into(),
+                    error_code: None,
+                    should_retry: Some(false),
+                },
+            }],
+        },
+        completed_text("from-s"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "keep-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key,
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].inject
+    })
+    .await;
+
+    release.notify_one();
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    match &a_outcome {
+        TurnOutcome::Error { message } => {
+            assert!(message.contains("provider exploded"), "{a_outcome:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let s_outcome = timeout(Duration::from_secs(5), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-s".into()
+        }
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn finish_waits_for_active_lease_resolution() {
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: release_a.clone(),
+            events: vec![completed_event("from-a")],
+        },
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let mut a_rx = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    let b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[0].prompt_id == "S" && queued[1].prompt_id == "B"
+    })
+    .await;
+    let lease = lease_pending(&h, a_key.clone())
+        .await
+        .expect("S should lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued[0].leased).await;
+
+    release_a.notify_one();
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.iter().any(|row| row.prompt_id == "S" && row.leased)
+            && queued.iter().any(|row| row.prompt_id == "B")
+    })
+    .await;
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        vec!["S".into()],
+        SteerResolveReason::Completed,
+    );
+    let s_outcome = timeout(Duration::from_secs(5), s_rx)
+        .await
+        .expect("S oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        s_outcome,
+        TurnOutcome::Steered {
+            target_prompt_id: "A".into()
+        }
+    );
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        a_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-a".into()
+        }
+    );
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("B must start only after lease resolve");
+    drop(b_rx);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn actor_rejects_stale_mutation_of_leased_row() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+
+    let _w_rx = send_prompt(&h, "W", "waiting", FollowUpRoute::Queue);
+    let mut s_rx = send_prompt(
+        &h,
+        "S",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[0].prompt_id == "W" && queued[1].prompt_id == "S"
+    })
+    .await;
+    let lease = lease_pending(&h, a_key.clone())
+        .await
+        .expect("S should lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued[1].leased).await;
+
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "S".into(),
+    });
+    let (take_tx, take_rx) = oneshot::channel();
+    h.send(SessionCommand::QueueTake {
+        prompt_id: "S".into(),
+        respond_to: take_tx,
+    });
+    let taken = timeout(Duration::from_secs(2), take_rx)
+        .await
+        .expect("take oneshot timed out")
+        .unwrap();
+    assert_eq!(taken, None);
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "S".into(),
+        delta: -1,
+    });
+    h.send(SessionCommand::QueueReorder {
+        prompt_id: "W".into(),
+        delta: 1,
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "S".into(),
+    });
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "S".into(),
+        expected_target: a_key,
+    });
+
+    let _z_rx = send_prompt(&h, "Z", "force-publish", FollowUpRoute::Queue);
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "A")
+            && queued.len() == 3
+            && queued[0].prompt_id == "W"
+            && queued[1].prompt_id == "S"
+            && queued[2].prompt_id == "Z"
+            && queued[1].inject
+            && queued[1].leased
+    })
+    .await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|row| row.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["W", "S", "Z"]
+    );
+    assert!(queued[1].inject && queued[1].leased);
+    assert!(matches!(
+        s_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        Vec::new(),
+        SteerResolveReason::Cancelled,
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[test]
+fn pending_transition_merge_is_monotonic() {
+    let all = [
+        PendingTurnTransition::Shutdown,
+        PendingTurnTransition::Delete,
+        PendingTurnTransition::Cancel { drop_queue: true },
+        PendingTurnTransition::QueueSendNow,
+        PendingTurnTransition::Cancel { drop_queue: false },
+        PendingTurnTransition::TerminalError,
+        PendingTurnTransition::Finish,
+    ];
+    fn rank(kind: PendingTurnTransition) -> u8 {
+        match kind {
+            PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => 0,
+            PendingTurnTransition::Cancel { drop_queue: true } => 1,
+            PendingTurnTransition::QueueSendNow => 2,
+            PendingTurnTransition::Cancel { drop_queue: false } => 3,
+            PendingTurnTransition::TerminalError => 4,
+            PendingTurnTransition::Finish => 5,
+        }
+    }
+    for incoming in all {
+        assert_eq!(merge_pending_transition(None, incoming), incoming);
+    }
+    for existing in all {
+        for incoming in all {
+            let merged = merge_pending_transition(Some(existing), incoming);
+            if rank(incoming) < rank(existing) {
+                assert_eq!(
+                    merged, incoming,
+                    "higher-priority {incoming:?} must replace {existing:?}"
+                );
+            } else {
+                assert_eq!(
+                    merged, existing,
+                    "lower-or-equal {incoming:?} must not replace {existing:?}"
+                );
+            }
+        }
+    }
 }

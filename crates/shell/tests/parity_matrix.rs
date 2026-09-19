@@ -11,7 +11,7 @@ use protocol::{
     ReasoningItem, TokenUsage, ToolCall, UsageCompleteness,
 };
 use sampler::{scripted_handle, MessagesAccumulator, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, RewindReport, SessionCommand, SessionWiring, TurnOutcome};
+use shell::{AgentHost, FollowUpRoute, RewindReport, SessionCommand, SessionWiring, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -143,6 +143,7 @@ async fn prompt_and_wait(
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

@@ -55,6 +55,7 @@ impl PromptQueueView {
         if let SessionEvent::PromptQueueState {
             running_prompt_id,
             queued,
+            ..
         } = event
         {
             self.running_prompt_id = running_prompt_id.clone();

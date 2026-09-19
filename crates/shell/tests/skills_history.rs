@@ -15,7 +15,8 @@ use protocol::{
 };
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    session_event_channel, AgentHost, SessionCommand, SessionWiring, TurnCtx, TurnOutcome,
+    session_event_channel, AgentHost, FollowUpRoute, SessionCommand, SessionWiring, TurnCtx,
+    TurnOutcome,
 };
 use skills::{discover, DiscoveryRoots, SkillCatalog, SkillsConfig};
 use tokio::sync::oneshot;
@@ -127,6 +128,7 @@ async fn loader_ctx(
         compact: shell::CompactPolicy::new(),
         cwd,
         extensions: shell::ExtensionOps::disabled(),
+        cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
     };
     (ctx, chat, session_path, rx)
 }
@@ -233,6 +235,7 @@ async fn prompt_and_wait(
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

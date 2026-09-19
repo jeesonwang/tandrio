@@ -8541,6 +8541,8 @@ mod tests {
             preview: "hello".into(),
             text: "hello\nworld".into(),
             kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
         };
         v.set_queue(&PromptQueueView {
             running_prompt_id: Some("r1".into()),
@@ -8555,6 +8557,8 @@ mod tests {
             preview: text.into(),
             text: text.into(),
             kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
         }
     }
 

@@ -923,7 +923,9 @@ mod tests {
     use tokio::time::timeout;
     use tools::AtomicPermission;
 
-    use crate::{AgentHost, SessionCommand, SessionEvent, SessionWiring, TurnOutcome};
+    use crate::{
+        AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionWiring, TurnOutcome,
+    };
 
     fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
         ProviderScope::new(backend, provider_id, model)
@@ -999,6 +1001,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "panic-1".into(),
             text: "__panic__".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
@@ -1016,6 +1019,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "after-panic".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx2,
         });
         assert_eq!(
@@ -1055,6 +1059,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1108,6 +1113,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1152,6 +1158,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1189,6 +1196,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1235,6 +1243,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
@@ -1301,6 +1310,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         match timeout(Duration::from_secs(5), rx).await.unwrap().unwrap() {
@@ -1323,6 +1333,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p2".into(),
             text: "again".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1360,6 +1371,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1377,6 +1389,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p2".into(),
             text: "more".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1435,6 +1448,7 @@ mod tests {
             handle.send(SessionCommand::Prompt {
                 prompt_id: "p1".into(),
                 text: "hi".into(),
+                route: FollowUpRoute::Queue,
                 respond_to: tx,
             });
             assert_eq!(
@@ -1454,6 +1468,7 @@ mod tests {
             handle.send(SessionCommand::Prompt {
                 prompt_id: "p2".into(),
                 text: "go".into(),
+                route: FollowUpRoute::Queue,
                 respond_to: tx,
             });
             assert_eq!(
@@ -1505,6 +1520,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "hi".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1567,6 +1583,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "@src/a.rs".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1620,6 +1637,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p2".into(),
             text: "next".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(
@@ -1666,6 +1684,7 @@ mod tests {
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
             text: "@bin.dat".into(),
+            route: FollowUpRoute::Queue,
             respond_to: tx,
         });
         assert_eq!(

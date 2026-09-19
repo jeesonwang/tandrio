@@ -13,7 +13,9 @@ pub mod tool_calls;
 pub mod turn;
 
 pub use commands::{
-    ExtensionOperationKind, RewindReport, SessionCommand, TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, PendingTurnTransition,
+    RewindReport, SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use compact_policy::CompactPolicy;
@@ -36,7 +38,7 @@ use sampler::{SamplerHandle, SamplingEvent};
 use skills::{
     discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig,
 };
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
@@ -74,15 +76,21 @@ pub struct TurnCtx {
     pub compact: Arc<CompactPolicy>,
     /// Session-level MCP/Skill fixture. Disabled unless tests declare enabled servers.
     pub extensions: ExtensionOps,
+    /// Session-command mailbox sender, cloned onto the turn worker for lease/resolve.
+    pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
 }
 
 pub struct RunningTurn {
     pub prompt_id: String,
+    pub key: TurnKey,
     pub prompt_reply: Option<oneshot::Sender<TurnOutcome>>,
     pub cancel: CancellationToken,
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<()>>,
+    pub admission_open: bool,
+    pub pending: Option<PendingTurnTransition>,
+    pub finished_outcome: Option<TurnOutcome>,
 }
 
 impl TurnCtx {

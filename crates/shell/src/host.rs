@@ -12,6 +12,7 @@ use mcp::McpServerConfig;
 use protocol::ProviderScope;
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
+use tokio::sync::mpsc;
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +154,7 @@ fn finish_session(
         rewind,
         compact: CompactPolicy::new(),
         extensions,
+        cmd_tx: mpsc::unbounded_channel().0,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }

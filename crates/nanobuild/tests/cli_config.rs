@@ -12,7 +12,7 @@ use nanobuild::{
 };
 use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
+use shell::{AgentHost, FollowUpRoute, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
@@ -895,6 +895,7 @@ async fn prompt_and_wait(
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
         text: text.into(),
+        route: FollowUpRoute::Queue,
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

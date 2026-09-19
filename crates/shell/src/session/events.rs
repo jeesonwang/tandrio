@@ -6,7 +6,7 @@ use protocol::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
 use tools::ToolDisplayData;
 
-use super::commands::{ExtensionOperationKind, TurnPreparation};
+use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +21,8 @@ pub struct QueuedPromptView {
     pub preview: String,
     pub text: String,
     pub kind: QueuedKind,
+    pub inject: bool,
+    pub leased: bool,
 }
 
 // Tool streaming is a best-effort preview. Bound only those events so terminal
@@ -100,7 +102,12 @@ pub enum SessionEvent {
     },
     PromptQueueState {
         running_prompt_id: Option<String>,
+        running_key: Option<TurnKey>,
         queued: Vec<QueuedPromptView>,
+    },
+    PromptSteered {
+        prompt_id: String,
+        text: String,
     },
     TurnEnded {
         prompt_id: String,
