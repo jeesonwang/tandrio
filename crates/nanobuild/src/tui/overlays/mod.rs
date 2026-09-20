@@ -41,9 +41,9 @@ pub(crate) use status::StatusState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 pub(crate) const QUEUE_FOOTER_HINT: &str =
-    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc";
+    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back";
 pub(crate) const QUEUE_FOOTER_COMPACT: &str =
-    "Enter send · Ctrl+Enter steer · Esc close · ↑↓ · j/k · e · d";
+    "Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d";
 
 #[derive(Clone, Copy)]
 pub(crate) struct OverlayCtx<'a> {
@@ -59,7 +59,6 @@ pub(crate) struct OverlayLayout {
     pub status_rows: usize,
     pub model_rows: usize,
     pub rename_rows: usize,
-    pub queue_rows: usize,
     pub rewind_rows: usize,
     pub delete_rows: usize,
 }
@@ -74,6 +73,8 @@ pub(crate) struct OverlayHost {
     pub model: Option<ModelState>,
     pub rename: Option<RenameState>,
     pub queue: Option<QueueState>,
+    pub(crate) queue_yielded: bool,
+    pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
     pub delete: Option<DeleteState>,
     pub modal_list: ModalListState,
@@ -93,6 +94,8 @@ impl Default for OverlayHost {
             model: None,
             rename: None,
             queue: None,
+            queue_yielded: false,
+            queue_prev_len: 0,
             rewind: None,
             delete: None,
             modal_list: ModalListState::new(),
@@ -167,7 +170,15 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Queue => {
-                self.queue = Some(QueueState { selected: 0 });
+                if let Some(pane) = self.queue.as_mut() {
+                    pane.focused = true;
+                    self.queue_yielded = false;
+                } else {
+                    self.queue = Some(QueueState {
+                        selected: 0,
+                        focused: true,
+                    });
+                }
                 OverlayAck::Hosted
             }
             OverlayOpen::RewindPicker { points } => {
@@ -233,7 +244,7 @@ impl OverlayHost {
             OverlayKind::Status => self.status = None,
             OverlayKind::Model => self.model = None,
             OverlayKind::Rename => self.rename = None,
-            OverlayKind::Queue => self.queue = None,
+            OverlayKind::Queue => self.hide_queue(),
             OverlayKind::Rewind => self.rewind = None,
             OverlayKind::Delete => self.delete = None,
         }
@@ -255,11 +266,56 @@ impl OverlayHost {
         self.status = None;
         self.model = None;
         self.rename = None;
-        self.queue = None;
+        self.hide_queue();
         self.rewind = None;
         self.delete = None;
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();
+    }
+
+    pub fn queue_focused(&self) -> bool {
+        !self.queue_yielded && self.queue.as_ref().is_some_and(|pane| pane.focused)
+    }
+
+    pub(crate) fn queue_painted(&self) -> bool {
+        self.queue.is_some() && !self.queue_yielded
+    }
+
+    pub fn queue_list_rows(&self, queued_len: usize) -> u16 {
+        if !self.queue_painted() {
+            return 0;
+        }
+        queue::list_height(queued_len, self.queue_focused())
+    }
+
+    pub fn hide_queue(&mut self) {
+        self.queue = None;
+        self.queue_yielded = false;
+        self.queue_prev_len = 0;
+    }
+
+    pub fn unfocus_queue(&mut self) {
+        if let Some(pane) = self.queue.as_mut() {
+            pane.focused = false;
+        }
+    }
+
+    pub fn yield_queue(&mut self) {
+        if self.queue.is_some() {
+            if let Some(pane) = self.queue.as_mut() {
+                pane.focused = false;
+            }
+            self.queue_yielded = true;
+        }
+    }
+
+    pub fn restore_yielded_queue(&mut self) {
+        if self.queue_yielded && self.queue.is_some() {
+            self.queue_yielded = false;
+            if let Some(pane) = self.queue.as_mut() {
+                pane.focused = false;
+            }
+        }
     }
 
     pub fn is_open(&self, kind: OverlayKind) -> bool {
@@ -416,12 +472,28 @@ impl OverlayHost {
         }
         if self.queue.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
+            if !blocked
+                && matches!(key.code, KeyCode::Down)
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && self
+                    .queue
+                    .as_ref()
+                    .is_some_and(|pane| pane.selected == ctx.queued.len().saturating_sub(1))
+            {
+                if let Some(pane) = self.queue.as_mut() {
+                    pane.focused = false;
+                }
+                return None;
+            }
             let event = queue::handle_key(self.queue.as_mut().unwrap(), key, ctx);
             if !blocked
                 && (matches!(key.code, KeyCode::Esc)
-                    || matches!(event, Some(InputEvent::QueueSendNow(_))))
+                    || matches!(
+                        event,
+                        Some(InputEvent::QueueSendNow(_) | InputEvent::QueueTake(_))
+                    ))
             {
-                self.queue = None;
+                self.unfocus_queue();
             }
             return event;
         }
@@ -494,7 +566,7 @@ impl OverlayHost {
         }
     }
 
-    pub fn layout(&self, queued_len: usize) -> OverlayLayout {
+    pub fn layout(&self) -> OverlayLayout {
         OverlayLayout {
             copy_rows: self
                 .copy
@@ -512,7 +584,6 @@ impl OverlayHost {
                 .map(|overlay| overlay.entries.len())
                 .unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
-            queue_rows: self.queue.as_ref().map(|_| queued_len.max(1)).unwrap_or(0),
             rewind_rows: self
                 .rewind
                 .as_ref()
@@ -539,7 +610,11 @@ impl OverlayHost {
         self.status = None;
         self.model = None;
         self.rename = None;
-        self.queue = None;
+        if keep == OverlayKind::Queue {
+            self.queue_yielded = false;
+        } else if self.queue.is_some() {
+            self.yield_queue();
+        }
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();
     }

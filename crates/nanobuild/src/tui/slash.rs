@@ -301,10 +301,11 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
     for (label, detail) in [
         (
             "Esc",
-            "dismiss overlay; draft arms clear; empty input arms rewind",
+            "dismiss overlay or unfocus queue; draft arms clear; empty input arms rewind",
         ),
         ("Esc Esc", "rewind or clear draft"),
         ("Enter", "submit; queue or steer while turn running"),
+        ("empty ↑", "focus queued follow-ups"),
         ("Ctrl+Enter / Ctrl+O", "steer into current turn"),
         ("Shift+Enter", "newline"),
         ("Tab", "complete slash or @ / focus scrollback"),
@@ -719,6 +720,19 @@ mod tests {
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
+    }
+
+    #[test]
+    fn help_lists_empty_up_for_queue_and_esc_unfocus() {
+        let rows = help_overlay_rows("s");
+        assert!(rows
+            .iter()
+            .any(|r| r.label == "empty ↑" && r.detail.contains("queued")));
+        let esc = rows.iter().find(|r| r.label == "Esc").expect("Esc");
+        assert!(esc.detail.contains("unfocus queue"), "{}", esc.detail);
+        assert!(rows
+            .iter()
+            .all(|r| !r.detail.contains("Alt+Up") && !r.label.contains("Alt+Up")));
     }
 
     fn sample_skill(
