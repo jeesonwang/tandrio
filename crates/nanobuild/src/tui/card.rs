@@ -193,7 +193,7 @@ pub(crate) struct LayoutRequest {
     pub cue: bool,
     pub toast: bool,
     pub status: bool,
-    pub queue_list_rows: u16, // 0 = hidden
+    pub queue_list_rows: u16,
     pub input_content_rows: u16,
 }
 
@@ -207,7 +207,7 @@ pub(crate) struct ScreenLayout {
     pub cue: Rect,
     pub toast: Rect,
     pub status: Rect,
-    pub queue_list: Rect, // stacked under status, above input
+    pub queue_list: Rect,
     pub input: Rect,
     pub footer: Rect,
 }

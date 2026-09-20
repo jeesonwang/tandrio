@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
-use crate::tui::card::plain_selection_row_with_detail;
+use crate::tui::card::{plain_selection_row_with_detail, MAX_BODY_ROWS};
 use crate::tui::{DIM, FG, SLASH_SEL};
 use crate::ui::InputEvent;
 use shell::{QueuedKind, QueuedPromptView};
@@ -126,19 +126,9 @@ pub(crate) fn list_height(queued_len: usize, focused: bool) -> u16 {
     if queued_len == 0 {
         return 0;
     }
-    let items = (queued_len.min(8)) as u16;
+    let items = (queued_len.min(MAX_BODY_ROWS)) as u16;
     let hint = u16::from(!focused);
     1u16.saturating_add(items).saturating_add(hint)
-}
-
-pub(crate) fn render(queued: &[QueuedPromptView], content_w: usize) -> Vec<Line<'static>> {
-    queued
-        .iter()
-        .map(|item| {
-            let detail = row_detail(item);
-            plain_selection_row_with_detail(&item.preview, detail, content_w, !detail.is_empty())
-        })
-        .collect()
 }
 
 pub(crate) fn render_list(
@@ -147,6 +137,7 @@ pub(crate) fn render_list(
     focused: bool,
     selected: usize,
     scroll: usize,
+    item_rows: usize,
 ) -> Vec<Line<'static>> {
     if queued.is_empty() {
         return Vec::new();
@@ -157,7 +148,7 @@ pub(crate) fn render_list(
     ])];
     let prefix = "  ↳ ";
     let inner_w = content_w.saturating_sub(UnicodeWidthStr::width(prefix));
-    for (idx, item) in queued.iter().enumerate().skip(scroll).take(8) {
+    for (idx, item) in queued.iter().enumerate().skip(scroll).take(item_rows) {
         let detail = row_detail(item);
         let body =
             plain_selection_row_with_detail(&item.preview, detail, inner_w, !detail.is_empty());
@@ -192,7 +183,7 @@ pub(crate) fn render_list(
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_key, list_height, render, render_list, QueueState};
+    use super::{handle_key, list_height, render_list, QueueState};
     use crate::tui::overlays::OverlayCtx;
     use crate::ui::InputEvent;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -243,16 +234,16 @@ mod tests {
     #[test]
     fn list_height_counts_header_items_and_unfocused_hint() {
         assert_eq!(list_height(0, false), 0);
-        assert_eq!(list_height(1, false), 3); // header + 1 item + hint
-        assert_eq!(list_height(1, true), 2); // no hint
-        assert_eq!(list_height(9, false), 10); // header + 8 items + hint
+        assert_eq!(list_height(1, false), 3);
+        assert_eq!(list_height(1, true), 2);
+        assert_eq!(list_height(9, false), 10);
         assert_eq!(list_height(9, true), 9);
     }
 
     #[test]
     fn render_list_unfocused_has_header_arrow_hint_no_selection_bg() {
         let queued = vec![item("a", "alpha"), item("b", "beta")];
-        let lines = render_list(&queued, 40, false, 1, 0);
+        let lines = render_list(&queued, 40, false, 1, 0, 8);
         assert_eq!(line_text(&lines[0]), "• Queued follow-up inputs");
         assert!(line_text(&lines[1]).contains("↳"));
         assert!(line_text(&lines[1]).contains("alpha"));
@@ -267,7 +258,7 @@ mod tests {
     #[test]
     fn render_list_focused_drops_hint_and_paints_selected_bg() {
         let queued = vec![item("a", "alpha")];
-        let lines = render_list(&queued, 40, true, 0, 0);
+        let lines = render_list(&queued, 40, true, 0, 0, 8);
         assert!(lines.iter().all(|l| !line_text(l).contains("↑ to review")));
         assert!(
             lines[1]
@@ -282,7 +273,7 @@ mod tests {
     fn render_list_steer_suffix_is_not_italic() {
         let mut steer = item("s", "please continue");
         steer.inject = true;
-        let lines = render_list(&[steer], 40, false, 0, 0);
+        let lines = render_list(&[steer], 40, false, 0, 0, 8);
         let item_line = &lines[1];
         assert!(line_text(item_line).contains("steer"));
         assert!(
@@ -306,7 +297,7 @@ mod tests {
         leased.leased = true;
         leased.inject = true;
         leased.kind = QueuedKind::Skill;
-        let text = line_text(&render(&[leased], 40)[0]);
+        let text = line_text(&render_list(&[leased], 40, false, 0, 0, 8)[1]);
         assert!(
             text.contains("steering"),
             "leased rows must badge steering: {text}"
@@ -319,7 +310,7 @@ mod tests {
         let mut inject = item("a", "alpha");
         inject.inject = true;
         inject.kind = QueuedKind::Skill;
-        let text = line_text(&render(&[inject], 40)[0]);
+        let text = line_text(&render_list(&[inject], 40, false, 0, 0, 8)[1]);
         assert!(
             text.contains("steer"),
             "inject rows must badge steer: {text}"

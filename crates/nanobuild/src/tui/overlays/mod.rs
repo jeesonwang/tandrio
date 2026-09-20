@@ -59,7 +59,6 @@ pub(crate) struct OverlayLayout {
     pub status_rows: usize,
     pub model_rows: usize,
     pub rename_rows: usize,
-    pub queue_rows: usize,
     pub rewind_rows: usize,
     pub delete_rows: usize,
 }
@@ -567,7 +566,7 @@ impl OverlayHost {
         }
     }
 
-    pub fn layout(&self, queued_len: usize) -> OverlayLayout {
+    pub fn layout(&self) -> OverlayLayout {
         OverlayLayout {
             copy_rows: self
                 .copy
@@ -585,11 +584,6 @@ impl OverlayHost {
                 .map(|overlay| overlay.entries.len())
                 .unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
-            queue_rows: if self.queue_painted() {
-                queued_len.max(1)
-            } else {
-                0
-            },
             rewind_rows: self
                 .rewind
                 .as_ref()

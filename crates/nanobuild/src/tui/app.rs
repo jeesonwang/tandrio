@@ -1447,10 +1447,9 @@ impl TuiView {
             status_rows,
             model_rows,
             rename_rows,
-            queue_rows: _,
             rewind_rows,
             delete_rows,
-        } = self.overlays.layout(self.queued.len());
+        } = self.overlays.layout();
         let permission_footer_lines = if self.permission.is_some() {
             PERMISSION_CHOICES.len() as u16
         } else {
@@ -1500,7 +1499,7 @@ impl TuiView {
                 .max(rename_rows)
                 .max(mention_rows),
             confirmation: false,
-            cue: cue_active,
+            cue: cue_active && !self.overlays.queue_painted(),
             toast: self.toast.is_some(),
             status: status_line.is_some(),
             queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
@@ -1935,13 +1934,19 @@ impl TuiView {
                 } else {
                     overlay.selected.min(n - 1)
                 };
-                let vis = n.min(MAX_BODY_ROWS);
-                let scroll = if n > MAX_BODY_ROWS && selected >= MAX_BODY_ROWS {
-                    selected.saturating_add(1).saturating_sub(MAX_BODY_ROWS)
+                let hint_rows = u16::from(!overlay.focused);
+                let item_cap = screen
+                    .queue_list
+                    .height
+                    .saturating_sub(1)
+                    .saturating_sub(hint_rows) as usize;
+                let vis = n.min(MAX_BODY_ROWS).min(item_cap);
+                let scroll = if vis > 0 && selected >= vis {
+                    selected.saturating_add(1).saturating_sub(vis)
                 } else {
                     0
                 };
-                let show_bar = overlay.focused && n > MAX_BODY_ROWS;
+                let show_bar = overlay.focused && n > vis && vis > 0;
                 let content_w =
                     (screen.queue_list.width as usize).saturating_sub(usize::from(show_bar));
                 queue_list_lines = queue_overlay::render_list(
@@ -1950,6 +1955,7 @@ impl TuiView {
                     overlay.focused,
                     selected,
                     scroll,
+                    vis,
                 );
                 if show_bar {
                     queue_scrollbar = scrollbar_thumb(scroll, n, vis);
@@ -3668,8 +3674,14 @@ impl SessionView for TuiView {
                         self.dirty = true;
                         OverlayAck::Hosted
                     } else {
+                        let creating = self.overlays.queue.is_none();
                         self.dismiss_peer_modals(OverlayKind::Queue);
                         let ack = self.overlays.open(OverlayOpen::Queue);
+                        if creating {
+                            if let Some(pane) = self.overlays.queue.as_mut() {
+                                pane.selected = self.queued.len().saturating_sub(1);
+                            }
+                        }
                         self.focus = Focus::Input;
                         self.dirty = true;
                         ack
@@ -9498,8 +9510,8 @@ mod tests {
             "typing / must open Commands even with an unfocused queue"
         );
         assert!(
-            v.overlays.queue_yielded || v.overlays.layout(v.queued.len()).queue_rows == 0,
-            "slash must take the card slot"
+            v.overlays.queue.is_some() && !v.overlays.queue_painted(),
+            "slash must yield the list"
         );
         v.handle_crossterm(key_code(KeyCode::Esc));
         assert!(!v.slash_card_open());
@@ -9549,6 +9561,73 @@ mod tests {
         assert!(
             v.overlays.queue.is_none(),
             "draw must not resurrect the list after Ctrl+C hide\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn hidden_open_queue_selects_last_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlays.hide_queue();
+        assert!(v.overlays.queue.is_none());
+        assert_eq!(v.queued.len(), 2);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        let pane = v.overlays.queue.as_ref().expect("opened");
+        assert!(pane.focused);
+        assert_eq!(pane.selected, 1, "Hidden /queue must focus the last row");
+    }
+
+    #[test]
+    fn painted_queue_does_not_reserve_follow_cue_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let _ = v.draw();
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        seed_two_queued(&mut v);
+        let _ = v.draw();
+        assert!(v.overlays.queue_painted());
+        assert!(
+            !v.follow,
+            "scrolled-up transcript must still be off the bottom"
+        );
+        let gap = v
+            .queue_list_area
+            .y
+            .saturating_sub(v.transcript_area.bottom());
+        assert!(
+            gap <= 1,
+            "at most turn status may sit between transcript and the list (gap {gap})\n{}",
+            v.test_backend()
+        );
+        if gap == 1 {
+            let chrome = buffer_row(&v, v.transcript_area.bottom());
+            assert!(
+                !chrome.trim().is_empty() && !chrome.contains("Jump"),
+                "the chrome row must be status, not a blank follow-cue\n{chrome}\n{}",
+                v.test_backend()
+            );
+        }
+        assert_eq!(v.cue_area.height, 0);
+        assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn short_terminal_keeps_selected_queue_row_on_screen() {
+        let mut v = TuiView::headless_for_test(80, 12);
+        let queued: Vec<_> = (0..9)
+            .map(|i| queued_view(&format!("id-{i}"), &format!("queued-item-{i:02}")))
+            .collect();
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued,
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(8));
+        assert!(
+            buffer_has(&v, "queued-item-08"),
+            "selected last row must stay inside the allocated list slot\n{}",
             v.test_backend()
         );
     }
