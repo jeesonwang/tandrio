@@ -42,7 +42,7 @@ Turn 进行中发出去的 follow-up 仍默认进等待队列、不立刻画 use
 2. Hidden 且 `new_len > 0` 且（边沿为 0 **或** `new_len > prev_len`）且当前没有占用底卡/全屏的更高叠层 → **VisibleUnfocused**。选中刚入队的最后一条（用户刚发出去的那条）。**不** 改 `Focus::Input`。
 3. 已是 VisibleUnfocused / VisibleFocused：只刷新列表；`selected` clamp；**不** 自动改 `focused`。
 4. 用户 Esc 从 VisibleFocused → VisibleUnfocused（列表仍在）。Ctrl+C 清空队列 → Hidden，并 `reset_auto_show_edge`。
-5. 因底卡或 slash/@ / 全屏 modal 暂时让出列表：**不是** 用户关掉。记住 Yielded；那些叠层关掉后若 `queued.len() > 0` 则回到 VisibleUnfocused。不要用「同长度不增长就不亮」把这次让出当成永久隐藏。
+5. 因底卡或 slash/@ / 全屏 modal 暂时让出列表：**不是** 用户关掉。那些叠层关掉后只要 `queued.len() > 0` → VisibleUnfocused：已有 `Some` 则清 yielded；从未创建则 auto-show。不要用「同长度不增长就不亮」把这次让出当成永久隐藏。
 
 Steer / Ctrl+Enter 注入条也在 `queued` 里（`inject: true`），条数增长同样走自动显示。注入成功后该条离开；若队列空则隐藏列表，否则列表留着。
 

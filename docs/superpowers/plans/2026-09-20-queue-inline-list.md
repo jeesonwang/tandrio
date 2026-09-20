@@ -17,6 +17,9 @@
 - NullView stays list-less; `/queue` still dumps `1. {preview}`.
 - Unfocused empty Enter is not Send now. Focused Enter is Send now.
 - Queue footer hint only when focused. Unfocused list hint is `↑ to review` under the rows; footer stays `queued N`.
+- Focused footer uses `Esc back` (never `Esc close`). Help Keyboard adds `empty ↑` → `focus queued follow-ups` and Esc mentions unfocus queue; no Alt+Up.
+- Auto-show / focus keep `selected` on the **last** row (just queued). Send now still sends the selected row, not the FIFO head.
+- After a yielding overlay closes, if `queued` is non-empty show Unfocused even when `queue` was never `Some`.
 - `modal_overlay_open` is true for Queue only when painted **and** focused.
 - One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
@@ -26,9 +29,10 @@
 | File | Responsibility |
 | --- | --- |
 | `crates/nanobuild/src/tui/overlays/queue.rs` | `list_height`, Codex `render_list` (header / `↳` / hint) |
-| `crates/nanobuild/src/tui/card.rs` | `LayoutRequest.queue_list_rows`, `ScreenLayout.queue_list`, stack between status and input |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | `queue_list_rows`; Esc/Take/Send now **unfocus** not hide |
-| `crates/nanobuild/src/tui/app.rs` | stop putting queue in the card slot; paint `queue_list`; mouse hits; existing queue tests |
+| `crates/nanobuild/src/tui/card.rs` | `LayoutRequest.queue_list_rows`, `ScreenLayout.queue_list`, stack between status and input; shrink list before composer |
+| `crates/nanobuild/src/tui/overlays/mod.rs` | `queue_list_rows`; Esc/Take/Send now **unfocus** not hide; `QUEUE_FOOTER_*` `Esc back` |
+| `crates/nanobuild/src/tui/app.rs` | stop putting queue in the card slot; paint `queue_list`; mouse hits; restore/auto-show after yield; existing queue tests |
+| `crates/nanobuild/src/tui/slash.rs` | Help Keyboard `empty ↑` / unfocus queue |
 | `crates/nanobuild/src/session_ui/input.rs` | do not `Close(Queue)` on Take / Send now |
 
 ---
@@ -121,6 +125,25 @@ fn allocate_screen_status_stays_flush_when_queue_list_hidden() {
     assert_eq!(screen.queue_list.height, 0);
     assert_eq!(screen.input.y, screen.status.bottom());
 }
+
+#[test]
+fn allocate_screen_shrinks_queue_list_before_composer() {
+    let mut r = req(80, 16);
+    r.status = true;
+    r.queue_list_rows = 10;
+    r.input_content_rows = 4;
+    let screen = allocate_screen(r);
+    assert!(
+        screen.input.height >= 3,
+        "composer must keep at least 3 rows, got {}",
+        screen.input.height
+    );
+    assert!(
+        screen.queue_list.height < 10,
+        "queue list must shrink before the composer; height {}",
+        screen.queue_list.height
+    );
+}
 ```
 
 Add `queue_list_rows: 0` to `req()` in `card.rs`. Include `("queue_list", screen.queue_list)` in `assert_inset` so the new slot gets the same horizontal pad.
@@ -148,6 +171,7 @@ fn painted_queue_does_not_take_the_slash_card_slot() {
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib list_height_counts_header
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_places_queue_list
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_shrinks_queue_list_before_composer
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib painted_queue_does_not_take_the_slash_card_slot
 ```
 
@@ -166,12 +190,24 @@ Existing tests that will go red until Task 2:
 
 Also add `queue_list` to `ScreenLayout::heights_sum`.
 
+`allocate_stacked_screen`: add `queue_list` to `chrome` / `refresh`. After shrinking `card` to `useful_card` and **before** `while input > 3`, shrink `queue_list` toward 0:
+
+```rust
+while !fits_with_trans && queue_list > 0 {
+    queue_list -= 1;
+    fits_with_trans = refresh(...);
+}
+```
+
+Do not rely on `stack_screen`'s reverse cut (that would trim `input` before `queue_list`).
+
 - [ ] **Step 4: Re-run Task 1 tests and the queue filter (expect pass)**
 
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib list_height_counts_header
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_places_queue_list
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_status_stays_flush
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_shrinks_queue_list_before_composer
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib painted_queue_does_not_take_the_slash_card_slot
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue
 ```
@@ -307,9 +343,10 @@ git commit -m "feat(tui): paint Codex-style queued follow-up list"
 ### Task 3: Esc / Take / Send now keep a non-empty list
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (`handle_key` Queue arm)
+- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (`handle_key` Queue arm, `QUEUE_FOOTER_HINT`, `QUEUE_FOOTER_COMPACT`)
 - Modify: `crates/nanobuild/src/session_ui/input.rs`
 - Modify: `crates/nanobuild/src/tui/app.rs` tests `focused_esc_hides_and_next_enqueue_auto_shows`, `queue_pane_is_modal` Esc assertion, `queue_pane_bare_enter_still_send_now` copy if it says “closes the pane”
+- Modify: `crates/nanobuild/src/tui/slash.rs` (`help_overlay_rows`)
 
 **Interfaces:**
 - Consumes: `hide_queue()` (empty / Ctrl+C / `set_queue` len 0 only)
@@ -351,6 +388,23 @@ let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
 
 on `QueueTake` and `QueueSendNow`. Take still `set_input` + `replaced draft`. Actor `PromptQueueState` updates the rows; if the last item left, `set_queue` hides.
 
+Footer constants (must match spec; never `Esc close`):
+
+```rust
+pub(crate) const QUEUE_FOOTER_HINT: &str =
+    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back";
+pub(crate) const QUEUE_FOOTER_COMPACT: &str =
+    "Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d";
+```
+
+Help Keyboard in `slash.rs` `help_overlay_rows`:
+
+- Insert after the Enter row: `("empty ↑", "focus queued follow-ups")`
+- Change Esc detail to `dismiss overlay or unfocus queue; draft arms clear; empty input arms rewind`
+- Do not mention Alt+Up
+
+`empty_input_up_opens_queue_pane_when_queued` (after Task 2 paints the list): assert footer contains `Esc back` and not `Esc close`. If that test still only checks `Ctrl+Enter steer` in Task 2, add the Esc assertion here.
+
 - [ ] **Step 1: Write / rewrite failing tests** in `app.rs`
 
 Replace `focused_esc_hides_and_next_enqueue_auto_shows` with:
@@ -370,6 +424,29 @@ fn focused_esc_unfocuses_and_keeps_list() {
     assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key('x')).is_none());
     assert_eq!(v.input.buffer(), "x");
+}
+
+#[test]
+fn focused_queue_footer_says_esc_back_not_close() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Esc back"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "Esc close"), "{}", v.test_backend());
+}
+```
+
+In `slash.rs` tests next to the Enter help assertion:
+
+```rust
+#[test]
+fn help_lists_empty_up_for_queue_and_esc_unfocus() {
+    let rows = help_overlay_rows("s");
+    assert!(rows.iter().any(|r| r.label == "empty ↑" && r.detail.contains("queued")));
+    let esc = rows.iter().find(|r| r.label == "Esc").expect("Esc");
+    assert!(esc.detail.contains("unfocus queue"), "{}", esc.detail);
+    assert!(rows.iter().all(|r| !r.detail.contains("Alt+Up") && !r.label.contains("Alt+Up")));
 }
 ```
 
@@ -418,6 +495,8 @@ Expected: FAIL (`queue` is `None` after Esc).
 
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_esc_unfocuses
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_queue_footer_says_esc_back
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib help_lists_empty_up_for_queue
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_e_unfocuses
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_send_now_unfocuses
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue
@@ -428,6 +507,7 @@ CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild -
 ```bash
 git add crates/nanobuild/src/tui/overlays/mod.rs \
   crates/nanobuild/src/tui/app.rs \
+  crates/nanobuild/src/tui/slash.rs \
   crates/nanobuild/src/session_ui/input.rs
 git commit -m "fix(tui): unfocus queue list on Esc, take, and send now"
 ```
@@ -487,6 +567,30 @@ assert!(v.overlays.queue.is_some());
 assert!(!v.overlays.queue_painted(), "opening status must yield the list");
 ```
 
+Enqueue while a yielding overlay is open, then close it (spec §5.4 — auto-show even if `queue` was never `Some`):
+
+```rust
+#[test]
+fn closing_slash_auto_shows_queue_enqueued_while_hidden() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('/'));
+    assert!(v.slash_card_open());
+    v.set_queue(&PromptQueueView {
+        running_prompt_id: Some("running".into()),
+        queued: vec![queued_view("a", "alpha")],
+    });
+    assert!(
+        v.overlays.queue.is_none() || !v.overlays.queue_painted(),
+        "slash must keep the list off-screen"
+    );
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(
+        v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+        "closing slash must auto-show Unfocused even if queue was never Some"
+    );
+}
+```
+
 - [ ] **Step 2: Run (expect fail on composer click)**
 
 ```bash
@@ -499,11 +603,29 @@ In the mouse-down path, **before** treating the click as a swallowed overlay hit
 
 Unfocused click on an item row still focuses (already Task 2 hits + existing `queue_painted()` mouse arm).
 
+Generalize `restore_queue_after_permission` and call it from `sync_queue_card_slot` (slash/@ dismiss) and copy/status/model/rename/help close:
+
+```rust
+fn restore_queue_if_pending(&mut self) {
+    if self.queued.is_empty() || self.card_slot_occupied() {
+        return;
+    }
+    if self.overlays.queue.is_some() {
+        self.overlays.restore_yielded_queue();
+    } else {
+        self.auto_show_unfocused_queue();
+    }
+}
+```
+
+`set_queue` while `card_slot_occupied()` must **not** create the pane (keep Hidden / update `queue_prev_len`). Closing the overlay then hits `restore_queue_if_pending`.
+
 - [ ] **Step 4: Re-run**
 
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib click_queue_item_focuses
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_click_composer_unfocuses
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib closing_slash_auto_shows_queue
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen
 ```
@@ -522,13 +644,14 @@ git commit -m "feat(tui): focus queue rows and return keys on composer click"
 | Spec | Task |
 | --- | --- |
 | Layout: status → list → composer; not `layout_card` | 1 |
+| Shrink list before composer on short terminals | 1 |
 | Header / `↳` / Unfocused `↑ to review`; no `Queue` card title | 2 |
 | Focused selection bg; no hint; steer/skill suffix | 2 |
 | Height = header + min(8,n) + optional hint; scroll items only | 1+2 |
-| Auto-show Unfocused (already on base branch) | base |
-| Esc → Unfocused, list stays | 3 |
+| Auto-show Unfocused; selected = last row | base + 2 tests |
+| Esc → Unfocused, list stays; footer `Esc back` | 3 |
+| Help `empty ↑` / unfocus queue; no Alt+Up | 3 |
 | `e` / Send now → Unfocused if remaining | 3 |
-| No Alt+Up | (no code) |
-| slash/@/copy yield, Queue not in card mutex | 1 (slot) + 4 (assert yield not hide) |
+| slash/@/copy yield; close auto-shows even if never `Some` | 4 |
 | Click row focuses; click composer unfocuses | 4 |
 | NullView unchanged | (no code) |

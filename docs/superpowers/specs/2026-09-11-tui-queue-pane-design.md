@@ -108,7 +108,7 @@ Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` / `QueueTake
 | Esc | 回到 Unfocused，队列不变 |
 | PageUp/Down | 按 8 行翻选中 |
 
-Focused footer hint：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc`。Unfocused 不换 footer，列表下画 `↑ to review`。
+Focused footer：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back`（窄版 `Esc back` 不是 `Esc close`）。Unfocused 不换 footer，列表下画 `↑ to review`。聚焦默认选中最后一条；Enter Send now 发选中条。
 
 ## 7. Send now 与 Ctrl+C
 

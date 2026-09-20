@@ -41,6 +41,8 @@ Queue **不再**走 `layout_card`，不再占用 copy/status/model/rename 那张
 
 高度：1 行标题 + 最多 8 行条目 + Unfocused 时 1 行 hint。条目超过 8 行时只滚条目区（标题和 hint 不动）；Focused 且 `n > 8` 时条目区右侧画现有 overlay 滚动条。
 
+矮终端：`allocate_stacked_screen` 不够高时 **先压缩 `queue_list`（可到 0）**，再把 composer 压到最少 3 行。不要先砍 input 再留着完整列表。
+
 ## 3. 绘制
 
 Unfocused（入队自动出现；键还在 composer）：
@@ -51,7 +53,7 @@ Unfocused（入队自动出现；键还在 composer）：
 | 条目 | `  ↳ {preview}` | `↳` DIM；preview DIM + italic。旁注 `steer` / `steering` / `skill` 仍为 DIM 正体，贴在 preview 后（与今日卡内旁注同一套规则：steer 盖过 skill） |
 | hint | `    ↑ to review` | 整行 DIM。仅 Unfocused 且队列非空 |
 
-Focused：同一标题和条目；**不**画 `↑ to review`。选中行用现有 `SLASH_SEL` 底，无 `(●)` 圆点。未选中行无底。Unfocused **不**画选中底（内部仍记住 `selected`，聚焦后用）。
+Focused：同一标题和条目；**不**画 `↑ to review`。选中行用现有 `SLASH_SEL` 底，无 `(●)` 圆点。未选中行无底。Unfocused **不**画选中底（内部仍记住 `selected`，聚焦后用）。入队和条数增长时内部选中 **最后一条**（刚打的）。空输入 `↑` / `/queue` **不要**改成队头：聚焦后高亮仍在最后一条，因此 `e` 编辑刚打的，Enter Send now 也发刚打的（不是 FIFO 队头）。点某一行则选中该行。Send now 的对象永远是选中条，与 09-11 相同。
 
 不画：圆角边框、标题 `Queue`、Grok `#1` 前缀、Codex `⌥ + ↑ edit last queued message`。
 
@@ -77,7 +79,7 @@ steer 与 queue 仍是一条 FIFO，不拆成 Codex 的「after next tool call /
 1. `queued.len() == 0` → Hidden，边沿钉 0。
 2. Hidden 且条数从 0 增长（或边沿 0 且 `new_len > 0`），且当前没有更高叠层 → VisibleUnfocused。内部选中最后一条。不改 `Focus::Input`。
 3. 已是 Unfocused / Focused：刷新列表，`selected` clamp，不自动改 `focused`。条数增长时选中新的最后一条。
-4. Yielded 的叠层关掉后，若仍有排队且用户没有把队列清空，回到 VisibleUnfocused。不要用「同长度不增长就不亮」把让出当成永久隐藏。
+4. 让出层关掉后：只要 `queued.len() > 0` 且没有更高叠层 → **VisibleUnfocused**。已有 `Some`（Yielded）则清 yielded；入队时被挡住从未 `Some` 则 **auto-show**。不要用「同长度不增长就不亮」把让出当成永久隐藏。
 
 Steer / Ctrl+Enter 注入条同样走自动显示。
 
@@ -106,13 +108,22 @@ Unfocused：字符、换行、提交、Tab、粘贴、Ctrl+Enter 全走 composer
 
 Focused：今日键表不变（↑↓ 选中、`j`/`k` 重排、`d` 删、`e` 取回、Enter Send now、Ctrl+Enter / Ctrl+O 对选中行 `QueueSteer`、PageUp/Down）。leased 行规则不变。
 
-Footer：Unfocused 仍是 model · permission · 可选 `steer` · `queued N`。Focused 用今日队列 hint（`Enter send · Ctrl+Enter steer · Esc close · ↑↓ · j/k · e · d` 及其宽版）。
+Footer：Unfocused 仍是 model · permission · 可选 `steer` · `queued N`。Focused：
 
-不新增 `⌥ + ↑` / `⇧ + ←`。取回编辑只走聚焦后的 `e`（选中哪条取哪条）。Help 不写 Alt+Up。
+- 宽：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back`
+- 窄：`Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d`
+
+不要写 `Esc close`：Esc 只取消聚焦，列表仍在。
+
+不新增 `⌥ + ↑` / `⇧ + ←`。取回编辑只走聚焦后的 `e`（选中哪条取哪条）。Help Keyboard：
+
+- 增加 `empty ↑` → `focus queued follow-ups`
+- Esc 行改为 `dismiss overlay or unfocus queue; draft arms clear; empty input arms rewind`
+- 不写 Alt+Up
 
 ## 7. 让出
 
-slash、`@`、copy/status/model/rename、权限卡、全屏 modal 打开时：列表 Yielded（不画）。它们关掉后按 §5.4 恢复 Unfocused。
+slash、`@`、copy/status/model/rename、权限卡、全屏 modal 打开时：列表不画（已有则 Yielded；还没有则保持 Hidden）。它们关掉后按 §5.4：只要仍有排队就 VisibleUnfocused。
 
 `/queue` 在已是 Unfocused 时：只把 `focused=true`，不要重建把选中丢掉。
 
@@ -129,11 +140,12 @@ slash、`@`、copy/status/model/rename、权限卡、全屏 modal 打开时：�
 
 - 运行中 Enter 入队：画出 `Queued follow-up inputs` 与 `↳` preview，无 `Queue` 标题、无圆角框；`focused=false`；随后按字符进 composer；不 echo user；hint 含 `↑ to review`。
 - 再入一条：仍 Unfocused，内部选中新条，无选中底。
-- 空输入 `↑`：聚焦，出现选中底，hint 消失，footer 为队列键；Esc：回到 Unfocused，列表仍在，hint 回来。
+- 空输入 `↑`：聚焦最后一条，出现选中底，hint 消失，footer 含 `Esc back` 不含 `Esc close`；Esc：回到 Unfocused，列表仍在，hint 回来。
 - Unfocused 空 Enter 不是 Send now；Focused 时 Enter 是 Send now。
 - Focused `e`：composer 得到全文；剩余条目 Unfocused；空则 Hidden。输入非空 toast `replaced draft`。
 - 不存在 `⌥ + ↑` / `⇧ + ←` 取回路径；Unfocused 按 `e` 把字母打进 composer。
-- slash 打开时列表不画；关掉 slash 且仍有排队：Unfocused 回来。copy/status 打开时同样让出；Queue 不再因为 copy 而走「同一底卡槽互斥关掉」。
+- slash 打开时列表不画；关掉 slash 且仍有排队：Unfocused 回来（入队发生在 slash 开着时、当时没有 `Some` 也要 auto-show）。copy/status 打开时同样让出；Queue 不再因为 copy 而走「同一底卡槽互斥关掉」。
+- Help 含 `empty ↑` / unfocus queue；不含 Alt+Up。
 - `/queue` 把已可见 Unfocused 变成 Focused。
 - Focused 时点击 composer：回到 Unfocused，光标在输入框。
 - `modal_overlay_open`：Unfocused 为假，Focused 为真。

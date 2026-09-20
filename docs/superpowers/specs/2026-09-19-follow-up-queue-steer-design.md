@@ -274,8 +274,10 @@ Footer：`queued N` 照旧（N=0 不写）。仅 steer 模式加 `· steer`，�
 
 队列列表 Focused footer：
 
-- 正常：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc`
-- 窄：`Enter send · Ctrl+Enter steer · Esc close · ↑↓ · j/k · e · d`
+- 正常：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back`
+- 窄：`Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d`
+
+Esc 只取消聚焦，不是关列表。
 
 `/status` 增加一行 `follow-up`：`queue` 或 `steer`。
 
