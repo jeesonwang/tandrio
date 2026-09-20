@@ -41,9 +41,9 @@ pub(crate) use status::StatusState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 pub(crate) const QUEUE_FOOTER_HINT: &str =
-    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc";
+    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back";
 pub(crate) const QUEUE_FOOTER_COMPACT: &str =
-    "Enter send · Ctrl+Enter steer · Esc close · ↑↓ · j/k · e · d";
+    "Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d";
 
 #[derive(Clone, Copy)]
 pub(crate) struct OverlayCtx<'a> {
@@ -295,6 +295,12 @@ impl OverlayHost {
         self.queue_prev_len = 0;
     }
 
+    pub fn unfocus_queue(&mut self) {
+        if let Some(pane) = self.queue.as_mut() {
+            pane.focused = false;
+        }
+    }
+
     pub fn yield_queue(&mut self) {
         if self.queue.is_some() {
             if let Some(pane) = self.queue.as_mut() {
@@ -483,9 +489,12 @@ impl OverlayHost {
             let event = queue::handle_key(self.queue.as_mut().unwrap(), key, ctx);
             if !blocked
                 && (matches!(key.code, KeyCode::Esc)
-                    || matches!(event, Some(InputEvent::QueueSendNow(_))))
+                    || matches!(
+                        event,
+                        Some(InputEvent::QueueSendNow(_) | InputEvent::QueueTake(_))
+                    ))
             {
-                self.hide_queue();
+                self.unfocus_queue();
             }
             return event;
         }

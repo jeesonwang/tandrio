@@ -228,13 +228,11 @@ impl SessionRuntime {
                     if had_draft {
                         view.toast("replaced draft", Duration::from_secs(2));
                     }
-                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
                 }
                 None
             }
             InputEvent::QueueSendNow(prompt_id) => {
                 self.handle.queue_send_now(prompt_id);
-                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Queue));
                 None
             }
             InputEvent::QueueSteer(prompt_id) => {

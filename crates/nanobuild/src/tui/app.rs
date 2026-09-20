@@ -9038,6 +9038,8 @@ mod tests {
             v.test_backend()
         );
         assert!(buffer_has(&v, "Ctrl+Enter steer"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Esc back"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Esc close"), "{}", v.test_backend());
     }
 
     #[test]
@@ -9074,19 +9076,33 @@ mod tests {
     }
 
     #[test]
-    fn focused_esc_hides_and_next_enqueue_auto_shows() {
+    fn focused_esc_unfocuses_and_keeps_list() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-        assert!(v.overlays.queue.is_none());
-        v.set_queue(&PromptQueueView {
-            running_prompt_id: Some("running".into()),
-            queued: vec![queued_view("c", "gamma")],
-        });
-        let pane = v.overlays.queue.as_ref().expect("re-show");
+        let pane = v.overlays.queue.as_ref().expect("list stays");
         assert!(!pane.focused);
-        assert_eq!(pane.selected, 0);
+        assert!(!v.modal_overlay_open());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "Queued follow-up inputs"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
+        assert!(v.handle_crossterm(key('x')).is_none());
+        assert_eq!(v.input.buffer(), "x");
+    }
+
+    #[test]
+    fn focused_queue_footer_says_esc_back_not_close() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        let _ = v.draw();
+        assert!(buffer_has(&v, "Esc back"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Esc close"), "{}", v.test_backend());
     }
 
     #[test]
@@ -9262,7 +9278,35 @@ mod tests {
             v.handle_crossterm(key_enter()),
             Some(InputEvent::QueueSendNow(ref id)) if id == "b"
         ));
-        assert!(v.overlays.queue.is_none(), "Enter send-now closes the pane");
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "Enter send-now unfocuses the list"
+        );
+    }
+
+    #[test]
+    fn focused_e_unfocuses_without_hiding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(matches!(
+            v.handle_crossterm(key('e')),
+            Some(InputEvent::QueueTake(ref id)) if id == "b"
+        ));
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+    }
+
+    #[test]
+    fn focused_send_now_unfocuses_without_hiding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueSendNow(_))
+        ));
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
     }
 
     #[test]
@@ -9316,8 +9360,8 @@ mod tests {
             Some(InputEvent::QueueSendNow(ref id)) if id == "b"
         ));
         assert!(
-            v.overlays.queue.is_none(),
-            "bare Enter remains Send now and closes the pane"
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "bare Enter remains Send now and unfocuses the list"
         );
     }
 
@@ -9366,7 +9410,10 @@ mod tests {
         assert!(v.overlays.queue.is_some());
         assert!(!v.slash_card_open());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-        assert!(v.overlays.queue.is_none());
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "Esc unfocuses a non-empty list"
+        );
     }
 
     #[test]
