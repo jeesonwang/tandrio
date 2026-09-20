@@ -1,10 +1,20 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::text::Line;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::tui::card::plain_selection_row_with_detail;
+use crate::tui::{DIM, FG, SLASH_SEL};
 use crate::ui::InputEvent;
 use shell::{QueuedKind, QueuedPromptView};
+
+pub(crate) const LIST_TITLE: &str = "Queued follow-up inputs";
+pub(crate) const LIST_HINT: &str = "↑ to review";
+
+fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
+    ratatui::style::Color::Rgb(c.0, c.1, c.2)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueState {
@@ -131,14 +141,68 @@ pub(crate) fn render(queued: &[QueuedPromptView], content_w: usize) -> Vec<Line<
         .collect()
 }
 
+pub(crate) fn render_list(
+    queued: &[QueuedPromptView],
+    content_w: usize,
+    focused: bool,
+    selected: usize,
+    scroll: usize,
+) -> Vec<Line<'static>> {
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::styled("• ", Style::default().fg(rgb(DIM))),
+        Span::styled(LIST_TITLE, Style::default().fg(rgb(FG))),
+    ])];
+    let prefix = "  ↳ ";
+    let inner_w = content_w.saturating_sub(UnicodeWidthStr::width(prefix));
+    for (idx, item) in queued.iter().enumerate().skip(scroll).take(8) {
+        let detail = row_detail(item);
+        let body =
+            plain_selection_row_with_detail(&item.preview, detail, inner_w, !detail.is_empty());
+        let mut spans = vec![Span::styled(prefix, Style::default().fg(rgb(DIM)))];
+        for (i, span) in body.spans.into_iter().enumerate() {
+            let mut style = Style::default().fg(rgb(DIM));
+            if i == 0 {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            spans.push(Span::styled(span.content, style));
+        }
+        let mut line = Line::from(spans);
+        if focused && idx == selected {
+            let used = line.width();
+            if used < content_w {
+                line.push_span(Span::raw(" ".repeat(content_w - used)));
+            }
+            for span in &mut line.spans {
+                span.style = span.style.bg(rgb(SLASH_SEL));
+            }
+        }
+        lines.push(line);
+    }
+    if !focused {
+        lines.push(Line::from(Span::styled(
+            format!("    {LIST_HINT}"),
+            Style::default().fg(rgb(DIM)),
+        )));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{handle_key, list_height, render, QueueState};
+    use super::{handle_key, list_height, render, render_list, QueueState};
     use crate::tui::overlays::OverlayCtx;
     use crate::ui::InputEvent;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::style::Modifier;
     use shell::{QueuedKind, QueuedPromptView};
     use std::path::Path;
+
+    fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
+        super::rgb(c)
+    }
 
     fn item(id: &str, preview: &str) -> QueuedPromptView {
         QueuedPromptView {
@@ -183,6 +247,57 @@ mod tests {
         assert_eq!(list_height(1, true), 2); // no hint
         assert_eq!(list_height(9, false), 10); // header + 8 items + hint
         assert_eq!(list_height(9, true), 9);
+    }
+
+    #[test]
+    fn render_list_unfocused_has_header_arrow_hint_no_selection_bg() {
+        let queued = vec![item("a", "alpha"), item("b", "beta")];
+        let lines = render_list(&queued, 40, false, 1, 0);
+        assert_eq!(line_text(&lines[0]), "• Queued follow-up inputs");
+        assert!(line_text(&lines[1]).contains("↳"));
+        assert!(line_text(&lines[1]).contains("alpha"));
+        assert!(line_text(&lines[2]).contains("beta"));
+        assert_eq!(line_text(lines.last().unwrap()).trim(), "↑ to review");
+        assert!(lines[2]
+            .spans
+            .iter()
+            .all(|s| s.style.bg.is_none() || s.style.bg == Some(ratatui::style::Color::Reset)));
+    }
+
+    #[test]
+    fn render_list_focused_drops_hint_and_paints_selected_bg() {
+        let queued = vec![item("a", "alpha")];
+        let lines = render_list(&queued, 40, true, 0, 0);
+        assert!(lines.iter().all(|l| !line_text(l).contains("↑ to review")));
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .any(|s| s.style.bg == Some(rgb(crate::tui::SLASH_SEL))),
+            "focused selected row must use SLASH_SEL"
+        );
+    }
+
+    #[test]
+    fn render_list_steer_suffix_is_not_italic() {
+        let mut steer = item("s", "please continue");
+        steer.inject = true;
+        let lines = render_list(&[steer], 40, false, 0, 0);
+        let item_line = &lines[1];
+        assert!(line_text(item_line).contains("steer"));
+        assert!(
+            item_line.spans.iter().any(|s| {
+                s.content.contains("please continue")
+                    && s.style.add_modifier.contains(Modifier::ITALIC)
+            }),
+            "preview spans must be italic"
+        );
+        assert!(
+            item_line.spans.iter().any(|s| {
+                s.content.contains("steer") && !s.style.add_modifier.contains(Modifier::ITALIC)
+            }),
+            "the steer span must not be italic"
+        );
     }
 
     #[test]
