@@ -640,9 +640,7 @@ impl TuiView {
             self.overlays.yield_queue();
             return;
         }
-        if !self.queued.is_empty() && !self.card_slot_occupied() {
-            self.overlays.restore_yielded_queue();
-        }
+        self.restore_queue_if_pending();
     }
 
     fn auto_show_unfocused_queue(&mut self) {
@@ -658,7 +656,7 @@ impl TuiView {
         self.overlays.queue_prev_len = n;
     }
 
-    fn restore_queue_after_permission(&mut self) {
+    fn restore_queue_if_pending(&mut self) {
         if self.queued.is_empty() || self.card_slot_occupied() {
             return;
         }
@@ -1086,6 +1084,19 @@ impl TuiView {
                 }
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
+                }
+                let pos = Position::new(mouse.column, mouse.row);
+                if self.overlays.queue_focused() && self.input_area.contains(pos) {
+                    self.overlays.unfocus_queue();
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    return None;
+                }
+                if self.overlays.queue_focused()
+                    && !self.queue_list_area.contains(pos)
+                    && !self.input_area.contains(pos)
+                {
+                    self.overlays.unfocus_queue();
                 }
                 self.begin_text_selection(mouse.column, mouse.row);
                 self.handle_click(mouse.column, mouse.row)
@@ -3357,7 +3368,7 @@ impl SessionView for TuiView {
             None => {
                 self.turn_status
                     .set_permission_waiting(false, Instant::now());
-                self.restore_queue_after_permission();
+                self.restore_queue_if_pending();
             }
         }
         self.dirty = true;
@@ -3401,7 +3412,7 @@ impl SessionView for TuiView {
         permission_overlay::clear_state(self);
         self.turn_status
             .set_permission_waiting(false, Instant::now());
-        self.restore_queue_after_permission();
+        self.restore_queue_if_pending();
         self.dirty = true;
     }
 
@@ -9399,21 +9410,22 @@ mod tests {
             "click target must be above the queue list ({row} < {})",
             v.queue_list_area.y
         );
-        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
-        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
-        assert_eq!(
-            v.focus,
-            Focus::Input,
-            "click outside queue must not enter scrollback"
-        );
-        assert!(v.selection.is_none());
-        assert!(v.overlays.queue.is_some());
-        assert!(!v.slash_card_open());
         assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
         assert!(
             v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
             "Esc unfocuses a non-empty list"
         );
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert_eq!(
+            v.focus,
+            Focus::Scrollback,
+            "transcript click unfocuses then follows scrollback"
+        );
+        assert!(v.selection.is_some());
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+        assert!(!v.slash_card_open());
     }
 
     #[test]
@@ -9439,33 +9451,40 @@ mod tests {
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
             lines: sample_status_lines(),
         }));
+        assert!(v.overlays.queue.is_some());
         assert!(
             !v.overlays.queue_painted(),
-            "opening status must close queue"
+            "opening status must yield the list"
         );
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         v.overlay(OverlayCommand::Open(OverlayOpen::Model {
             current: sample_model_overlay().current,
             entries: sample_model_overlay().entries,
         }));
+        assert!(v.overlays.queue.is_some());
         assert!(
             !v.overlays.queue_painted(),
-            "opening model must close queue"
+            "opening model must yield the list"
         );
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
             initial: "hello".into(),
         }));
+        assert!(v.overlays.queue.is_some());
         assert!(
             !v.overlays.queue_painted(),
-            "opening rename must close queue"
+            "opening rename must yield the list"
         );
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
             items: vec!["hello from assistant".into()],
         }));
         assert!(v.overlays.copy.is_some());
-        assert!(!v.overlays.queue_painted(), "opening copy must close queue");
+        assert!(v.overlays.queue.is_some());
+        assert!(
+            !v.overlays.queue_painted(),
+            "opening copy must yield the list"
+        );
     }
 
     #[test]
@@ -9492,6 +9511,26 @@ mod tests {
         assert!(
             v.queue_list_area.height > 0,
             "restored queue must occupy the stacked list slot"
+        );
+    }
+
+    #[test]
+    fn closing_slash_auto_shows_queue_enqueued_while_hidden() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.handle_crossterm(key('/'));
+        assert!(v.slash_card_open());
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("a", "alpha")],
+        });
+        assert!(
+            v.overlays.queue.is_none() || !v.overlays.queue_painted(),
+            "slash must keep the list off-screen"
+        );
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "closing slash must auto-show Unfocused even if queue was never Some"
         );
     }
 
@@ -9536,6 +9575,37 @@ mod tests {
             v.card_layout.is_none(),
             "queue list must not allocate the Commands/Queue card"
         );
+    }
+
+    #[test]
+    fn click_queue_item_focuses_that_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        let _ = v.draw();
+        let (col, row) = v
+            .row_hits
+            .first()
+            .map(|(_, rect)| (rect.x, rect.y))
+            .expect("item hit");
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        let pane = v.overlays.queue.as_ref().expect("list");
+        assert!(pane.focused);
+        assert_eq!(pane.selected, 0);
+    }
+
+    #[test]
+    fn focused_click_composer_unfocuses() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        let _ = v.draw();
+        let input = v.input_area;
+        assert!(v
+            .handle_crossterm(mouse_down(input.x + 2, input.y + 1))
+            .is_none());
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+        assert_eq!(v.focus, Focus::Input);
+        assert!(v.input.is_empty(), "click must not insert");
     }
 
     #[test]
