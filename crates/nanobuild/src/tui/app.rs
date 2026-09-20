@@ -662,7 +662,7 @@ impl TuiView {
         }
         if self.overlays.queue.is_some() {
             self.overlays.restore_yielded_queue();
-        } else {
+        } else if self.overlays.queue_prev_len > 0 {
             self.auto_show_unfocused_queue();
         }
     }
@@ -9531,6 +9531,25 @@ mod tests {
         assert!(
             v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
             "closing slash must auto-show Unfocused even if queue was never Some"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_hide_does_not_auto_show_on_next_draw() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v.overlays.queue.is_some());
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC)
+        ));
+        assert!(v.overlays.queue.is_none(), "Ctrl+C hides immediately");
+        assert!(!v.queued.is_empty(), "actor ack has not cleared queued yet");
+        let _ = v.draw();
+        assert!(
+            v.overlays.queue.is_none(),
+            "draw must not resurrect the list after Ctrl+C hide\n{}",
+            v.test_backend()
         );
     }
 
