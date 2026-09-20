@@ -282,6 +282,13 @@ impl OverlayHost {
         self.queue.is_some() && !self.queue_yielded
     }
 
+    pub fn queue_list_rows(&self, queued_len: usize) -> u16 {
+        if !self.queue_painted() {
+            return 0;
+        }
+        queue::list_height(queued_len, self.queue_focused())
+    }
+
     pub fn hide_queue(&mut self) {
         self.queue = None;
         self.queue_yielded = false;

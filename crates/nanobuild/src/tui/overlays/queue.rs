@@ -112,6 +112,15 @@ fn reorder(state: &mut QueueState, delta: i32, ctx: OverlayCtx<'_>) -> Option<In
     Some(InputEvent::QueueReorder { prompt_id, delta })
 }
 
+pub(crate) fn list_height(queued_len: usize, focused: bool) -> u16 {
+    if queued_len == 0 {
+        return 0;
+    }
+    let items = (queued_len.min(8)) as u16;
+    let hint = u16::from(!focused);
+    1u16.saturating_add(items).saturating_add(hint)
+}
+
 pub(crate) fn render(queued: &[QueuedPromptView], content_w: usize) -> Vec<Line<'static>> {
     queued
         .iter()
@@ -124,7 +133,7 @@ pub(crate) fn render(queued: &[QueuedPromptView], content_w: usize) -> Vec<Line<
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_key, render, QueueState};
+    use super::{handle_key, list_height, render, QueueState};
     use crate::tui::overlays::OverlayCtx;
     use crate::ui::InputEvent;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -165,6 +174,15 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn list_height_counts_header_items_and_unfocused_hint() {
+        assert_eq!(list_height(0, false), 0);
+        assert_eq!(list_height(1, false), 3); // header + 1 item + hint
+        assert_eq!(list_height(1, true), 2); // no hint
+        assert_eq!(list_height(9, false), 10); // header + 8 items + hint
+        assert_eq!(list_height(9, true), 9);
     }
 
     #[test]

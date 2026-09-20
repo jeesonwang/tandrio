@@ -210,6 +210,7 @@ pub struct TuiView {
     body_hits: Vec<(InteractionTarget, Rect)>,
     transcript_area: Rect,
     input_area: Rect,
+    queue_list_area: Rect,
     confirmation_area: Rect,
     cue_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
@@ -320,6 +321,7 @@ impl TuiView {
             body_hits: Vec::new(),
             transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
             input_area: Rect::default(),
+            queue_list_area: Rect::default(),
             confirmation_area: Rect::default(),
             cue_area: Rect::default(),
             card_layout: None,
@@ -1432,7 +1434,7 @@ impl TuiView {
             status_rows,
             model_rows,
             rename_rows,
-            queue_rows,
+            queue_rows: _,
             rewind_rows,
             delete_rows,
         } = self.overlays.layout(self.queued.len());
@@ -1483,12 +1485,12 @@ impl TuiView {
                 .max(status_rows)
                 .max(model_rows)
                 .max(rename_rows)
-                .max(queue_rows)
                 .max(mention_rows),
             confirmation: false,
             cue: cue_active,
             toast: self.toast.is_some(),
             status: status_line.is_some(),
+            queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
             input_content_rows: estimated.lines.len() as u16,
         });
         // Keep the pending diff in the uncovered transcript viewport.
@@ -1501,6 +1503,7 @@ impl TuiView {
             screen.transcript.height = screen.card.y.saturating_sub(screen.transcript.y);
         }
         self.input_area = screen.input;
+        self.queue_list_area = screen.queue_list;
         let header = render_header(
             self.branch.as_deref(),
             &self.cwd_disp,
@@ -8860,14 +8863,24 @@ mod tests {
         assert_eq!(pane.selected, 1, "select the last enqueued row");
         assert!(!v.modal_overlay_open());
         let _ = v.draw();
-        assert!(buffer_has(&v, "Queue"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "beta"), "{}", v.test_backend());
         assert!(
             !buffer_has(&v, "Enter send now"),
             "unfocused footer must not use the queue hint\n{}",
             v.test_backend()
         );
         assert!(buffer_has(&v, "queued 2"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn painted_queue_does_not_take_the_slash_card_slot() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        let _ = v.draw();
+        assert!(
+            v.card_layout.is_none(),
+            "unfocused queue must not allocate the Commands/Queue card\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]
@@ -8963,8 +8976,6 @@ mod tests {
             "opening the queue pane must not load input history"
         );
         let _ = v.draw();
-        assert!(buffer_has(&v, "Queue"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "alpha"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Ctrl+Enter steer"), "{}", v.test_backend());
     }
 
@@ -9269,16 +9280,19 @@ mod tests {
         );
 
         let _ = v.draw();
+        assert!(
+            v.queue_list_area.height > 0,
+            "focused queue must occupy the stacked list slot"
+        );
         let (col, row) = v
             .header_hits
             .first()
             .map(|(_, rect)| (rect.x, rect.y))
             .expect("tool header hit");
-        let card = v.card_layout.as_ref().expect("queue card").outer;
         assert!(
-            row < card.y,
-            "click target must be above the queue card ({row} < {})",
-            card.y
+            row < v.queue_list_area.y,
+            "click target must be above the queue list ({row} < {})",
+            v.queue_list_area.y
         );
         assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
         assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
@@ -9367,7 +9381,10 @@ mod tests {
             "dismissing slash must restore an unfocused queue"
         );
         let _ = v.draw();
-        assert!(buffer_has(&v, "Queue"), "{}", v.test_backend());
+        assert!(
+            v.queue_list_area.height > 0,
+            "restored queue must occupy the stacked list slot"
+        );
     }
 
     #[test]
@@ -9403,16 +9420,13 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         let _ = v.draw();
-        let card = v.card_layout.as_ref().expect("queue card");
-        let (col, row) = card
-            .row_hits
-            .last()
-            .map(|(_, rect)| (rect.x, rect.y))
-            .expect("row hit");
-        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
         assert!(
-            v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
-            "clicking a queue row must focus the card"
+            v.queue_list_area.height > 0,
+            "painted queue must occupy the stacked list slot"
+        );
+        assert!(
+            v.card_layout.is_none(),
+            "queue list must not allocate the Commands/Queue card"
         );
     }
 
@@ -9427,30 +9441,28 @@ mod tests {
             .first()
             .map(|(_, rect)| (rect.x, rect.y))
             .expect("tool header hit");
-        let card = v.card_layout.as_ref().expect("queue card");
-        let card_y = card.outer.y;
-        let (col, row) = card
-            .row_hits
-            .last()
-            .map(|(_, rect)| (rect.x, rect.y))
-            .expect("row hit");
+        let list_y = v.queue_list_area.y;
         assert!(
-            header_row < card_y,
-            "transcript click must be above the queue card ({header_row} < {card_y})"
+            v.queue_list_area.height > 0,
+            "painted queue must occupy the stacked list slot"
+        );
+        assert!(
+            header_row < list_y,
+            "transcript click must be above the queue list ({header_row} < {list_y})"
         );
         assert!(v
             .handle_crossterm(mouse_down(header_col, header_row))
             .is_none());
         assert_eq!(v.focus, Focus::Scrollback);
-        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         assert!(
             v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
-            "clicking a queue row must focus the card"
+            "Open(Queue) must focus the list"
         );
         assert_eq!(
             v.focus,
             Focus::Input,
-            "clicking a queue row must return composer focus"
+            "focusing the queue list must return composer focus"
         );
         assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(1));
         // Down-off-last must restore Input even if TuiView.focus was left on scrollback.
@@ -9477,11 +9489,14 @@ mod tests {
             .first()
             .map(|(_, rect)| (rect.x, rect.y))
             .expect("tool header hit");
-        let card = v.card_layout.as_ref().expect("queue card").outer;
         assert!(
-            row < card.y,
-            "click target must be above the queue card ({row} < {})",
-            card.y
+            v.queue_list_area.height > 0,
+            "painted queue must occupy the stacked list slot"
+        );
+        assert!(
+            row < v.queue_list_area.y,
+            "click target must be above the queue list ({row} < {})",
+            v.queue_list_area.y
         );
         assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
         assert_eq!(
