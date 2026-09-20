@@ -1,0 +1,141 @@
+# 队列：输入框上方的轻量列表
+
+日期：2026-09-20  
+状态：已选定 Codex 式轻量列表，待实现  
+范围：排队 follow-up 的 **TUI 绘制与抢键**。入队后在 turn status 和 composer 之间画一份无边框列表，不弹 `Queue` 底卡。  
+参考：Codex `pending_input_preview.rs`（`• Queued follow-up inputs` + `↳` 暗斜体、无框、叠在 composer 之上）；nanobuild `tui/overlays/queue.rs`、`TuiView::set_queue`、`allocate_screen`。  
+姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`/Send now/Ctrl+C）；`2026-09-19-follow-up-queue-steer-design.md`（默认 Queue、延迟 echo）；`2026-09-20-queue-pane-unfocused-auto-show-design.md`（Hidden / Unfocused / Focused 与 auto-show 边沿）。本文覆盖 **画什么、Esc 是否关掉、Queue 是否还占底卡槽**。路由、lease、echo 不变。  
+不抄：Codex 双队列三段标题、`⌥ + ↑` / `⇧ + ←` 取回最后一条、Grok `#1` 紫色行、Grok dock、第一次 Send now toast、列表内原地编辑。
+
+## 1. 目标
+
+Turn 进行中发出去的 follow-up 仍默认进等待队列、不立刻画 user 气泡。发出去之后用户立刻看见 **输入框上方的轻量列表**，同时可以继续在 composer 打下一句。
+
+成功标准：
+
+- 运行中 Enter 入队 → 列表出现，无圆角框、无 `Queue` 标题；光标留在 composer。
+- 空输入 `↑` 或 `/queue` → 同一份列表聚焦，键进列表（`e`/`d`/`j`/`k`/Enter Send now）。
+- 聚焦后 `e` 把选中条全文取回 composer，可编辑后再发；不在列表里改字。
+- 队列空 → 列表消失。
+- 不把队列画进 transcript。
+
+## 2. 布局
+
+垂直顺序（有排队时）：
+
+```
+transcript
+[底卡：slash / @ / copy / status / model / rename，与今日相同]
+turn status          ⠋ Waiting for response…    8.0s  Ctrl+C stop
+queue list           • Queued follow-up inputs
+                     ↳ please also fix the tests
+                     ↳ and then run cargo test          steer
+                       ↑ to review
+composer             ╭─────────────────────────────────╮
+                     │›                                │
+                     ╰─────────────────────────────────╯
+footer
+```
+
+Queue **不再**走 `layout_card`，不再占用 copy/status/model/rename 那张底卡槽。那些卡互斥关系不变。
+
+高度：1 行标题 + 最多 8 行条目 + Unfocused 时 1 行 hint。条目超过 8 行时只滚条目区（标题和 hint 不动）；Focused 且 `n > 8` 时条目区右侧画现有 overlay 滚动条。
+
+## 3. 绘制
+
+Unfocused（入队自动出现；键还在 composer）：
+
+| 行 | 文案 | 样式 |
+| --- | --- | --- |
+| 标题 | `• Queued follow-up inputs` | `•` 与空格 DIM；标题 FG |
+| 条目 | `  ↳ {preview}` | `↳` DIM；preview DIM + italic。旁注 `steer` / `steering` / `skill` 仍为 DIM 正体，贴在 preview 后（与今日卡内旁注同一套规则：steer 盖过 skill） |
+| hint | `    ↑ to review` | 整行 DIM。仅 Unfocused 且队列非空 |
+
+Focused：同一标题和条目；**不**画 `↑ to review`。选中行用现有 `SLASH_SEL` 底，无 `(●)` 圆点。未选中行无底。Unfocused **不**画选中底（内部仍记住 `selected`，聚焦后用）。
+
+不画：圆角边框、标题 `Queue`、Grok `#1` 前缀、Codex `⌥ + ↑ edit last queued message`。
+
+steer 与 queue 仍是一条 FIFO，不拆成 Codex 的「after next tool call / end of turn / follow-up」三段。
+
+## 4. 状态
+
+`overlays.queue: Option<QueueState>` 表示列表是否存在；`QueueState.focused` 决定抢键。
+
+| 状态 | `queue` | `focused` | 画列表 | composer | `modal_overlay_open`（就 Queue） |
+| --- | --- | --- | --- | --- | --- |
+| Hidden | `None` | — | 否 | 收键 | 否 |
+| VisibleUnfocused | `Some` | `false` | 是 | **收键** | **否** |
+| VisibleFocused | `Some` | `true` | 是 | 不收键 | 是 |
+| Yielded | `Some`（记住） | `false` | **否** | 收键 | 否 |
+
+`Some` 不再等于「画底卡」。
+
+## 5. 自动显示
+
+仍只在 TUI `set_queue` 触发，不要为了显示去 `Open(Queue)`。边沿与 `2026-09-20-queue-pane-unfocused-auto-show-design.md` §3 相同：
+
+1. `queued.len() == 0` → Hidden，边沿钉 0。
+2. Hidden 且条数从 0 增长（或边沿 0 且 `new_len > 0`），且当前没有更高叠层 → VisibleUnfocused。内部选中最后一条。不改 `Focus::Input`。
+3. 已是 Unfocused / Focused：刷新列表，`selected` clamp，不自动改 `focused`。条数增长时选中新的最后一条。
+4. Yielded 的叠层关掉后，若仍有排队且用户没有把队列清空，回到 VisibleUnfocused。不要用「同长度不增长就不亮」把让出当成永久隐藏。
+
+Steer / Ctrl+Enter 注入条同样走自动显示。
+
+## 6. 聚焦与按键
+
+| 操作 | 结果 |
+| --- | --- |
+| 运行中 Enter / Ctrl+Enter 入队 | VisibleUnfocused |
+| `/queue` 且队列非空 | VisibleFocused（空则仍 toast `queue empty`） |
+| 空输入 `↑` 且队列非空 | 已可见则 Focused；Hidden 则打开 Focused。队列空仍是输入历史 |
+| 点击某一行 | VisibleFocused，选中该行 |
+| Focused 时点击 composer | VisibleUnfocused，焦点回输入框；该次点击不插入字符 |
+| Focused 时点击 transcript | VisibleUnfocused，再按今日 scrollback 点击 |
+| Focused 时 Esc | **VisibleUnfocused**（列表仍在）。不武装 rewind / clear |
+| Focused 且选中最后一行再 `↓` | VisibleUnfocused，焦点回 composer |
+| Unfocused 时 Esc | **不**关列表；走今日 composer Esc（clear / rewind 武装） |
+| `e` Take | 全文进 composer；输入非空 toast `replaced draft`。剩余条目 → Unfocused；空 → Hidden。可编辑后再 Enter（跑着则重新入队，空闲则开一轮） |
+| Send now 成功 | 剩余 → Unfocused；空 → Hidden |
+| Ctrl+C | Hidden（整队丢掉，与今日相同） |
+
+没有「关掉非空 Unfocused 列表」的键。列表一直亮到队列空，或被更高叠层 Yielded。
+
+Unfocused 时 **不要**把空 composer 的 Enter 当成 Send now。Send now 只在 VisibleFocused。空 composer + Ctrl+Enter / Ctrl+O 仍是提升队头（composer 语义）。
+
+Unfocused：字符、换行、提交、Tab、粘贴、Ctrl+Enter 全走 composer。`j`/`k`/`d`/`e` 当普通字符进输入框。
+
+Focused：今日键表不变（↑↓ 选中、`j`/`k` 重排、`d` 删、`e` 取回、Enter Send now、Ctrl+Enter / Ctrl+O 对选中行 `QueueSteer`、PageUp/Down）。leased 行规则不变。
+
+Footer：Unfocused 仍是 model · permission · 可选 `steer` · `queued N`。Focused 用今日队列 hint（`Enter send · Ctrl+Enter steer · Esc close · ↑↓ · j/k · e · d` 及其宽版）。
+
+不新增 `⌥ + ↑` / `⇧ + ←`。取回编辑只走聚焦后的 `e`（选中哪条取哪条）。Help 不写 Alt+Up。
+
+## 7. 让出
+
+slash、`@`、copy/status/model/rename、权限卡、全屏 modal 打开时：列表 Yielded（不画）。它们关掉后按 §5.4 恢复 Unfocused。
+
+`/queue` 在已是 Unfocused 时：只把 `focused=true`，不要重建把选中丢掉。
+
+## 8. 明确不做
+
+- 不把队列画进 transcript。
+- 不抄 Codex 双队列三段、`⌥ + ↑ edit last queued message`、终端探测、`⇧ + ←` 兜底。
+- 不抄 Grok `#1` 行、dock、Ctrl-;、combine follow-ups、第一次 Send now toast。
+- 不在列表里原地改字。
+- 不改默认 Queue 路由、延迟 echo、lease / Send now actor 语义。
+- NullView：无列表。运行中 `/queue` 仍打印 `1. {preview}`。
+
+## 9. 测试
+
+- 运行中 Enter 入队：画出 `Queued follow-up inputs` 与 `↳` preview，无 `Queue` 标题、无圆角框；`focused=false`；随后按字符进 composer；不 echo user；hint 含 `↑ to review`。
+- 再入一条：仍 Unfocused，内部选中新条，无选中底。
+- 空输入 `↑`：聚焦，出现选中底，hint 消失，footer 为队列键；Esc：回到 Unfocused，列表仍在，hint 回来。
+- Unfocused 空 Enter 不是 Send now；Focused 时 Enter 是 Send now。
+- Focused `e`：composer 得到全文；剩余条目 Unfocused；空则 Hidden。输入非空 toast `replaced draft`。
+- 不存在 `⌥ + ↑` / `⇧ + ←` 取回路径；Unfocused 按 `e` 把字母打进 composer。
+- slash 打开时列表不画；关掉 slash 且仍有排队：Unfocused 回来。copy/status 打开时同样让出；Queue 不再因为 copy 而走「同一底卡槽互斥关掉」。
+- `/queue` 把已可见 Unfocused 变成 Focused。
+- Focused 时点击 composer：回到 Unfocused，光标在输入框。
+- `modal_overlay_open`：Unfocused 为假，Focused 为真。
+- 队列空：列表关闭。
+- NullView 无列表、不回归。

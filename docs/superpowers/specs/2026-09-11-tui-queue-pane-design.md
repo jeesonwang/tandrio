@@ -3,15 +3,15 @@
 日期：2026-09-11  
 状态：待审核  
 范围：查看、编辑、删除、重排排队中的 prompt；Enter 打断当前 turn 立刻发送选中条。  
-参考：Grok 队列窗格（改、删、重排、Send now）；nanobuild 今日 turn 中 Enter 入队、footer `queued N`、Ctrl+C 取消 turn **并丢掉整队**。  
-姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-copy-status-model-design.md`（叠层）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`（`e` 回输入框的文本可含 `@`）。
+参考：Grok 队列窗格（改、删、重排、Send now）；Codex `pending_input_preview`（输入框上方轻量列表）；nanobuild 今日 turn 中 Enter 入队、footer `queued N`、Ctrl+C 取消 turn **并丢掉整队**。  
+姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-copy-status-model-design.md`（叠层）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`（`e` 回输入框的文本可含 `@`）、`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表；取代 8 行 `Queue` 底卡）。
 
 ## 1. 目标与非目标
 
 ### 目标
 
-- `/queue` 与「空输入 ↑ 且队列非空」**聚焦**打开 8 行队列卡。运行中入队自动亮卡但不抢焦点，见 `2026-09-20-queue-pane-unfocused-auto-show-design.md`。
-- 卡内每行一条 preview；`e` 把全文取回输入框、`d` 删、`j`/`k` 重排、Enter Send now。
+- `/queue` 与「空输入 ↑ 且队列非空」**聚焦**同一份输入框上方轻量列表。运行中入队自动亮出但不抢焦点，见 `2026-09-20-queue-pane-unfocused-auto-show-design.md` 与 `2026-09-20-queue-inline-list-design.md`。
+- 每行一条 preview；`e` 把全文取回输入框、`d` 删、`j`/`k` 重排、Enter Send now。
 - Send now 打断当前 turn，但**保留其余队列**。
 - Ctrl+C 语义不变：取消当前 turn **并清空整队**。
 
@@ -27,16 +27,16 @@
 | --- | --- | --- |
 | 打开 | 入队自动 Unfocused；`/queue` + 空输入 ↑ 聚焦 | 对齐 Grok auto-show 不抢 composer；↑ 在空队列时仍是输入历史 |
 | Send now | 新取消路径：停 running，**不** `fail_queue`；把选中条移到队头，turn 结束后立刻跑它 | 与 Ctrl+C 的丢队分开 |
-| `e` | 条目移出队列，全文写入输入框；输入非空也替换并 toast `replaced draft` | 8 行卡里原地编辑太挤 |
-| 队列空 | 自动关卡 | 避免空卡 |
+| `e` | 条目移出队列，全文写入输入框；输入非空也替换并 toast `replaced draft` | 列表里原地编辑太挤 |
+| 队列空 | 自动隐藏列表 | 避免空列表 |
 
 ## 3. 共享叠层
 
-与 copy/status/model/rename 同一组互斥卡。**仅 VisibleFocused** 计入 `modal_overlay_open`；Unfocused 亮卡不抢键、不挡 Ctrl+D。优先级见 copy-status-model spec §3。Focused 时 Paste 吞掉（改文案走 `e` 回到输入框）。Unfocused 时 Paste 进 composer。
+Queue **不再**与 copy/status/model/rename 抢同一底卡槽。那些卡打开时队列列表 Yielded。**仅 VisibleFocused** 计入 `modal_overlay_open`；Unfocused 列表不抢键、不挡 Ctrl+D。优先级见 copy-status-model spec §3。Focused 时 Paste 吞掉（改文案走 `e` 回到输入框）。Unfocused 时 Paste 进 composer。
 
 空输入 ↑：仅当 `input.is_empty()`、`queued_count > 0`、没有更高优先级叠层、焦点在 Input。已 Unfocused 可见则改为 Focused。否则保持今日「输入历史 / 光标」行为。细节见 `2026-09-20-queue-pane-unfocused-auto-show-design.md`。
 
-Turn 结束且 `queued_count == 0`：若队列卡开着则关闭。
+Turn 结束且 `queued_count == 0`：若列表开着则关闭。
 
 ## 4. 斜杠
 
@@ -48,7 +48,7 @@ Turn 结束且 `queued_count == 0`：若队列卡开着则关闭。
 
 | 输入 | 结果 |
 | --- | --- |
-| `/queue` | 队列非空则打开卡；空则 toast `queue empty` |
+| `/queue` | 队列非空则聚焦列表；空则 toast `queue empty` |
 | `/queue` 带参数 | `InvalidUsage`，usage：`/queue` |
 
 `NullView`：按**队头先发**顺序打印 `1. {preview}`，无交互编辑。空队列 system `queue empty`。
@@ -87,13 +87,13 @@ impl PromptQueueView {
 | `QueueSendNow { prompt_id }` | 见 §7 |
 | `QueueTake { prompt_id }` | 与 Remove 相同，但把 `text` 经事件还给 TUI 填输入框（避免 TUI 与 actor 各持一份全文不同步） |
 
-TUI `e`：发 `QueueTake`；收到文本后写入 input（替换），toast 若原先 input 非空则为 `replaced draft`，关卡，聚焦输入。`d`：`QueueRemove`，刷新卡；若队列空则关卡。
+TUI `e`：发 `QueueTake`；收到文本后写入 input（替换），toast 若原先 input 非空则为 `replaced draft`，聚焦输入。剩余条目 → Unfocused；空 → Hidden。`d`：`QueueRemove`，刷新列表；若队列空则隐藏。
 
-Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` / `QueueTake` 只取 `original_input`，再提交时当作普通 Prompt（不再走 Skill 调用包装）。卡片行 DIM 旁注 `skill`。
+Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` / `QueueTake` 只取 `original_input`，再提交时当作普通 Prompt（不再走 Skill 调用包装）。行尾 DIM 旁注 `skill`。
 
-## 6. 卡片
+## 6. 列表
 
-标题 `Queue`。一行一项：`preview`；选中项若 `text` 含换行，卡片底部用剩余可见行显示续行（仍总计 ≤ 8 行窗口：列表优先，至少 1 行给列表）。实现若太绕：第一版选中项也只显示 preview 第一行，Enter/`e` 才接触全文——**采用后者**（更简单）：每行一条 preview，8 行全是列表。全文只在 `e` 进输入框后可见。
+绘制与 Unfocused hint 见 `2026-09-20-queue-inline-list-design.md`。一行一项 `preview`（第一行）；全文只在 `e` 进输入框后可见。条目区最多 8 行。
 
 ↑↓ 改选中（不要用 `j`/`k` 改选中：它们用于重排）。
 
@@ -105,21 +105,21 @@ Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` / `QueueTake
 | `d` | 删除选中 |
 | `e` | Take 到输入框 |
 | Enter | Send now |
-| Esc | 关卡，队列不变 |
+| Esc | 回到 Unfocused，队列不变 |
 | PageUp/Down | 按 8 行翻选中 |
 
-footer hint：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc`。
+Focused footer hint：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc`。Unfocused 不换 footer，列表下画 `↑ to review`。
 
 ## 7. Send now 与 Ctrl+C
 
-**Ctrl+C / `SessionCommand::Cancel`：** 保持今日行为：`fail_queue(Cancelled)` + `cancel_running`。队列卡若开着则关闭。
+**Ctrl+C / `SessionCommand::Cancel`：** 保持今日行为：`fail_queue(Cancelled)` + `cancel_running`。列表若开着则关闭。
 
 **Enter Send now：**
 
 1. 未知 `prompt_id` 或队列空：忽略。
 2. 将该项移到 `queued` 队头（不 Cancel 它的 oneshot）。
-3. 若无 running：`start_next_queued`（即立刻发它），关卡。
-4. 若有 running：调用 `cancel_running` **不要** `fail_queue`。TurnEnded 之后现有 `start_next_queued` 会弹出新的队头。关卡。
+3. 若无 running：`start_next_queued`（即立刻发它）。剩余 → Unfocused；空 → Hidden。
+4. 若有 running：调用 `cancel_running` **不要** `fail_queue`。TurnEnded 之后现有 `start_next_queued` 会弹出新的队头。剩余 → Unfocused；空 → Hidden。
 5. 被打断的 running turn：与今日取消相同（工具 interrupted、TurnEnded Cancelled）。只是其余排队项还在。
 
 `SessionCommand::Cancel` 增加 `drop_queue: bool`（Ctrl+C 为 true，Send now 为 false）。TUI 叠层方法叫 `set_queue_pane`，与现有 `set_queue(&PromptQueueView)` 分开。
@@ -128,10 +128,10 @@ Send now 不要求输入框为空。
 
 ## 8. 测试
 
-- 空输入 ↑：队列空 → 不打开卡（输入历史）；队列有 2 条 → 打开。
+- 空输入 ↑：队列空 → 不聚焦列表（输入历史）；队列有 2 条 → 聚焦。
 - `/queue` 空 toast；有参 InvalidUsage。
 - `j`/`k` 顺序与下一次 turn 的 prompt_id 一致（脚本化 session）。
-- `d` 减少 count；删空关卡。
+- `d` 减少 count；删空则隐藏列表。
 - `e` 填 input 且 count-1；input 原先有字时 toast `replaced draft`。
 - Send now 在 running 时：running Cancelled，下一条是被选中的 id，第三项仍在队列。
 - Ctrl+C：running + 整队 Cancelled。
@@ -139,4 +139,4 @@ Send now 不要求输入框为空。
 
 ## 9. README
 
-写明：turn 中 Enter 入队；`/queue` 或空输入 ↑ 查看；`e`/`d`/`j`/`k`/Enter；Ctrl+C 取消并清空队列，Send now 只取消当前 turn。
+写明：turn 中 Enter 入队；`/queue` 或空输入 ↑ 查看轻量列表；`e`/`d`/`j`/`k`/Enter；Ctrl+C 取消并清空队列，Send now 只取消当前 turn。
