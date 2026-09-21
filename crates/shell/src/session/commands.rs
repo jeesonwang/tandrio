@@ -129,7 +129,9 @@ pub enum SessionCommand {
     QueueBeginEdit {
         prompt_id: String,
     },
-    QueueAbortEdit,
+    QueueAbortEdit {
+        drain: bool,
+    },
     QueueEdit {
         prompt_id: String,
         text: String,

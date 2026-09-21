@@ -772,7 +772,7 @@ impl TuiView {
         if self.editing_queue.is_some() && !self.overlays.queue_focused() {
             self.restore_queue_edit_stash();
             self.editing_queue = None;
-            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit));
+            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit { drain: true }));
         }
         let now = Instant::now();
         if let Some(pending) = self.pending_esc.take() {
@@ -9519,7 +9519,7 @@ mod tests {
         v.set_input("half-edited");
         assert!(matches!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
-            Some(InputEvent::QueueAbortEdit)
+            Some(InputEvent::QueueAbortEdit { drain: true })
         ));
         assert_eq!(v.input.buffer(), "old draft");
         assert!(v.editing_queue.is_none());

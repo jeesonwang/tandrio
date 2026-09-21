@@ -623,9 +623,11 @@ impl SessionActor {
         }
     }
 
-    fn queue_abort_edit(&mut self) {
+    fn queue_abort_edit(&mut self, drain: bool) {
         self.queue_edit_hold = None;
-        self.maybe_start_next();
+        if drain {
+            self.maybe_start_next();
+        }
         self.publish_queue_state();
     }
 
@@ -1296,8 +1298,8 @@ impl SessionActor {
                     Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                         self.queue_begin_edit(prompt_id);
                     }
-                    Some(SessionCommand::QueueAbortEdit) => {
-                        self.queue_abort_edit();
+                    Some(SessionCommand::QueueAbortEdit { drain }) => {
+                        self.queue_abort_edit(drain);
                     }
                     Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
                         self.queue_edit(prompt_id, text, drain);
@@ -1535,8 +1537,8 @@ impl SessionActor {
                     Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                         self.queue_begin_edit(prompt_id);
                     }
-                    Some(SessionCommand::QueueAbortEdit) => {
-                        self.queue_abort_edit();
+                    Some(SessionCommand::QueueAbortEdit { drain }) => {
+                        self.queue_abort_edit(drain);
                     }
                     Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
                         self.queue_edit(prompt_id, text, drain);

@@ -32,7 +32,9 @@ pub enum InputEvent {
     },
     QueueTake(String),
     QueueBeginEdit(String),
-    QueueAbortEdit,
+    QueueAbortEdit {
+        drain: bool,
+    },
     QueueEdit {
         prompt_id: String,
         text: String,

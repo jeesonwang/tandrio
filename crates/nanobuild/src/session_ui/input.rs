@@ -237,8 +237,8 @@ impl SessionRuntime {
                 self.handle.queue_begin_edit(prompt_id);
                 None
             }
-            InputEvent::QueueAbortEdit => {
-                self.handle.queue_abort_edit();
+            InputEvent::QueueAbortEdit { drain } => {
+                self.handle.queue_abort_edit(drain);
                 None
             }
             InputEvent::QueueEdit {

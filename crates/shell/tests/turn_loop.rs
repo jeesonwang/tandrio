@@ -3142,10 +3142,111 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
     assert_eq!(queued[0].prompt_id, "A");
     assert_eq!(queued[0].text, "first-queued");
 
-    h.send(SessionCommand::QueueAbortEdit);
+    h.send(SessionCommand::QueueAbortEdit { drain: true });
     timeout(Duration::from_secs(2), started_a.notified())
         .await
         .expect("abort while idle must start original head A");
+}
+
+#[tokio::test]
+async fn abort_edit_drain_false_clears_hold_without_starting() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    h.send(SessionCommand::QueueAbortEdit { drain: false });
+    assert!(timeout(Duration::from_millis(200), started_a.notified())
+        .await
+        .is_err());
+    h.send(SessionCommand::QueueAbortEdit { drain: true });
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Abort(true) still starts the head");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn abort_edit_drain_false_then_completed_turn_starts_head() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    h.send(SessionCommand::QueueAbortEdit { drain: false });
+    assert!(timeout(Duration::from_millis(200), started_a.notified())
+        .await
+        .is_err());
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D starts");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A after Abort(false)");
+    h.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]
