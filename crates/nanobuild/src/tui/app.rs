@@ -69,7 +69,7 @@ use crate::config::FollowUpBehavior;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
     InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
-    PromptQueueView, UiOperation,
+    PromptQueueView, QueueEditThen, UiOperation,
 };
 use shell::{QueuedPromptView, SessionEvent};
 
@@ -115,6 +115,13 @@ fn esc_arm_hint(arm: EscArm) -> Option<&'static str> {
 enum EscPolicy {
     NotEsc,
     Handled(Option<InputEvent>),
+}
+
+pub struct QueueEditSession {
+    pub prompt_id: String,
+    #[allow(dead_code)]
+    pub original: String,
+    pub stash: Option<String>,
 }
 
 struct PendingEsc {
@@ -180,6 +187,7 @@ pub struct TuiView {
     accept_edits: bool,
     steer: bool,
     queued: Vec<QueuedPromptView>,
+    pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
@@ -292,6 +300,7 @@ impl TuiView {
             accept_edits: false,
             steer: false,
             queued: Vec::new(),
+            editing_queue: None,
             permission: None,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
@@ -377,6 +386,8 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
                 self.cancel_esc_arm();
                 self.close_modal();
                 self.overlays.copy = None;
@@ -758,6 +769,11 @@ impl TuiView {
             self.cancel_esc_arm();
             return EscPolicy::NotEsc;
         }
+        if self.editing_queue.is_some() && !self.overlays.queue_focused() {
+            self.restore_queue_edit_stash();
+            self.editing_queue = None;
+            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit));
+        }
         let now = Instant::now();
         if let Some(pending) = self.pending_esc.take() {
             if now <= pending.until {
@@ -898,6 +914,16 @@ impl TuiView {
                     self.toast("session operation in progress", Duration::from_secs(2));
                     None
                 }
+                Some(InputEvent::QueueBeginEdit(id)) => {
+                    if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
+                        == Some(id.as_str())
+                    {
+                        None
+                    } else {
+                        self.begin_queue_edit(id.clone());
+                        Some(InputEvent::QueueBeginEdit(id))
+                    }
+                }
                 other => other,
             };
         }
@@ -967,7 +993,14 @@ impl TuiView {
                 self.toast("session operation in progress", Duration::from_secs(2));
                 None
             }
-            KeyCode::Enter => self.input.submit().map(InputEvent::Line),
+            KeyCode::Enter => {
+                let event = self.input.submit().map(InputEvent::Line);
+                if matches!(&event, Some(InputEvent::Line(line)) if is_new_command(line)) {
+                    self.restore_queue_edit_stash();
+                    self.editing_queue = None;
+                }
+                event
+            }
             _ => self.handle_key(key),
         }
     }
@@ -1956,6 +1989,7 @@ impl TuiView {
                     selected,
                     scroll,
                     vis,
+                    self.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
                 );
                 if show_bar {
                     queue_scrollbar = scrollbar_thumb(scroll, n, vis);
@@ -2783,11 +2817,7 @@ impl TuiView {
                 self.toast("session operation in progress", Duration::from_secs(2));
                 None
             }
-            KeyCode::Enter => self
-                .input
-                .submit()
-                .filter(|line| !line.is_empty())
-                .map(InputEvent::Line),
+            KeyCode::Enter => self.submit_composer_or_queue_edit(),
             KeyCode::Backspace => {
                 self.input.backspace();
                 None
@@ -3297,6 +3327,64 @@ impl TuiView {
             TuiTerminal::Test(t) => t.backend_mut(),
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
+    }
+
+    fn begin_queue_edit(&mut self, prompt_id: String) {
+        let Some(row) = self.queued.iter().find(|row| row.prompt_id == prompt_id) else {
+            return;
+        };
+        let text = row.text.clone();
+        let original = row.text.clone();
+        let stash = if let Some(session) = self.editing_queue.as_ref() {
+            session.stash.clone()
+        } else if self.input.buffer().is_empty() {
+            None
+        } else {
+            Some(self.input.buffer().to_string())
+        };
+        self.set_input(&text);
+        self.editing_queue = Some(QueueEditSession {
+            prompt_id,
+            original,
+            stash,
+        });
+    }
+
+    fn restore_queue_edit_stash(&mut self) {
+        let Some(stash) = self
+            .editing_queue
+            .as_ref()
+            .map(|session| session.stash.clone())
+        else {
+            return;
+        };
+        match stash {
+            Some(text) => self.set_input(&text),
+            None => self.clear_input(),
+        }
+        self.cancel_esc_arm();
+    }
+
+    fn submit_composer_or_queue_edit(&mut self) -> Option<InputEvent> {
+        if self.editing_queue.is_some() && !self.slash_card_open() && !self.mention_card_open() {
+            let text = self.input.buffer().to_string();
+            if text.trim().is_empty() {
+                return None;
+            }
+            self.restore_queue_edit_stash();
+            let session = self.editing_queue.take()?;
+            return Some(InputEvent::QueueEdit {
+                prompt_id: session.prompt_id,
+                text,
+                then: QueueEditThen::None,
+            });
+        }
+        let line = self.input.submit().filter(|line| !line.is_empty())?;
+        if is_new_command(&line) {
+            self.restore_queue_edit_stash();
+            self.editing_queue = None;
+        }
+        Some(InputEvent::Line(line))
     }
 }
 
@@ -4006,6 +4094,11 @@ fn push_input_span(
         }
     }
     spans.push((text, paint));
+}
+
+fn is_new_command(line: &str) -> bool {
+    let line = line.trim();
+    line == "/new" || line.starts_with("/new ")
 }
 
 fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
@@ -9274,21 +9367,19 @@ mod tests {
     }
 
     #[test]
-    fn queue_pane_e_emits_take() {
+    fn e_stashes_draft_and_loads_row_without_take() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
-        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
         v.set_input("old draft");
         assert!(matches!(
             v.handle_crossterm(key('e')),
-            Some(InputEvent::QueueTake(ref id)) if id == "b"
+            Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
         ));
-        assert_eq!(
-            v.input.buffer(),
-            "old draft",
-            "TUI emits take; session_ui replaces the draft after the actor replies"
-        );
+        assert_eq!(v.input.buffer(), "alpha");
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+        assert_eq!(v.queued.len(), 2);
     }
 
     #[test]
@@ -9308,16 +9399,50 @@ mod tests {
     }
 
     #[test]
-    fn focused_e_unfocuses_without_hiding() {
+    fn edit_enter_saves_in_place_and_restores_stash() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
-        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        v.set_input("old draft");
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("edited-a");
         assert!(matches!(
-            v.handle_crossterm(key('e')),
-            Some(InputEvent::QueueTake(ref id)) if id == "b"
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueEdit { prompt_id, text, then: QueueEditThen::None })
+                if prompt_id == "a" && text == "edited-a"
         ));
-        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.editing_queue.is_none());
+    }
+
+    #[test]
+    fn edit_esc_aborts_and_restores_stash_without_rewind() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.set_input("old draft");
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("half-edited");
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::QueueAbortEdit)
+        ));
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.editing_queue.is_none());
+    }
+
+    #[test]
+    fn edit_empty_enter_is_noop() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("   ");
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.editing_queue.is_some());
     }
 
     #[test]

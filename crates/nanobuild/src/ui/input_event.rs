@@ -1,20 +1,43 @@
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEditThen {
+    None,
+    SendNow,
+    Steer,
+}
+
 #[derive(Debug)]
 pub enum InputEvent {
     Line(String),
     ResumeSession(PathBuf),
     DeleteListedSession(PathBuf),
-    RewindConfirm { target: u64 },
+    RewindConfirm {
+        target: u64,
+    },
     RewindCancel,
     DeleteConfirm,
     DeleteCancel,
-    McpsReconnect { server: String },
+    McpsReconnect {
+        server: String,
+    },
     SkillsReload,
-    SkillsToggle { name: String },
+    SkillsToggle {
+        name: String,
+    },
     QueueRemove(String),
-    QueueReorder { prompt_id: String, delta: i32 },
+    QueueReorder {
+        prompt_id: String,
+        delta: i32,
+    },
     QueueTake(String),
+    QueueBeginEdit(String),
+    QueueAbortEdit,
+    QueueEdit {
+        prompt_id: String,
+        text: String,
+        then: QueueEditThen,
+    },
     QueueSendNow(String),
     QueueSteer(String),
     SteerSubmit,

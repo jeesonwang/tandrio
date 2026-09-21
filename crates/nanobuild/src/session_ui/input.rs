@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use crate::permission_ui::PermissionAsk;
 use crate::tui::{cycle_permission_mode, permission_cycle_notice, SystemKind};
-use crate::ui::{InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, SessionView};
+use crate::ui::{
+    InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, QueueEditThen, SessionView,
+};
 use shell::{SessionCommand, SessionHandle};
 use tokio::sync::oneshot;
 use tools::PermissionDecision;
@@ -227,6 +229,35 @@ impl SessionRuntime {
                     view.set_input(&text);
                     if had_draft {
                         view.toast("replaced draft", Duration::from_secs(2));
+                    }
+                }
+                None
+            }
+            InputEvent::QueueBeginEdit(prompt_id) => {
+                self.handle.queue_begin_edit(prompt_id);
+                None
+            }
+            InputEvent::QueueAbortEdit => {
+                self.handle.queue_abort_edit();
+                None
+            }
+            InputEvent::QueueEdit {
+                prompt_id,
+                text,
+                then,
+            } => {
+                let drain = matches!(then, QueueEditThen::None);
+                self.handle.queue_edit(prompt_id.clone(), text, drain);
+                match then {
+                    QueueEditThen::None => {}
+                    QueueEditThen::SendNow => self.handle.queue_send_now(prompt_id),
+                    QueueEditThen::Steer => {
+                        if let Some(expected_target) = self.running_key.clone() {
+                            self.handle.send(SessionCommand::QueueSteer {
+                                prompt_id,
+                                expected_target,
+                            });
+                        }
                     }
                 }
                 None
