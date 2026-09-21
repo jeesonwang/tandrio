@@ -646,8 +646,7 @@ pub(crate) async fn process_conversation_turn(
             SampleOut::Response(response) => response,
             SampleOut::Outcome(outcome) => return outcome,
             SampleOut::Error(error) => {
-                if (error.is_context_overflow_hint()
-                    || matches!(error, sampler::SamplingError::MaxTokensTruncation))
+                if error.is_context_overflow_hint()
                     && turn.allow(
                         CompactTrigger::Hard,
                         ctx.compact.load(),
@@ -721,7 +720,11 @@ pub(crate) async fn process_conversation_turn(
                 token_estimate,
             );
             let has_compaction_continuation = request_has_compaction_continuation(&req.items);
-            if occupancy > window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy)
+            let ledger_effective = chat_request
+                .ledger
+                .effective_input_tokens(token_estimate.input_tokens());
+            if ledger_effective > window
+                && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy)
             {
                 match try_hard_compact(
                     &ctx,

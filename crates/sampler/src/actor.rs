@@ -619,11 +619,14 @@ fn finish_session(session: StreamSession) -> AttemptOutcome {
             return AttemptOutcome::Fatal(error);
         }
     };
-    if matches!(
-        response.stop_reason,
-        Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
-    ) {
-        return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
+    match response.stop_reason {
+        Some(StopReason::MaxTokens) => {
+            return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
+        }
+        Some(StopReason::ModelContextWindowExceeded) => {
+            return AttemptOutcome::Fatal(SamplingError::ContextWindowExceeded);
+        }
+        _ => {}
     }
     AttemptOutcome::Success(response)
 }

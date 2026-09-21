@@ -140,7 +140,7 @@ async fn streams_text_deltas_then_completed() {
 }
 
 #[tokio::test]
-async fn model_context_window_stop_is_output_truncation() {
+async fn model_context_window_stop_is_context_overflow() {
     let server = MockServer::start().await;
     let body = sse_events(&[
         (
@@ -165,7 +165,7 @@ async fn model_context_window_stop_is_output_truncation() {
     assert!(matches!(
         events.last(),
         Some(SamplingEvent::Error {
-            error: SamplingError::MaxTokensTruncation,
+            error: SamplingError::ContextWindowExceeded,
             ..
         })
     ));

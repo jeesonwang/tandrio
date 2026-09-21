@@ -1,7 +1,7 @@
 # nanobuild 压缩策略：预采样闸 + 骨架拟合 + 会话 suppress
 
 日期：2026-09-18（闸门修订 2026-09-21）  
-状态：第 1 层骨架 / suppress / Hard 整窗预检已落地；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地。**§3 / §11 闸门修订尚未实现**（同轮 85% 再压、occupancy 口径、截断/超窗收轮 resample、tool result 字节顶）。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
+状态：第 1 层骨架 / suppress / Hard 整窗预检已落地；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地。**§3 / §11 闸门修订已落地**（同轮 85% 再压、occupancy 口径、上下文超限 Hard、权威用量超窗收轮 resample、tool result 16KiB 首尾顶）。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
 范围：何时压、压完怎么装得下、失败怎么停；第 2 层摘要请求形状与骨架结构化 fit。不改 full-replace 骨架语义、不改 85% 阈值、不做 two-pass / prefire、不把 5 节 prompt 扩到 9 节。  
 取代：`2026-09-09-compaction-full-replace-design.md` 里「每条 Prompt 最多成功 compact 一次」与「自动失败只 suppress 本轮 bool」两条；该文摘要阶梯已改为本文 §2 / 该文「输入降级」所述结构化三档。2026-09-21 起再取代本文旧「Auto 每 Prompt 最多一次、第二票只留给整窗 Hard」——见 §3 / §11。  
 参考：本仓 `crates/shell/src/session/compact_policy.rs` / `turn.rs` / `compact.rs`；`crates/chat/src/compact.rs`。Grok：`xai-grok-shell` `compaction.rs` `check_auto_compact_needed` / `check_preflight_overflow`；Codex：`session/turn.rs` MidTurn / PostTurn。不抄 Grok two-pass prefire、Codex token-budget 换窗。
@@ -21,7 +21,7 @@ LLM 摘要继续只走 `compact_chat`（当前会话模型；附带会话 ToolSp
 
 产品闸门文案：
 
-> 用量到窗口 85% 自动压缩。压缩成功后若用量再次上升（current > last_after）且仍 ≥ 85%，同一轮允许再压；总成功不超过 2 次。估计或权威用量超过整窗走 Hard。输出截断或无 tool_calls 却已超窗视为 Hard 并 resample。确定性压不瘦时本会话不再自动压缩，直到 rewind、换模型或手动 `/compact`。压缩只瘦模型上下文，`/rewind` 仍可回到压缩前的 user 轮次；工作区文件不变。
+> 用量到窗口 85% 自动压缩。压缩成功后若用量再次上升（current > last_after）且仍 ≥ 85%，同一轮允许再压；总成功不超过 2 次。估计或权威用量超过整窗走 Hard。上下文窗口超限（413 / overflow hint / `ContextWindowExceeded`）走 Hard 并 resample。输出长度上限（`MaxTokensTruncation`）结束本轮，不 compact。无 tool_calls 的 Completed 仅在 persist 后 **ledger effective（含权威总量）> 窗口** 时 Hard+resample；仅 conservative 超窗的有效完成保留。确定性压不瘦时本会话不再自动压缩，直到 rewind、换模型或手动 `/compact`。压缩只瘦模型上下文，`/rewind` 仍可回到压缩前的 user 轮次；工作区文件不变。
 
 ## 2. 分层与已落地部分
 
@@ -63,7 +63,7 @@ LLM 摘要继续只走 `compact_chat`（当前会话模型；附带会话 ToolSp
 
 ## 3. Layer 1：何时压
 
-统一预采样闸，放在 `process_conversation_turn` 每次 loop 顶部、`build_request` 估点之后、`submit` 之前。工具跑完 `Continue` 回到同一套闸，不另写工具后 compact 现场。413 / `is_context_overflow_hint()` / `MaxTokensTruncation` 当作 Hard 的估计偏差兜底。无 tool_calls 的 Completed 若 occupancy 已 > 窗口，同样走 Hard 并 `continue` resample（见 §11 H4）。
+统一预采样闸，放在 `process_conversation_turn` 每次 loop 顶部、`build_request` 估点之后、`submit` 之前。工具跑完 `Continue` 回到同一套闸，不另写工具后 compact 现场。413 / `is_context_overflow_hint()`（含 `SamplingError::ContextWindowExceeded`）当作 Hard 的估计偏差兜底。输出上限 `MaxTokensTruncation` 不 compact。无 tool_calls 的 Completed 若 persist 后 `ledger.effective_input_tokens` > 窗口，走 Hard 并 `continue` resample（见 §11 H4）。
 
 `CompactPolicy::begin_prompt` **只**在 `process_conversation_turn` 入口、与 `rewind.begin_prompt` 并列调用一次。禁止放进 sample / tool loop（否则 Turn 会在同 Prompt 下一次迭代被清掉）。
 
@@ -88,7 +88,7 @@ max(ledger.effective_input_tokens(request.input_tokens()),
 
 成功次数：每条 Prompt 最多 **2** 次 `CompactOutcome::Compacted`。第二次还要求上一趟 `after_tokens < before_tokens`（有进展）。`NothingToCompact` / `Failed` / `Cancelled` 不占成功次数。取消结束 turn，不 suppress。
 
-**防循环（修订后）：** 16k tail + AGENTS 在小窗上很容易仍 ≥ 85%。禁止「无增长立刻再 Auto」（`occupancy <= last_after`），**允许**工具结果 / 权威用量上升后再 Auto。这与 Grok 每次采样前 `check_auto_compact_needed`、成功后清 suppress 对齐；增长门替代旧的「Auto 终身一次」。Hard 仍覆盖整窗与 413 / 截断。
+**防循环（修订后）：** 16k tail + AGENTS 在小窗上很容易仍 ≥ 85%。禁止「无增长立刻再 Auto」（`occupancy <= last_after`），**允许**工具结果 / 权威用量上升后再 Auto。`last_after` 与闸门同一套 occupancy（含 conservative），避免中文 conservative 高于 ledger bytes/4 时无新内容也立刻再压。这与 Grok 每次采样前 `check_auto_compact_needed`、成功后清 suppress 对齐；增长门替代旧的「Auto 终身一次」。Hard 覆盖整窗与 413 / 上下文超限，不覆盖输出长度上限。
 
 **为什么 Hard 要 `occupancy > last_after`：** `reseed_after_compaction` 后 ledger 仍可能 ≥ 窗口。没有「有新内容」约束时，第一次 compact 的 `continue` 会立刻 Hard。
 
@@ -241,9 +241,9 @@ Layer 1 初稿把「Auto 每 Prompt 一次」写成**防循环特性**，不是�
 | --- | --- | --- |
 | H1 | Auto 在 `successful >= 1` 时直接拒，85%～整窗无压缩 | §3.1：`successful >= 1` 时 Auto/Hard 都只要求 `occupancy > last_after` + 各自阈值。无增长仍禁止再 Auto（H1 不得破坏「无增长不重入」） |
 | H2 | 闸门用偏低 `bytes/4`，header 用权威 `total_tokens` | occupancy = max(effective, request.input, request.conservative)。`RequestTokenEstimate::conservative_input_tokens()` 公开 |
-| H3 | `MaxTokensTruncation` / `ModelContextWindowExceeded` 是 Fatal，不走 Hard | `drain_sample` 的 Error 分支把 `MaxTokensTruncation` 与 `is_context_overflow_hint()` 同等对待：允许 Hard 则 compact + continue |
-| H4 | 无 tool_calls 的 Completed 已超窗仍 `Worked` | `persist_sample_response` 之后、判 Completed 之前：occupancy > 窗口且 `allow(Hard)` → compact + continue，不得把残缺文本当最终完成 |
-| H5 | `read_file` 等 `prompt_text` 全文进历史，display 才 `MAX_DISPLAY_BYTES`（16KiB） | 写入 `ToolResultItem.content` 前用与 display 相同的 16KiB 顶 + UTF-8 截断标记。bash 已有 32KiB head/tail，截成 16KiB 时保留标记。默认 1000 行大文件不再单条 ~40K |
+| H3 | 上下文超限 Fatal 不走 Hard；输出上限被误当成溢出 | `ModelContextWindowExceeded` → `SamplingError::ContextWindowExceeded`，`is_context_overflow_hint()` 为真，允许 Hard 则 compact + continue。`StopReason::MaxTokens` / `MaxTokensTruncation`（配置的输出上限）结束本轮，不 compact |
+| H4 | 无 tool_calls 的 Completed 已超窗仍 `Worked` | `persist_sample_response` 之后、判 Completed 之前：`ledger.effective_input_tokens` > 窗口且 `allow(Hard)` → compact + continue。仅 conservative 超窗的有效完成保留，不 resample |
+| H5 | `read_file` 等 `prompt_text` 全文进历史，display 才 `MAX_DISPLAY_BYTES`（16KiB） | 写入 `ToolResultItem.content` 前用 16KiB **head/tail**（`truncate_head_tail`）+ 中段截断标记。bash 32KiB 再夹到 16KiB 时仍保留 stderr / 退出码所在的尾部。默认 1000 行大文件不再单条 ~40K |
 
 H1+H4 同时需要：现场若在最后一次采样前 occupancy 已 ≥85%，H1 会先压；若低估导致仍送出超窗请求并「成功」收轮，H4 在 persist 权威用量后补压并 resample。
 

@@ -1496,11 +1496,31 @@ async fn context_overflow_compacts_once_then_resamples() {
 }
 
 #[tokio::test]
-async fn max_tokens_truncation_hard_compacts_and_resamples() {
+async fn max_tokens_truncation_does_not_hard_compact() {
     let (handle, probe, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
             error: SamplingError::MaxTokensTruncation,
+        }]),
+        completed_compact_summary("trunc"),
+        completed_text("after truncation compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "trunc", "go").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Error { ref message } if message.contains("truncated")),
+        "{outcome:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn context_window_exceeded_hard_compacts_and_resamples() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ContextWindowExceeded,
         }]),
         completed_compact_summary("trunc"),
         completed_text("after truncation compact"),
@@ -1543,6 +1563,24 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
         ConversationItem::SystemReminder(reminder)
             if reminder.content.contains("over-complete")
     )));
+}
+
+#[tokio::test]
+async fn complete_conservative_over_window_keeps_valid_text() {
+    let text = "完".repeat(700);
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_text(&text),
+            completed_compact_summary("should-not-compact"),
+            completed_text("resampled"),
+        ],
+        3000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
+    let outcome = prompt_and_wait(&handle, "keep-complete", "go").await;
+    assert_eq!(outcome, TurnOutcome::Completed { final_text: text });
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
