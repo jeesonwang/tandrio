@@ -59,6 +59,8 @@ pub enum SamplingError {
     },
     #[error("model output was truncated by the token limit")]
     MaxTokensTruncation,
+    #[error("model context window exceeded")]
+    ContextWindowExceeded,
     #[error("transport: {message}")]
     Transport { message: String },
     #[error("cancelled")]
@@ -83,15 +85,15 @@ impl SamplingError {
     }
 
     pub fn is_context_overflow_hint(&self) -> bool {
-        let Self::Api {
-            message,
-            error_code,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        is_context_overflow_hint(message, error_code.as_deref())
+        match self {
+            Self::ContextWindowExceeded => true,
+            Self::Api {
+                message,
+                error_code,
+                ..
+            } => is_context_overflow_hint(message, error_code.as_deref()),
+            _ => false,
+        }
     }
 }
 

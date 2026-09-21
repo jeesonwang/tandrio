@@ -6,11 +6,11 @@ use tools::{
     format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
     parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, skill_header_summary,
-    skill_status_label, started_display, started_display_for, within_write_boundary,
-    ApprovedAccessSet, LoadSkillTool, McpResultPreview, PermissionDecision, PolicyEvaluation,
-    PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard, RegisteredTool, TaskRegistry,
-    ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
-    WritePathGuard, MCP_STATUS_RUNNING,
+    skill_status_label, started_display, started_display_for, truncate_head_tail,
+    within_write_boundary, ApprovedAccessSet, LoadSkillTool, McpResultPreview, PermissionDecision,
+    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
+    RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData, ToolOrigin,
+    ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
 };
 
 use super::turn::persistence_outcome;
@@ -118,10 +118,11 @@ impl ExecutedCall {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
+        let content = truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES);
         let mut executed = Self {
             ok: result.ok,
             outcome: result.outcome,
-            content: result.prompt_text,
+            content,
             summary: result.summary,
             preview,
             preview_truncated,
@@ -987,7 +988,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use tools::{
         AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy,
-        PermissionRule, RuleAction, RuleTool, SessionPolicy, ToolBridge,
+        PermissionRule, RuleAction, RuleTool, SessionPolicy, ToolBridge, ToolOrigin, ToolRunResult,
+        MAX_DISPLAY_BYTES,
     };
 
     use super::{execute_tool_calls, tool_result_preview, ToolBatch, TOOL_RESULT_PREVIEW_BYTES};
@@ -1010,6 +1012,35 @@ mod tests {
         assert!(preview.len() <= TOOL_RESULT_PREVIEW_BYTES);
         assert!(preview.ends_with('终'));
         assert_eq!(tool_result_preview("read_file", "secret body"), ("", false));
+    }
+
+    #[test]
+    fn tool_result_prompt_text_clamped() {
+        let prompt_text = "a".repeat(20 * 1024);
+        let result = super::ExecutedCall::from_result(
+            "grep",
+            ToolRunResult::new(true, prompt_text, "summary"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({}),
+        );
+        assert!(result.content.len() <= MAX_DISPLAY_BYTES + 64);
+        assert!(result.content.contains("truncated") || result.content.contains("…"));
+    }
+
+    #[test]
+    fn tool_result_prompt_text_keeps_head_and_tail() {
+        let prompt_text = format!("HEAD{}\nSTDERR\nexit 1", "x".repeat(20 * 1024));
+        let result = super::ExecutedCall::from_result(
+            "bash",
+            ToolRunResult::new(true, prompt_text, "summary"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({}),
+        );
+        assert!(result.content.contains("HEAD"));
+        assert!(result.content.contains("STDERR"));
+        assert!(result.content.contains("exit 1"));
+        assert!(result.content.contains("truncated"));
+        assert!(result.content.len() <= MAX_DISPLAY_BYTES + 64);
     }
 
     struct ScriptedPermission {

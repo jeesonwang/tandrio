@@ -69,6 +69,52 @@ async fn persist_sample_response(
     Ok(())
 }
 
+enum HardCompactAction {
+    Continue,
+    Return(TurnOutcome),
+    FallThrough,
+}
+
+async fn try_hard_compact(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    exec: &TurnExecution,
+    turn: &mut CompactTurnState,
+    window: u64,
+    has_compaction_continuation: bool,
+) -> HardCompactAction {
+    match super::compact::compact_chat(ctx, cancel, None, &exec.tools, &exec.extension_context)
+        .await
+    {
+        Ok(CompactOutcome::Compacted {
+            before_tokens,
+            after_tokens,
+            request_tokens,
+        }) => {
+            turn.record_success(before_tokens, after_tokens);
+            if request_tokens > window {
+                ctx.compact.suppress_sticky();
+            }
+            HardCompactAction::Continue
+        }
+        Ok(CompactOutcome::NothingToCompact) => {
+            if has_compaction_continuation {
+                ctx.compact.suppress_sticky();
+            }
+            HardCompactAction::FallThrough
+        }
+        Ok(CompactOutcome::Failed { kind, .. }) => {
+            match kind {
+                CompactFailKind::Size => ctx.compact.suppress_sticky(),
+                CompactFailKind::Transient => ctx.compact.suppress_turn(),
+            }
+            HardCompactAction::FallThrough
+        }
+        Ok(CompactOutcome::Cancelled) => HardCompactAction::Return(TurnOutcome::Cancelled),
+        Err(error) => HardCompactAction::Return(persistence_outcome(&ctx.events, error)),
+    }
+}
+
 enum PrepareOutcome {
     Ready,
     Cancelled,
@@ -530,9 +576,12 @@ pub(crate) async fn process_conversation_turn(
         let mut req = chat_request.request;
         apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
         let token_estimate = estimate_request_token_budget(&req);
-        let estimated_input_tokens = chat_request
-            .ledger
-            .effective_input_tokens(token_estimate.input_tokens());
+        let estimated_input_tokens = super::compact::compact_occupancy(
+            chat_request
+                .ledger
+                .effective_input_tokens(token_estimate.input_tokens()),
+            token_estimate,
+        );
         let has_compaction_continuation = request_has_compaction_continuation(&req.items);
         let window = ctx.sampler.context_window();
         let suppressed = ctx.compact.load();
@@ -604,41 +653,21 @@ pub(crate) async fn process_conversation_turn(
                         estimated_input_tokens,
                     )
                 {
-                    match super::compact::compact_chat(
+                    match try_hard_compact(
                         &ctx,
                         &cancel,
-                        None,
-                        &exec.tools,
-                        &exec.extension_context,
+                        &exec,
+                        &mut turn,
+                        window,
+                        has_compaction_continuation,
                     )
                     .await
                     {
-                        Ok(CompactOutcome::Compacted {
-                            before_tokens,
-                            after_tokens,
-                            request_tokens,
-                        }) => {
-                            turn.record_success(before_tokens, after_tokens);
-                            if request_tokens > window {
-                                ctx.compact.suppress_sticky();
-                            }
-                            continue;
-                        }
-                        Ok(CompactOutcome::NothingToCompact) => {
-                            if has_compaction_continuation {
-                                ctx.compact.suppress_sticky();
-                            }
+                        HardCompactAction::Continue => continue,
+                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::FallThrough => {
                             return sample_error(&ctx.events, error).into_outcome();
                         }
-                        Ok(CompactOutcome::Failed { kind, .. }) => {
-                            match kind {
-                                CompactFailKind::Size => ctx.compact.suppress_sticky(),
-                                CompactFailKind::Transient => ctx.compact.suppress_turn(),
-                            }
-                            return sample_error(&ctx.events, error).into_outcome();
-                        }
-                        Ok(CompactOutcome::Cancelled) => return TurnOutcome::Cancelled,
-                        Err(error) => return persistence_outcome(&ctx.events, error),
                     }
                 }
                 return sample_error(&ctx.events, error).into_outcome();
@@ -669,6 +698,49 @@ pub(crate) async fn process_conversation_turn(
             return persistence_outcome(&ctx.events, error);
         }
         if tool_calls.is_empty() {
+            let chat_request = match ctx
+                .chat
+                .build_request_with_extension_context(
+                    exec.tools.definitions(),
+                    ctx.provider_scope.clone(),
+                    exec.extension_context.clone(),
+                )
+                .await
+            {
+                Ok(chat_request) => chat_request,
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            };
+            let mut req = chat_request.request;
+            apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
+            let token_estimate = estimate_request_token_budget(&req);
+            let occupancy = super::compact::compact_occupancy(
+                chat_request
+                    .ledger
+                    .effective_input_tokens(token_estimate.input_tokens()),
+                token_estimate,
+            );
+            let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+            let ledger_effective = chat_request
+                .ledger
+                .effective_input_tokens(token_estimate.input_tokens());
+            if ledger_effective > window
+                && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy)
+            {
+                match try_hard_compact(
+                    &ctx,
+                    &cancel,
+                    &exec,
+                    &mut turn,
+                    window,
+                    has_compaction_continuation,
+                )
+                .await
+                {
+                    HardCompactAction::Continue => continue,
+                    HardCompactAction::Return(outcome) => return outcome,
+                    HardCompactAction::FallThrough => {}
+                }
+            }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
                 Ok(true) => continue,
                 Ok(false) => return TurnOutcome::Completed { final_text },

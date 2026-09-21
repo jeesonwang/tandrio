@@ -133,7 +133,7 @@ TUI 仍把 `CompactionCompleted` 渲染成 `Context compacted: X → Y tokens`�
 
 斜杠浮层 help 改为 `Compact conversation [focus]`，tab 仍 `/compact`。`/help` 写明可选焦点会进入摘要指令。
 
-**自动 / Overflow / 每 Prompt 成功次数与 suppress。** 旧「每条 Prompt 最多成功 compact 一次」与「确定性失败置本轮 `auto_compact_suppressed`」已废止。现行合同：Auto 每 Prompt 至多一次；Hard（估计 > 整窗）与 413 兜底可再压；同 Prompt 总成功 ≤ 2 且第二次须有进展；Turn / Sticky 会话级 suppress。详见 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md)。
+**自动 / Overflow / 每 Prompt 成功次数与 suppress。** 旧「每条 Prompt 最多成功 compact 一次」与「确定性失败置本轮 `auto_compact_suppressed`」已废止。2026-09-18 曾规定 Auto 每 Prompt 至多一次、第二票只留给整窗 Hard；**2026-09-21 修订**：Auto 在用量上升（`occupancy > last_after`）且仍 ≥ 85% 时可再开；Hard 仍是 occupancy > 整窗；截断 / 无 tool_calls 超窗收轮走 Hard+resample。同 Prompt 总成功 ≤ 2 且第二次须有进展；Turn / Sticky 会话级 suppress。详见 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) §3 / §11。
 
 取消（`CompactOutcome::Cancelled`）结束 turn，不消耗「成功」票，也不 suppress。Ctrl-C 在 compact 进行中：现有 mailbox `Cancel` → cancel token → `compact cancelled`。不 suppress。
 

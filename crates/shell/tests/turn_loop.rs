@@ -156,6 +156,19 @@ fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![completed_event(text)])
 }
 
+fn completed_text_with_usage(text: &str, total: u64) -> ScriptedResponse {
+    let mut response = ConversationResponse::assistant(text, vec![]);
+    response.usage = Some(protocol::TokenUsage {
+        total_tokens: Some(total),
+        completeness: protocol::UsageCompleteness::Complete,
+        ..Default::default()
+    });
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
 fn compacted_summary(marker: &str) -> String {
     format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
 }
@@ -1104,6 +1117,48 @@ async fn auto_then_tool_overflow_compacts_second_time() {
 }
 
 #[tokio::test]
+async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
+    let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
+        vec![
+            completed_compact_summary("auto"),
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+            ),
+            completed_compact_summary("refill-auto"),
+            completed_text("after refill auto"),
+        ],
+        3000,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    std::fs::write(cwd.join("README"), "x".repeat(1200)).unwrap();
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    let mut ev = handle.subscribe().unwrap();
+    let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after refill auto".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&events),
+        2,
+        "tool refill past 85% must Auto-compact again under window: {events:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains(CONTINUATION_PREFIX)
+                && reminder.content.contains("refill-auto")
+    )));
+    let _ = probe;
+}
+
+#[tokio::test]
 async fn hard_preflight_without_413_when_estimate_exceeds_window() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
@@ -1438,6 +1493,94 @@ async fn context_overflow_compacts_once_then_resamples() {
     assert!(!items
         .iter()
         .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == "a1")));
+}
+
+#[tokio::test]
+async fn max_tokens_truncation_does_not_hard_compact() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::MaxTokensTruncation,
+        }]),
+        completed_compact_summary("trunc"),
+        completed_text("after truncation compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "trunc", "go").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Error { ref message } if message.contains("truncated")),
+        "{outcome:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn context_window_exceeded_hard_compacts_and_resamples() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ContextWindowExceeded,
+        }]),
+        completed_compact_summary("trunc"),
+        completed_text("after truncation compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "trunc", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after truncation compact".into()
+        }
+    );
+    assert!(probe.submits.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
+    let (handle, _probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_text_with_usage("<tool_call>", 4000),
+            completed_compact_summary("over-complete"),
+            completed_text("recovered"),
+        ],
+        3000,
+    )
+    .await;
+    // 5×800 already exceeds window 3000 and Hard-preflights before the usage-bearing Completed.
+    seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
+    let outcome = prompt_and_wait(&handle, "over-complete", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains("over-complete")
+    )));
+}
+
+#[tokio::test]
+async fn complete_conservative_over_window_keeps_valid_text() {
+    let text = "完".repeat(700);
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_text(&text),
+            completed_compact_summary("should-not-compact"),
+            completed_text("resampled"),
+        ],
+        3000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
+    let outcome = prompt_and_wait(&handle, "keep-complete", "go").await;
+    assert_eq!(outcome, TurnOutcome::Completed { final_text: text });
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
