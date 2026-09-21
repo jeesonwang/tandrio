@@ -44,7 +44,7 @@ use protocol::ConversationItem;
 use shell::SessionEvent;
 
 use crate::ui::{OverlayAck, OverlayCommand, PromptQueueView, UiOperation};
-pub use crate::ui::{SessionView, SystemKind};
+pub use crate::ui::{SessionView, SystemKind, ToastKind};
 
 pub(crate) fn copy_text_best_effort(text: String) {
     clipboard::spawn_best_effort_copy(text);

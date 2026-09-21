@@ -57,9 +57,9 @@ use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches_with,
     token_usage_style, tool_label, AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox,
     LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
-    SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel,
-    WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE,
-    DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG,
+    SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry,
+    TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH,
+    DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG,
     INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH,
     USER_BG, WRITING,
 };
@@ -4272,6 +4272,18 @@ fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static>
         spans.push(Span::styled(footer[end..].to_string(), dim));
     }
     Line::from(spans)
+}
+
+fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {
+    let color = match kind {
+        ToastKind::Info => BRANCH,
+        ToastKind::Danger => FAILED,
+        ToastKind::Permission => WRITING,
+    };
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default().fg(rgb(color)),
+    ))
 }
 
 pub(crate) fn compose_style(
@@ -18832,6 +18844,56 @@ Untracked files:
         wait_clipboard(&mut v, &clipboard, 1).await;
         assert_eq!(clipboard.texts(), vec![value]);
         assert!(v.overlays.status.is_some());
+    }
+
+    #[test]
+    fn paint_toast_info_uses_branch() {
+        let line = paint_toast("Copied selection", ToastKind::Info);
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].content.as_ref(), "Copied selection");
+        assert_fg_only(&line.spans[0], BRANCH);
+    }
+
+    #[test]
+    fn paint_toast_danger_uses_failed() {
+        let line = paint_toast("rewind cannot be stopped", ToastKind::Danger);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], FAILED);
+    }
+
+    #[test]
+    fn paint_toast_always_approve_on_uses_failed() {
+        let line = paint_toast(
+            "\u{26A0} Always-approve ON: all tool actions auto-run",
+            ToastKind::Danger,
+        );
+        assert_fg_only(span_containing(&line, "Always-approve"), FAILED);
+        assert_fg_only(&line.spans[0], FAILED);
+    }
+
+    #[test]
+    fn paint_toast_accept_edits_on_uses_writing() {
+        let line = paint_toast(
+            "\u{26A0} Accept-edits ON: file edits auto-run",
+            ToastKind::Permission,
+        );
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], WRITING);
+    }
+
+    #[test]
+    fn paint_toast_permission_off_uses_branch() {
+        let line = paint_toast("\u{2713} Always-approve: off", ToastKind::Info);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], BRANCH);
+    }
+
+    #[test]
+    fn paint_toast_truncated_keeps_kind() {
+        let line = paint_toast("\u{26A0} Always-appr\u{2026}", ToastKind::Danger);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], FAILED);
+        assert_eq!(line.spans[0].content.as_ref(), "\u{26A0} Always-appr\u{2026}");
     }
 
     #[test]
