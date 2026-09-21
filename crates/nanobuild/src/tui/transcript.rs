@@ -51,6 +51,7 @@ pub enum TranscriptEntry {
         id: EntryId,
         text: String,
         time: Option<String>,
+        live: bool,
     },
     Thought {
         id: EntryId,
@@ -247,6 +248,7 @@ impl TranscriptModel {
                 self.append_assistant(text, now);
             }
             SessionEvent::ReasoningDelta { text } => {
+                self.finish_assistant();
                 self.ensure_live_thought(tick);
                 self.append_thought_text(text);
             }
@@ -263,6 +265,7 @@ impl TranscriptModel {
                 display,
             } => {
                 self.finish_thought(tick);
+                self.finish_assistant();
                 self.tool_started(call_id, name, summary, display.clone());
             }
             SessionEvent::ToolFinished {
@@ -346,6 +349,7 @@ impl TranscriptModel {
             }
             SessionEvent::TurnEnded { outcome, .. } => {
                 self.finish_thought(tick);
+                self.finish_assistant();
                 self.apply_turn_ended(outcome, tick);
                 self.turn_started = None;
             }
@@ -529,6 +533,7 @@ impl TranscriptModel {
                                 .created_at
                                 .as_deref()
                                 .and_then(|raw| format_replay_clock(raw, now_local)),
+                            live: false,
                         });
                     }
                     for call in &assistant.tool_calls {
@@ -678,8 +683,12 @@ impl TranscriptModel {
 
     fn append_assistant(&mut self, text: &str, now: DateTime<Local>) {
         let mut merged = false;
-        if let Some(TranscriptEntry::Assistant { text: buf, .. }) = self.entries.last_mut() {
+        if let Some(TranscriptEntry::Assistant {
+            text: buf, live, ..
+        }) = self.entries.last_mut()
+        {
             buf.push_str(text);
+            *live = true;
             merged = true;
         }
         if merged {
@@ -691,7 +700,24 @@ impl TranscriptModel {
             id,
             text: text.to_string(),
             time: Some(format_timestamp(now)),
+            live: true,
         });
+    }
+
+    fn finish_assistant(&mut self) {
+        let mut finished = false;
+        for entry in self.entries.iter_mut().rev() {
+            if let TranscriptEntry::Assistant { live, .. } = entry {
+                if *live {
+                    *live = false;
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.bump_revision();
+        }
     }
 
     fn ensure_live_thought(&mut self, tick: Instant) {
@@ -1623,12 +1649,86 @@ mod tests {
         );
         t.apply_event(&SessionEvent::TextDelta { text: "C".into() }, now(), tick());
         match &t.entries()[0] {
-            TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "AB"),
+            TranscriptEntry::Assistant {
+                text, live: false, ..
+            } => assert_eq!(text, "AB"),
             other => panic!("{other:?}"),
         }
         assert!(matches!(t.entries()[1], TranscriptEntry::Tool { .. }));
         match &t.entries()[2] {
-            TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "C"),
+            TranscriptEntry::Assistant {
+                text, live: true, ..
+            } => assert_eq!(text, "C"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn assistant_live_after_text_delta() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "Hi".into() },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Assistant {
+                text, live: true, ..
+            } => assert_eq!(text, "Hi"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn assistant_live_clears_on_turn_ended() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "Hi".into() },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: "Hi".into(),
+                },
+            },
+            now(),
+            tick(),
+        );
+        let assistant = t
+            .entries()
+            .iter()
+            .find(|e| matches!(e, TranscriptEntry::Assistant { .. }))
+            .expect("assistant");
+        match assistant {
+            TranscriptEntry::Assistant { live: false, .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn assistant_live_clears_when_thought_starts() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "Hi".into() },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "plan".into(),
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Assistant { live: false, .. } => {}
+            other => panic!("{other:?}"),
+        }
+        match &t.entries()[1] {
+            TranscriptEntry::Thought { live: true, .. } => {}
             other => panic!("{other:?}"),
         }
     }
