@@ -3,7 +3,8 @@
 日期：2026-08-26
 状态：已确认，待实施
 范围：在现有全屏轻量 TUI 上补齐操作生命周期、独立卡片、可交互 transcript 块、Markdown 混合样式和长会话导航。
-扩展：`2026-08-23-session-tui-design.md`。本文与旧设计冲突时，以本文为准。
+扩展：`2026-08-23-session-tui-design.md`。本文与旧设计冲突时，以本文为准。  
+修订：状态行活动文案着色见 `2026-09-21-tui-status-label-sweep-design.md`（与转圈同一色相的亮带；不再整段 `DIM`）。优先级、文案、右侧信息仍以本文 §3.3 为准。
 
 ## 1. 目标与非目标
 
@@ -130,7 +131,7 @@ enum SessionReplacePhase {
 
 `TurnStatus` 分层保存 `turn_started_at`、activity、running tools、permission、cancelling 和 operation；operation 还区分 `Shell(SessionOperation)` 与 `Ui(UiOperation)` 来源。高优先级状态只遮盖低优先级状态，不删除它。`OperationStarted` 只设置带 `started_at` 的 shell operation，匹配的 `OperationFinished` 只清除 shell operation；重复或不匹配的 finish 是 no-op。这样自动 compact 完成后可以恢复其下的 `Waiting for response…`，而不是回到空闲。`TurnEnded` 可以清除 turn/activity 和 shell operation，但不得清除正在创建新会话的 UI operation；UI operation 只由 replacement 状态机或 view replace 收口。
 
-状态行左侧继续使用按状态着色的 Braille spinner；权限等待继续使用脉冲菱形。右侧：
+状态行左侧继续使用按状态着色的 Braille spinner；权限等待继续使用脉冲菱形。活动文案与 spinner 同一阶段色相，用亮度亮带从左扫到右（见 `2026-09-21-tui-status-label-sweep-design.md`），不再整段 `DIM`。右侧：
 
 - operation 可见时显示 operation 耗时；否则优先显示整个 turn 耗时，而不是当前 phase/tool 的耗时。没有 turn 时才使用 permission/cancelling 自己的起点。
 - 有有效 `Usage` 时显示当前上下文 token，例如 `⇣158K`；不把它描述为精确的单回合 token。
