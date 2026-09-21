@@ -447,6 +447,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -547,6 +550,9 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -2853,6 +2859,9 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -3113,6 +3122,9 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -3794,6 +3806,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -3875,6 +3890,9 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -3953,6 +3971,9 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -4019,6 +4040,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -4089,6 +4113,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -4461,6 +4488,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -4625,6 +4655,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }
@@ -4988,6 +5021,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
+                | SessionCommand::QueueBeginEdit { .. }
+                | SessionCommand::QueueAbortEdit
+                | SessionCommand::QueueEdit { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
                 | SessionCommand::QueueSteer { .. }

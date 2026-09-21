@@ -60,6 +60,8 @@ pub(crate) struct SessionActor {
     running: Option<RunningTurn>,
     // Prompts submitted while a turn is already running.
     queued: VecDeque<QueuedPrompt>,
+    // When Some, skip drip-feed until this queued id is saved, aborted, or dropped.
+    queue_edit_hold: Option<String>,
     // Receives commands sent to the session actor.
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
     // Sends commands back to this actor (extension completion).
@@ -92,6 +94,7 @@ impl SessionActor {
             turn_ctx,
             running: None,
             queued: VecDeque::new(),
+            queue_edit_hold: None,
             mailbox,
             cmd_tx,
             finished_tx,
@@ -391,6 +394,7 @@ impl SessionActor {
     }
 
     fn fail_queue(&mut self, outcome: TurnOutcome) {
+        self.queue_edit_hold = None;
         let drained: Vec<_> = self.queued.drain(..).collect();
         for queued in drained {
             self.complete_queued(queued, outcome.clone());
@@ -455,6 +459,12 @@ impl SessionActor {
         }
     }
 
+    fn maybe_start_next(&mut self) {
+        if self.queue_edit_hold.is_none() && self.running.is_none() {
+            self.start_next_queued();
+        }
+    }
+
     fn enqueue_prompt(
         &mut self,
         prompt_id: String,
@@ -485,7 +495,11 @@ impl SessionActor {
             .queued
             .iter()
             .position(|prompt| prompt.prompt_id == prompt_id)?;
-        self.queued.remove(idx)
+        let taken = self.queued.remove(idx);
+        if self.queue_edit_hold.as_deref() == Some(prompt_id) {
+            self.queue_edit_hold = None;
+        }
+        taken
     }
 
     fn queue_remove(&mut self, prompt_id: String) {
@@ -494,6 +508,8 @@ impl SessionActor {
         }
         if let Some(queued) = self.take_queued(&prompt_id) {
             self.complete_queued(queued, TurnOutcome::Cancelled);
+            self.publish_queue_state();
+            self.maybe_start_next();
             self.publish_queue_state();
         }
     }
@@ -506,6 +522,8 @@ impl SessionActor {
         if let Some(queued) = self.take_queued(&prompt_id) {
             let text = queued_text(&queued);
             self.complete_queued(queued, TurnOutcome::Cancelled);
+            self.publish_queue_state();
+            self.maybe_start_next();
             self.publish_queue_state();
             let _ = respond_to.send(Some(text));
         } else {
@@ -553,6 +571,9 @@ impl SessionActor {
     }
 
     fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
+        if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
+            self.queue_edit_hold = None;
+        }
         if self.row_is_leased(&prompt_id) {
             return;
         }
@@ -576,6 +597,56 @@ impl SessionActor {
         } else if start_if_idle {
             self.move_queued_to_front(&prompt_id);
             self.start_next_queued();
+            self.publish_queue_state();
+        }
+    }
+
+    fn queue_begin_edit(&mut self, prompt_id: String) {
+        let exists = self
+            .queued
+            .iter()
+            .any(|prompt| prompt.prompt_id == prompt_id);
+        if exists && !self.row_is_leased(&prompt_id) {
+            self.queue_edit_hold = Some(prompt_id);
+        }
+    }
+
+    fn queue_abort_edit(&mut self) {
+        self.queue_edit_hold = None;
+        self.maybe_start_next();
+        self.publish_queue_state();
+    }
+
+    fn queue_edit(&mut self, prompt_id: String, text: String, drain: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.row_is_leased(&prompt_id) {
+            self.publish_queue_state();
+            return;
+        }
+        let Some(row) = self
+            .queued
+            .iter_mut()
+            .find(|prompt| prompt.prompt_id == prompt_id)
+        else {
+            if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
+                self.queue_edit_hold = None;
+            }
+            if drain {
+                self.maybe_start_next();
+                self.publish_queue_state();
+            }
+            return;
+        };
+        match &mut row.request {
+            TurnRequest::Prompt { text: existing } => *existing = text,
+            TurnRequest::Skill { original_input, .. } => *original_input = text,
+        }
+        self.publish_queue_state();
+        self.queue_edit_hold = None;
+        if drain {
+            self.maybe_start_next();
             self.publish_queue_state();
         }
     }
@@ -724,7 +795,7 @@ impl SessionActor {
             return true;
         }
         self.flush_pending_skills_reload();
-        self.start_next_queued();
+        self.maybe_start_next();
         self.publish_queue_state();
         false
     }
@@ -1183,6 +1254,15 @@ impl SessionActor {
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
                         self.queue_take(prompt_id, respond_to);
                     }
+                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                        self.queue_begin_edit(prompt_id);
+                    }
+                    Some(SessionCommand::QueueAbortEdit) => {
+                        self.queue_abort_edit();
+                    }
+                    Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
+                        self.queue_edit(prompt_id, text, drain);
+                    }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, false);
                     }
@@ -1312,7 +1392,7 @@ impl SessionActor {
             }
             return true;
         }
-        self.start_next_queued();
+        self.maybe_start_next();
         self.publish_queue_state();
         false
     }
@@ -1412,6 +1492,15 @@ impl SessionActor {
                     }
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
                         self.queue_take(prompt_id, respond_to);
+                    }
+                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                        self.queue_begin_edit(prompt_id);
+                    }
+                    Some(SessionCommand::QueueAbortEdit) => {
+                        self.queue_abort_edit();
+                    }
+                    Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
+                        self.queue_edit(prompt_id, text, drain);
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, true);
