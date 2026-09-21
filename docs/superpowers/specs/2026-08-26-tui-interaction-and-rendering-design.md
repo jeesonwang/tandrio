@@ -4,7 +4,7 @@
 状态：已确认，待实施
 范围：在现有全屏轻量 TUI 上补齐操作生命周期、独立卡片、可交互 transcript 块、Markdown 混合样式和长会话导航。
 扩展：`2026-08-23-session-tui-design.md`。本文与旧设计冲突时，以本文为准。  
-修订：状态行活动文案着色见 `2026-09-21-tui-status-label-sweep-design.md`（与转圈同一色相的亮带；不再整段 `DIM`）。优先级、文案、右侧信息仍以本文 §3.3 为准。
+修订：状态行活动文案着色见 `2026-09-21-tui-status-label-sweep-design.md`（与转圈同一色相的亮带；不再整段 `DIM`）。toast 按 kind 整行上色、权限开关文案、Responding 时 Assistant 行尾块光标见 `2026-09-21-tui-toast-kind-and-streaming-cursor-design.md`。优先级、文案、右侧信息、toast 槽位 / TTL 仍以本文为准。
 
 ## 1. 目标与非目标
 

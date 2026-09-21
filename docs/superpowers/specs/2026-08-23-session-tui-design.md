@@ -4,7 +4,7 @@
 状态：已确认  
 范围：默认交互入口从「原生滚动 + reedline」换成全屏轻量 TUI。`-p` 无头不变。  
 取代：`2026-08-18-nanobuild-mvp-design.md` 里「不用 alt-screen / ratatui」和「reedline DefaultPrompt」两条会话 UI 决策。  
-修订：screen footer 权限词着色见 `2026-09-21-tui-footer-permission-color-design.md`。文案与拼接仍以本文 §3 为准。
+修订：screen footer 权限词着色见 `2026-09-21-tui-footer-permission-color-design.md`。toast 按 kind 整行上色、权限开关文案、流式块光标见 `2026-09-21-tui-toast-kind-and-streaming-cursor-design.md`。footer 文案与拼接仍以本文 §3 为准。
 
 视觉对齐 Grok Build 会话壳的骨架（用户全宽底条、助手左文右时间、菱形工具行、底部输入盒），但只做瘦身版，不搬 pager crate。
 
