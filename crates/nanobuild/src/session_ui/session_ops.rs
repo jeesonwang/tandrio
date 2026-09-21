@@ -13,6 +13,7 @@ use shell::{
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
+use tools::PermissionDecision;
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
@@ -190,6 +191,39 @@ pub(crate) fn cancellable_busy(
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
 ) -> bool {
     queue.busy() || compact_rx.is_some()
+}
+
+pub(crate) fn ctrl_c_work_outstanding(
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    has_ask: bool,
+    extension_busy: bool,
+) -> bool {
+    queue.running_prompt_id.is_some() || compact_rx.is_some() || has_ask || extension_busy
+}
+
+pub(crate) fn handle_ctrl_c(
+    handle: &SessionHandle,
+    active_ask: &mut Option<PermissionAsk>,
+    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    work_outstanding: bool,
+    drop_queue: bool,
+) -> Option<i32> {
+    if cancel_ack.is_some() {
+        return Some(1);
+    }
+    if let Some(ask) = active_ask.take() {
+        let _ = ask.reply.send(PermissionDecision::Cancelled);
+    }
+    if work_outstanding {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue,
+            respond_to: tx,
+        });
+        *cancel_ack = Some(rx);
+    }
+    None
 }
 
 pub(crate) fn delete_pending(

@@ -1,50 +1,22 @@
 use std::time::Duration;
 
-use crate::permission_ui::PermissionAsk;
 use crate::tui::{cycle_permission_mode, permission_cycle_notice, SystemKind};
 use crate::ui::{
     InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, QueueEditThen, SessionView,
 };
-use shell::{SessionCommand, SessionHandle};
-use tokio::sync::oneshot;
-use tools::PermissionDecision;
+use shell::SessionCommand;
 
 use super::overlay_build::{
     ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
 };
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
-    cancellable_busy, delete_pending, dismiss_delete_overlay, handle_exit, reject_rewind_message,
-    remember_exit_after_cancel, request_cancel, request_session_replace, session_busy,
-    session_is_empty, start_delete, start_rewind, SessionReplacePhase, SessionReplaceRequest,
+    cancellable_busy, ctrl_c_work_outstanding, delete_pending, dismiss_delete_overlay,
+    handle_ctrl_c, handle_exit, reject_rewind_message, remember_exit_after_cancel, request_cancel,
+    request_session_replace, session_busy, session_is_empty, start_delete, start_rewind,
+    SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
-
-pub(crate) fn handle_ctrl_c(
-    handle: &SessionHandle,
-    active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
-    turn_running: bool,
-) -> Option<i32> {
-    if cancel_ack.is_some() {
-        return Some(1);
-    }
-    let had_ask = if let Some(ask) = active_ask.take() {
-        let _ = ask.reply.send(PermissionDecision::Cancelled);
-        true
-    } else {
-        false
-    };
-    if had_ask || turn_running {
-        let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Cancel {
-            drop_queue: true,
-            respond_to: tx,
-        });
-        *cancel_ack = Some(rx);
-    }
-    None
-}
 
 impl SessionRuntime {
     pub(crate) async fn dispatch_input(
@@ -310,21 +282,28 @@ impl SessionRuntime {
                 ephemeral_info(view, permission_cycle_notice(bypass, accept_edits));
                 None
             }
-            InputEvent::CtrlC {
-                queue_edit_aborted: _,
-            } => {
+            InputEvent::CtrlC { queue_edit_aborted } => {
                 if self.pending_rewind.take().is_some() {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
+                    if queue_edit_aborted {
+                        self.handle.queue_abort_edit(false);
+                    }
                     return None;
                 }
                 if self.active_ask.is_some() {
                     dismiss_delete_overlay(&mut self.pending_delete, view);
                 } else if std::mem::take(&mut self.pending_delete) {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
+                    if queue_edit_aborted {
+                        self.handle.queue_abort_edit(false);
+                    }
                     return None;
                 }
                 if matches!(self.after_cancel, AfterCancel::Delete) {
                     self.after_cancel = AfterCancel::None;
+                    if queue_edit_aborted {
+                        self.handle.queue_abort_edit(false);
+                    }
                     return None;
                 }
                 if self.delete_rx.is_some() {
@@ -332,36 +311,58 @@ impl SessionRuntime {
                 }
                 if self.rewind_rx.is_some() {
                     view.toast("rewind cannot be stopped", Duration::from_secs(2));
+                    if queue_edit_aborted {
+                        self.handle.queue_abort_edit(false);
+                    }
                     return None;
                 }
                 if matches!(
                     self.replace_phase,
                     Some(SessionReplacePhase::Creating { .. })
                 ) {
+                    if queue_edit_aborted {
+                        self.handle.queue_abort_edit(false);
+                    }
                     return None;
+                }
+                if self.cancel_ack.is_some() {
+                    return Some(1);
                 }
                 let had_ask = self.active_ask.is_some();
                 let connecting = self.handle.extension_snapshot().in_flight.is_some();
                 let extension_busy =
                     connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
-                let busy =
-                    cancellable_busy(&self.queue, &self.compact_rx) || had_ask || extension_busy;
-                if !busy && !view.input_is_empty() {
-                    view.clear_input();
-                } else if let Some(code) = handle_ctrl_c(
-                    &self.handle,
-                    &mut self.active_ask,
-                    &mut self.cancel_ack,
-                    cancellable_busy(&self.queue, &self.compact_rx) || extension_busy,
-                ) {
-                    return Some(code);
-                } else {
+                let compacting = self.compact_rx.is_some();
+                let work =
+                    ctrl_c_work_outstanding(&self.queue, &self.compact_rx, had_ask, extension_busy);
+                if work {
+                    if let Some(code) = handle_ctrl_c(
+                        &self.handle,
+                        &mut self.active_ask,
+                        &mut self.cancel_ack,
+                        true,
+                        compacting,
+                    ) {
+                        return Some(code);
+                    }
                     if had_ask {
                         view.set_permission_ask(None);
                     }
-                    if had_ask || self.queue.busy() {
+                    if had_ask
+                        || self.queue.running_prompt_id.is_some()
+                        || compacting
+                        || extension_busy
+                    {
                         view.set_cancelling();
                     }
+                    return None;
+                }
+                if queue_edit_aborted {
+                    self.handle.queue_abort_edit(false);
+                    return None;
+                }
+                if !view.input_is_empty() {
+                    view.clear_input();
                 }
                 None
             }
