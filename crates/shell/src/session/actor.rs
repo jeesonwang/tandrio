@@ -506,11 +506,14 @@ impl SessionActor {
         if self.row_is_leased(&prompt_id) {
             return;
         }
+        let was_held = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
         if let Some(queued) = self.take_queued(&prompt_id) {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
-            self.maybe_start_next();
-            self.publish_queue_state();
+            if was_held {
+                self.maybe_start_next();
+                self.publish_queue_state();
+            }
         }
     }
 
@@ -519,12 +522,15 @@ impl SessionActor {
             let _ = respond_to.send(None);
             return;
         }
+        let was_held = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
         if let Some(queued) = self.take_queued(&prompt_id) {
             let text = queued_text(&queued);
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
-            self.maybe_start_next();
-            self.publish_queue_state();
+            if was_held {
+                self.maybe_start_next();
+                self.publish_queue_state();
+            }
             let _ = respond_to.send(Some(text));
         } else {
             let _ = respond_to.send(None);

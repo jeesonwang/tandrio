@@ -3045,6 +3045,98 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
 }
 
 #[tokio::test]
+async fn queue_take_non_held_row_does_not_start_head() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    let (b_tx, _b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    // Hold A so C ending does not start the head.
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    // Drop hold without drip-feed so Take runs idle with an empty hold.
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        drain: false,
+    });
+    // Take B (not the held id). Head A must stay queued.
+    let (take_tx, take_rx) = oneshot::channel();
+    h.send(SessionCommand::QueueTake {
+        prompt_id: "B".into(),
+        respond_to: take_tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), take_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some("second-queued".into())
+    );
+    assert!(
+        timeout(Duration::from_millis(150), started_a.notified())
+            .await
+            .is_err(),
+        "Take of a non-held row must not start the head"
+    );
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    assert!(
+        running.is_none(),
+        "Take of a non-held row must not start the head"
+    );
+    assert_eq!(queued[0].prompt_id, "A");
+}
+
+#[tokio::test]
 async fn queue_edit_send_now_non_head_does_not_start_head_first() {
     let started_c = Arc::new(Notify::new());
     let release_c = Arc::new(Notify::new());
