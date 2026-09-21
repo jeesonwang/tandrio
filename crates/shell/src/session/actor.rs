@@ -801,7 +801,11 @@ impl SessionActor {
             return true;
         }
         self.flush_pending_skills_reload();
-        self.maybe_start_next();
+        if matches!(pending, PendingTurnTransition::QueueSendNow { .. }) {
+            self.start_next_queued();
+        } else {
+            self.maybe_start_next();
+        }
         self.publish_queue_state();
         false
     }

@@ -3211,6 +3211,69 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
 }
 
 #[tokio::test]
+async fn queue_send_now_other_row_while_held_starts_that_row() {
+    let started_c = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    let (b_tx, _b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("Send now B while holding A must start B after cancelling C");
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("B") && queued.iter().any(|row| row.prompt_id == "A")
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("B"));
+    assert!(queued.iter().any(|row| row.prompt_id == "A"));
+}
+
+#[tokio::test]
 async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
     let started_c = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
