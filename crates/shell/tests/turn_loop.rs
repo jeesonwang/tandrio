@@ -2910,7 +2910,7 @@ async fn queue_edit_empty_text_keeps_hold() {
 }
 
 #[tokio::test]
-async fn queue_edit_leased_does_not_clear_hold() {
+async fn queue_edit_hold_defers_steer_lease_until_saved() {
     let started_c = Arc::new(Notify::new());
     let release_c = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![
@@ -2934,7 +2934,7 @@ async fn queue_edit_leased_does_not_clear_hold() {
         .await
         .expect("C should start");
     let c_key = wait_running_key(&mut ev, "C").await;
-    let (a_tx, _a_rx) = oneshot::channel();
+    let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
         prompt_id: "A".into(),
         text: "first-queued".into(),
@@ -2954,31 +2954,98 @@ async fn queue_edit_leased_does_not_clear_hold() {
     });
     wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
     let lease = lease_pending(&h, c_key).await.expect("lease");
-    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].leased).await;
+    assert!(lease.items.is_empty(), "held row must not be leased");
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "edited-a".into(),
         drain: true,
     });
-    let (_, queued) = wait_queue_state(&mut ev, |_, queued| queued.len() == 1).await;
-    assert_eq!(
-        queued[0].text, "first-queued",
-        "leased QueueEdit must not rewrite"
-    );
-    assert!(queued[0].leased);
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].text == "edited-a"
+    })
+    .await;
+    assert!(!queued[0].leased);
     release_c.notify_one();
-    resolve_lease(
-        &h,
-        lease.lease_id,
-        Vec::new(),
-        SteerResolveReason::Cancelled,
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("edited row was not steered")
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "C".into()
+        }
     );
-    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+    loop {
+        let event = timeout(Duration::from_secs(2), ev.recv())
+            .await
+            .expect("steered event timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptSteered { prompt_id, text } = event {
+            if prompt_id == "A" {
+                assert_eq!(text, "edited-a");
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_edit_with_stale_steer_target_drains_when_idle() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        gated_until_cancel(started_a.clone()),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let stale_target = wait_running_key(&mut ev, "C").await;
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "old".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
         running.is_none() && queued.len() == 1
     })
     .await;
-    assert!(running.is_none(), "leased QueueEdit must keep hold");
-    assert_eq!(queued[0].prompt_id, "A");
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "A".into(),
+        text: "edited".into(),
+        drain: true,
+    });
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "A".into(),
+        expected_target: stale_target,
+    });
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("stale steer must not strand the edited row");
 }
 
 #[tokio::test]

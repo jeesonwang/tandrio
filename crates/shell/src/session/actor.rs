@@ -249,7 +249,10 @@ impl SessionActor {
         self.next_lease_id = self.next_lease_id.saturating_add(1);
         let mut items = Vec::new();
         for row in &mut self.queued {
-            if row.inject_target.as_ref() == Some(&target) && row.lease_id.is_none() {
+            if row.inject_target.as_ref() == Some(&target)
+                && row.lease_id.is_none()
+                && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())
+            {
                 row.lease_id = Some(lease_id);
                 items.push(SteerPayload {
                     prompt_id: row.prompt_id.clone(),
@@ -291,6 +294,9 @@ impl SessionActor {
             let is_lease_row = self.queued[index].lease_id == Some(lease_id);
             if is_lease_row && persisted.contains(&self.queued[index].prompt_id) {
                 let row = self.queued.remove(index).expect("leased row");
+                if self.queue_edit_hold.as_deref() == Some(row.prompt_id.as_str()) {
+                    self.queue_edit_hold = None;
+                }
                 let text = queued_text(&row);
                 let _ = self.turn_ctx.events.send(SessionEvent::PromptSteered {
                     prompt_id: row.prompt_id.clone(),
@@ -628,6 +634,13 @@ impl SessionActor {
             return;
         }
         if self.row_is_leased(&prompt_id) {
+            if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
+                self.queue_edit_hold = None;
+            }
+            let _ = self.turn_ctx.events.send(SessionEvent::Notice {
+                text: "queued prompt was steered before the edit could be saved".into(),
+            });
+            self.maybe_start_next();
             self.publish_queue_state();
             return;
         }
@@ -636,10 +649,11 @@ impl SessionActor {
             .iter_mut()
             .find(|prompt| prompt.prompt_id == prompt_id)
         else {
-            if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
+            let released_hold = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
+            if released_hold {
                 self.queue_edit_hold = None;
             }
-            if drain {
+            if drain || released_hold {
                 self.maybe_start_next();
                 self.publish_queue_state();
             }
@@ -647,7 +661,14 @@ impl SessionActor {
         };
         match &mut row.request {
             TurnRequest::Prompt { text: existing } => *existing = text,
-            TurnRequest::Skill { original_input, .. } => *original_input = text,
+            TurnRequest::Skill {
+                name,
+                args,
+                original_input,
+            } => {
+                *args = edited_skill_args(name, &text);
+                *original_input = text;
+            }
         }
         self.publish_queue_state();
         self.queue_edit_hold = None;
@@ -1642,6 +1663,27 @@ fn queued_text(prompt: &QueuedPrompt) -> String {
     }
 }
 
+fn edited_skill_args(name: &str, input: &str) -> String {
+    let trimmed = input.trim_start();
+    let Some(without_slash) = trimmed.strip_prefix('/') else {
+        return input.to_string();
+    };
+    let (command, rest) = without_slash
+        .split_once(char::is_whitespace)
+        .unwrap_or((without_slash, ""));
+    let (invoked_name, args) = if command == "skills" {
+        let rest = rest.trim_start();
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+    } else {
+        (command, rest)
+    };
+    if skills::normalize_skill_name(invoked_name) == skills::normalize_skill_name(name) {
+        args.trim_start().to_string()
+    } else {
+        input.to_string()
+    }
+}
+
 fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
     let text = queued_text(prompt);
     let kind = match &prompt.request {
@@ -1669,6 +1711,20 @@ fn first_line_truncated(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_skill_text_updates_executed_arguments() {
+        assert_eq!(edited_skill_args("review", "/skills review tests"), "tests");
+        assert_eq!(
+            edited_skill_args("review", "/review tests\nmore"),
+            "tests\nmore"
+        );
+        assert_eq!(
+            edited_skill_args("review", "new freeform arguments"),
+            "new freeform arguments"
+        );
+        assert_eq!(edited_skill_args("review", "/other tests"), "/other tests");
+    }
 
     #[test]
     fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {

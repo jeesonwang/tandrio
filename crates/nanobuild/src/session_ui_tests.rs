@@ -101,6 +101,7 @@ struct RecordingView {
     ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
     session_pickers: Arc<Mutex<Vec<Option<Vec<SessionPickerEntry>>>>>,
     turn_ended: Arc<AtomicUsize>,
+    turn_begun: Arc<AtomicUsize>,
     input_text: Arc<Mutex<Option<String>>>,
     systems: Arc<Mutex<Vec<String>>>,
     delete_overlay: Arc<Mutex<Option<()>>>,
@@ -121,6 +122,7 @@ impl RecordingView {
             ui_ops: Arc::new(Mutex::new(Vec::new())),
             session_pickers: Arc::new(Mutex::new(Vec::new())),
             turn_ended: Arc::new(AtomicUsize::new(0)),
+            turn_begun: Arc::new(AtomicUsize::new(0)),
             input_text: Arc::new(Mutex::new(None)),
             systems: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
@@ -147,6 +149,7 @@ impl SessionView for RecordingView {
         self.inner.echo_skill_user(prompt_id, name, original_input);
     }
     fn begin_turn(&mut self) {
+        self.turn_begun.fetch_add(1, Ordering::SeqCst);
         self.inner.begin_turn();
     }
     fn apply_event(&mut self, event: &SessionEvent) {
@@ -1310,6 +1313,74 @@ async fn mid_turn_submit_does_not_echo_until_started() {
         dumped.iter().any(|text| text.contains("injected")),
         "PromptSteered must echo the injected user: {dumped:?}"
     );
+}
+
+#[test]
+fn queued_turn_clock_starts_on_prompt_started_not_turn_ended() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+    let begun = view.turn_begun.clone();
+    rt.queue.queued.push(QueuedPromptView {
+        prompt_id: "next".into(),
+        preview: "next".into(),
+        text: "next".into(),
+        kind: QueuedKind::Prompt,
+        inject: false,
+        leased: false,
+    });
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::TurnEnded {
+            prompt_id: "prior".into(),
+            outcome: TurnOutcome::Cancelled,
+        },
+        &mut view,
+    );
+    assert_eq!(begun.load(Ordering::SeqCst), 0);
+    rt.apply_prompt_lifecycle(
+        &SessionEvent::PromptStarted {
+            prompt_id: "next".into(),
+            text: "next".into(),
+            skill_name: None,
+        },
+        &mut view,
+    );
+    assert_eq!(begun.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn queue_edit_steer_keeps_drain_fallback_for_stale_target() {
+    let mut rt = test_runtime();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    rt.handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    rt.running_key = Some(TurnKey {
+        prompt_id: "prior".into(),
+        generation: 1,
+    });
+    rt.dispatch_input(
+        InputEvent::QueueEdit {
+            prompt_id: "next".into(),
+            text: "edited".into(),
+            then: crate::ui::QueueEditThen::Steer,
+        },
+        &mut RecordingView::new(),
+    )
+    .await;
+    assert!(matches!(
+        cmd_rx.recv().await,
+        Some(SessionCommand::QueueEdit { drain: true, .. })
+    ));
+    assert!(matches!(
+        cmd_rx.recv().await,
+        Some(SessionCommand::QueueSteer { .. })
+    ));
 }
 
 #[tokio::test]

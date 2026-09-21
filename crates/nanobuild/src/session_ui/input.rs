@@ -246,7 +246,9 @@ impl SessionRuntime {
                 text,
                 then,
             } => {
-                let drain = matches!(then, QueueEditThen::None);
+                // Steer can become stale before the actor handles it. In that case
+                // the edited row must still be eligible for normal queue draining.
+                let drain = !matches!(then, QueueEditThen::SendNow);
                 self.handle.queue_edit(prompt_id.clone(), text, drain);
                 match then {
                     QueueEditThen::None => {}

@@ -28,11 +28,6 @@ use super::session_ops::{
 };
 use super::TerminalEvents;
 
-/// `apply` ignores `TurnEnded`, so `running_prompt_id` is still the turn that just ended.
-pub(crate) fn should_begin_turn_after_ended(queue: &PromptQueueView) -> bool {
-    queue.queued_count() > 0
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_loop(
     handle: SessionHandle,
@@ -263,13 +258,6 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                     if let SessionEvent::TurnEnded { .. } = &event {
                         rt.cancel_ack = None;
-                        let replacing = matches!(
-                            rt.replace_phase,
-                            Some(SessionReplacePhase::Cancelling(_))
-                        );
-                        if !replacing && should_begin_turn_after_ended(&rt.queue) {
-                            view.begin_turn();
-                        }
                         maybe_enter_creating_from_cancel(
                             &mut rt.replace_phase,
                             &rt.factory,
