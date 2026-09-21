@@ -20,7 +20,7 @@
 | 等待（`inject_target == None`） | 运行中 + Queue 模式 + Enter | 当前 turn **整轮结束** 后 `start_next_queued`（已有）。`queue_edit_hold` 期间跳过，保存或放弃后再开；见 `2026-09-21-queue-edit-in-place-design.md` | 该条真正 `start_turn` 时才 `echo_user` |
 | 注入（`inject_target == Some(current_turn)`） | Steer 模式 Enter，或 Ctrl+Enter / Ctrl+O | 目标 turn 的下一个安全点 | 注入原子写入成功时才 `echo_user` |
 
-空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。正在 `e` 编辑排队行时除外：composer Enter 是 `QueueEdit`，不是新的空闲 `Line`。
+空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。正在 `e` 编辑排队行时除外：composer Enter 是 `QueueEdit`，不是新的空闲 `Line`，也不能再入队一句新的。slash/@ 下拉开着时 Enter 仍是补全/命令。
 
 **组件**
 
@@ -99,7 +99,7 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 
 今日 `submit_skill_turn` 在 `queue.busy()` 时仍立刻 `echo_skill_user`。必须改成和普通 prompt 一样：运行中提交 **不** echo；该 skill 真正 `start_turn` 时再 `echo_skill_user`（`PromptStarted` 带 skill 名）。注入技能行走原文，用 `echo_user` / `PromptSteered`，不画 skill 卡片。
 
-技能尚未 `start_turn`，注入时 **不要**走 `complete_queued` 的 `SkillInvocationUpdated` Failed/Cancelled（队列里的 skill 从未出现在 transcript）。原子写入成功后正常回复 `TurnOutcome::Steered`。`d` / `QueueTake` 才是 Cancelled。`e` 原位保存（`QueueEdit`）不 Cancelled，Skill 行仍是 Skill。见 `2026-09-21-queue-edit-in-place-design.md`。
+技能尚未 `start_turn`，注入时 **不要**走 `complete_queued` 的 `SkillInvocationUpdated` Failed/Cancelled（队列里的 skill 从未出现在 transcript）。原子写入成功后正常回复 `TurnOutcome::Steered`。`d` / `QueueTake` 才是 Cancelled。`e` 原位保存（`QueueEdit`）不 Cancelled，Skill 行仍是 Skill（`name` 不变）。见 `2026-09-21-queue-edit-in-place-design.md`。
 
 ### 2.7 Overlay
 
