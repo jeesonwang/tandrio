@@ -924,6 +924,24 @@ impl TuiView {
                         Some(InputEvent::QueueBeginEdit(id))
                     }
                 }
+                Some(InputEvent::QueueSendNow(id)) => {
+                    if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
+                        == Some(id.as_str())
+                    {
+                        self.finish_queue_edit(QueueEditThen::SendNow)
+                    } else {
+                        Some(InputEvent::QueueSendNow(id))
+                    }
+                }
+                Some(InputEvent::QueueRemove(id)) => {
+                    if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
+                        == Some(id.as_str())
+                    {
+                        self.restore_queue_edit_stash();
+                        self.editing_queue = None;
+                    }
+                    Some(InputEvent::QueueRemove(id))
+                }
                 other => other,
             };
         }
@@ -2874,6 +2892,14 @@ impl TuiView {
             self.toast("session operation in progress", Duration::from_secs(2));
             return None;
         }
+        if self.editing_queue.is_some() {
+            let then = if self.transcript.running_prompt_id().is_some() {
+                QueueEditThen::Steer
+            } else {
+                QueueEditThen::None
+            };
+            return self.finish_queue_edit(then);
+        }
         Some(InputEvent::SteerSubmit)
     }
 
@@ -3365,19 +3391,23 @@ impl TuiView {
         self.cancel_esc_arm();
     }
 
+    fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
+        let text = self.input.buffer().to_string();
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.restore_queue_edit_stash();
+        let session = self.editing_queue.take()?;
+        Some(InputEvent::QueueEdit {
+            prompt_id: session.prompt_id,
+            text,
+            then,
+        })
+    }
+
     fn submit_composer_or_queue_edit(&mut self) -> Option<InputEvent> {
         if self.editing_queue.is_some() && !self.slash_card_open() && !self.mention_card_open() {
-            let text = self.input.buffer().to_string();
-            if text.trim().is_empty() {
-                return None;
-            }
-            self.restore_queue_edit_stash();
-            let session = self.editing_queue.take()?;
-            return Some(InputEvent::QueueEdit {
-                prompt_id: session.prompt_id,
-                text,
-                then: QueueEditThen::None,
-            });
+            return self.finish_queue_edit(QueueEditThen::None);
         }
         let line = self.input.submit().filter(|line| !line.is_empty())?;
         if is_new_command(&line) {
@@ -3549,6 +3579,26 @@ impl SessionView for TuiView {
         }
         self.transcript
             .set_running_prompt_id(queue.running_prompt_id.clone());
+        if let Some(session) = self.editing_queue.as_ref() {
+            let id = session.prompt_id.as_str();
+            if queue.queued.iter().any(|row| row.prompt_id == id) {
+                if let Some(pane) = self.overlays.queue.as_mut() {
+                    if let Some(idx) = queue.queued.iter().position(|row| row.prompt_id == id) {
+                        pane.selected = idx;
+                    }
+                }
+            } else if queue.running_prompt_id.as_deref() == Some(id) {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
+            } else {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
+                self.toast(
+                    "queued prompt is no longer in the queue",
+                    Duration::from_secs(2),
+                );
+            }
+        }
         self.dirty = true;
     }
 
@@ -9443,6 +9493,200 @@ mod tests {
         v.set_input("   ");
         assert!(v.handle_crossterm(key_enter()).is_none());
         assert!(v.editing_queue.is_some());
+    }
+
+    #[test]
+    fn e_same_row_twice_is_noop() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        v.set_input("old draft");
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("half-edited");
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(v.handle_crossterm(key('e')).is_none());
+        assert_eq!(v.input.buffer(), "half-edited");
+    }
+
+    #[test]
+    fn e_other_row_keeps_outer_stash() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.set_input("old draft");
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(matches!(
+            v.handle_crossterm(key('e')),
+            Some(InputEvent::QueueBeginEdit(ref id)) if id == "b"
+        ));
+        let _ = v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.input.buffer(), "old draft");
+    }
+
+    #[test]
+    fn edit_slash_enter_is_not_queue_edit() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("");
+        v.handle_crossterm(key('/'));
+        assert!(v.slash_card_open(), "typing / must open Commands");
+        let event = v.handle_crossterm(key_enter());
+        assert!(
+            !matches!(event, Some(InputEvent::QueueEdit { .. })),
+            "slash Enter must not QueueEdit: {event:?}"
+        );
+    }
+
+    #[test]
+    fn set_queue_drops_editing_row_restores_stash_and_toasts() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.set_input("old draft");
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![queued_view("a", "alpha")],
+        });
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.editing_queue.is_none());
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "queued prompt is no longer in the queue"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn set_queue_running_edited_id_does_not_toast() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        v.set_input("old draft");
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("edited-a");
+        let _ = v.handle_crossterm(key_enter());
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("a".into()),
+            queued: vec![queued_view("b", "beta")],
+        });
+        assert_eq!(v.input.buffer(), "old draft");
+        let _ = v.draw();
+        assert!(
+            !buffer_has(&v, "queued prompt is no longer in the queue"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn send_now_editing_row_emits_edit_then_send_now() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("edited-a");
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueEdit {
+                ref prompt_id,
+                ref text,
+                then: QueueEditThen::SendNow
+            }) if prompt_id == "a" && text == "edited-a"
+        ));
+    }
+
+    #[test]
+    fn edit_ctrl_enter_steers_when_busy() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("edited-a");
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Some(InputEvent::QueueEdit {
+                then: QueueEditThen::Steer,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn delete_editing_row_restores_stash() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.set_input("old draft");
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(matches!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove(ref id)) if id == "a"
+        ));
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.editing_queue.is_none());
+    }
+
+    #[test]
+    fn send_now_other_row_keeps_edit_session() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.set_input("old draft");
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("half-edited");
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueSendNow(ref id)) if id == "b"
+        ));
+        assert_eq!(v.input.buffer(), "half-edited");
+        assert_eq!(
+            v.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn delete_other_row_keeps_edit_session() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.set_input("old draft");
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("half-edited");
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        assert!(matches!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove(ref id)) if id == "b"
+        ));
+        assert_eq!(v.input.buffer(), "half-edited");
+        assert_eq!(
+            v.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
+            Some("a")
+        );
     }
 
     #[test]

@@ -846,7 +846,6 @@ impl TranscriptModel {
         self.running_prompt_id = prompt_id;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn running_prompt_id(&self) -> Option<&str> {
         self.running_prompt_id.as_deref()
     }
