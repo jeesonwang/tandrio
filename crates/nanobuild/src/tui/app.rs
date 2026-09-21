@@ -4462,7 +4462,9 @@ fn compose_body_style(line: LineStyle, span: &SpanStyle) -> Style {
         | SpanRole::ToolOperator
         | SpanRole::Link
         | SpanRole::Plain
-        | SpanRole::ToolIndicator => {}
+        | SpanRole::ToolIndicator
+        | SpanRole::StreamingCursor
+        | SpanRole::StreamingTail => {}
     }
     if let Some(fg) = span.fg {
         style = style.fg(terminal_color(fg));

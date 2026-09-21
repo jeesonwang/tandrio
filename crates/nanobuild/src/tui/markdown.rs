@@ -34,6 +34,8 @@ pub enum SpanRole {
     ToolIndicator,
     ToolRunning,
     ToolFailed,
+    StreamingCursor,
+    StreamingTail,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
