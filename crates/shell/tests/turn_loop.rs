@@ -1483,6 +1483,28 @@ async fn context_overflow_compacts_once_then_resamples() {
 }
 
 #[tokio::test]
+async fn max_tokens_truncation_hard_compacts_and_resamples() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::MaxTokensTruncation,
+        }]),
+        completed_compact_summary("trunc"),
+        completed_text("after truncation compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "trunc", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after truncation compact".into()
+        }
+    );
+    assert!(probe.submits.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
 async fn compact_sample_failure_leaves_history_and_fails_overflow() {
     let (h, _, chat) = spawn_session_with_chat(
         (0..6)

@@ -600,7 +600,8 @@ pub(crate) async fn process_conversation_turn(
             SampleOut::Response(response) => response,
             SampleOut::Outcome(outcome) => return outcome,
             SampleOut::Error(error) => {
-                if error.is_context_overflow_hint()
+                if (error.is_context_overflow_hint()
+                    || matches!(error, sampler::SamplingError::MaxTokensTruncation))
                     && turn.allow(
                         CompactTrigger::Hard,
                         ctx.compact.load(),
