@@ -530,9 +530,12 @@ pub(crate) async fn process_conversation_turn(
         let mut req = chat_request.request;
         apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
         let token_estimate = estimate_request_token_budget(&req);
-        let estimated_input_tokens = chat_request
-            .ledger
-            .effective_input_tokens(token_estimate.input_tokens());
+        let estimated_input_tokens = super::compact::compact_occupancy(
+            chat_request
+                .ledger
+                .effective_input_tokens(token_estimate.input_tokens()),
+            token_estimate,
+        );
         let has_compaction_continuation = request_has_compaction_continuation(&req.items);
         let window = ctx.sampler.context_window();
         let suppressed = ctx.compact.load();

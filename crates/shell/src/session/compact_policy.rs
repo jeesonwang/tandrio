@@ -67,10 +67,8 @@ impl CompactTurnState {
         if suppressed == SUPPRESS_STICKY {
             return false;
         }
-        if trigger == CompactTrigger::Auto {
-            if suppressed == SUPPRESS_TURN || self.successful >= 1 {
-                return false;
-            }
+        if trigger == CompactTrigger::Auto && suppressed == SUPPRESS_TURN {
+            return false;
         }
         if self.successful >= MAX_SUCCESSFUL_COMPACTS_PER_PROMPT {
             return false;
@@ -78,10 +76,7 @@ impl CompactTurnState {
         if self.successful >= 1 && !self.made_progress() {
             return false;
         }
-        if trigger == CompactTrigger::Hard
-            && self.successful >= 1
-            && current_estimate <= self.last_after
-        {
+        if self.successful >= 1 && current_estimate <= self.last_after {
             return false;
         }
         true
@@ -139,8 +134,9 @@ mod tests {
             last_before: 100,
             last_after: 50,
         };
-        assert!(!progressed.allow(CompactTrigger::Auto, SUPPRESS_NONE, 200));
+        assert!(progressed.allow(CompactTrigger::Auto, SUPPRESS_NONE, 200));
         assert!(progressed.allow(CompactTrigger::Hard, SUPPRESS_NONE, 200));
+        assert!(!progressed.allow(CompactTrigger::Auto, SUPPRESS_NONE, 50));
         assert!(!progressed.allow(CompactTrigger::Hard, SUPPRESS_NONE, 50));
         assert!(!progressed.allow(CompactTrigger::Hard, SUPPRESS_NONE, 40));
     }

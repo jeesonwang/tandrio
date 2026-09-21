@@ -600,6 +600,15 @@ fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
         .max(1)
 }
 
+pub(crate) fn compact_occupancy(
+    ledger_effective: u64,
+    request: sampler::RequestTokenEstimate,
+) -> u64 {
+    ledger_effective
+        .max(request.input_tokens())
+        .max(request.conservative_input_tokens())
+}
+
 pub(crate) fn should_auto_compact(
     estimated_input_tokens: u64,
     context_window: u64,
@@ -752,6 +761,12 @@ mod tests {
     fn auto_compact_threshold_does_not_round_down_small_windows() {
         assert!(!should_auto_compact(1, 3, 50));
         assert!(should_auto_compact(2, 3, 50));
+    }
+
+    #[test]
+    fn compact_occupancy_takes_max_of_ledger_and_conservative() {
+        let request = sampler::RequestTokenEstimate::from_raw_for_test(8, 12);
+        assert_eq!(compact_occupancy(10, request), 12);
     }
 
     #[test]

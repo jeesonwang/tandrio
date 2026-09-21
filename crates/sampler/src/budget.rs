@@ -15,6 +15,17 @@ impl RequestTokenEstimate {
     pub fn input_tokens(self) -> u64 {
         self.input_tokens
     }
+
+    pub fn conservative_input_tokens(self) -> u64 {
+        self.conservative_input_tokens
+    }
+
+    pub fn from_raw_for_test(input_tokens: u64, conservative_input_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            conservative_input_tokens,
+        }
+    }
 }
 
 pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTokenEstimate {
