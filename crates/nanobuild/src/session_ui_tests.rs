@@ -1920,7 +1920,11 @@ async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
     sleep(Duration::from_millis(50)).await;
     input_tx.send(InputEvent::Line("/clear".into())).unwrap();
     sleep(Duration::from_millis(50)).await;
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
 
     let code = timeout(Duration::from_secs(2), ui)
         .await
@@ -1952,7 +1956,11 @@ async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
     sleep(Duration::from_millis(50)).await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     sleep(Duration::from_millis(50)).await;
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
 
     let code = timeout(Duration::from_secs(2), ui)
         .await
@@ -3045,7 +3053,11 @@ async fn ctrl_c_during_compact_sends_cancel_without_exiting() {
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let (mut ui, input_tx, latch) = start_compact_ui(open_rx).await;
 
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     assert_ui_still_running(&mut ui, "first ctrl-c during compact").await;
     assert!(
         latch.cancel_count.load(Ordering::SeqCst) >= 1,
@@ -3602,7 +3614,11 @@ async fn ctrl_c_dismisses_delete_overlay() {
     .await
     .expect("delete overlay should open");
 
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
             if overlay.lock().expect("overlay").is_none() {
@@ -3637,7 +3653,11 @@ async fn ctrl_c_aborts_pending_delete_after_confirm() {
     sleep(Duration::from_millis(50)).await;
     input_tx.send(InputEvent::Line("/delete".into())).unwrap();
     input_tx.send(InputEvent::DeleteConfirm).unwrap();
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     assert_ui_still_running(&mut ui, "ctrl-c after delete confirm").await;
     assert_eq!(delete_count.load(Ordering::SeqCst), 0);
 
@@ -3698,7 +3718,11 @@ async fn permission_ask_dismisses_delete_overlay_and_ctrl_c_cancels_ask() {
         "permission ask must dismiss the delete overlay"
     );
 
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     let decision = timeout(Duration::from_secs(2), request)
         .await
         .expect("ctrl-c should resolve the permission request")
@@ -4357,7 +4381,11 @@ async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
         .await
     });
     confirm_rewind(&input_tx, &latch).await;
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     sleep(Duration::from_millis(50)).await;
     assert!(
         toasts
@@ -4837,7 +4865,11 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
     input_tx
         .send(InputEvent::Line("hello during reconnect".into()))
         .unwrap();
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     timeout(Duration::from_secs(2), async {
         while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
             sleep(Duration::from_millis(5)).await;
@@ -5194,7 +5226,11 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
     input_tx
         .send(InputEvent::Line("hello during reload".into()))
         .unwrap();
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     timeout(Duration::from_secs(2), async {
         while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
             sleep(Duration::from_millis(5)).await;
@@ -5354,7 +5390,11 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     })
     .await
     .expect("next prompt must be accepted while skill load hangs");
-    input_tx.send(InputEvent::CtrlC).unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
     timeout(Duration::from_secs(2), async {
         while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
             sleep(Duration::from_millis(5)).await;

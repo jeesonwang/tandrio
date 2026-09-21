@@ -310,7 +310,9 @@ impl SessionRuntime {
                 ephemeral_info(view, permission_cycle_notice(bypass, accept_edits));
                 None
             }
-            InputEvent::CtrlC => {
+            InputEvent::CtrlC {
+                queue_edit_aborted: _,
+            } => {
                 if self.pending_rewind.take().is_some() {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                     return None;

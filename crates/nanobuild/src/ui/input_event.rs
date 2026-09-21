@@ -44,7 +44,9 @@ pub enum InputEvent {
     QueueSteer(String),
     SteerSubmit,
     CyclePermission,
-    CtrlC,
+    CtrlC {
+        queue_edit_aborted: bool,
+    },
     Eof,
     Error(String),
 }
