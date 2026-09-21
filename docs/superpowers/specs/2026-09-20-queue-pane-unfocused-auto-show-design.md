@@ -5,7 +5,8 @@
 范围：上一轮还在跑时 Enter 入队后，自动亮出队列 UI，但 **composer 继续收键**（对齐 Grok `QueuePane::sync_from_merged` 的 auto-show：只设 `visible`，不设 `focused`）。  
 参考：Grok `crates/codegen/xai-grok-pager/src/views/queue_pane.rs`（`prev_len` 边沿、`reset_auto_show_edge`）；`agent_view/queue.rs`（`try_focus_queue_from_prompt`、`hide_queue_pane`）；nanobuild `tui/overlays/queue.rs`、`OverlayHost`、`TuiView::set_queue` / `dispatch_key` / `modal_overlay_open`。  
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`/Send now）；`2026-09-19-follow-up-queue-steer-design.md`（默认 Queue、延迟 echo）；`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表）。本文改的是 **何时亮、谁收键**。路由、注入、echo 不变。  
-不抄：Grok 双队列 / dock 常驻区 / Ctrl-; 开关 / 第一次排队 Send now 教学 toast / 卡内原地编辑。
+不抄：Grok 双队列 / dock 常驻区 / Ctrl-; 开关 / 第一次排队 Send now 教学 toast / 卡内原地编辑。  
+修订：Ctrl+C 不再清空队列、也不 `reset_auto_show_edge` 藏列表，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。`/new` `/exit` 仍 Hidden。
 
 ## 1. 目标
 
