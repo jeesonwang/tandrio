@@ -693,9 +693,14 @@ impl SessionActor {
     }
 
     fn handle_cancel(&mut self, drop_queue: bool, respond_to: oneshot::Sender<()>) {
+        if !drop_queue {
+            self.queue_edit_hold = None;
+        }
         if self.running.is_none() {
             if drop_queue {
                 self.fail_queue(TurnOutcome::Cancelled);
+                self.publish_queue_state();
+            } else {
                 self.publish_queue_state();
             }
             self.cancel_running(respond_to);
@@ -822,10 +827,13 @@ impl SessionActor {
             return true;
         }
         self.flush_pending_skills_reload();
-        if matches!(pending, PendingTurnTransition::QueueSendNow { .. }) {
-            self.start_next_queued();
-        } else {
-            self.maybe_start_next();
+        match pending {
+            PendingTurnTransition::QueueSendNow { .. } => self.start_next_queued(),
+            PendingTurnTransition::Cancel { .. } => {}
+            PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
+                self.maybe_start_next();
+            }
+            PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {}
         }
         self.publish_queue_state();
         false
