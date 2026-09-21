@@ -60,6 +60,8 @@ pub(crate) struct SessionActor {
     running: Option<RunningTurn>,
     // Prompts submitted while a turn is already running.
     queued: VecDeque<QueuedPrompt>,
+    // When Some, skip drip-feed until this queued id is saved, aborted, or dropped.
+    queue_edit_hold: Option<String>,
     // Receives commands sent to the session actor.
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
     // Sends commands back to this actor (extension completion).
@@ -92,6 +94,7 @@ impl SessionActor {
             turn_ctx,
             running: None,
             queued: VecDeque::new(),
+            queue_edit_hold: None,
             mailbox,
             cmd_tx,
             finished_tx,
@@ -246,7 +249,10 @@ impl SessionActor {
         self.next_lease_id = self.next_lease_id.saturating_add(1);
         let mut items = Vec::new();
         for row in &mut self.queued {
-            if row.inject_target.as_ref() == Some(&target) && row.lease_id.is_none() {
+            if row.inject_target.as_ref() == Some(&target)
+                && row.lease_id.is_none()
+                && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())
+            {
                 row.lease_id = Some(lease_id);
                 items.push(SteerPayload {
                     prompt_id: row.prompt_id.clone(),
@@ -288,6 +294,9 @@ impl SessionActor {
             let is_lease_row = self.queued[index].lease_id == Some(lease_id);
             if is_lease_row && persisted.contains(&self.queued[index].prompt_id) {
                 let row = self.queued.remove(index).expect("leased row");
+                if self.queue_edit_hold.as_deref() == Some(row.prompt_id.as_str()) {
+                    self.queue_edit_hold = None;
+                }
                 let text = queued_text(&row);
                 let _ = self.turn_ctx.events.send(SessionEvent::PromptSteered {
                     prompt_id: row.prompt_id.clone(),
@@ -391,6 +400,7 @@ impl SessionActor {
     }
 
     fn fail_queue(&mut self, outcome: TurnOutcome) {
+        self.queue_edit_hold = None;
         let drained: Vec<_> = self.queued.drain(..).collect();
         for queued in drained {
             self.complete_queued(queued, outcome.clone());
@@ -455,6 +465,12 @@ impl SessionActor {
         }
     }
 
+    fn maybe_start_next(&mut self) {
+        if self.queue_edit_hold.is_none() && self.running.is_none() {
+            self.start_next_queued();
+        }
+    }
+
     fn enqueue_prompt(
         &mut self,
         prompt_id: String,
@@ -485,16 +501,25 @@ impl SessionActor {
             .queued
             .iter()
             .position(|prompt| prompt.prompt_id == prompt_id)?;
-        self.queued.remove(idx)
+        let taken = self.queued.remove(idx);
+        if self.queue_edit_hold.as_deref() == Some(prompt_id) {
+            self.queue_edit_hold = None;
+        }
+        taken
     }
 
     fn queue_remove(&mut self, prompt_id: String) {
         if self.row_is_leased(&prompt_id) {
             return;
         }
+        let was_held = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
         if let Some(queued) = self.take_queued(&prompt_id) {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
+            if was_held {
+                self.maybe_start_next();
+                self.publish_queue_state();
+            }
         }
     }
 
@@ -503,10 +528,15 @@ impl SessionActor {
             let _ = respond_to.send(None);
             return;
         }
+        let was_held = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
         if let Some(queued) = self.take_queued(&prompt_id) {
             let text = queued_text(&queued);
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
+            if was_held {
+                self.maybe_start_next();
+                self.publish_queue_state();
+            }
             let _ = respond_to.send(Some(text));
         } else {
             let _ = respond_to.send(None);
@@ -553,6 +583,9 @@ impl SessionActor {
     }
 
     fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
+        if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
+            self.queue_edit_hold = None;
+        }
         if self.row_is_leased(&prompt_id) {
             return;
         }
@@ -576,6 +609,71 @@ impl SessionActor {
         } else if start_if_idle {
             self.move_queued_to_front(&prompt_id);
             self.start_next_queued();
+            self.publish_queue_state();
+        }
+    }
+
+    fn queue_begin_edit(&mut self, prompt_id: String) {
+        let exists = self
+            .queued
+            .iter()
+            .any(|prompt| prompt.prompt_id == prompt_id);
+        if exists && !self.row_is_leased(&prompt_id) {
+            self.queue_edit_hold = Some(prompt_id);
+        }
+    }
+
+    fn queue_abort_edit(&mut self) {
+        self.queue_edit_hold = None;
+        self.maybe_start_next();
+        self.publish_queue_state();
+    }
+
+    fn queue_edit(&mut self, prompt_id: String, text: String, drain: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.row_is_leased(&prompt_id) {
+            if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
+                self.queue_edit_hold = None;
+            }
+            let _ = self.turn_ctx.events.send(SessionEvent::Notice {
+                text: "queued prompt was steered before the edit could be saved".into(),
+            });
+            self.maybe_start_next();
+            self.publish_queue_state();
+            return;
+        }
+        let Some(row) = self
+            .queued
+            .iter_mut()
+            .find(|prompt| prompt.prompt_id == prompt_id)
+        else {
+            let released_hold = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
+            if released_hold {
+                self.queue_edit_hold = None;
+            }
+            if drain || released_hold {
+                self.maybe_start_next();
+                self.publish_queue_state();
+            }
+            return;
+        };
+        match &mut row.request {
+            TurnRequest::Prompt { text: existing } => *existing = text,
+            TurnRequest::Skill {
+                name,
+                args,
+                original_input,
+            } => {
+                *args = edited_skill_args(name, &text);
+                *original_input = text;
+            }
+        }
+        self.publish_queue_state();
+        self.queue_edit_hold = None;
+        if drain {
+            self.maybe_start_next();
             self.publish_queue_state();
         }
     }
@@ -724,7 +822,11 @@ impl SessionActor {
             return true;
         }
         self.flush_pending_skills_reload();
-        self.start_next_queued();
+        if matches!(pending, PendingTurnTransition::QueueSendNow { .. }) {
+            self.start_next_queued();
+        } else {
+            self.maybe_start_next();
+        }
         self.publish_queue_state();
         false
     }
@@ -1183,6 +1285,15 @@ impl SessionActor {
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
                         self.queue_take(prompt_id, respond_to);
                     }
+                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                        self.queue_begin_edit(prompt_id);
+                    }
+                    Some(SessionCommand::QueueAbortEdit) => {
+                        self.queue_abort_edit();
+                    }
+                    Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
+                        self.queue_edit(prompt_id, text, drain);
+                    }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, false);
                     }
@@ -1312,7 +1423,7 @@ impl SessionActor {
             }
             return true;
         }
-        self.start_next_queued();
+        self.maybe_start_next();
         self.publish_queue_state();
         false
     }
@@ -1412,6 +1523,15 @@ impl SessionActor {
                     }
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
                         self.queue_take(prompt_id, respond_to);
+                    }
+                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                        self.queue_begin_edit(prompt_id);
+                    }
+                    Some(SessionCommand::QueueAbortEdit) => {
+                        self.queue_abort_edit();
+                    }
+                    Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
+                        self.queue_edit(prompt_id, text, drain);
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, true);
@@ -1543,6 +1663,27 @@ fn queued_text(prompt: &QueuedPrompt) -> String {
     }
 }
 
+fn edited_skill_args(name: &str, input: &str) -> String {
+    let trimmed = input.trim_start();
+    let Some(without_slash) = trimmed.strip_prefix('/') else {
+        return input.to_string();
+    };
+    let (command, rest) = without_slash
+        .split_once(char::is_whitespace)
+        .unwrap_or((without_slash, ""));
+    let (invoked_name, args) = if command == "skills" {
+        let rest = rest.trim_start();
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+    } else {
+        (command, rest)
+    };
+    if skills::normalize_skill_name(invoked_name) == skills::normalize_skill_name(name) {
+        args.trim_start().to_string()
+    } else {
+        input.to_string()
+    }
+}
+
 fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
     let text = queued_text(prompt);
     let kind = match &prompt.request {
@@ -1570,6 +1711,20 @@ fn first_line_truncated(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_skill_text_updates_executed_arguments() {
+        assert_eq!(edited_skill_args("review", "/skills review tests"), "tests");
+        assert_eq!(
+            edited_skill_args("review", "/review tests\nmore"),
+            "tests\nmore"
+        );
+        assert_eq!(
+            edited_skill_args("review", "new freeform arguments"),
+            "new freeform arguments"
+        );
+        assert_eq!(edited_skill_args("review", "/other tests"), "/other tests");
+    }
 
     #[test]
     fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {

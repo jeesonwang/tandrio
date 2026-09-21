@@ -490,7 +490,11 @@ impl OverlayHost {
                 && (matches!(key.code, KeyCode::Esc)
                     || matches!(
                         event,
-                        Some(InputEvent::QueueSendNow(_) | InputEvent::QueueTake(_))
+                        Some(
+                            InputEvent::QueueBeginEdit(_)
+                                | InputEvent::QueueSendNow(_)
+                                | InputEvent::QueueTake(_)
+                        )
                     ))
             {
                 self.unfocus_queue();

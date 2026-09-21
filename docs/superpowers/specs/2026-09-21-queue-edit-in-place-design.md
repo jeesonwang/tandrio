@@ -21,7 +21,7 @@
 - **Esc 放弃**：该行保持原样；草稿还回输入框。然后若没有 running，`start_next_queued`（用原来的队头）。
 - **保存/Esc 时上一轮还在跑**：只清 hold，不 `start_next_queued`。本轮稍后结束时 hold 已空，走今日 drip-feed。
 - 空 Enter：不保存、不入队、不开一轮、不解除 hold。
-- Skill 行保存后仍是 Skill，只改 `original_input`，**`name` 不变**。
+- Skill 行保存后仍是 Skill，`name` 不变；显示用 `original_input` 和执行用 `args` 同步更新。
 - 编辑中不能再入队一句新的；要排队先保存或 Esc。
 - Esc 放弃不武装 rewind / clear。
 
@@ -40,8 +40,8 @@
 | 空 Enter | 不保存、不解除 hold | 避免把队列写成空字符串，也避免误开一轮 |
 | 同一行再 `e` | noop | 否则会把改了一半 stash 掉并还原旧原文 |
 | 编辑中 slash / `@` | 下拉开着时 Enter 走今日补全/命令，不是 `QueueEdit` | 与 composer 其它叠层一致 |
-| `QueueEdit` 打到已 lease | 不改文案、**不清 hold**、不开一轮 | 避免保存失败却开走队头 |
-| Skill | `kind` 与 `name` 不变，只改 `original_input` | 不降成 Prompt |
+| `QueueEdit` 打到已 lease | 不改文案；清理对应 hold 并提示保存失败 | TUI 已退出编辑，不能留下无法解除的 hold |
+| Skill | `kind` 与 `name` 不变，更新 `original_input` 和 `args` | 显示文案与实际执行一致 |
 | 编辑中再入队 | 不可以；Enter 被占用 | 要排队先保存或 Esc |
 | 保存后选中 | 该 `prompt_id` 若还在 queued 里则停在它；若已变成 running 则按今日 `set_queue` | 不是 auto-show 的「选中队尾」 |
 | `QueueTake` | TUI 的 `e` 不再调用；命令可留着 | 本变更不要求删除 actor API |
@@ -76,7 +76,7 @@ pub(crate) editing_queue: Option<{ prompt_id, original, stash }>
 | 编辑中 composer 非空 Enter（无 slash/@ 下拉） | `QueueEdit { prompt_id, text, drain: true }`（trim 后非空）。成功则清 hold；`drain && running.is_none()` 才 `start_next_queued`。TUI 还 `stash`、清 `editing_queue`；列表 Unfocused |
 | 编辑中空 Enter（trim 后空） | noop（hold 仍在） |
 | 编辑中 Esc | `QueueAbortEdit`：不改文案、清 hold；**仅当 `running.is_none()`** 才 `start_next_queued`。TUI 还 `stash`（无则清空）、清会话；**不** 武装 rewind / clear。列表仍 Unfocused |
-| 编辑中 Ctrl+Enter / Ctrl+O | trim 非空。是否 busy 看 `queue.running_prompt_id`（TUI `transcript.running_prompt_id()`，由 `set_queue` 写入）。有 running：`QueueEdit { drain: false }` 再对同一 `prompt_id` `QueueSteer`。无 running：与 Enter 相同（`drain: true`），不发 `QueueSteer`。空则 noop |
+| 编辑中 Ctrl+Enter / Ctrl+O | trim 非空。是否 busy 看 `queue.running_prompt_id`（TUI `transcript.running_prompt_id()`，由 `set_queue` 写入）。有 running：`QueueEdit { drain: true }` 再对同一 `prompt_id` `QueueSteer`；若目标已结束，保存后正常排空队列。无 running：与 Enter 相同，不发 `QueueSteer`。空则 noop |
 | 编辑中 slash / `@` 下拉开着 | Enter / Tab 走今日补全或执行 slash 命令，**不是** `QueueEdit`。`/model`、`/steer` 等与今日相同。下拉关掉后 Enter 才回到保存 |
 | 列表 Focused 时 Esc | 仍是 Unfocused 列表（今日）；**不** 结束编辑会话 |
 | 编辑中再 Focused `e` 另一行 | 未保存改动丢弃（actor 文案仍是 original）；`QueueBeginEdit` 换成新 id。最外层 `stash` 仍是第一次 `e` 之前的草稿。不 `start_next_queued` |
@@ -104,20 +104,22 @@ QueueEdit { prompt_id: String, text: String, drain: bool }
 
 `QueueBeginEdit`：该行在 queued 且未 lease → `queue_edit_hold = Some(prompt_id)`。否则忽略（TUI 不进入会话）。换行再 `e` 时直接改成新 id。
 
-Turn 结束（今日会 `start_next_queued` 的那条路径）：若 `queue_edit_hold.is_some()`，**跳过** `start_next_queued`。running 清掉，queued 不动。hold 已空则走今日 drip-feed（因此：编辑中先保存、本轮稍后结束 → 会用刚保存的文案开队头）。
+Turn 结束（今日会 `start_next_queued` 的那条路径）：若 `queue_edit_hold.is_some()`，**跳过** `start_next_queued`。running 清掉，queued 不动。hold 已空则走今日 drip-feed（因此：编辑中先保存、本轮稍后结束 → 会用刚保存的文案开队头）。TUI 仅在下一条 `PromptStarted` 时启动等待回复状态，不能仅凭队列非空提前启动。
+
+租约分配跳过当前 hold 的行；该行保存或放弃后可按原有 steer/队列流程继续。
 
 `QueueEdit`：
 
 - 找到 queued 行且未 lease：  
   - `TurnRequest::Prompt` → 改 `text`  
-  - `TurnRequest::Skill` → 只改 `original_input`，**`kind` 与 `name` 不变**（即使正文不再像 slash，仍按原来的 Skill 请求跑）  
+  - `TurnRequest::Skill` → 更新 `original_input` 与执行用 `args`，**`kind` 与 `name` 不变**。新正文仍以原 skill 的 slash 前缀开头时取后续参数；否则把全文作为参数。
   - preview = 新全文第一行 80 字截断  
   - 不碰 `respond_to` / `inject_target` / `lease_id`  
   - 不 `Cancelled`、不 `complete_queued`  
   - `publish_queue_state`  
   - **清 `queue_edit_hold`**；仅当 `drain` 为真时 `maybe_start_next`
-- **已 lease**：不改文案、**不清 hold**、不 `maybe_start_next`（与空 Enter 相同）。
-- 找不到该行：不改文案；若 `queue_edit_hold` 等于该 id 则清 hold；仅当 `drain` 为真时 `maybe_start_next`（行已不在，hold 不能卡住）。
+- **已 lease**：不改文案；若 hold 等于该 id 则清 hold，发保存失败提示，并尝试 `maybe_start_next`。
+- 找不到该行：不改文案；若 `queue_edit_hold` 等于该 id 则清 hold；当 `drain` 为真或刚清掉 hold 时 `maybe_start_next`（行已不在，hold 不能卡住）。
 - `text` trim 后为空：不改文案、不清 hold、不 `maybe_start_next`。
 
 `drain` 映射（TUI `QueueEditThen` → actor）：
@@ -126,13 +128,14 @@ Turn 结束（今日会 `start_next_queued` 的那条路径）：若 `queue_edit
 | --- | --- | --- |
 | composer Enter / 空闲 Ctrl+Enter | `true` | 无 |
 | 对正在编辑的那一行 Send now | `false` | `QueueSendNow` |
-| 有 `running_prompt_id` 时 Ctrl+Enter | `false` | `QueueSteer` |
+| 有 `running_prompt_id` 时 Ctrl+Enter | `true` | `QueueSteer`；目标过期则正常 drain |
 
 `QueueAbortEdit`：清 hold，不改 queued 文案，然后 `maybe_start_next`。
 
 **hold 跟着 id 走，不靠 TUI 记得 Abort：**
 
 - `QueueRemove` / `QueueTake` / `take_queued`：若被拿掉的 id 等于 `queue_edit_hold`，清 hold，然后 `maybe_start_next`。
+- 租约结算若移除 hold 的 id，也清 hold；防止已消失的行挡住后续队列。
 - `QueueSendNow` 开走 hold 的 id：TUI 已先 `QueueEdit { drain: false }`（hold 应已空）。若 hold 仍等于该 id，清 hold；Send now 自己开这一条，不要再 `maybe_start_next`。
 - 其它行的 `d` / 重排 / Send now：hold 不变，编辑会话不结束。
 - Ctrl+C / `fail_queue` / `/new`：清 hold，**不要** `maybe_start_next`。
@@ -170,9 +173,9 @@ Unfocused 仍无选中底。编辑中 footer 仍是 Unfocused（`queued N`），
 - 按 `e` 前 composer 有草稿 D；Esc（仍有 running）→ 队列文案不变，composer 为 D，不开新一轮。
 - 同一行连按两次 `e`：stash 仍是第一次之前的 D，composer 仍是正在改的全文。
 - 改 B 时 `d` 掉 B → actor 清 hold；若无 running 开原来的队头；composer 还 D。
-- Skill 行保存后 `kind` 与 `name` 仍是原来的 Skill，只是 `original_input` 变了。
+- Skill 行保存后 `kind` 与 `name` 仍是原来的 Skill，`original_input` 和执行用 `args` 都反映新正文。
 - 空 Enter 不改队列、不解除 hold、不开一轮。
-- leased 行 `e` 不进入会话；对已 lease 行 `QueueEdit` 不清 hold。
+- held 行暂缓租约；leased 行 `e` 不进入会话；保存被租约拒绝时清除失效 hold 并提示。
 - 编辑中 slash 下拉 Enter 执行命令，不 `QueueEdit`。
 - 空闲时对正在编辑的 **非队头** Send now：B 被开走，A 仍排队（不是先开 A 再取消 A）。
 - 编辑 A 时对 B Send now / `d`：编辑会话还在，composer 仍是 A 的全文。

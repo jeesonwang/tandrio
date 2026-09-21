@@ -126,6 +126,15 @@ pub enum SessionCommand {
         prompt_id: String,
         respond_to: oneshot::Sender<Option<String>>,
     },
+    QueueBeginEdit {
+        prompt_id: String,
+    },
+    QueueAbortEdit,
+    QueueEdit {
+        prompt_id: String,
+        text: String,
+        drain: bool,
+    },
     QueueSendNow {
         prompt_id: String,
     },

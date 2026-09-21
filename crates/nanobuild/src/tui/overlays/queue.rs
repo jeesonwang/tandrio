@@ -55,7 +55,7 @@ pub(crate) fn handle_key(
         KeyCode::Char('j' | 'J') => reorder(state, 1, ctx),
         KeyCode::Char('k' | 'K') => reorder(state, -1, ctx),
         KeyCode::Char('d' | 'D') => unlocked_id(state, ctx).map(InputEvent::QueueRemove),
-        KeyCode::Char('e' | 'E') => unlocked_id(state, ctx).map(InputEvent::QueueTake),
+        KeyCode::Char('e' | 'E') => unlocked_id(state, ctx).map(InputEvent::QueueBeginEdit),
         KeyCode::Enter => unlocked_id(state, ctx).map(InputEvent::QueueSendNow),
         KeyCode::Esc => None,
         _ => None,
@@ -98,8 +98,10 @@ fn steer_selected(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<InputEvent>
     Some(InputEvent::QueueSteer(item.prompt_id.clone()))
 }
 
-fn row_detail(item: &QueuedPromptView) -> &'static str {
-    if item.leased {
+fn row_detail(item: &QueuedPromptView, editing: bool) -> &'static str {
+    if editing {
+        "editing"
+    } else if item.leased {
         "steering"
     } else if item.inject {
         "steer"
@@ -138,6 +140,7 @@ pub(crate) fn render_list(
     selected: usize,
     scroll: usize,
     item_rows: usize,
+    editing_id: Option<&str>,
 ) -> Vec<Line<'static>> {
     if queued.is_empty() {
         return Vec::new();
@@ -149,7 +152,7 @@ pub(crate) fn render_list(
     let prefix = "  ↳ ";
     let inner_w = content_w.saturating_sub(UnicodeWidthStr::width(prefix));
     for (idx, item) in queued.iter().enumerate().skip(scroll).take(item_rows) {
-        let detail = row_detail(item);
+        let detail = row_detail(item, editing_id == Some(item.prompt_id.as_str()));
         let body =
             plain_selection_row_with_detail(&item.preview, detail, inner_w, !detail.is_empty());
         let mut spans = vec![Span::styled(prefix, Style::default().fg(rgb(DIM)))];
@@ -243,7 +246,7 @@ mod tests {
     #[test]
     fn render_list_unfocused_has_header_arrow_hint_no_selection_bg() {
         let queued = vec![item("a", "alpha"), item("b", "beta")];
-        let lines = render_list(&queued, 40, false, 1, 0, 8);
+        let lines = render_list(&queued, 40, false, 1, 0, 8, None);
         assert_eq!(line_text(&lines[0]), "• Queued follow-up inputs");
         assert!(line_text(&lines[1]).contains("↳"));
         assert!(line_text(&lines[1]).contains("alpha"));
@@ -258,7 +261,7 @@ mod tests {
     #[test]
     fn render_list_focused_drops_hint_and_paints_selected_bg() {
         let queued = vec![item("a", "alpha")];
-        let lines = render_list(&queued, 40, true, 0, 0, 8);
+        let lines = render_list(&queued, 40, true, 0, 0, 8, None);
         assert!(lines.iter().all(|l| !line_text(l).contains("↑ to review")));
         assert!(
             lines[1]
@@ -273,7 +276,7 @@ mod tests {
     fn render_list_steer_suffix_is_not_italic() {
         let mut steer = item("s", "please continue");
         steer.inject = true;
-        let lines = render_list(&[steer], 40, false, 0, 0, 8);
+        let lines = render_list(&[steer], 40, false, 0, 0, 8, None);
         let item_line = &lines[1];
         assert!(line_text(item_line).contains("steer"));
         assert!(
@@ -297,7 +300,7 @@ mod tests {
         leased.leased = true;
         leased.inject = true;
         leased.kind = QueuedKind::Skill;
-        let text = line_text(&render_list(&[leased], 40, false, 0, 0, 8)[1]);
+        let text = line_text(&render_list(&[leased], 40, false, 0, 0, 8, None)[1]);
         assert!(
             text.contains("steering"),
             "leased rows must badge steering: {text}"
@@ -310,7 +313,7 @@ mod tests {
         let mut inject = item("a", "alpha");
         inject.inject = true;
         inject.kind = QueuedKind::Skill;
-        let text = line_text(&render_list(&[inject], 40, false, 0, 0, 8)[1]);
+        let text = line_text(&render_list(&[inject], 40, false, 0, 0, 8, None)[1]);
         assert!(
             text.contains("steer"),
             "inject rows must badge steer: {text}"
@@ -319,6 +322,22 @@ mod tests {
         assert!(
             !text.contains("steering"),
             "unleased inject is steer, not steering: {text}"
+        );
+    }
+
+    #[test]
+    fn render_list_editing_suffix_covers_skill() {
+        let mut skill = item("s", "/skill review");
+        skill.kind = QueuedKind::Skill;
+        let lines = render_list(&[skill], 40, false, 0, 0, 8, Some("s"));
+        let text = line_text(&lines[1]);
+        assert!(text.contains("editing"), "{text}");
+        assert!(
+            !lines[1]
+                .spans
+                .iter()
+                .any(|span| span.content.trim() == "skill"),
+            "{text}"
         );
     }
 
@@ -347,6 +366,17 @@ mod tests {
             ctx(&queued)
         )
         .is_none());
+    }
+
+    #[test]
+    fn e_emits_begin_edit_not_take() {
+        let mut state = QueueState {
+            selected: 0,
+            focused: true,
+        };
+        let queued = vec![item("a", "alpha"), item("b", "beta")];
+        let event = handle_key(&mut state, key(KeyCode::Char('e')), ctx(&queued));
+        assert!(matches!(event, Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"));
     }
 
     #[test]

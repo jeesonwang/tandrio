@@ -846,6 +846,10 @@ impl TranscriptModel {
         self.running_prompt_id = prompt_id;
     }
 
+    pub(crate) fn running_prompt_id(&self) -> Option<&str> {
+        self.running_prompt_id.as_deref()
+    }
+
     fn apply_skill_invocation_updated(
         &mut self,
         prompt_id: &str,

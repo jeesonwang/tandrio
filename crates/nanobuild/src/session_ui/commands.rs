@@ -63,6 +63,7 @@ impl SessionRuntime {
                 skill_name,
             } => {
                 if self.echoed.insert(prompt_id.clone()) {
+                    view.begin_turn();
                     match skill_name {
                         Some(name) => view.echo_skill_user(prompt_id, name, text),
                         None => view.echo_user(text),

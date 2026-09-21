@@ -50,8 +50,7 @@ pub use shell::{QueuedKind, QueuedPromptView};
 pub use event_loop::run_session_loop;
 #[allow(unused_imports)]
 pub(crate) use event_loop::{
-    run_session_loop_with_factory, run_session_loop_with_max_turns, should_begin_turn_after_ended,
-    spawn_crossterm_events,
+    run_session_loop_with_factory, run_session_loop_with_max_turns, spawn_crossterm_events,
 };
 #[allow(unused_imports)]
 pub(crate) use overlay_build::{
@@ -1520,29 +1519,6 @@ id = "grok-3"
             .collect();
         assert!(!blob.contains("secret"), "{blob}");
         assert!(!blob.contains("user:"), "{blob}");
-    }
-
-    #[test]
-    fn begin_next_turn_clock_only_when_prompts_are_queued() {
-        let stale = PromptQueueView {
-            running_prompt_id: Some("ended".into()),
-            queued: vec![],
-        };
-        assert!(!should_begin_turn_after_ended(&stale));
-        assert!(stale.busy());
-
-        let queued = PromptQueueView {
-            running_prompt_id: Some("ended".into()),
-            queued: vec![QueuedPromptView {
-                prompt_id: "next".into(),
-                preview: "next".into(),
-                text: "next".into(),
-                kind: QueuedKind::Prompt,
-                inject: false,
-                leased: false,
-            }],
-        };
-        assert!(should_begin_turn_after_ended(&queued));
     }
 
     #[test]
