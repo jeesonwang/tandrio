@@ -2769,9 +2769,16 @@ async fn keep_queued_clears_inject_keeps_row() {
 #[tokio::test]
 async fn keep_queued_clears_edit_hold_while_running() {
     let started_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
     let started_a = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![
         gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
         ScriptedResponse::Gated {
             started: started_a.clone(),
             release: Arc::new(Notify::new()),
@@ -2808,6 +2815,15 @@ async fn keep_queued_clears_edit_hold_while_running() {
             .is_err(),
         "clearing hold on Cancel(false) must not drip-feed"
     );
+
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D should start immediately");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A once hold is cleared");
     h.send(SessionCommand::Shutdown);
 }
 
@@ -2815,12 +2831,19 @@ async fn keep_queued_clears_edit_hold_while_running() {
 async fn keep_queued_idle_cancel_false_clears_hold_without_starting() {
     let started_c = Arc::new(Notify::new());
     let release_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
     let started_a = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: started_c.clone(),
             release: release_c.clone(),
             events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
         },
         ScriptedResponse::Gated {
             started: started_a.clone(),
@@ -2859,6 +2882,15 @@ async fn keep_queued_idle_cancel_false_clears_hold_without_starting() {
             .is_err(),
         "idle Cancel(false) must clear hold without drip-feed"
     );
+
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D should start immediately");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A once hold is cleared");
     h.send(SessionCommand::Shutdown);
 }
 
