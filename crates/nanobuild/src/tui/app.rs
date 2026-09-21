@@ -4232,6 +4232,49 @@ fn paint_header(
     Line::from(spans)
 }
 
+fn permission_mode_range(footer: &str, mode: &str) -> Option<(usize, usize)> {
+    if let Some(i) = footer.rfind(mode) {
+        return Some((i, i + mode.len()));
+    }
+    let segment = footer.rsplit_once(" · ").map(|(_, s)| s).unwrap_or(footer);
+    let stripped = segment.strip_suffix('\u{2026}')?;
+    if stripped.is_empty() || !mode.starts_with(stripped) {
+        return None;
+    }
+    let start = footer.len() - segment.len();
+    Some((start, footer.len()))
+}
+
+fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static> {
+    let dim = Style::default().fg(rgb(DIM));
+    let accent = if bypass {
+        Some(FAILED)
+    } else if accept_edits {
+        Some(WRITING)
+    } else {
+        None
+    };
+    let Some(accent) = accent else {
+        return Line::from(Span::styled(footer.to_string(), dim));
+    };
+    let mode = super::permission_label(bypass, accept_edits);
+    let Some((start, end)) = permission_mode_range(footer, mode) else {
+        return Line::from(Span::styled(footer.to_string(), dim));
+    };
+    let mut spans = Vec::new();
+    if start > 0 {
+        spans.push(Span::styled(footer[..start].to_string(), dim));
+    }
+    spans.push(Span::styled(
+        footer[start..end].to_string(),
+        Style::default().fg(rgb(accent)),
+    ));
+    if end < footer.len() {
+        spans.push(Span::styled(footer[end..].to_string(), dim));
+    }
+    Line::from(spans)
+}
+
 pub(crate) fn compose_style(
     line: LineStyle,
     span: &SpanStyle,
@@ -18791,6 +18834,66 @@ Untracked files:
         assert_eq!(clipboard.texts(), vec![value]);
         assert!(v.overlays.status.is_some());
     }
+
+    #[test]
+    fn paint_footer_always_approve_uses_failed() {
+        let line = paint_footer("instruct_model · always-approve", true, false);
+        assert_fg_only(span_containing(&line, "always-approve"), FAILED);
+        assert_fg_only(span_containing(&line, "instruct_model"), DIM);
+        assert_fg_only(span_containing(&line, " · "), DIM);
+        let both = paint_footer("instruct_model · always-approve", true, true);
+        assert_fg_only(span_containing(&both, "always-approve"), FAILED);
+    }
+
+    #[test]
+    fn paint_footer_accept_edits_uses_writing() {
+        let line = paint_footer("instruct_model · accept-edits", false, true);
+        assert_fg_only(span_containing(&line, "accept-edits"), WRITING);
+        assert_fg_only(span_containing(&line, "instruct_model"), DIM);
+        assert_fg_only(span_containing(&line, " · "), DIM);
+    }
+
+    #[test]
+    fn paint_footer_default_stays_dim() {
+        let line = paint_footer("model · default", false, false);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], DIM);
+        assert_eq!(line.spans[0].content.as_ref(), "model · default");
+    }
+
+    #[test]
+    fn paint_footer_queued_and_steer_stay_dim() {
+        let line = paint_footer("model · accept-edits · steer · queued 2", false, true);
+        assert_fg_only(span_containing(&line, "accept-edits"), WRITING);
+        assert_fg_only(span_containing(&line, "model"), DIM);
+        assert_fg_only(span_containing(&line, "steer"), DIM);
+        assert_fg_only(span_containing(&line, "queued 2"), DIM);
+    }
+
+    #[test]
+    fn paint_footer_hint_prefix_keeps_mode_color() {
+        let line = paint_footer("Enter submit · Esc · Tab · always-approve", true, false);
+        assert_fg_only(span_containing(&line, "always-approve"), FAILED);
+        assert_fg_only(span_containing(&line, "Enter submit"), DIM);
+        assert_fg_only(span_containing(&line, "Tab"), DIM);
+    }
+
+    #[test]
+    fn paint_footer_truncated_mode_keeps_accent() {
+        let line = paint_footer("always-appr\u{2026}", true, false);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], FAILED);
+        assert_eq!(line.spans[0].content.as_ref(), "always-appr\u{2026}");
+    }
+
+    #[test]
+    fn paint_footer_prefix_without_ellipsis_stays_dim() {
+        let line = paint_footer("hint · always", true, false);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], DIM);
+        assert_eq!(line.spans[0].content.as_ref(), "hint · always");
+    }
+
     #[test]
     fn ux_fix_footer_preserves_approval_mode() {
         let mut v = TuiView::headless_for_test(40, 24);
