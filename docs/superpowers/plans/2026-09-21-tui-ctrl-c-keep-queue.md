@@ -21,7 +21,8 @@
 - Send now stays `QueueSendNow` and still `start_next_queued`.
 - Finish / TerminalError still `maybe_start_next` (blocked by `queue_edit_hold`).
 - No composer dump, no new “clear queue” key, no status-bar copy change.
-- One cargo invocation, at most one TESTNAME unless a shared prefix is specified. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
+- One cargo invocation per step, at most one TESTNAME unless a shared prefix is specified. Task 1 prefix `keep_queued_`. Task 2 prefix `abort_edit_drain_`. Task 3 prefix `ctrl_c_keeps_queue_`. Task 4 prefix `ctrl_c_keep_queue_`. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
+- Session UI Ctrl+C tests use `test_runtime()` + `cmd_rx` (same pattern as `queue_edit_steer_keeps_drain_fallback_for_stale_target`). Do not invent a new loop harness.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 
 ## File map
@@ -52,11 +53,11 @@ Task order: 1 → 2 → 3 → 4. Do not start a later task until the previous is
 - Consumes: `fail_queue`, `clear_target`, `maybe_start_next`, `start_next_queued`, `queue_edit_hold`, `wait_queue_state`, `gated_until_cancel`, `send_prompt`
 - Produces: `handle_cancel(false)` leaves `queued`; `complete_running_turn` does not call `maybe_start_next` when `pending` is `Cancel { .. }`
 
-- [ ] **Step 1: Write the failing tests** in `turn_loop.rs`. Reuse `gated_until_cancel`, `wait_queue_state`, `send_prompt`, `wait_running_key`.
+- [ ] **Step 1: Write the failing tests** in `turn_loop.rs`. Reuse `gated_until_cancel`, `wait_queue_state`, `send_prompt`, `wait_running_key`, `spawn_session_with_chat`, `seed_user_turns`. Name every new test with prefix `keep_queued_`.
 
 ```rust
 #[tokio::test]
-async fn cancel_drop_queue_false_keeps_queued_without_starting() {
+async fn keep_queued_on_cancel_false_without_starting() {
     let started_c = Arc::new(Notify::new());
     let started_a = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![
@@ -119,7 +120,7 @@ async fn cancel_drop_queue_false_keeps_queued_without_starting() {
 }
 
 #[tokio::test]
-async fn finish_after_kept_queue_starts_head() {
+async fn keep_queued_finish_after_cancel_starts_head() {
     let started_c = Arc::new(Notify::new());
     let started_d = Arc::new(Notify::new());
     let release_d = Arc::new(Notify::new());
@@ -172,7 +173,7 @@ async fn finish_after_kept_queue_starts_head() {
 }
 
 #[tokio::test]
-async fn ctrl_c_clears_inject_keeps_row() {
+async fn keep_queued_clears_inject_keeps_row() {
     let started = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
     let mut ev = h.subscribe().unwrap();
@@ -213,7 +214,7 @@ async fn ctrl_c_clears_inject_keeps_row() {
 }
 
 #[tokio::test]
-async fn ctrl_c_clears_edit_hold_keeps_row() {
+async fn keep_queued_clears_edit_hold_while_running() {
     let started_c = Arc::new(Notify::new());
     let started_a = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![
@@ -256,17 +257,176 @@ async fn ctrl_c_clears_edit_hold_keeps_row() {
     );
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn keep_queued_idle_cancel_false_clears_hold_without_starting() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err(),
+        "idle Cancel(false) must clear hold without drip-feed"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_send_now_still_starts_selected() {
+    let started_c = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let _b_rx = send_prompt(&h, "B", "selected", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx).await.unwrap().unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("Send now must start selected B");
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("B") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("B"));
+    assert_eq!(queued[0].prompt_id, "A");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_manual_compact_cancel_true_drops_rows() {
+    let started = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("compact-sum")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+    let a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let b_rx = send_prompt(&h, "B", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx).await.unwrap().unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx).await.unwrap().unwrap(),
+        TurnOutcome::Cancelled
+    );
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.is_empty()
+    })
+    .await;
+    let compact_result = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(compact_result.is_err(), "compact must report cancelled");
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err(),
+        "empty queue after compact cancel must not start A"
+    );
+    h.send(SessionCommand::Shutdown);
+}
 ```
 
-Keep `cancel_drop_queue_true_cancels_running_and_queued` unchanged. Do not retarget `queue_send_now_*` tests.
+Keep `cancel_drop_queue_true_cancels_running_and_queued` unchanged (covered for `/exit` by `keep_queued_manual_compact_cancel_true_drops_rows` plus that existing test). Auto-compact-in-turn is the same actor path as `keep_queued_on_cancel_false_without_starting`; do not add a separate compact-in-sample fixture.
 
 - [ ] **Step 2: Run one new test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop cancel_drop_queue_false_keeps_queued_without_starting
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop keep_queued_on_cancel_false_without_starting
 ```
 
-Expected: FAIL because A starts (`started_a` notifies) or A/B oneshots become `Cancelled`.
+Expected: FAIL because A starts (`started_a` notifies). Today `Cancel { drop_queue: false }` already keeps oneshots; the hole is `complete_running_turn` calling `maybe_start_next`.
 
 - [ ] **Step 3: Implement actor cancel keep-queue**
 
@@ -308,22 +468,13 @@ self.publish_queue_state();
 
 Do **not** change `run_manual_compact`'s `Cancel` arm or its trailing `maybe_start_next`.
 
-- [ ] **Step 4: Run the new tests plus the two regressions** (one cargo invocation; shared prefix)
+- [ ] **Step 4: Run the new tests** (one cargo invocation; shared prefix)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop cancel_drop_queue_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop keep_queued_
 ```
 
-Then, separately only if the prefix is too broad, run:
-
-```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop finish_after_kept_queue_starts_head
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop ctrl_c_clears_inject_keeps_row
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop ctrl_c_clears_edit_hold_keeps_row
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop queue_send_now_other_row_while_held_starts_that_row
-```
-
-Prefer one invocation with a tight prefix when it only hits this task's tests. Expected: pass.
+Expected: all `keep_queued_*` tests pass.
 
 - [ ] **Step 5: Commit**
 
@@ -423,6 +574,62 @@ async fn abort_edit_drain_false_clears_hold_without_starting() {
         .expect("Abort(true) still starts the head");
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn abort_edit_drain_false_then_completed_turn_starts_head() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    h.send(SessionCommand::QueueAbortEdit { drain: false });
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err()
+    );
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D starts");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A after Abort(false)");
+    h.send(SessionCommand::Shutdown);
+}
 ```
 
 Update `queue_edit_hold_blocks_drip_feed_until_abort` to send `QueueAbortEdit { drain: true }`.
@@ -430,7 +637,7 @@ Update `queue_edit_hold_blocks_drip_feed_until_abort` to send `QueueAbortEdit { 
 - [ ] **Step 2: Run the new test and confirm it fails to compile** (unit variant has no fields)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop abort_edit_drain_false_clears_hold_without_starting
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop abort_edit_drain_
 ```
 
 Expected: compile error on `QueueAbortEdit { drain: false }`.
@@ -467,24 +674,16 @@ Replace every `SessionCommand::QueueAbortEdit` in `session_ui_tests.rs` with `Se
 - [ ] **Step 4: Run tests**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop abort_edit_drain_false_clears_hold_without_starting
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop abort_edit_drain_
 ```
 
-```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop queue_edit_hold_blocks_drip_feed_until_abort
-```
-
-```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- edit_esc_aborts_and_restores_stash_without_rewind
-```
-
-Expected: pass. `cargo check -p nanobuild --offline --lib` must compile (`session_ui_tests` is `--tests`; also)
+Expected: `abort_edit_drain_false_clears_hold_without_starting` and `abort_edit_drain_false_then_completed_turn_starts_head` pass. Then one compile check:
 
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests -- --list
 ```
 
-Expected: lists tests (proves exhaustive matches compile).
+Expected: lists tests (exhaustive `QueueAbortEdit { .. }` matches compile). `queue_edit_hold_blocks_drip_feed_until_abort` is updated in this task; it is picked up by a later full `turn_loop` run. If the list command is the second invocation, skip the shell prefix rerun.
 
 - [ ] **Step 5: Commit**
 
@@ -510,15 +709,16 @@ git commit -m "feat: add drain flag to QueueAbortEdit"
 InputEvent::CtrlC { queue_edit_aborted: bool }
 ```
 
-- [ ] **Step 1: Write the failing TUI tests** (replace `ctrl_c_hide_does_not_auto_show_on_next_draw` ~9961)
+- [ ] **Step 1: Write the failing TUI tests.** Delete `ctrl_c_hide_does_not_auto_show_on_next_draw` (~9961).
 
 ```rust
 #[test]
-fn ctrl_c_keeps_unfocused_queue_list() {
+fn ctrl_c_keeps_queue_list_unfocused() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     assert!(v.overlays.queue_focused());
+    assert_eq!(v.overlays.queue_prev_len, 2);
     assert!(matches!(
         v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         Some(InputEvent::CtrlC { queue_edit_aborted: false })
@@ -527,6 +727,7 @@ fn ctrl_c_keeps_unfocused_queue_list() {
         v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
         "Ctrl+C unfocuses and keeps the list"
     );
+    assert_eq!(v.overlays.queue_prev_len, 2, "must not reset auto-show edge");
     assert!(!v.queued.is_empty());
     let _ = v.draw();
     assert!(
@@ -537,7 +738,7 @@ fn ctrl_c_keeps_unfocused_queue_list() {
 }
 
 #[test]
-fn ctrl_c_aborts_queue_edit_and_restores_stash() {
+fn ctrl_c_keeps_queue_list_after_edit_restores_stash() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
@@ -553,6 +754,24 @@ fn ctrl_c_aborts_queue_edit_and_restores_stash() {
     assert!(v.editing_queue.is_none());
     assert!(v.overlays.queue.is_some());
 }
+
+#[test]
+fn ctrl_c_keeps_queue_list_after_edit_with_empty_stash() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 0;
+    assert!(v.input.buffer().is_empty());
+    let _ = v.handle_crossterm(key('e'));
+    v.set_input("half-edited");
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::CtrlC { queue_edit_aborted: true })
+    ));
+    assert!(v.input.buffer().is_empty());
+    assert!(v.editing_queue.is_none());
+    assert!(v.overlays.queue.is_some());
+}
 ```
 
 Update every `Some(InputEvent::CtrlC)` match in `app.rs` to `Some(InputEvent::CtrlC { .. })`. Update `input_tx.send(InputEvent::CtrlC)` in `session_ui_tests.rs` to `InputEvent::CtrlC { queue_edit_aborted: false }` so the crate compiles after the enum change.
@@ -560,7 +779,7 @@ Update every `Some(InputEvent::CtrlC)` match in `app.rs` to `Some(InputEvent::Ct
 - [ ] **Step 2: Run the new list test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_keeps_unfocused_queue_list
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_keeps_queue_
 ```
 
 Expected: FAIL `queue is None` (today `hide_queue()`).
@@ -590,10 +809,10 @@ Do **not** call `hide_queue()` here. Leave `close_all` / `OverlayKind::Queue` cl
 - [ ] **Step 4: Run TUI tests**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_keeps_queue_
 ```
 
-Expected: `ctrl_c_keeps_unfocused_queue_list`, `ctrl_c_aborts_queue_edit_and_restores_stash`, `ctrl_c_always_becomes_ctrl_c`, `ctrl_c_cancels_clear_arm_so_next_esc_rearms` pass.
+Expected: the three new `ctrl_c_keeps_queue_*` tests pass. Existing `ctrl_c_always_becomes_ctrl_c` still compiles via `InputEvent::CtrlC { .. }`.
 
 - [ ] **Step 5: Commit**
 
@@ -609,9 +828,9 @@ If `input.rs` still matches `InputEvent::CtrlC` without fields, add `{ queue_edi
 ### Task 4: Session UI Ctrl+C routing
 
 **Files:**
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs` (`handle_ctrl_c`)
+- Modify: `crates/nanobuild/src/session_ui/session_ops.rs` (`handle_ctrl_c`; add `ctrl_c_work_outstanding`)
 - Modify: `crates/nanobuild/src/session_ui/input.rs` (`InputEvent::CtrlC` arm ~313)
-- Modify: `crates/nanobuild/src/session_ui_tests.rs` (`CompactLatch` records `drop_queue`; new routing tests)
+- Modify: `crates/nanobuild/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: Task 2 `queue_abort_edit(drain)`, Task 3 `CtrlC { queue_edit_aborted }`
@@ -639,115 +858,282 @@ pub(crate) fn handle_ctrl_c(
 ) -> Option<i32>
 ```
 
-`handle_ctrl_c` still returns `Some(1)` when `cancel_ack` is already `Some`. When `work_outstanding`, send `Cancel { drop_queue }` as given. Do not hard-code `false`.
+`handle_ctrl_c` returns `Some(1)` when `cancel_ack` is already `Some`. When `work_outstanding`, send `Cancel { drop_queue }` as given. Do not hard-code `false`.
 
 Do **not** change `cancellable_busy` or `PromptQueueView::busy`.
 
-- [ ] **Step 1: Write the failing session_ui tests**
+- [ ] **Step 1: Fix the test view, then write failing tests**
 
-Extend `CompactLatch` with `last_drop_queue: Arc<Mutex<Option<bool>>>`. In the fake handle `Cancel` arm, store `drop_queue` before counting. Update `ctrl_c_during_compact_sends_cancel_without_exiting` to assert `last_drop_queue == Some(true)`.
-
-Add a recording handle (same pattern as `spawn_idle_handle_at`) that pushes every `SessionCommand` into `Arc<Mutex<Vec<String>>>` labels: `cancel:{true|false}`, `abort:{true|false}`. Drive `SessionRuntime::dispatch_input` if a test helper already exists; otherwise send `InputEvent` through the same `start_*_ui` harness used by compact tests, with `queue.running_prompt_id` / `queued` preloaded on the runtime's `PromptQueueView` via `apply(PromptQueueState { ... })` before the event.
-
-Minimum new tests (names from the spec):
-
-1. `idle_ctrl_c_clears_draft_keeps_queue` — `running_prompt_id: None`, two queued rows, composer `"D"`. `CtrlC { queue_edit_aborted: false }`. No `Cancel` sent, no `cancel_ack`, input empty, `queue.queued_count() == 2`, `queue.busy() == true`.
-2. `idle_edit_ctrl_c_sends_abort_without_drain` — same idle queue, `CtrlC { queue_edit_aborted: true }`. Exactly one `QueueAbortEdit { drain: false }`. Do not `clear_input` (composer still `"D"` if the test view still holds it; if using NullView, at least assert no Cancel and no `clear` side effect you can observe).
-3. `running_edit_ctrl_c_uses_single_cancel` — `running_prompt_id: Some("C")`, `CtrlC { queue_edit_aborted: true }`. One `Cancel { drop_queue: false }`, zero `QueueAbortEdit`.
-4. `second_ctrl_c_before_ack_exits` — after a Cancel is in flight (`cancel_ack` Some), even if `running_prompt_id` is already `None`, second `CtrlC` returns `Some(1)`.
-5. `ctrl_c_during_compact_sends_drop_queue_true` — assertion on the existing compact test.
-6. Intercept: open rewind (`rewind_rx` Some) with `queue_edit_aborted: true` — no idle `clear_input`; send `QueueAbortEdit { drain: false }` because the intercept returns without `fail_queue`. Delete-in-progress intercept that will `fail_queue` later may skip Abort.
-
-Reuse `ctrl_c_during_compact_sends_cancel_without_exiting` rather than duplicating the compact harness.
-
-- [ ] **Step 2: Run `idle_ctrl_c_clears_draft_keeps_queue` and confirm it fails**
-
-```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests idle_ctrl_c_clears_draft_keeps_queue
-```
-
-Expected: FAIL because today's `cancellable_busy` is true whenever queued is non-empty, so Ctrl+C sends `Cancel { drop_queue: true }` and/or sets cancelling.
-
-- [ ] **Step 3: Implement routing**
-
-Add `ctrl_c_work_outstanding` in `session_ops.rs`. Change `handle_ctrl_c` to take `drop_queue: bool` and `work_outstanding: bool` (the latter replaces today's `turn_running` for the send condition, together with `had_ask`).
-
-Rewrite the `InputEvent::CtrlC` arm after the existing rewind/delete/replace intercepts:
+`RecordingView::clear_input` today only calls `inner.clear_input()` and leaves `input_text`. Idle Ctrl+C tests cannot see a cleared draft until this is fixed:
 
 ```rust
-InputEvent::CtrlC { queue_edit_aborted } => {
-    // existing intercepts first; if they return, and queue_edit_aborted,
-    // send QueueAbortEdit { drain: false } unless that intercept is a
-    // drop-queue session op (Delete / replace already cancelling).
-    if self.cancel_ack.is_some() {
-        return Some(1);
-    }
-    let had_ask = self.active_ask.is_some();
-    let connecting = self.handle.extension_snapshot().in_flight.is_some();
-    let extension_busy =
-        connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
-    let compacting = self.compact_rx.is_some();
-    let work = ctrl_c_work_outstanding(
-        &self.queue,
-        &self.compact_rx,
-        had_ask,
-        extension_busy,
-    );
-    if work {
-        let drop_queue = compacting;
-        if let Some(code) = handle_ctrl_c(
-            &self.handle,
-            &mut self.active_ask,
-            &mut self.cancel_ack,
-            true,
-            drop_queue,
-        ) {
-            return Some(code);
-        }
-        if had_ask {
-            view.set_permission_ask(None);
-        }
-        if had_ask
-            || self.queue.running_prompt_id.is_some()
-            || compacting
-            || extension_busy
-        {
-            view.set_cancelling();
-        }
-        return None;
-    }
-    if queue_edit_aborted {
-        self.handle.queue_abort_edit(false);
-        return None;
-    }
-    if !view.input_is_empty() {
-        view.clear_input();
-    }
-    None
+fn set_cancelling(&mut self) {
+    self.cancelling.fetch_add(1, Ordering::SeqCst);
+    self.inner.set_cancelling();
+}
+fn clear_input(&mut self) {
+    *self.input_text.lock().expect("input_text") = Some(String::new());
+    self.inner.clear_input();
 }
 ```
 
-Intercepts that `return None` before this block must, when `queue_edit_aborted`, call `queue_abort_edit(false)` unless they already triggered `fail_queue` / `request_cancel`.
+Add `cancelling: Arc<AtomicUsize>` to `RecordingView::new`.
 
-Never `view.clear_input()` when `queue_edit_aborted` is true (the TUI already restored stash).
+Add helpers next to `test_runtime`:
 
-- [ ] **Step 4: Run session_ui Ctrl+C tests**
+```rust
+fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver<SessionCommand>) {
+    let mut rt = test_runtime();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    rt.handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    (rt, cmd_rx)
+}
 
-```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests ctrl_c_
+fn wait_item(id: &str, text: &str) -> QueuedPromptView {
+    QueuedPromptView {
+        prompt_id: id.into(),
+        preview: text.into(),
+        text: text.into(),
+        kind: QueuedKind::Prompt,
+        inject: false,
+        leased: false,
+    }
+}
 ```
 
-Also:
+```rust
+#[tokio::test]
+async fn ctrl_c_keep_queue_idle_clears_draft() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
+    assert!(rt.queue.busy());
+    let mut view = RecordingView::new();
+    let cancelling = view.cancelling.clone();
+    view.set_input("D");
+    let code = rt
+        .dispatch_input(
+            InputEvent::CtrlC {
+                queue_edit_aborted: false,
+            },
+            &mut view,
+        )
+        .await;
+    assert!(code.is_none());
+    assert!(cmd_rx.try_recv().is_err(), "idle wait-queue must not Cancel");
+    assert!(rt.cancel_ack.is_none());
+    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some(""));
+    assert_eq!(rt.queue.queued_count(), 2);
+    assert_eq!(cancelling.load(Ordering::SeqCst), 0);
+}
 
-```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests idle_ctrl_c_clears_draft_keeps_queue
+#[tokio::test]
+async fn ctrl_c_keep_queue_idle_edit_sends_abort_false() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.queued = vec![wait_item("A", "first-queued")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    let code = rt
+        .dispatch_input(
+            InputEvent::CtrlC {
+                queue_edit_aborted: true,
+            },
+            &mut view,
+        )
+        .await;
+    assert!(code.is_none());
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::QueueAbortEdit { drain: false })
+    ));
+    assert!(cmd_rx.try_recv().is_err());
+    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some("D"));
+    assert!(rt.cancel_ack.is_none());
+}
+
+#[tokio::test]
+async fn ctrl_c_keep_queue_running_edit_sends_only_cancel_false() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "first-queued")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    rt.dispatch_input(
+        InputEvent::CtrlC {
+            queue_edit_aborted: true,
+        },
+        &mut view,
+    )
+    .await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel {
+            drop_queue: false,
+            ..
+        })
+    ));
+    assert!(cmd_rx.try_recv().is_err(), "must not also Abort");
+    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some("D"));
+}
+
+#[tokio::test]
+async fn ctrl_c_keep_queue_second_before_ack_exits() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.queued = vec![wait_item("A", "a")];
+    rt.queue.running_prompt_id = None;
+    let (tx, rx) = oneshot::channel();
+    rt.cancel_ack = Some(rx);
+    let _keep_ack = tx;
+    let code = rt
+        .dispatch_input(
+            InputEvent::CtrlC {
+                queue_edit_aborted: false,
+            },
+            &mut RecordingView::new(),
+        )
+        .await;
+    assert_eq!(code, Some(1));
+}
+
+#[tokio::test]
+async fn ctrl_c_keep_queue_rewind_intercept_aborts_edit() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let (_tx, rx) = oneshot::channel::<RewindReport>();
+    rt.rewind_rx = Some(rx);
+    rt.queue.queued = vec![wait_item("A", "first-queued")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    let code = rt
+        .dispatch_input(
+            InputEvent::CtrlC {
+                queue_edit_aborted: true,
+            },
+            &mut view,
+        )
+        .await;
+    assert!(code.is_none());
+    assert!(view
+        .toasts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t == "rewind cannot be stopped"));
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::QueueAbortEdit { drain: false })
+    ));
+    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some("D"));
+}
+
+#[tokio::test]
+async fn ctrl_c_keep_queue_compact_sends_true() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (mut ui, input_tx, latch) = start_compact_ui(open_rx).await;
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+        })
+        .unwrap();
+    assert_ui_still_running(&mut ui, "first ctrl-c during compact").await;
+    assert_eq!(
+        *latch.last_drop_queue.lock().unwrap(),
+        Some(true),
+        "manual compact Ctrl+C must drop_queue"
+    );
+    let _ = open_tx.send(());
+    assert_ui_still_running(&mut ui, "after compact cancel ack").await;
+    input_tx.send(InputEvent::Eof).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, 0);
+}
 ```
 
+Extend `CompactLatch` with `last_drop_queue: Arc<Mutex<Option<bool>>>`. In the fake handle `Cancel` arm, store `drop_queue` before counting.
+
+- [ ] **Step 2: Run one new test and confirm it fails**
+
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests idle_edit_ctrl_c_sends_abort_without_drain
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests ctrl_c_keep_queue_idle_clears_draft
 ```
 
-Expected: pass. `ctrl_c_during_compact_*` still does not exit on the first Ctrl+C.
+Expected: FAIL because today's `cancellable_busy` is true whenever queued is non-empty, so Ctrl+C sends `Cancel { drop_queue: true }`.
+
+- [ ] **Step 3: Implement routing**
+
+Put `ctrl_c_work_outstanding` in `session_ops.rs`. Change `handle_ctrl_c` to take `work_outstanding` and `drop_queue`.
+
+In `dispatch_input`, bind `InputEvent::CtrlC { queue_edit_aborted }` **before** intercepts so intercepts can use the flag.
+
+Intercepts that `return None` without `fail_queue` / `request_cancel` (rewind overlay toast, pending_rewind close, pending_delete overlay close, `after_cancel == Delete` reset, `replace_phase == Creating`) must, when `queue_edit_aborted`, send `QueueAbortEdit { drain: false }` before returning. `delete_rx.is_some()` and `request_cancel` paths skip Abort (`fail_queue` is coming).
+
+After intercepts:
+
+```rust
+if self.cancel_ack.is_some() {
+    return Some(1);
+}
+let had_ask = self.active_ask.is_some();
+let connecting = self.handle.extension_snapshot().in_flight.is_some();
+let extension_busy =
+    connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
+let compacting = self.compact_rx.is_some();
+let work = ctrl_c_work_outstanding(
+    &self.queue,
+    &self.compact_rx,
+    had_ask,
+    extension_busy,
+);
+if work {
+    if let Some(code) = handle_ctrl_c(
+        &self.handle,
+        &mut self.active_ask,
+        &mut self.cancel_ack,
+        true,
+        compacting,
+    ) {
+        return Some(code);
+    }
+    if had_ask {
+        view.set_permission_ask(None);
+    }
+    if had_ask
+        || self.queue.running_prompt_id.is_some()
+        || compacting
+        || extension_busy
+    {
+        view.set_cancelling();
+    }
+    return None;
+}
+if queue_edit_aborted {
+    self.handle.queue_abort_edit(false);
+    return None;
+}
+if !view.input_is_empty() {
+    view.clear_input();
+}
+None
+```
+
+Never `view.clear_input()` when `queue_edit_aborted` is true.
+
+- [ ] **Step 4: Run Task 4 tests** (one prefix)
+
+```bash
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests ctrl_c_keep_queue_
+```
+
+Expected: all `ctrl_c_keep_queue_*` tests pass, including `ctrl_c_keep_queue_compact_sends_true`.
 
 - [ ] **Step 5: Commit**
 
@@ -762,22 +1148,24 @@ git commit -m "fix(tui): keep wait queue on Ctrl+C except manual compact"
 
 | Spec item | Task |
 | --- | --- |
-| `Cancel(false)` keeps rows, no drip-feed | 1 |
-| Later Completed drip-feeds head | 1 `finish_after_kept_queue_starts_head` |
-| `Cancel(true)` still drops (`/exit`) | 1 existing test |
-| Send now still starts selected | 1 regression |
-| Clear inject, keep row | 1 |
-| `handle_cancel(false)` clears hold, no drain | 1 |
+| `Cancel(false)` keeps rows, no drip-feed | 1 `keep_queued_on_cancel_false_without_starting` |
+| Later Completed drip-feeds head | 1 `keep_queued_finish_after_cancel_starts_head` |
+| `Cancel(true)` still drops (`/exit` / compact) | 1 existing `cancel_drop_queue_true_*` + `keep_queued_manual_compact_cancel_true_drops_rows` |
+| Send now still starts selected | 1 `keep_queued_send_now_still_starts_selected` |
+| Clear inject, keep row | 1 `keep_queued_clears_inject_keeps_row` |
+| `handle_cancel(false)` clears hold, running or idle | 1 `keep_queued_clears_edit_hold_while_running` + `keep_queued_idle_cancel_false_clears_hold_without_starting` |
 | `QueueAbortEdit { drain }` Esc true / Ctrl+C idle false | 2 |
-| TUI no `hide_queue`; Unfocused; `queue_edit_aborted` | 3 |
-| Compact `drop_queue: true` | 4 |
-| Idle wait-queue Ctrl+C clears draft only | 4 |
-| Idle edit Ctrl+C abort false, second press clears stash | 3+4 |
-| Running edit: single Cancel, no Abort | 4 |
-| Second Ctrl+C before ack exits | 4 |
-| Intercept still releases hold | 4 |
+| Abort(false) then later Completed starts head | 2 `abort_edit_drain_false_then_completed_turn_starts_head` |
+| TUI no `hide_queue`; Unfocused; `queue_prev_len` | 3 |
+| Empty stash restore | 3 `ctrl_c_keeps_queue_list_after_edit_with_empty_stash` |
+| Compact session_ui `drop_queue: true` | 4 `ctrl_c_keep_queue_*` + compact latch |
+| Idle wait-queue Ctrl+C clears draft only | 4 `ctrl_c_keep_queue_idle_clears_draft` |
+| Idle edit Ctrl+C abort false, stash kept | 4 `ctrl_c_keep_queue_idle_edit_sends_abort_false` |
+| Running edit: single Cancel, no Abort | 4 `ctrl_c_keep_queue_running_edit_sends_only_cancel_false` |
+| Second Ctrl+C before ack exits | 4 `ctrl_c_keep_queue_second_before_ack_exits` |
+| Rewind intercept still releases hold | 4 `ctrl_c_keep_queue_rewind_intercept_aborts_edit` |
 | Do not change `busy()` / `cancellable_busy` | 4 |
 | Headless `-p` stays `drop_queue: true` | no code (already) |
-| Manual compact loop `maybe_start_next` untouched | 1 non-goal |
+| Manual compact loop `maybe_start_next` untouched | 1 compact test; do not edit that tail |
 
-No placeholders. `InputEvent::CtrlC` and `QueueAbortEdit` field names are consistent across tasks.
+`RecordingView::clear_input` must clear `input_text` or idle draft asserts are meaningless. Autocompact-in-turn is the running `Cancel(false)` path.
