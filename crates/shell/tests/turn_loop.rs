@@ -1104,6 +1104,48 @@ async fn auto_then_tool_overflow_compacts_second_time() {
 }
 
 #[tokio::test]
+async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
+    let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
+        vec![
+            completed_compact_summary("auto"),
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+            ),
+            completed_compact_summary("refill-auto"),
+            completed_text("after refill auto"),
+        ],
+        3000,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    std::fs::write(cwd.join("README"), "x".repeat(1200)).unwrap();
+    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    let mut ev = handle.subscribe().unwrap();
+    let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after refill auto".into()
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert_eq!(
+        compaction_completed_count(&events),
+        2,
+        "tool refill past 85% must Auto-compact again under window: {events:?}"
+    );
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains(CONTINUATION_PREFIX)
+                && reminder.content.contains("refill-auto")
+    )));
+    let _ = probe;
+}
+
+#[tokio::test]
 async fn hard_preflight_without_413_when_estimate_exceeds_window() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
