@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{fmt_tokens, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
+use super::{fmt_tokens, BACKGROUND, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
 use crate::ui::UiOperation;
 
 pub(crate) const STATUS_ANIMATION_INTERVAL: Duration = Duration::from_millis(133);
@@ -534,6 +534,45 @@ fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
     ((from * (denominator - numerator) + to * numerator) / denominator) as u8
 }
 
+const SWEEP_TICKS: u64 = 15;
+
+fn sweep_spans(text: &str, accent: (u8, u8, u8), tick: u64) -> Vec<Span<'static>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let label_width = UnicodeWidthStr::width(text) as f64;
+    let half = (label_width * 0.1).max(3.0);
+    let period = label_width + 2.0 * half;
+    let t = (tick % SWEEP_TICKS) as f64 / SWEEP_TICKS as f64;
+    let pos = t * period;
+    let trough = (
+        blend_channel(accent.0, BACKGROUND.0, 1, 2),
+        blend_channel(accent.1, BACKGROUND.1, 1, 2),
+        blend_channel(accent.2, BACKGROUND.2, 1, 2),
+    );
+    let mut col = 0.0;
+    let mut spans = Vec::new();
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0) as f64;
+        let center = col + w / 2.0;
+        let dist = ((center - pos).abs() / half).min(1.0);
+        let intensity = 0.5 * (1.0 + (std::f64::consts::PI * dist).cos());
+        let num = (intensity * 256.0).round() as u64;
+        let num = num.min(256);
+        let rgb = (
+            blend_channel(trough.0, accent.0, num, 256),
+            blend_channel(trough.1, accent.1, num, 256),
+            blend_channel(trough.2, accent.2, num, 256),
+        );
+        spans.push(Span::styled(
+            ch.to_string(),
+            Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)),
+        ));
+        col += w;
+    }
+    spans
+}
+
 fn rgb(c: (u8, u8, u8)) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
@@ -944,5 +983,105 @@ mod tests {
             !text.contains("Running "),
             "Skill events must not look like a running tool: {text:?}"
         );
+    }
+
+    fn span_rgb(span: &Span<'_>) -> (u8, u8, u8) {
+        match span.style.fg {
+            Some(Color::Rgb(r, g, b)) => (r, g, b),
+            other => panic!("expected rgb, got {other:?} in {span:?}"),
+        }
+    }
+
+    fn dist2(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+        let dr = i32::from(a.0) - i32::from(b.0);
+        let dg = i32::from(a.1) - i32::from(b.1);
+        let db = i32::from(a.2) - i32::from(b.2);
+        (dr * dr + dg * dg + db * db) as u32
+    }
+
+    fn trough(accent: (u8, u8, u8)) -> (u8, u8, u8) {
+        let bg = crate::tui::BACKGROUND;
+        (
+            blend_channel(accent.0, bg.0, 1, 2),
+            blend_channel(accent.1, bg.1, 1, 2),
+            blend_channel(accent.2, bg.2, 1, 2),
+        )
+    }
+
+    fn on_accent_segment(rgb: (u8, u8, u8), accent: (u8, u8, u8)) -> bool {
+        let t = trough(accent);
+        let channel = |p: u8, a: u8, b: u8| {
+            let lo = a.min(b).saturating_sub(1);
+            let hi = a.max(b).saturating_add(1);
+            p >= lo && p <= hi
+        };
+        channel(rgb.0, t.0, accent.0)
+            && channel(rgb.1, t.1, accent.1)
+            && channel(rgb.2, t.2, accent.2)
+    }
+
+    fn brightest_col(spans: &[Span<'_>], accent: (u8, u8, u8)) -> usize {
+        let mut col = 0usize;
+        let mut best_col = 0usize;
+        let mut best = u32::MAX;
+        for span in spans {
+            let d = dist2(span_rgb(span), accent);
+            if d < best {
+                best = d;
+                best_col = col;
+            }
+            col += UnicodeWidthStr::width(span.content.as_ref());
+        }
+        best_col
+    }
+
+    #[test]
+    fn sweep_spans_tick_zero_peaks_on_the_left() {
+        let spans = sweep_spans("Thinking…", BRANCH, 0);
+        assert!(!spans.is_empty());
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "Thinking…");
+        assert_eq!(spans.len(), "Thinking…".chars().count());
+        let first = span_rgb(&spans[0]);
+        let last = span_rgb(spans.last().expect("last"));
+        assert!(
+            dist2(first, BRANCH) < dist2(last, BRANCH),
+            "tick 0 must peak on the left: first={first:?} last={last:?}"
+        );
+        for span in &spans {
+            let rgb = span_rgb(span);
+            assert!(
+                on_accent_segment(rgb, BRANCH),
+                "off-segment {rgb:?} for {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_spans_band_moves_right() {
+        let zero = sweep_spans("Thinking…", BRANCH, 0);
+        let half = sweep_spans("Thinking…", BRANCH, 7);
+        let c0 = brightest_col(&zero, BRANCH);
+        let c7 = brightest_col(&half, BRANCH);
+        assert!(c7 > c0, "band must travel right: tick0={c0} tick7={c7}");
+    }
+
+    #[test]
+    fn sweep_spans_empty_is_empty() {
+        assert!(sweep_spans("", BRANCH, 0).is_empty());
+    }
+
+    #[test]
+    fn sweep_spans_fullwidth_uses_column_centers() {
+        let spans = sweep_spans("中文", BRANCH, 0);
+        assert_eq!(spans.len(), 2);
+        let left = span_rgb(&spans[0]);
+        let right = span_rgb(&spans[1]);
+        assert!(
+            dist2(left, BRANCH) < dist2(right, BRANCH),
+            "tick 0 must light the left fullwidth char: left={left:?} right={right:?}"
+        );
+        assert!(on_accent_segment(left, BRANCH));
+        assert!(on_accent_segment(right, BRANCH));
     }
 }
