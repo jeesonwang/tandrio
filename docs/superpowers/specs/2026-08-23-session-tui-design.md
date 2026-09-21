@@ -3,7 +3,8 @@
 日期：2026-08-23  
 状态：已确认  
 范围：默认交互入口从「原生滚动 + reedline」换成全屏轻量 TUI。`-p` 无头不变。  
-取代：`2026-08-18-nanobuild-mvp-design.md` 里「不用 alt-screen / ratatui」和「reedline DefaultPrompt」两条会话 UI 决策。
+取代：`2026-08-18-nanobuild-mvp-design.md` 里「不用 alt-screen / ratatui」和「reedline DefaultPrompt」两条会话 UI 决策。  
+修订：screen footer 权限词着色见 `2026-09-21-tui-footer-permission-color-design.md`。文案与拼接仍以本文 §3 为准。
 
 视觉对齐 Grok Build 会话壳的骨架（用户全宽底条、助手左文右时间、菱形工具行、底部输入盒），但只做瘦身版，不搬 pager crate。
 
@@ -71,7 +72,7 @@ footer 权限档文案：
 - 否则 accept-edits → `accept-edits`
 - 否则 `default`
 
-`queued_count == 0` 时不写 queued 段。例：`grok-4 · default`、`grok-4 · accept-edits · queued 2`。
+`queued_count == 0` 时不写 queued 段。例：`grok-4 · default`、`grok-4 · accept-edits · queued 2`。`always-approve` / `accept-edits` 的前景色见修订 spec；`default` 与其余 footer 段仍为 `DIM`。
 
 ## 4. Transcript 条目
 
