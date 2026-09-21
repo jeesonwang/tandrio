@@ -316,10 +316,11 @@ fn overflow_response() -> ScriptedResponse {
     }])
 }
 
-/// Size-fail fixture: one overflow sample, then Fitted/Lossy skip-on-estimate at
-/// compact-fits windows (tools + prompt already near the window).
+/// Size-fail fixture: overflow samples for Fitted and Lossy. At compact-fits
+/// windows Verbatim skip-on-estimate, then Fitted and Lossy still sample; a
+/// leftover overflow would be consumed by the following user Prompt.
 fn overflow_ladder() -> Vec<ScriptedResponse> {
-    vec![overflow_response()]
+    vec![overflow_response(), overflow_response()]
 }
 
 fn compact_requests(probe: &ScriptedProbe) -> Vec<ConversationRequest> {
@@ -1212,7 +1213,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "overflow Size fail must not emit CompactionCompleted: {p1_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(summarizer_submit_count(&probe), 2);
     while ev.try_recv().is_ok() {}
 
     let p2 = prompt_and_wait(&handle, "p2", "again").await;
@@ -1228,7 +1229,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "sticky Size fail must skip Auto on the next prompt: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(summarizer_submit_count(&probe), 2);
     while ev.try_recv().is_ok() {}
 
     let report = rewind_and_wait(&handle, None).await;
@@ -1247,7 +1248,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         1,
         "successful rewind must clear sticky so Auto can run: {p3_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(summarizer_submit_count(&probe), 3);
 }
 
 #[tokio::test]
@@ -1261,9 +1262,9 @@ async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
     let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 3000).await;
     seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
     let _ = prompt_and_wait(&handle, "p1", "go").await;
-    assert_eq!(summarizer_submit_count(&probe), 1);
-    assert_eq!(compact_and_wait(&handle).await, Ok(true));
     assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(compact_and_wait(&handle).await, Ok(true));
+    assert_eq!(summarizer_submit_count(&probe), 3);
 
     // Compacted skeleton still over the window resticks: next Auto must not compact.
     let (handle, probe, chat) = spawn_session_with_chat_context(
@@ -1307,7 +1308,7 @@ async fn set_model_clears_compact_sticky() {
     let mut ev = handle.subscribe().unwrap();
     let _ = prompt_and_wait(&handle, "p1", "go").await;
     let _ = recv_until_ended(&mut ev).await;
-    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(summarizer_submit_count(&probe), 2);
     handle
         .set_model("grok-3".into(), Some(3000), None)
         .await
@@ -1326,7 +1327,7 @@ async fn set_model_clears_compact_sticky() {
         1,
         "set_model must clear sticky so Auto can run: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(summarizer_submit_count(&probe), 3);
 }
 
 #[tokio::test]
