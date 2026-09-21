@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use crate::permission_ui::PermissionAsk;
-use crate::tui::{cycle_permission_mode, permission_cycle_notice, SystemKind};
+use crate::tui::{
+    cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
+};
 use crate::ui::{
     InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, QueueEditThen, SessionView,
 };
@@ -57,7 +59,11 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast("session operation in progress", Duration::from_secs(2));
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     return None;
                 }
                 self.handle_line(line, view).await
@@ -90,7 +96,11 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.delete_rx.is_some() {
-                    view.toast("delete already in progress", Duration::from_secs(2));
+                    view.toast(
+                        "delete already in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     return None;
                 }
                 if cancellable_busy(&self.queue, &self.compact_rx) {
@@ -113,16 +123,24 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast("session operation in progress", Duration::from_secs(2));
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     return None;
                 }
                 if path == self.handle.session_path() {
-                    view.toast("already on this session", Duration::from_secs(2));
+                    view.toast(
+                        "already on this session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
                     return None;
                 }
                 match chat::remove_session_artifacts(&path).await {
                     Ok(()) => {
-                        view.toast("session deleted", Duration::from_secs(2));
+                        view.toast("session deleted", Duration::from_secs(2), ToastKind::Info);
                         match super::overlay_build::resume_picker_entries(
                             &self.handle.session_path(),
                         ) {
@@ -148,11 +166,19 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast("session operation in progress", Duration::from_secs(2));
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     return None;
                 }
                 if path == self.handle.session_path() {
-                    view.toast("already on this session", Duration::from_secs(2));
+                    view.toast(
+                        "already on this session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
                     return None;
                 }
                 let abandon_path = session_is_empty(&self.handle)
@@ -228,7 +254,7 @@ impl SessionRuntime {
                 if let Ok(Some(text)) = self.handle.queue_take(prompt_id).await {
                     view.set_input(&text);
                     if had_draft {
-                        view.toast("replaced draft", Duration::from_secs(2));
+                        view.toast("replaced draft", Duration::from_secs(2), ToastKind::Info);
                     }
                 }
                 None
@@ -281,7 +307,11 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast("session operation in progress", Duration::from_secs(2));
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     return None;
                 }
                 let Some(text) = view.take_input() else {
@@ -307,7 +337,11 @@ impl SessionRuntime {
                 self.permission.set_bypass(bypass);
                 self.permission.set_accept_edits(accept_edits);
                 view.set_permission_mode(bypass, accept_edits);
-                ephemeral_info(view, permission_cycle_notice(bypass, accept_edits));
+                ephemeral_info(
+                    view,
+                    permission_cycle_notice(bypass, accept_edits),
+                    permission_cycle_kind(bypass, accept_edits),
+                );
                 None
             }
             InputEvent::CtrlC => {
@@ -329,7 +363,11 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.rewind_rx.is_some() {
-                    view.toast("rewind cannot be stopped", Duration::from_secs(2));
+                    view.toast(
+                        "rewind cannot be stopped",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     return None;
                 }
                 if matches!(

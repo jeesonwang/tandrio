@@ -125,7 +125,7 @@ impl SessionView for NullView {
 
     fn set_session_replace_pending(&mut self, _pending: bool) {}
 
-    fn toast(&mut self, _text: &str, _duration: Duration) {}
+    fn toast(&mut self, _text: &str, _duration: Duration, _kind: ToastKind) {}
 
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
@@ -236,6 +236,10 @@ mod tests {
         v.set_ui_operation(Some(UiOperation::ClearingSession));
         v.set_ui_operation(None);
         v.set_session_replace_pending(true);
-        v.toast("rewind cannot be stopped", Duration::from_secs(2));
+        v.toast(
+            "rewind cannot be stopped",
+            Duration::from_secs(2),
+            ToastKind::Danger,
+        );
     }
 }

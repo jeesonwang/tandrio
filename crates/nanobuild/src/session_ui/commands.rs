@@ -3,7 +3,7 @@ use tokio::sync::oneshot;
 
 use crate::config::{write_follow_up_behavior, FollowUpBehavior};
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
-use crate::tui::{permission_toggle_notice, SystemKind};
+use crate::tui::{permission_toggle_kind, permission_toggle_notice, SystemKind, ToastKind};
 use crate::ui::{OverlayCommand, OverlayKind, OverlayOpen, SessionView};
 use tools::PermissionDecision;
 
@@ -180,6 +180,7 @@ impl SessionRuntime {
                 ephemeral_info(
                     view,
                     permission_toggle_notice(true, self.permission.bypass()),
+                    permission_toggle_kind(true, self.permission.bypass()),
                 );
             }
             ParsedInput::Slash(SlashCommand::AcceptEdits) => {
@@ -189,6 +190,7 @@ impl SessionRuntime {
                 ephemeral_info(
                     view,
                     permission_toggle_notice(false, self.permission.accept_edits()),
+                    permission_toggle_kind(false, self.permission.accept_edits()),
                 );
             }
             ParsedInput::Slash(SlashCommand::Resume) => {
@@ -400,6 +402,7 @@ impl SessionRuntime {
                         FollowUpBehavior::Steer => "steer on · inject follow-ups mid-turn",
                         FollowUpBehavior::Queue => "steer off · queue until turn ends",
                     },
+                    ToastKind::Info,
                 );
             }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {

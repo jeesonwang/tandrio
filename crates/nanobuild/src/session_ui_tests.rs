@@ -14,7 +14,7 @@ use crate::session_ui::{
     PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime,
     SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
 };
-use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
+use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
@@ -235,9 +235,9 @@ impl SessionView for RecordingView {
     fn set_session_replace_pending(&mut self, pending: bool) {
         self.inner.set_session_replace_pending(pending);
     }
-    fn toast(&mut self, text: &str, _duration: Duration) {
+    fn toast(&mut self, text: &str, _duration: Duration, kind: ToastKind) {
         self.toasts.lock().expect("toasts").push(text.to_string());
-        self.inner.toast(text, _duration);
+        self.inner.toast(text, _duration, kind);
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         self.inner.set_skill_slash_entries(entries);

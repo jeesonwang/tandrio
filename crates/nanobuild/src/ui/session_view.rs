@@ -7,7 +7,7 @@ use shell::SessionEvent;
 use crate::config::FollowUpBehavior;
 use crate::ui::{
     OverlayAck, OverlayCommand, OverlayKind, PromptQueueView, SkillSlashEntry, SystemKind,
-    UiOperation,
+    ToastKind, UiOperation,
 };
 
 pub trait SessionView: Send {
@@ -53,7 +53,7 @@ pub trait SessionView: Send {
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
-    fn toast(&mut self, text: &str, duration: Duration);
+    fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind);
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }

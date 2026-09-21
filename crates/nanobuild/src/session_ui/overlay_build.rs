@@ -18,6 +18,7 @@ use crate::extensions_ui::{
 use crate::permission_ui::InteractivePermission;
 use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
+    ToastKind,
 };
 use crate::ui::{
     McpsOverlayRow, McpsServerSnapshot, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,
@@ -256,15 +257,15 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ModelCatalogLoad {
 
 pub(crate) fn model_notice(view: &mut dyn SessionView, text: &str) {
     if view.hosts_overlays() {
-        view.toast(text, Duration::from_secs(2));
+        view.toast(text, Duration::from_secs(2), ToastKind::Danger);
     } else {
         view.system(text, SystemKind::Error);
     }
 }
 
-pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str) {
+pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str, kind: ToastKind) {
     if view.hosts_overlays() {
-        view.toast(text, Duration::from_secs(2));
+        view.toast(text, Duration::from_secs(2), kind);
     } else {
         view.system(text, SystemKind::Info);
     }
@@ -449,7 +450,7 @@ pub(crate) async fn handle_rename_command(
 pub(crate) fn handle_queue_command(queue: &PromptQueueView, view: &mut dyn SessionView) {
     if queue.queued.is_empty() {
         if view.hosts_overlays() {
-            view.toast("queue empty", Duration::from_secs(2));
+            view.toast("queue empty", Duration::from_secs(2), ToastKind::Info);
         } else {
             view.system("queue empty", SystemKind::Info);
         }
@@ -472,7 +473,7 @@ pub(crate) async fn persist_session_meta(
     view: &mut dyn SessionView,
 ) {
     match handle.push_item(ConversationItem::SessionMeta(meta)).await {
-        Ok(()) => view.toast(toast, Duration::from_secs(2)),
+        Ok(()) => view.toast(toast, Duration::from_secs(2), ToastKind::Info),
         Err(err) => view.system(&format!("rename failed: {err}"), SystemKind::Error),
     }
 }
@@ -495,7 +496,7 @@ pub(crate) fn show_help(view: &mut dyn SessionView, session_id: &str) {
 
 pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
     if report.message == "rewound" {
-        view.toast("rewound", Duration::from_secs(2));
+        view.toast("rewound", Duration::from_secs(2), ToastKind::Info);
     } else if !report.message.is_empty() {
         view.system(&report.message, SystemKind::Error);
     }
@@ -650,7 +651,14 @@ pub(crate) fn notify_user(
     kind: SystemKind,
 ) {
     if overlay_open {
-        view.toast(text, Duration::from_secs(2));
+        view.toast(
+            text,
+            Duration::from_secs(2),
+            match kind {
+                SystemKind::Error => ToastKind::Danger,
+                SystemKind::Info => ToastKind::Info,
+            },
+        );
     } else {
         view.system(text, kind);
     }

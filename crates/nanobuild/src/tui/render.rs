@@ -15,8 +15,8 @@ use super::transcript::sanitize_user_visible;
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
-    TranscriptModel, WrappedRow, ACCENT_ERROR, TIMESTAMP_COLS, WRITING,
+    ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind, ToolStatus,
+    TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, TIMESTAMP_COLS, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -182,6 +182,22 @@ pub fn permission_cycle_notice(bypass: bool, accept_edits: bool) -> &'static str
         "always-approve" => permission_toggle_notice(true, true),
         "accept-edits" => permission_toggle_notice(false, true),
         _ => "default",
+    }
+}
+
+pub fn permission_toggle_kind(always_approve: bool, on: bool) -> ToastKind {
+    match (always_approve, on) {
+        (true, true) => ToastKind::Danger,
+        (false, true) => ToastKind::Permission,
+        (_, false) => ToastKind::Info,
+    }
+}
+
+pub fn permission_cycle_kind(bypass: bool, accept_edits: bool) -> ToastKind {
+    match permission_label(bypass, accept_edits) {
+        "always-approve" => ToastKind::Danger,
+        "accept-edits" => ToastKind::Permission,
+        _ => ToastKind::Info,
     }
 }
 
