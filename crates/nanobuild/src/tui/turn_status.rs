@@ -47,6 +47,7 @@ struct OperationState<T> {
 struct VisibleLine {
     spinner: &'static str,
     color: Color,
+    accent: (u8, u8, u8),
     label: String,
     started_at: Instant,
     show_stop: bool,
@@ -307,15 +308,13 @@ impl TurnStatus {
         } else {
             width.saturating_sub(left_w).saturating_sub(right_w)
         };
-        let mut spans = vec![
-            Span::styled(
-                spinner_text,
-                Style::default()
-                    .fg(visible.color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(label, Style::default().fg(rgb(DIM))),
-        ];
+        let mut spans = vec![Span::styled(
+            spinner_text,
+            Style::default()
+                .fg(visible.color)
+                .add_modifier(Modifier::BOLD),
+        )];
+        spans.extend(sweep_spans(&label, visible.accent, self.animation_tick));
         if pad > 0 || !right.is_empty() {
             spans.push(Span::styled(
                 format!("{}{right}", " ".repeat(pad)),
@@ -332,6 +331,7 @@ impl TurnStatus {
             return Some(VisibleLine {
                 spinner: "◆",
                 color: pulse_color(self.animation_tick, BRANCH),
+                accent: BRANCH,
                 label: "Waiting for approval…".to_string(),
                 started_at,
                 show_stop: false,
@@ -342,6 +342,7 @@ impl TurnStatus {
             return Some(VisibleLine {
                 spinner,
                 color: rgb(FAILED),
+                accent: FAILED,
                 label: "Cancelling…".to_string(),
                 started_at,
                 show_stop: false,
@@ -353,6 +354,7 @@ impl TurnStatus {
             return Some(VisibleLine {
                 spinner,
                 color: rgb(color),
+                accent: color,
                 label,
                 started_at: op.started_at,
                 show_stop,
@@ -364,6 +366,7 @@ impl TurnStatus {
             return Some(VisibleLine {
                 spinner,
                 color: rgb(color),
+                accent: color,
                 label,
                 started_at: op.started_at,
                 show_stop,
@@ -374,6 +377,7 @@ impl TurnStatus {
             return Some(VisibleLine {
                 spinner,
                 color: rgb(OK),
+                accent: OK,
                 label: running_tool_label(tool),
                 started_at: tool.started_at,
                 show_stop: true,
@@ -385,6 +389,7 @@ impl TurnStatus {
         Some(VisibleLine {
             spinner,
             color: rgb(color),
+            accent: color,
             label,
             started_at: activity.started_at,
             show_stop: true,
@@ -1083,5 +1088,117 @@ mod tests {
         );
         assert!(on_accent_segment(left, BRANCH));
         assert!(on_accent_segment(right, BRANCH));
+    }
+
+    fn is_right_chrome(span: &Span<'_>) -> bool {
+        span.style.fg == Some(rgb(DIM))
+            && (span.content.contains("Ctrl+C stop")
+                || span.content.contains("⇣")
+                || span.content.as_ref().trim_start().ends_with('s'))
+    }
+
+    fn label_spans<'a>(line: &'a Line<'_>) -> &'a [Span<'a>] {
+        let rest = line.spans.get(1..).unwrap_or(&[]);
+        match rest.split_last() {
+            Some((last, mid)) if is_right_chrome(last) => mid,
+            _ => rest,
+        }
+    }
+
+    #[test]
+    fn thinking_line_sweeps_branch_keeps_spinner_and_stop_dim() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.set_activity(ActivityKind::Thinking, t0);
+        let line = status.line(t0, 80, None).expect("thinking");
+        let spinner = &line.spans[0];
+        assert_eq!(spinner.content.as_ref(), "⠋ ");
+        assert_eq!(spinner.style.fg, Some(rgb(BRANCH)));
+        assert!(spinner.style.add_modifier.contains(Modifier::BOLD));
+        let stop = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains("Ctrl+C stop"))
+            .expect("stop");
+        assert_eq!(stop.style.fg, Some(rgb(DIM)));
+        let labels = label_spans(&line);
+        assert!(!labels.is_empty());
+        let joined: String = labels.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("Thinking…"), "{joined:?}");
+        assert!(
+            labels.iter().any(|s| span_rgb(s) != DIM),
+            "label must not be a single DIM run: {labels:?}"
+        );
+        for span in labels {
+            assert!(
+                on_accent_segment(span_rgb(span), BRANCH),
+                "thinking label off-segment {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_line_sweeps_failed() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.set_cancelling(t0);
+        let line = status.line(t0, 80, None).expect("cancel");
+        assert_eq!(line.spans[0].style.fg, Some(rgb(FAILED)));
+        let labels = label_spans(&line);
+        let joined: String = labels.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("Cancelling…"), "{joined:?}");
+        for span in labels {
+            assert!(
+                on_accent_segment(span_rgb(span), FAILED),
+                "cancel label off-segment {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_line_pulses_spinner_sweeps_unpulsed_branch() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.set_permission_waiting(true, t0);
+        let line = status.line(t0, 80, None).expect("permission");
+        assert!(line.spans[0].content.as_ref().contains('◆'));
+        assert_eq!(
+            line.spans[0].style.fg,
+            Some(pulse_color(0, BRANCH)),
+            "spinner stays pulse_color at tick 0"
+        );
+        let labels = label_spans(&line);
+        let joined: String = labels.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("Waiting for approval…"), "{joined:?}");
+        for span in labels {
+            let rgb = span_rgb(span);
+            assert!(
+                on_accent_segment(rgb, BRANCH),
+                "approval label must use unpulsed BRANCH, got {rgb:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_label_is_swept_char_by_char() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.set_activity(ActivityKind::Thinking, t0);
+        // spinner_text "⠋ " is 2 cols; width 6 drops the right side and budgets 4 cols.
+        let line = status.line(t0, 6, None).expect("narrow");
+        let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let expected = truncate_cols("Thinking…", 4);
+        assert!(
+            joined.contains(&expected),
+            "truncated text must match truncate_cols: joined={joined:?} expected={expected:?}"
+        );
+        let labels = label_spans(&line);
+        assert_eq!(
+            labels.len(),
+            expected.chars().count(),
+            "one span per visible label char: {labels:?}"
+        );
     }
 }
