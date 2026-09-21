@@ -1413,10 +1413,10 @@ id = "grok-3"
         assert_eq!(
             hosted.toasts,
             vec![
-                "always-approve on · skip all prompts".to_string(),
-                "always-approve off".to_string(),
-                "accept-edits on · skip file-edit prompts".to_string(),
-                "accept-edits off".to_string(),
+                "\u{26A0} Always-approve ON: all tool actions auto-run".to_string(),
+                "\u{2713} Always-approve: off".to_string(),
+                "\u{26A0} Accept-edits ON: file edits auto-run".to_string(),
+                "\u{2713} Accept-edits: off".to_string(),
             ]
         );
         assert!(
@@ -1447,8 +1447,8 @@ id = "grok-3"
         assert_eq!(
             dump.systems,
             vec![
-                "always-approve on · skip all prompts".to_string(),
-                "accept-edits off".to_string(),
+                "\u{26A0} Always-approve ON: all tool actions auto-run".to_string(),
+                "\u{2713} Accept-edits: off".to_string(),
             ]
         );
         assert!(dump.toasts.is_empty(), "{:?}", dump.toasts);

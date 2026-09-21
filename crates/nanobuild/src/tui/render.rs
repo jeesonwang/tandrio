@@ -160,10 +160,10 @@ pub fn permission_label(bypass: bool, accept_edits: bool) -> &'static str {
 
 pub fn permission_toggle_notice(always_approve: bool, on: bool) -> &'static str {
     match (always_approve, on) {
-        (true, true) => "always-approve on · skip all prompts",
-        (true, false) => "always-approve off",
-        (false, true) => "accept-edits on · skip file-edit prompts",
-        (false, false) => "accept-edits off",
+        (true, true) => "\u{26A0} Always-approve ON: all tool actions auto-run",
+        (true, false) => "\u{2713} Always-approve: off",
+        (false, true) => "\u{26A0} Accept-edits ON: file edits auto-run",
+        (false, false) => "\u{2713} Accept-edits: off",
     }
 }
 
@@ -181,7 +181,7 @@ pub fn permission_cycle_notice(bypass: bool, accept_edits: bool) -> &'static str
     match permission_label(bypass, accept_edits) {
         "always-approve" => permission_toggle_notice(true, true),
         "accept-edits" => permission_toggle_notice(false, true),
-        _ => "default",
+        _ => "\u{2713} Permission mode: Default",
     }
 }
 
@@ -2758,31 +2758,44 @@ mod tests {
         );
         assert_eq!(
             permission_toggle_notice(true, true),
-            "always-approve on · skip all prompts"
+            "\u{26A0} Always-approve ON: all tool actions auto-run"
         );
-        assert_eq!(permission_toggle_notice(true, false), "always-approve off");
+        assert_eq!(
+            permission_toggle_notice(true, false),
+            "\u{2713} Always-approve: off"
+        );
         assert_eq!(
             permission_toggle_notice(false, true),
-            "accept-edits on · skip file-edit prompts"
+            "\u{26A0} Accept-edits ON: file edits auto-run"
         );
-        assert_eq!(permission_toggle_notice(false, false), "accept-edits off");
+        assert_eq!(
+            permission_toggle_notice(false, false),
+            "\u{2713} Accept-edits: off"
+        );
         assert!(
             !permission_toggle_notice(true, true).contains("auto-approve"),
             "scrollback/toast copy must use always-approve, not auto-approve"
         );
+        assert_eq!(permission_toggle_kind(true, true), ToastKind::Danger);
+        assert_eq!(permission_toggle_kind(false, true), ToastKind::Permission);
+        assert_eq!(permission_toggle_kind(true, false), ToastKind::Info);
         assert_eq!(cycle_permission_mode(false, false), (false, true));
         assert_eq!(cycle_permission_mode(false, true), (true, false));
         assert_eq!(cycle_permission_mode(true, false), (false, false));
         assert_eq!(cycle_permission_mode(true, true), (false, false));
         assert_eq!(
             permission_cycle_notice(false, true),
-            "accept-edits on · skip file-edit prompts"
+            "\u{26A0} Accept-edits ON: file edits auto-run"
         );
         assert_eq!(
             permission_cycle_notice(true, false),
-            "always-approve on · skip all prompts"
+            "\u{26A0} Always-approve ON: all tool actions auto-run"
         );
-        assert_eq!(permission_cycle_notice(false, false), "default");
+        assert_eq!(
+            permission_cycle_notice(false, false),
+            "\u{2713} Permission mode: Default"
+        );
+        assert_eq!(permission_cycle_kind(false, false), ToastKind::Info);
     }
 
     #[test]
