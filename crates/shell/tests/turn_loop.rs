@@ -156,6 +156,19 @@ fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![completed_event(text)])
 }
 
+fn completed_text_with_usage(text: &str, total: u64) -> ScriptedResponse {
+    let mut response = ConversationResponse::assistant(text, vec![]);
+    response.usage = Some(protocol::TokenUsage {
+        total_tokens: Some(total),
+        completeness: protocol::UsageCompleteness::Complete,
+        ..Default::default()
+    });
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
 fn compacted_summary(marker: &str) -> String {
     format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
 }
@@ -1502,6 +1515,34 @@ async fn max_tokens_truncation_hard_compacts_and_resamples() {
         }
     );
     assert!(probe.submits.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
+    let (handle, _probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_text_with_usage("<tool_call>", 4000),
+            completed_compact_summary("over-complete"),
+            completed_text("recovered"),
+        ],
+        3000,
+    )
+    .await;
+    // 5×800 already exceeds window 3000 and Hard-preflights before the usage-bearing Completed.
+    seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
+    let outcome = prompt_and_wait(&handle, "over-complete", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.contains("over-complete")
+    )));
 }
 
 #[tokio::test]
