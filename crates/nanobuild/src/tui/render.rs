@@ -4314,16 +4314,29 @@ diff --git a/script.sql b/script.sql
             "must not add a PaintedLine: {live:?}"
         );
         let last = live.last().expect("line");
-        // apply_timestamp pads line 0 after the caret; skip that Plain spacer.
-        let span = last
+        let cursor_idx = last
             .spans
             .iter()
-            .rev()
-            .find(|s| s.style.role != SpanRole::Plain)
+            .position(|s| s.style.role == SpanRole::StreamingCursor)
             .expect("cursor span");
+        let span = &last.spans[cursor_idx];
         assert_eq!(span.text, " ");
-        assert_eq!(span.style.role, SpanRole::StreamingCursor);
         assert_eq!(span.source_range, None);
+        assert!(
+            last.spans[..cursor_idx]
+                .iter()
+                .any(|s| s.text.contains("Hi")),
+            "cursor after Hi: {:?}",
+            last.spans
+        );
+        let pad = last
+            .spans
+            .get(cursor_idx + 1)
+            .expect("plain pad after cursor");
+        assert_eq!(pad.style.role, SpanRole::Plain);
+        assert!(!pad.text.is_empty());
+        assert!(pad.text.chars().all(|c| c == ' '));
+        assert_eq!(pad.source_range, None);
     }
 
     #[test]
@@ -4398,13 +4411,16 @@ diff --git a/script.sql b/script.sql
         let pad = painted[0]
             .spans
             .iter()
-            .find(|s| s.text.chars().all(|c| c == ' ') && !s.text.is_empty());
-        if let Some(pad) = pad {
-            assert!(!pad.style.bold);
-            assert!(!pad.style.italic);
-            assert_eq!(pad.style.role, SpanRole::Plain);
-            assert_eq!(pad.source_range, None);
-        }
+            .find(|s| {
+                s.style.role != SpanRole::StreamingCursor
+                    && s.text.chars().all(|c| c == ' ')
+                    && !s.text.is_empty()
+            })
+            .expect("timestamp pad");
+        assert!(!pad.style.bold);
+        assert!(!pad.style.italic);
+        assert_eq!(pad.style.role, SpanRole::Plain);
+        assert_eq!(pad.source_range, None);
     }
 
     fn task_entry(name: &str, display: ToolDisplayData) -> TranscriptModel {
