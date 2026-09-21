@@ -66,7 +66,7 @@ fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static>
 mode 词是 ASCII。区间用字节下标，对应 `rfind` 的结果。
 
 1. `footer.rfind(mode)` 命中：`i .. i + mode.len()`。从右找，避免模型名碰巧撞上（极少），也避开 hint 里若出现同名。
-2. 未命中（窄宽 `truncate_ellipsis` 把 mode 收成 `always-appr…`）：取最后一个 ` · ` 之后的片段；没有 ` · ` 则整行就是该片段。把片段末尾的 `…`（U+2026，与 `truncate_ellipsis` 相同）去掉后，若非空且是 `mode` 的前缀，则该片段（含省略号）整段上色。
+2. 未命中：只处理 `truncate_ellipsis` 的产物。取最后一个 ` · ` 之后的片段（没有 ` · ` 则整行就是该片段）。该片段必须以 `…`（U+2026）结尾；去掉省略号后非空且是 `mode` 的前缀，则该片段（含省略号）整段上色。没有省略号的前缀（例如最后一段是 `always`）不上色。
 3. 仍没有区间：整行 `DIM`。
 
 例：
@@ -75,6 +75,7 @@ mode 词是 ASCII。区间用字节下标，对应 `rfind` 的结果。
 - `grok-4 · accept-edits · steer · queued 2` → 只给 `accept-edits` 涂 `WRITING`。
 - `Enter submit · Esc · Tab · always-approve` → 只给最后的 `always-approve` 上色。
 - `always-appr…` 且 bypass → 整段 `FAILED`。
+- `hint · always` 且 bypass → 没有省略号，整行 `DIM`。
 
 ## 5. 测试
 
@@ -82,16 +83,17 @@ mode 词是 ASCII。区间用字节下标，对应 `rfind` 的结果。
 
 `paint_footer` 用现成的 `assert_fg_only` / `span_containing`（`app.rs` 测试模块）：
 
-1. **`paint_footer_always_approve_uses_failed`**：`instruct_model · always-approve`，`bypass=true`。`always-approve` 的 `fg == rgb(FAILED)`；`instruct_model` 与 ` · ` 为 `DIM`。
+1. **`paint_footer_always_approve_uses_failed`**：`instruct_model · always-approve`，`bypass=true`。`always-approve` 的 `fg == rgb(FAILED)`；`instruct_model` 与 ` · ` 为 `DIM`。同一输入再跑一遍 `bypass=true, accept_edits=true`，仍是 `FAILED`（bypass 优先）。
 2. **`paint_footer_accept_edits_uses_writing`**：`instruct_model · accept-edits`，`accept_edits=true`。`accept-edits` 的 `fg == rgb(WRITING)`；`instruct_model` 与 ` · ` 为 `DIM`。
-3. **`paint_footer_default_stays_dim`**：`model · default` 整行 `DIM`，没有任何 span 的 `fg` 是 `FAILED` 或 `WRITING`。
+3. **`paint_footer_default_stays_dim`**：`model · default` 整行一个 `DIM` span，内容仍是原字符串。
 4. **`paint_footer_queued_and_steer_stay_dim`**：`model · accept-edits · steer · queued 2` 只有 `accept-edits` 上色。
 5. **`paint_footer_hint_prefix_keeps_mode_color`**：`Enter submit · Esc · Tab · always-approve` 只有 `always-approve` 为 `FAILED`。
 6. **`paint_footer_truncated_mode_keeps_accent`**：`always-appr…`（U+2026）、`bypass=true`。可见片段整段 `FAILED`。
+7. **`paint_footer_prefix_without_ellipsis_stays_dim`**：`hint · always`、`bypass=true`。`rfind` 未命中且没有 U+2026，整行一个 `DIM` span。
 
 绘制接线，headless `TuiView`：
 
-7. **`footer_paints_permission_mode_colors`**：`set_permission_mode` 后 `draw`。在含该词的那一行读单元格：`always-approve` → `FAILED`，`accept-edits` → `WRITING`，`default` → `DIM`；同行模型名保持 `DIM`。找列的方式和 `completed_slash_command_paints_branch_in_composer` 相同（`find_row` + 子串列）。
+8. **`footer_paints_permission_mode_colors`**：`set_permission_mode` 后 `draw`。在含该词的那一行用现成的 `fg_of_text` 读单元格：`always-approve` → `FAILED`，`accept-edits` → `WRITING`，`instruct_model · default` 里 `default` 与模型名都是 `DIM`。
 
 测的是上色，不测 Shift+Tab 循环本身。
 

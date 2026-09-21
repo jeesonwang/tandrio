@@ -48,7 +48,7 @@ Place both immediately after `paint_header` (the function that ends around line 
 
 A non-test `cargo check -p nanobuild --lib` may warn `dead_code` on these fns until Task 2. Do not add `#[allow(dead_code)]`.
 
-- [ ] **Step 1: Write the failing tests** in `mod tests`, immediately after `input_layout_paints_completed_slash_command` (around line 7614). Reuse `span_containing` and `assert_fg_only` already in that module.
+- [ ] **Step 1: Write the failing tests** in `mod tests`, immediately before `ux_fix_footer_preserves_approval_mode` (around line 18795). Reuse `span_containing` and `assert_fg_only` already in that module.
 
 ```rust
     #[test]
@@ -57,6 +57,8 @@ A non-test `cargo check -p nanobuild --lib` may warn `dead_code` on these fns un
         assert_fg_only(span_containing(&line, "always-approve"), FAILED);
         assert_fg_only(span_containing(&line, "instruct_model"), DIM);
         assert_fg_only(span_containing(&line, " · "), DIM);
+        let both = paint_footer("instruct_model · always-approve", true, true);
+        assert_fg_only(span_containing(&both, "always-approve"), FAILED);
     }
 
     #[test]
@@ -103,6 +105,14 @@ A non-test `cargo check -p nanobuild --lib` may warn `dead_code` on these fns un
         assert_fg_only(&line.spans[0], FAILED);
         assert_eq!(line.spans[0].content.as_ref(), "always-appr\u{2026}");
     }
+
+    #[test]
+    fn paint_footer_prefix_without_ellipsis_stays_dim() {
+        let line = paint_footer("hint · always", true, false);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], DIM);
+        assert_eq!(line.spans[0].content.as_ref(), "hint · always");
+    }
 ```
 
 `mod tests` already has `use super::*;`, so `paint_footer` is in scope once it exists. `assert_fg_only` already forbids `BOLD` / `DIM` modifier / background.
@@ -125,13 +135,12 @@ fn permission_mode_range(footer: &str, mode: &str) -> Option<(usize, usize)> {
         return Some((i, i + mode.len()));
     }
     let segment = footer.rsplit_once(" · ").map(|(_, s)| s).unwrap_or(footer);
-    let start = footer.len() - segment.len();
-    let stripped = segment.strip_suffix('\u{2026}').unwrap_or(segment);
-    if !stripped.is_empty() && mode.starts_with(stripped) {
-        Some((start, footer.len()))
-    } else {
-        None
+    let stripped = segment.strip_suffix('\u{2026}')?;
+    if stripped.is_empty() || !mode.starts_with(stripped) {
+        return None;
     }
+    let start = footer.len() - segment.len();
+    Some((start, footer.len()))
 }
 
 fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static> {
@@ -167,13 +176,13 @@ fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static>
 
 Do **not** touch the `Paragraph::new(footer).style(DIM)` call yet.
 
-- [ ] **Step 4: Run the six new tests** (one cargo invocation; the filter matches all six)
+- [ ] **Step 4: Run the seven new tests** (one cargo invocation; the filter matches all seven)
 
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline paint_footer_
 ```
 
-Expected: 6 passed.
+Expected: 7 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -260,7 +269,7 @@ with:
 
 Do not add a widget-level `fg`. Spans carry `DIM` / `FAILED` / `WRITING` themselves. Do not change string assembly, `render_footer`, or `permission_label`.
 
-- [ ] **Step 4: Run the new draw test, then the existing text-preservation test**
+- [ ] **Step 4: Run the new draw test**
 
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline footer_paints_permission_mode_colors
@@ -268,13 +277,15 @@ CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild -
 
 Expected: PASS
 
+- [ ] **Step 5: Run the existing text-preservation test**
+
 ```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline ux_fix_footer_preserves_approval_mode
 ```
 
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add crates/nanobuild/src/tui/app.rs
@@ -291,7 +302,7 @@ git commit -m "feat: color footer permission mode in the TUI"
 | §2 decision table (FAILED / WRITING / DIM, bypass wins, no widget DIM) | Task 1 `paint_footer` + Task 2 Paragraph |
 | §3 color table, no BOLD | Task 1 (`assert_fg_only`) |
 | §4.1 span split, no empty before/after | Task 1 |
-| §4.2 `rfind` + truncated U+2026 suffix | Task 1 `permission_mode_range` |
-| §5 tests 1–6 | Task 1 |
-| §5 test 7 draw cells | Task 2 |
+| §4.2 `rfind` + truncated U+2026 suffix only | Task 1 `permission_mode_range` |
+| §5 tests 1–7 | Task 1 |
+| §5 test 8 draw cells (`fg_of_text`) | Task 2 |
 | §6 non-goals | no other files |
