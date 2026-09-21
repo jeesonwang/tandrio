@@ -99,7 +99,7 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 
 今日 `submit_skill_turn` 在 `queue.busy()` 时仍立刻 `echo_skill_user`。必须改成和普通 prompt 一样：运行中提交 **不** echo；该 skill 真正 `start_turn` 时再 `echo_skill_user`（`PromptStarted` 带 skill 名）。注入技能行走原文，用 `echo_user` / `PromptSteered`，不画 skill 卡片。
 
-技能尚未 `start_turn`，注入时 **不要**走 `complete_queued` 的 `SkillInvocationUpdated` Failed/Cancelled（队列里的 skill 从未出现在 transcript）。原子写入成功后正常回复 `TurnOutcome::Steered`。`d` / `e` 仍按队列 spec：Remove/Take 才是 Cancelled。
+技能尚未 `start_turn`，注入时 **不要**走 `complete_queued` 的 `SkillInvocationUpdated` Failed/Cancelled（队列里的 skill 从未出现在 transcript）。原子写入成功后正常回复 `TurnOutcome::Steered`。`d` / `QueueTake` 才是 Cancelled。`e` 原位保存（`QueueEdit`）不 Cancelled，Skill 行仍是 Skill。见 `2026-09-21-queue-edit-in-place-design.md`。
 
 ### 2.7 Overlay
 

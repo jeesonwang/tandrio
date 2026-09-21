@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | 打开 | 入队自动 Unfocused；`/queue` + 空输入 ↑ 聚焦 | 对齐 Grok auto-show 不抢 composer；↑ 在空队列时仍是输入历史 |
 | Send now | 新取消路径：停 running，**不** `fail_queue`；把选中条移到队头，turn 结束后立刻跑它 | 与 Ctrl+C 的丢队分开 |
-| `e` | 条目移出队列，全文写入输入框；输入非空也替换并 toast `replaced draft` | 列表里原地编辑太挤 |
+| `e` | 行留在原下标；全文进 composer；已有草稿 stash；Enter 原位保存 | 对齐 Grok；Take 后再入队会变成队尾。见 `2026-09-21-queue-edit-in-place-design.md` |
 | 队列空 | 自动隐藏列表 | 避免空列表 |
 
 ## 3. 共享叠层
@@ -85,11 +85,12 @@ impl PromptQueueView {
 | `QueueRemove { prompt_id }` | 从队列拿掉；oneshot 对该项 `Cancelled`。running 不改。未知 id 忽略 |
 | `QueueReorder { prompt_id, delta }` | `delta` = ±1，clamp 在队列两端。running 不参与重排 |
 | `QueueSendNow { prompt_id }` | 见 §7 |
-| `QueueTake { prompt_id }` | 与 Remove 相同，但把 `text` 经事件还给 TUI 填输入框（避免 TUI 与 actor 各持一份全文不同步） |
+| `QueueTake { prompt_id }` | 与 Remove 相同，但把 `text` 经事件还给调用方。TUI 的 `e` **不再**发这条；可留给测试或其它入口 |
+| `QueueEdit { prompt_id, text }` | 原位改该行文案与 preview；不 Cancelled、不换下标。见 `2026-09-21-queue-edit-in-place-design.md` |
 
-TUI `e`：发 `QueueTake`；收到文本后写入 input（替换），toast 若原先 input 非空则为 `replaced draft`，聚焦输入。剩余条目 → Unfocused；空 → Hidden。`d`：`QueueRemove`，刷新列表；若队列空则隐藏。
+TUI `e`：进入编辑会话（行不离开队列）；composer 换成该行全文；已有草稿 stash。Enter `QueueEdit` 原位保存。Esc 放弃并还草稿。`d`：`QueueRemove`；若删的是正在编辑的那一行则结束会话并还 stash。
 
-Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` / `QueueTake` 只取 `original_input`，再提交时当作普通 Prompt（不再走 Skill 调用包装）。行尾 DIM 旁注 `skill`。
+Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` 保存只改 `original_input`，**仍是 Skill**。行尾 DIM 旁注 `skill`；正在编辑时旁注改为 `editing`。
 
 ## 6. 列表
 
@@ -103,7 +104,7 @@ Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` / `QueueTake
 | `j` | 与下一项交换（选中跟着走） |
 | `k` | 与上一项交换 |
 | `d` | 删除选中 |
-| `e` | Take 到输入框 |
+| `e` | 原位编辑（全文进 composer，行留在列表） |
 | Enter | Send now |
 | Esc | 回到 Unfocused，队列不变 |
 | PageUp/Down | 按 8 行翻选中 |
@@ -132,7 +133,7 @@ Send now 不要求输入框为空。
 - `/queue` 空 toast；有参 InvalidUsage。
 - `j`/`k` 顺序与下一次 turn 的 prompt_id 一致（脚本化 session）。
 - `d` 减少 count；删空则隐藏列表。
-- `e` 填 input 且 count-1；input 原先有字时 toast `replaced draft`。
+- `e` 填 input 且 count **不变**；input 原先有字时 stash，Esc / 保存后还回；Enter 原位保存。见 `2026-09-21-queue-edit-in-place-design.md`。
 - Send now 在 running 时：running Cancelled，下一条是被选中的 id，第三项仍在队列。
 - Ctrl+C：running + 整队 Cancelled。
 - footer `queued N` 仍只在 N>0 显示。

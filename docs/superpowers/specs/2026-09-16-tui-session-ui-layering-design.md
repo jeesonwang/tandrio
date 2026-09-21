@@ -188,7 +188,7 @@ fn hosts_overlays(&self) -> bool { false } // 原 hosts_extension_overlays
 
 ### `InputEvent`
 
-不新增长列表。已有变体保留：`Line`、`ResumeSession`、`DeleteListedSession`、`RewindConfirm` / `RewindCancel`、`DeleteConfirm` / `DeleteCancel`、`McpsReconnect`、`SkillsReload` / `SkillsToggle`、`QueueRemove` / `QueueReorder` / `QueueTake` / `QueueSendNow`、`CtrlC`、`Eof`、`Error`。
+已有变体保留，并增加 `QueueEdit`（原位保存排队文案，见 `2026-09-21-queue-edit-in-place-design.md`）：`Line`、`ResumeSession`、`DeleteListedSession`、`RewindConfirm` / `RewindCancel`、`DeleteConfirm` / `DeleteCancel`、`McpsReconnect`、`SkillsReload` / `SkillsToggle`、`QueueRemove` / `QueueReorder` / `QueueTake` / `QueueEdit` / `QueueSendNow`、`CtrlC`、`Eof`、`Error`。
 
 rename / model 提交仍是 `Line("/rename …")`、`Line("/model {id}")`。
 

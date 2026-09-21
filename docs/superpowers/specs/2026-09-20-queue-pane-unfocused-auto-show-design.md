@@ -61,7 +61,7 @@ Steer / Ctrl+Enter 注入条也在 `queued` 里（`inject: true`），条数增�
 | 列表 Focused 且选中最后一行再 `↓` | 变为 Unfocused，焦点回 composer |
 | 列表 Unfocused 时 Esc | **不** 关列表；走今日 composer Esc 政策（clear / rewind 武装） |
 | Send now 成功 | 剩余 → Unfocused；空 → Hidden |
-| `e` Take | 文本进 composer；剩余 → Unfocused；空 → Hidden |
+| `e` 编辑 | 行留在原位；全文进 composer；列表 Unfocused。保存 / Esc 见 `2026-09-21-queue-edit-in-place-design.md` |
 
 Unfocused 时 **不要** 把空 composer 的 Enter 当成 Send now。Send now 只在 VisibleFocused。空 composer + Ctrl+Enter / Ctrl+O 仍是提升队头（composer 语义，不依赖列表聚焦）。
 
