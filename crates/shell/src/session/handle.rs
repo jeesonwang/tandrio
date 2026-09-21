@@ -133,8 +133,8 @@ impl SessionHandle {
         self.send(SessionCommand::QueueBeginEdit { prompt_id });
     }
 
-    pub fn queue_abort_edit(&self) {
-        self.send(SessionCommand::QueueAbortEdit);
+    pub fn queue_abort_edit(&self, drain: bool) {
+        self.send(SessionCommand::QueueAbortEdit { drain });
     }
 
     pub fn queue_edit(&self, prompt_id: String, text: String, drain: bool) {

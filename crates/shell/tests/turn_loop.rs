@@ -2607,6 +2607,411 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
 }
 
 #[tokio::test]
+async fn keep_queued_on_cancel_false_without_starting() {
+    let started_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let mut a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let mut b_rx = send_prompt(&h, "B", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: cancel_tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    assert!(running.is_none());
+    assert_eq!(queued[0].prompt_id, "A");
+    assert_eq!(queued[1].prompt_id, "B");
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err(),
+        "Cancel(false) must not drip-feed A"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_finish_after_cancel_starts_head() {
+    let started_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let _b_rx = send_prompt(&h, "B", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D should start immediately");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_clears_inject_keeps_row() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let mut b_rx = send_prompt(
+        &h,
+        "B",
+        "steer-me",
+        FollowUpRoute::SteerCurrent {
+            expected_target: a_key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 1
+            && queued[0].prompt_id == "B"
+            && !queued[0].inject
+            && !queued[0].leased
+    })
+    .await;
+    assert_eq!(queued[0].text, "steer-me");
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_clears_edit_hold_while_running() {
+    let started_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err(),
+        "clearing hold on Cancel(false) must not drip-feed"
+    );
+
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D should start immediately");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A once hold is cleared");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_idle_cancel_false_clears_hold_without_starting() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err(),
+        "idle Cancel(false) must clear hold without drip-feed"
+    );
+
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D should start immediately");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A once hold is cleared");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_send_now_still_starts_selected() {
+    let started_c = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_c.clone()),
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let _b_rx = send_prompt(&h, "B", "selected", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), c_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("Send now must start selected B");
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("B") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("B"));
+    assert_eq!(queued[0].prompt_id, "A");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn keep_queued_manual_compact_cancel_true_drops_rows() {
+    let started = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("compact-sum")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling should start");
+    let a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let b_rx = send_prompt(&h, "B", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.is_empty()
+    })
+    .await;
+    let compact_result = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(compact_result.is_err(), "compact must report cancelled");
+    assert!(
+        timeout(Duration::from_millis(200), started_a.notified())
+            .await
+            .is_err(),
+        "empty queue after compact cancel must not start A"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn queue_take_returns_text_and_decrements_count() {
     let started_c = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
@@ -2737,10 +3142,111 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
     assert_eq!(queued[0].prompt_id, "A");
     assert_eq!(queued[0].text, "first-queued");
 
-    h.send(SessionCommand::QueueAbortEdit);
+    h.send(SessionCommand::QueueAbortEdit { drain: true });
     timeout(Duration::from_secs(2), started_a.notified())
         .await
         .expect("abort while idle must start original head A");
+}
+
+#[tokio::test]
+async fn abort_edit_drain_false_clears_hold_without_starting() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    h.send(SessionCommand::QueueAbortEdit { drain: false });
+    assert!(timeout(Duration::from_millis(200), started_a.notified())
+        .await
+        .is_err());
+    h.send(SessionCommand::QueueAbortEdit { drain: true });
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Abort(true) still starts the head");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn abort_edit_drain_false_then_completed_turn_starts_head() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_d = Arc::new(Notify::new());
+    let release_d = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_d.clone(),
+            release: release_d.clone(),
+            events: vec![completed_event("from-d")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .unwrap();
+    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    h.send(SessionCommand::QueueAbortEdit { drain: false });
+    assert!(timeout(Duration::from_millis(200), started_a.notified())
+        .await
+        .is_err());
+    let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_d.notified())
+        .await
+        .expect("idle D starts");
+    release_d.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("Completed D must drip-feed A after Abort(false)");
+    h.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]

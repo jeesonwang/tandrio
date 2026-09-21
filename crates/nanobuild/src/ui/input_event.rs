@@ -32,7 +32,9 @@ pub enum InputEvent {
     },
     QueueTake(String),
     QueueBeginEdit(String),
-    QueueAbortEdit,
+    QueueAbortEdit {
+        drain: bool,
+    },
     QueueEdit {
         prompt_id: String,
         text: String,
@@ -42,7 +44,9 @@ pub enum InputEvent {
     QueueSteer(String),
     SteerSubmit,
     CyclePermission,
-    CtrlC,
+    CtrlC {
+        queue_edit_aborted: bool,
+    },
     Eof,
     Error(String),
 }

@@ -386,6 +386,7 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                let queue_edit_aborted = self.editing_queue.is_some();
                 self.restore_queue_edit_stash();
                 self.editing_queue = None;
                 self.cancel_esc_arm();
@@ -394,8 +395,8 @@ impl TuiView {
                 self.overlays.status = None;
                 self.overlays.model = None;
                 self.overlays.rename = None;
-                self.overlays.hide_queue();
-                Some(InputEvent::CtrlC)
+                self.overlays.unfocus_queue();
+                Some(InputEvent::CtrlC { queue_edit_aborted })
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
                 if self.modal_overlay_open() {
@@ -772,7 +773,7 @@ impl TuiView {
         if self.editing_queue.is_some() && !self.overlays.queue_focused() {
             self.restore_queue_edit_stash();
             self.editing_queue = None;
-            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit));
+            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit { drain: true }));
         }
         let now = Instant::now();
         if let Some(pending) = self.pending_esc.take() {
@@ -6953,13 +6954,13 @@ mod tests {
         v.handle_crossterm(key('x'));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC { .. })
         ));
         assert_eq!(v.input.buffer(), "x");
         v.set_permission_ask(Some(("bash", "echo")));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC { .. })
         ));
     }
 
@@ -9519,7 +9520,7 @@ mod tests {
         v.set_input("half-edited");
         assert!(matches!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
-            Some(InputEvent::QueueAbortEdit)
+            Some(InputEvent::QueueAbortEdit { drain: true })
         ));
         assert_eq!(v.input.buffer(), "old draft");
         assert!(v.editing_queue.is_none());
@@ -9958,22 +9959,73 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_hide_does_not_auto_show_on_next_draw() {
+    fn ctrl_c_keeps_queue_list_unfocused() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
-        assert!(v.overlays.queue.is_some());
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        assert!(v.overlays.queue_focused());
+        assert_eq!(v.overlays.queue_prev_len, 2);
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC {
+                queue_edit_aborted: false
+            })
         ));
-        assert!(v.overlays.queue.is_none(), "Ctrl+C hides immediately");
-        assert!(!v.queued.is_empty(), "actor ack has not cleared queued yet");
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "Ctrl+C unfocuses and keeps the list"
+        );
+        assert_eq!(
+            v.overlays.queue_prev_len, 2,
+            "must not reset auto-show edge"
+        );
+        assert!(!v.queued.is_empty());
         let _ = v.draw();
         assert!(
-            v.overlays.queue.is_none(),
-            "draw must not resurrect the list after Ctrl+C hide\n{}",
+            buffer_has(&v, "Queued follow-up inputs"),
+            "{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn ctrl_c_keeps_queue_list_after_edit_restores_stash() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        v.set_input("old draft");
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("half-edited");
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC {
+                queue_edit_aborted: true
+            })
+        ));
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.editing_queue.is_none());
+        assert!(v.overlays.queue.is_some());
+    }
+
+    #[test]
+    fn ctrl_c_keeps_queue_list_after_edit_with_empty_stash() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(v.input.buffer().is_empty());
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("half-edited");
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC {
+                queue_edit_aborted: true
+            })
+        ));
+        assert!(v.input.buffer().is_empty());
+        assert!(v.editing_queue.is_none());
+        assert!(v.overlays.queue.is_some());
     }
 
     #[test]
@@ -13640,7 +13692,7 @@ Untracked files:
         }));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC { .. })
         ));
         assert!(v.overlays.resume.is_none());
     }
@@ -14605,7 +14657,7 @@ Untracked files:
         );
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC { .. })
         ));
         assert!(!v.overlay_open(OverlayKind::Mcps));
     }
@@ -15137,7 +15189,7 @@ Untracked files:
         );
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC { .. })
         ));
         assert!(!v.overlay_open(OverlayKind::Skills));
     }
@@ -17836,7 +17888,7 @@ Untracked files:
         ));
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputEvent::CtrlC)
+            Some(InputEvent::CtrlC { .. })
         ));
         assert!(v.pending_esc.is_none());
         assert_eq!(v.input.buffer(), "hi");
