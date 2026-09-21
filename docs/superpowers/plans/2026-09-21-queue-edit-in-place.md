@@ -14,8 +14,11 @@
 - `e` does not send `QueueTake`; the row stays at its index; composer gets that row's full text.
 - Stash the composer draft on `e`; restore on Esc, save, drop-row, Ctrl+C, `/new`. No `replaced draft` toast.
 - While `queue_edit_hold` is `Some`, turn end must **not** `start_next_queued`.
-- Save or Esc with `running.is_none()`: clear hold, then `start_next_queued` (FIFO head).
-- Save or Esc while still running: clear hold only; the later turn-end drip-feed uses today's path.
+- Composer Enter / idle Ctrl+Enter: `QueueEdit { drain: true }` then `maybe_start_next` if idle.
+- Send now of the **editing** row: `QueueEdit { drain: false }` then `QueueSendNow` (do not start the FIFO head first).
+- Ctrl+Enter while `running_prompt_id` is Some: `QueueEdit { drain: false }` then `QueueSteer`. Busy is `transcript.running_prompt_id()`, set by `set_queue`.
+- Send now / `d` of a **different** row does not end the edit session; hold stays on the editing id.
+- Save or Esc while still running: clear hold only (`drain` is a no-op while running); the later turn-end drip-feed uses today's path.
 - Empty Enter: no save, no hold clear, no start.
 - Skill save: only `original_input` changes; `kind` and `name` stay.
 - Same-row `e` is noop. slash/@ dropdown Enter is not `QueueEdit`.
@@ -37,7 +40,8 @@
 | `crates/nanobuild/src/ui/input_event.rs` | `QueueBeginEdit` / `QueueAbortEdit` / `QueueEdit { .. then }` |
 | `crates/nanobuild/src/tui/overlays/queue.rs` | `e` → `QueueBeginEdit`; `editing` suffix |
 | `crates/nanobuild/src/tui/overlays/mod.rs` | unfocus on BeginEdit like today's Take |
-| `crates/nanobuild/src/tui/app.rs` | `editing_queue` session, composer intercept, `set_queue` vanish |
+| `crates/nanobuild/src/tui/app.rs` | `pub(crate) editing_queue` session, composer intercept, `set_queue` vanish |
+| `crates/nanobuild/src/tui/transcript.rs` | `pub(crate) fn running_prompt_id(&self) -> Option<&str>` |
 | `crates/nanobuild/src/session_ui/input.rs` | dispatch new events |
 | `crates/nanobuild/src/session_ui_tests.rs` | exhaustive `SessionCommand` matches compile |
 
@@ -60,7 +64,7 @@
 // commands.rs
 QueueBeginEdit { prompt_id: String },
 QueueAbortEdit,
-QueueEdit { prompt_id: String, text: String },
+QueueEdit { prompt_id: String, text: String, drain: bool },
 
 // handle.rs
 pub fn queue_begin_edit(&self, prompt_id: String) {
@@ -69,8 +73,8 @@ pub fn queue_begin_edit(&self, prompt_id: String) {
 pub fn queue_abort_edit(&self) {
     self.send(SessionCommand::QueueAbortEdit);
 }
-pub fn queue_edit(&self, prompt_id: String, text: String) {
-    self.send(SessionCommand::QueueEdit { prompt_id, text });
+pub fn queue_edit(&self, prompt_id: String, text: String, drain: bool) {
+    self.send(SessionCommand::QueueEdit { prompt_id, text, drain });
 }
 
 // actor.rs
@@ -213,6 +217,7 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "edited-a".into(),
+        drain: true,
     });
     timeout(Duration::from_secs(2), started_a.notified())
         .await
@@ -227,41 +232,446 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
 
 #[tokio::test]
 async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
-    // BeginEdit A while C is running. QueueEdit A → "edited-a" while C still gated.
-    // Assert running still C, queued[0].text == "edited-a", queued.len()==2.
-    // release C. A must start (hold already cleared).
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    let (b_tx, _b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "A".into(),
+        text: "edited-a".into(),
+        drain: true,
+    });
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C")
+            && queued.len() == 2
+            && queued[0].text == "edited-a"
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("C"));
+    release_c.notify_one();
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("turn end after drained edit must start A");
 }
 
 #[tokio::test]
 async fn queue_edit_non_head_starts_original_head() {
-    // Hold B (not head). Release C. A must not start. QueueEdit B "edited-b".
-    // A starts. queued still contains B with text "edited-b".
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    let (b_tx, _b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "B".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "B".into(),
+        text: "edited-b".into(),
+        drain: true,
+    });
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("drain edit of B must start head A");
+    let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.iter().any(|row| row.prompt_id == "B" && row.text == "edited-b")
+    })
+    .await;
+    assert_eq!(queued[0].prompt_id, "B");
 }
 
 #[tokio::test]
 async fn queue_edit_skill_keeps_name() {
-    // Running C. SkillPrompt name "review", original_input "/skill review src".
-    // QueueBeginEdit + QueueEdit new original_input "edited skill text".
-    // Wait queue: kind Skill, text "edited skill text".
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (s_tx, _s_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C")
+            && queued.len() == 1
+            && queued[0].kind == QueuedKind::Skill
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "S".into(),
+    });
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "S".into(),
+        text: "edited skill text".into(),
+        drain: false,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].text == "edited skill text"
+    })
+    .await;
+    assert_eq!(queued[0].kind, QueuedKind::Skill);
+    assert_eq!(queued[0].text, "edited skill text");
+}
+
+#[tokio::test]
+async fn queue_edit_empty_text_keeps_hold() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "A".into(),
+        text: "   ".into(),
+        drain: true,
+    });
+    release_c.notify_one();
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1
+    })
+    .await;
+    assert!(running.is_none(), "whitespace edit must keep hold");
+    assert_eq!(queued[0].text, "first-queued");
 }
 
 #[tokio::test]
 async fn queue_edit_leased_does_not_clear_hold() {
-    // This can be a unit-level actor test if lease setup in turn_loop is heavy:
-    // after QueueBeginEdit, set lease_id on that QueuedPrompt via existing steer-lease
-    // helpers if a test already does that. Otherwise: QueueEdit empty/whitespace
-    // must not clear hold — empty text is the same "keep hold" rule.
-    // Minimum required here: QueueEdit { text: "   " } after BeginEdit A, release C,
-    // still running none and queued len 2 (hold stayed).
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        completed_text("from-a"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let c_key = wait_running_key(&mut ev, "C").await;
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 1
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "A".into(),
+    });
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "A".into(),
+        expected_target: c_key.clone(),
+    });
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
+    let lease = lease_pending(&h, c_key).await.expect("lease");
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].leased).await;
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "A".into(),
+        text: "edited-a".into(),
+        drain: true,
+    });
+    let (_, queued) = wait_queue_state(&mut ev, |_, queued| queued.len() == 1).await;
+    assert_eq!(queued[0].text, "first-queued", "leased QueueEdit must not rewrite");
+    assert!(queued[0].leased);
+    release_c.notify_one();
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1
+    })
+    .await;
+    assert!(running.is_none(), "leased QueueEdit must keep hold");
+    assert_eq!(queued[0].prompt_id, "A");
+    resolve_lease(&h, lease.lease_id, Vec::new(), SteerResolveReason::Cancelled);
 }
 
 #[tokio::test]
 async fn queue_remove_held_id_clears_hold_and_starts_head() {
-    // Hold B. Release C (blocked). QueueRemove B. A must start.
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_a.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-a")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    let (b_tx, _b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "B".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "B".into(),
+    });
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("removing the held row must start head A");
+}
+
+#[tokio::test]
+async fn queue_edit_send_now_non_head_does_not_start_head_first() {
+    let started_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_c.clone(),
+            release: release_c.clone(),
+            events: vec![completed_event("from-c")],
+        },
+        ScriptedResponse::Gated {
+            started: started_b.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![completed_event("from-b")],
+        },
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let (c_tx, _c_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "C".into(),
+        text: "running".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: c_tx,
+    });
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let (a_tx, _a_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: a_tx,
+    });
+    let (b_tx, _b_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "B".into(),
+        text: "second-queued".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: b_tx,
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("C") && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "B".into(),
+    });
+    release_c.notify_one();
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "B".into(),
+        text: "edited-b".into(),
+        drain: false,
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "B".into(),
+    });
+    timeout(Duration::from_secs(2), started_b.notified())
+        .await
+        .expect("Send now of edited B must start B, not A");
+    let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("B") && queued.len() == 1
+    })
+    .await;
+    assert_eq!(running.as_deref(), Some("B"));
+    assert_eq!(queued[0].prompt_id, "A");
 }
 ```
-
-Write `queue_edit_while_running_then_turn_end_starts_edited_head` and `queue_edit_non_head_starts_original_head` with the same C/A/B `Gated` spawn as the first test (copy the spawn, do not omit it). For non-head: `QueueBeginEdit { "B" }`, release C, assert running none and queued len 2, `QueueEdit B "edited-b"`, wait `started_a`, queued still has B with text `edited-b`. For save-while-running: `QueueBeginEdit A` then `QueueEdit A "edited-a"` **before** `release_c`; wait queued[0].text == `"edited-a"` while running is still C; then release C and wait A starts.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -287,11 +697,11 @@ Then one filter at a time for the other `queue_edit_*` names.
 - `take_queued`: after `remove`, if `self.queue_edit_hold.as_deref() == Some(prompt_id)` { `self.queue_edit_hold = None`; } — callers that should drip-feed (`queue_remove`, `queue_take`) then `maybe_start_next()` after `publish_queue_state`.
 - `queue_begin_edit(&mut self, prompt_id: String)`: if the row exists and `!row_is_leased`, `queue_edit_hold = Some(prompt_id)`. Else ignore.
 - `queue_abort_edit(&mut self)`: `queue_edit_hold = None`; `maybe_start_next()`; `publish_queue_state()` if a start happened (always publish so TUI sees running).
-- `queue_edit(&mut self, prompt_id: String, text: String)`:
+- `queue_edit(&mut self, prompt_id: String, text: String, drain: bool)`:
   - `text.trim().is_empty()` → return (keep hold).
   - leased → return (keep hold).
-  - missing row → if hold equals id, clear hold; `maybe_start_next()`; return.
-  - found: Prompt replace `text`; Skill replace **only** `original_input`; `publish_queue_state`; clear hold; `maybe_start_next()`.
+  - missing row → if hold equals id, clear hold; if `drain` { `maybe_start_next()` }; return.
+  - found: Prompt replace `text`; Skill replace **only** `original_input`; `publish_queue_state`; clear hold; if `drain` { `maybe_start_next()` }.
 - `queue_send_now`: if `queue_edit_hold.as_deref() == Some(prompt_id.as_str())` { `queue_edit_hold = None`; } then today's send-now. Do not call `maybe_start_next` extra.
 - Wire the three commands in **both** mailbox matches (~1183 and ~1413).
 
@@ -327,6 +737,7 @@ git commit -m "feat(shell): hold drip-feed while a queued row is edited"
 - Modify: `crates/nanobuild/src/tui/overlays/queue.rs`
 - Modify: `crates/nanobuild/src/tui/overlays/mod.rs`
 - Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/nanobuild/src/tui/transcript.rs` (`pub(crate) fn running_prompt_id(&self) -> Option<&str>`)
 - Modify: `crates/nanobuild/src/session_ui/input.rs`
 
 **Interfaces:**
@@ -474,7 +885,8 @@ Run the other new test names one cargo invocation each.
 `overlays/mod.rs`: unfocus when event is `QueueBeginEdit(_) | QueueSendNow(_) | QueueTake(_)` (keep Take for safety).
 
 `app.rs`:
-- Field `editing_queue: Option<QueueEditSession>` on `TuiView`, init `None`.
+- Field `pub(crate) editing_queue: Option<QueueEditSession>` on `TuiView`, init `None`.
+- `TranscriptModel::running_prompt_id(&self) -> Option<&str>` (pub(crate) getter over the existing field). Ctrl+Enter busy check uses this, not `!queued.is_empty()`.
 - After overlay `handle_key` returns `QueueBeginEdit(id)`:
   - if `editing_queue.as_ref().map(|s| s.prompt_id.as_str()) == Some(id.as_str())` → return `None` (same-row noop; list may unfocus).
   - else `begin_queue_edit(id)` then return the event.
@@ -501,7 +913,8 @@ InputEvent::QueueAbortEdit => {
     None
 }
 InputEvent::QueueEdit { prompt_id, text, then } => {
-    self.handle.queue_edit(prompt_id.clone(), text);
+    let drain = matches!(then, QueueEditThen::None);
+    self.handle.queue_edit(prompt_id.clone(), text, drain);
     match then {
         QueueEditThen::None => {}
         QueueEditThen::SendNow => self.handle.queue_send_now(prompt_id),
@@ -543,7 +956,7 @@ CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild -
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/tui/overlays/queue.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/session_ui/input.rs
+git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/tui/overlays/queue.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/session_ui/input.rs
 git commit -m "feat(tui): edit queued rows in place from the composer"
 ```
 
@@ -709,6 +1122,50 @@ fn delete_editing_row_restores_stash() {
     assert_eq!(v.input.buffer(), "old draft");
     assert!(v.editing_queue.is_none());
 }
+
+#[test]
+fn send_now_other_row_keeps_edit_session() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.set_input("old draft");
+    v.overlays.queue.as_mut().expect("pane").selected = 0;
+    let _ = v.handle_crossterm(key('e'));
+    v.set_input("half-edited");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 1;
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::QueueSendNow(ref id)) if id == "b"
+    ));
+    assert_eq!(v.input.buffer(), "half-edited");
+    assert_eq!(
+        v.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
+        Some("a")
+    );
+}
+
+#[test]
+fn delete_other_row_keeps_edit_session() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.set_input("old draft");
+    v.overlays.queue.as_mut().expect("pane").selected = 0;
+    let _ = v.handle_crossterm(key('e'));
+    v.set_input("half-edited");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 1;
+    assert!(matches!(
+        v.handle_crossterm(key('d')),
+        Some(InputEvent::QueueRemove(ref id)) if id == "b"
+    ));
+    assert_eq!(v.input.buffer(), "half-edited");
+    assert_eq!(
+        v.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
+        Some("a")
+    );
+}
 ```
 
 Slash open path is `handle_crossterm(key('/'))` (see `slash_yields_unfocused_queue_and_restores`). Toast assert is `draw` + `buffer_has`, same as other TUI toast tests.
@@ -747,9 +1204,11 @@ Expected: FAIL (second `e` reloads original / clobbers stash).
   }
   ```
   Use the actual `set_queue` parameter name (`queue` / `view`). Do not toast on the running-id branch.
-- Overlay `QueueSendNow` while `editing_queue.prompt_id` matches: in `TuiView` after overlay handle_key, rewrite to `QueueEdit { text: composer, then: SendNow }` and restore stash / clear session (same as save).
-- Composer Ctrl+Enter while editing: if running snapshot is busy (`queued` non-empty with `running_prompt_id` Some, or `steer` path): `QueueEdit { then: Steer }`; if no running, `then: None` (idle save + actor `maybe_start_next`). Empty trim → None.
+- Overlay `QueueSendNow` while `editing_queue.prompt_id` matches: in `TuiView` after overlay handle_key, rewrite to `QueueEdit { text: composer, then: SendNow }` and restore stash / clear session (same as save). `then: SendNow` maps to actor `drain: false`.
+- Overlay `QueueSendNow` of a **different** id while editing: pass through today's `QueueSendNow`; do **not** clear `editing_queue`.
+- Composer Ctrl+Enter while editing: if `self.transcript.running_prompt_id().is_some()` → `QueueEdit { then: Steer }` (`drain: false`); else `then: None` (`drain: true`). Empty trim → None. `seed_two_queued` sets `running_prompt_id: Some("running")`, so `edit_ctrl_enter_steers_when_busy` must see Steer.
 - Overlay `d` / `QueueRemove` of editing id: restore stash, clear `editing_queue` (actor Task 1 already clears hold).
+- Overlay `d` of a **different** id: do **not** clear `editing_queue`.
 
 - [ ] **Step 4: Run tests**
 
@@ -786,6 +1245,14 @@ CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild -
 ```
 
 ```bash
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib send_now_other_row_keeps_edit_session
+```
+
+```bash
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib delete_other_row_keeps_edit_session
+```
+
+```bash
 CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue
 ```
 
@@ -817,8 +1284,11 @@ Only stage files you actually changed.
 | slash/@ Enter not QueueEdit | 3 |
 | leased QueueEdit keep hold | 1 |
 | cannot enqueue while editing | 2 |
-| Send now of editing row: edit then send now | 3 |
+| Send now of editing row: `drain: false` then send now | 1, 3 |
+| Send now / `d` of another row keeps edit session | 3 |
 | `d` of editing row restores stash | 3 |
+| TUI busy via `running_prompt_id()` | 2, 3 |
+| `editing_queue` is `pub(crate)` | 2 |
 | vanish toast vs running-id no toast | 3 |
 | `editing` suffix | 2 |
 | footer stays Unfocused | 2 (no footer change) |

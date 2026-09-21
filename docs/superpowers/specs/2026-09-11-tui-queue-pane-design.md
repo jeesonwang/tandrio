@@ -88,9 +88,9 @@ impl PromptQueueView {
 | `QueueTake { prompt_id }` | 与 Remove 相同，但把 `text` 经事件还给调用方。TUI 的 `e` **不再**发这条；可留给测试或其它入口 |
 | `QueueBeginEdit { prompt_id }` | 记下 `queue_edit_hold`；turn 结束不 `start_next_queued` |
 | `QueueAbortEdit` | 清 hold；不改文案；若无 running 则 `start_next_queued` |
-| `QueueEdit { prompt_id, text }` | 原位改文案与 preview（Skill 只改 `original_input`，`name` 不变）；清 hold；若无 running 则 `start_next_queued`。已 lease：不改、不清 hold、不开一轮。见 `2026-09-21-queue-edit-in-place-design.md` |
+| `QueueEdit { prompt_id, text, drain }` | 原位改文案与 preview（Skill 只改 `original_input`，`name` 不变）；清 hold；仅 `drain && 无 running` 才 `start_next_queued`。已 lease：不改、不清 hold、不开一轮。见 `2026-09-21-queue-edit-in-place-design.md` |
 
-TUI `e`：`QueueBeginEdit` + 编辑会话（行不离开队列）；composer 换成该行全文；已有草稿 stash。Enter `QueueEdit` 原位保存。Esc `QueueAbortEdit` 并还草稿。保存或放弃后若无 running，actor `start_next_queued`。`d`：`QueueRemove`；若删的是正在编辑的那一行则结束会话并还 stash。
+TUI `e`：`QueueBeginEdit` + 编辑会话（行不离开队列）；composer 换成该行全文；已有草稿 stash。Enter `QueueEdit { drain: true }` 原位保存。Esc `QueueAbortEdit` 并还草稿。对正在编辑的那一行 Send now 用 `drain: false`。`d` 正在编辑的那一行：结束会话并还 stash；其它行不结束编辑。
 
 Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` 保存只改 `original_input`，**仍是 Skill**。行尾 DIM 旁注 `skill`；正在编辑时旁注改为 `editing`。
 
