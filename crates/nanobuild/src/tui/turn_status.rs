@@ -258,6 +258,25 @@ impl TurnStatus {
             || self.permission_started_at.is_some()
     }
 
+    pub(crate) fn animation_tick(&self) -> u64 {
+        self.animation_tick
+    }
+
+    pub(crate) fn streaming_reply_active(&self) -> bool {
+        if self.permission_started_at.is_some()
+            || self.cancelling_started_at.is_some()
+            || self.ui_operation.is_some()
+            || self.shell_operation.is_some()
+            || !self.running_tools.is_empty()
+        {
+            return false;
+        }
+        matches!(
+            self.activity.as_ref().map(|a| &a.kind),
+            Some(ActivityKind::Responding)
+        )
+    }
+
     pub(crate) fn advance(&mut self, now: Instant) -> bool {
         if !self.animation_active()
             || now.saturating_duration_since(self.last_animation_frame) < STATUS_ANIMATION_INTERVAL

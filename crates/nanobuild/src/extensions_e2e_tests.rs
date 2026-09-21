@@ -22,7 +22,7 @@ use crate::session_ui::{
     UiOperation,
 };
 use crate::tui::{
-    render_entry, SessionView, SkillSlashEntry, SystemKind, ToolStatus, TranscriptEntry,
+    render_entry, SessionView, SkillSlashEntry, SystemKind, ToastKind, ToolStatus, TranscriptEntry,
     TranscriptModel,
 };
 
@@ -241,7 +241,7 @@ impl SessionView for CaptureView {
     fn set_input(&mut self, _text: &str) {}
     fn set_ui_operation(&mut self, _operation: Option<UiOperation>) {}
     fn set_session_replace_pending(&mut self, _pending: bool) {}
-    fn toast(&mut self, _text: &str, _duration: Duration) {}
+    fn toast(&mut self, _text: &str, _duration: Duration, _kind: ToastKind) {}
     fn set_skill_slash_entries(&mut self, _entries: &[SkillSlashEntry]) {}
 }
 

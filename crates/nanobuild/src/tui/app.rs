@@ -57,11 +57,11 @@ use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches_with,
     token_usage_style, tool_label, AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox,
     LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
-    SystemKind, TerminalColor, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel,
-    WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH, DIFF_DELETE,
-    DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG,
-    INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH,
-    USER_BG, WRITING,
+    SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry,
+    TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND,
+    BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG,
+    DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER,
+    TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -97,6 +97,7 @@ pub(crate) struct InputLayout {
 pub(crate) struct Toast {
     text: String,
     until: Instant,
+    kind: ToastKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,7 +541,11 @@ impl TuiView {
         self.input.reset_mention_index();
         let (files, truncated) = self.list_files_for_mention();
         if truncated && !self.mention_truncation_toasted {
-            self.toast("file list truncated", Duration::from_secs(2));
+            self.toast(
+                "file list truncated",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
             self.mention_truncation_toasted = true;
         }
         self.mention_list = Some(files);
@@ -761,7 +766,7 @@ impl TuiView {
             until: now + ESC_DOUBLE_PRESS_TTL,
         });
         if let Some(hint) = esc_arm_hint(arm) {
-            self.toast(hint, ESC_DOUBLE_PRESS_TTL);
+            self.toast(hint, ESC_DOUBLE_PRESS_TTL, ToastKind::Info);
         }
     }
 
@@ -904,7 +909,11 @@ impl TuiView {
             }
             return match event {
                 Some(InputEvent::ResumeSession(_)) if replace_pending => {
-                    self.toast("session operation in progress", Duration::from_secs(2));
+                    self.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     None
                 }
                 Some(InputEvent::ResumeSession(_)) => {
@@ -912,7 +921,11 @@ impl TuiView {
                     event
                 }
                 Some(InputEvent::DeleteListedSession(_)) if replace_pending => {
-                    self.toast("session operation in progress", Duration::from_secs(2));
+                    self.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                     None
                 }
                 Some(InputEvent::QueueBeginEdit(id)) => {
@@ -1009,7 +1022,11 @@ impl TuiView {
                 None
             }
             KeyCode::Enter if self.replace_pending => {
-                self.toast("session operation in progress", Duration::from_secs(2));
+                self.toast(
+                    "session operation in progress",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
                 None
             }
             KeyCode::Enter => {
@@ -1066,7 +1083,11 @@ impl TuiView {
                 None
             }
             KeyCode::Enter if self.replace_pending => {
-                self.toast("session operation in progress", Duration::from_secs(2));
+                self.toast(
+                    "session operation in progress",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
                 None
             }
             KeyCode::Enter if n > 0 => {
@@ -1651,12 +1672,10 @@ impl TuiView {
             self.auto_compact_threshold_percent,
         );
         let footer_line = paint_footer(&footer, self.bypass, self.accept_edits);
-        let toast_line = self.toast.as_ref().map(|toast| {
-            Line::from(Span::styled(
-                truncate_cols(&toast.text, width),
-                Style::default().fg(rgb(DIM)),
-            ))
-        });
+        let toast_line = self
+            .toast
+            .as_ref()
+            .map(|toast| paint_toast(&truncate_cols(&toast.text, width), toast.kind));
         let cue_visible = screen.cue.height > 0
             && cue_active
             && self.permission.is_none()
@@ -2408,7 +2427,14 @@ impl TuiView {
                             .line_hit(offset.saturating_add(row))
                             .is_some_and(|hit| hit.target == selected && hit.interactive_header)
                     });
-                let rendered = paint_entry_line(line.clone(), width, self.animation_tick, selected);
+                let rendered = paint_entry_line(
+                    line.clone(),
+                    width,
+                    self.animation_tick,
+                    self.turn_status.animation_tick(),
+                    self.turn_status.streaming_reply_active(),
+                    selected,
+                );
                 if selected && !highlighted {
                     highlighted = true;
                     highlight_selected_line(rendered, width)
@@ -2832,7 +2858,11 @@ impl TuiView {
                 self.steer_submit_from_composer()
             }
             KeyCode::Enter if self.replace_pending => {
-                self.toast("session operation in progress", Duration::from_secs(2));
+                self.toast(
+                    "session operation in progress",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
                 None
             }
             KeyCode::Enter => self.submit_composer_or_queue_edit(),
@@ -2889,7 +2919,11 @@ impl TuiView {
             return None;
         }
         if self.replace_pending {
-            self.toast("session operation in progress", Duration::from_secs(2));
+            self.toast(
+                "session operation in progress",
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
             return None;
         }
         if self.editing_queue.is_some() {
@@ -3139,13 +3173,21 @@ impl TuiView {
                         CopyKind::Selection => "Copied selection",
                         CopyKind::AssistantReply => "Copied assistant reply",
                     };
-                    self.toast(text, Duration::from_millis(1500));
+                    self.toast(text, Duration::from_millis(1500), ToastKind::Info);
                 }
                 Err(ClipboardError::Unavailable) => {
-                    self.toast("Clipboard unavailable", Duration::from_secs(2));
+                    self.toast(
+                        "Clipboard unavailable",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                 }
                 Err(ClipboardError::Timeout) => {
-                    self.toast("Clipboard timeout", Duration::from_secs(2));
+                    self.toast(
+                        "Clipboard timeout",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
                 }
             }
         }
@@ -3441,7 +3483,7 @@ impl SessionView for TuiView {
 
     fn apply_event(&mut self, event: &SessionEvent) {
         if let SessionEvent::Notice { text } = event {
-            self.toast(text, Duration::from_secs(2));
+            self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;
         }
         let now = Instant::now();
@@ -3596,6 +3638,7 @@ impl SessionView for TuiView {
                 self.toast(
                     "queued prompt is no longer in the queue",
                     Duration::from_secs(2),
+                    ToastKind::Info,
                 );
             }
         }
@@ -3714,10 +3757,11 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
-    fn toast(&mut self, text: &str, duration: Duration) {
+    fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
         self.toast = Some(Toast {
             text: text.to_string(),
             until: Instant::now() + duration,
+            kind,
         });
         self.dirty = true;
     }
@@ -3768,7 +3812,11 @@ impl SessionView for TuiView {
                 OverlayOpen::Copy { items } => {
                     self.cancel_esc_arm();
                     if items.is_empty() {
-                        self.toast("no assistant reply to copy", Duration::from_secs(2));
+                        self.toast(
+                            "no assistant reply to copy",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
                         self.overlays.close(OverlayKind::Copy);
                         self.focus = Focus::Input;
                         self.dirty = true;
@@ -4275,6 +4323,18 @@ fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static>
     Line::from(spans)
 }
 
+fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {
+    let color = match kind {
+        ToastKind::Info => BRANCH,
+        ToastKind::Danger => FAILED,
+        ToastKind::Permission => WRITING,
+    };
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default().fg(rgb(color)),
+    ))
+}
+
 pub(crate) fn compose_style(
     line: LineStyle,
     span: &SpanStyle,
@@ -4410,7 +4470,9 @@ fn compose_body_style(line: LineStyle, span: &SpanStyle) -> Style {
         | SpanRole::ToolOperator
         | SpanRole::Link
         | SpanRole::Plain
-        | SpanRole::ToolIndicator => {}
+        | SpanRole::ToolIndicator
+        | SpanRole::StreamingCursor
+        | SpanRole::StreamingTail => {}
     }
     if let Some(fg) = span.fg {
         style = style.fg(terminal_color(fg));
@@ -4447,6 +4509,8 @@ fn paint_entry_line(
     line: PaintedLine,
     width: usize,
     animation_tick: u64,
+    status_tick: u64,
+    streaming_reply: bool,
     selected: bool,
 ) -> Line<'static> {
     let frame = line.frame;
@@ -4468,6 +4532,21 @@ fn paint_entry_line(
                 span.text
             };
             let mut style = compose_style(line_style, &span.style, header, selected);
+            if streaming_reply && span.style.role == SpanRole::StreamingCursor {
+                style = style.fg(rgb(FG)).bg(cursor_pulse_bg(status_tick));
+            } else if streaming_reply && span.style.role == SpanRole::StreamingTail {
+                let num = cursor_pulse_intensity(status_tick);
+                let peak = (
+                    blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+                    blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+                    blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+                );
+                style = style.fg(Color::Rgb(
+                    blend_channel(FG.0, peak.0, num, 256),
+                    blend_channel(FG.1, peak.1, num, 256),
+                    blend_channel(FG.2, peak.2, num, 256),
+                ));
+            }
             if running_wave
                 && span.style.role != SpanRole::ToolFailed
                 && matches!(
@@ -4664,6 +4743,31 @@ fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
     let from = u64::from(from);
     let to = u64::from(to);
     ((from * (denominator - numerator) + to * numerator) / denominator) as u8
+}
+
+fn cursor_pulse_intensity(status_tick: u64) -> u64 {
+    let t = (status_tick % 15) as f64 / 15.0;
+    let intensity = 0.5 * (1.0 - (std::f64::consts::PI * 2.0 * t).cos());
+    (intensity * 256.0).round().min(256.0) as u64
+}
+
+fn cursor_pulse_bg(status_tick: u64) -> Color {
+    let num = cursor_pulse_intensity(status_tick);
+    let trough = (
+        blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
+        blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
+        blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
+    );
+    let peak = (
+        blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+        blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+        blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+    );
+    Color::Rgb(
+        blend_channel(trough.0, peak.0, num, 256),
+        blend_channel(trough.1, peak.1, num, 256),
+        blend_channel(trough.2, peak.2, num, 256),
+    )
 }
 
 fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
@@ -4913,7 +5017,7 @@ mod tests {
         };
         let rows = crate::tui::render::render_entry_painted(&entry, 80);
         assert_eq!(rows.len(), 1);
-        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0, true);
+        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0, 0, false, true);
         for (text, color) in [("+6", DIFF_INSERT), ("-1", DIFF_DELETE)] {
             let span = line
                 .spans
@@ -11737,7 +11841,7 @@ mod tests {
             target: None,
             header: Some(bash_status_header(expanded)),
         };
-        let painted = paint_entry_line(line, 8, tick, selected);
+        let painted = paint_entry_line(line, 8, tick, 0, false, selected);
         painted.spans[0].style.fg.expect("diamond fg")
     }
 
@@ -12150,7 +12254,7 @@ mod tests {
             target: None,
             header: None,
         };
-        let painted = paint_entry_line(line, 80, 0, false);
+        let painted = paint_entry_line(line, 80, 0, 0, false, false);
         assert_eq!(
             painted.width(),
             80,
@@ -12650,7 +12754,11 @@ Untracked files:
             v.test_backend()
         );
 
-        v.toast("rewind cannot be stopped", Duration::from_secs(2));
+        v.toast(
+            "rewind cannot be stopped",
+            Duration::from_secs(2),
+            ToastKind::Danger,
+        );
         v.tick(t0);
         assert!(
             (0..v.test_backend().buffer().area().height)
@@ -13000,7 +13108,7 @@ Untracked files:
         v.apply_event(&SessionEvent::TextDelta {
             text: "stream".into(),
         });
-        v.toast("clipboard ping", Duration::from_secs(2));
+        v.toast("clipboard ping", Duration::from_secs(2), ToastKind::Info);
         let _ = v.draw_at(now);
         let cue_y = find_row(&v, NEW_MESSAGES_CUE).expect("cue row");
         let toast_y = find_row(&v, "clipboard ping").expect("toast row");
@@ -15429,7 +15537,7 @@ Untracked files:
         fill_users(&mut wide, 8);
         wide.begin_turn();
         wide.set_permission_ask(Some(("bash", "echo")));
-        wide.toast("clipboard ping", Duration::from_secs(2));
+        wide.toast("clipboard ping", Duration::from_secs(2), ToastKind::Info);
         let now = Instant::now();
         wide.handle_crossterm(key_code(KeyCode::PageUp));
         wide.apply_event(&SessionEvent::TextDelta {
@@ -18292,7 +18400,11 @@ Untracked files:
         v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
             entries: (resume_entries()).to_vec(),
         }));
-        v.toast("session operation in progress", Duration::from_secs(2));
+        v.toast(
+            "session operation in progress",
+            Duration::from_secs(2),
+            ToastKind::Info,
+        );
         v.draw().unwrap();
         assert!(
             buffer_has(&v, "session operation in progress"),
@@ -18884,6 +18996,223 @@ Untracked files:
         wait_clipboard(&mut v, &clipboard, 1).await;
         assert_eq!(clipboard.texts(), vec![value]);
         assert!(v.overlays.status.is_some());
+    }
+
+    #[test]
+    fn paint_toast_info_uses_branch() {
+        let line = paint_toast("Copied selection", ToastKind::Info);
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].content.as_ref(), "Copied selection");
+        assert_fg_only(&line.spans[0], BRANCH);
+    }
+
+    #[test]
+    fn paint_toast_danger_uses_failed() {
+        let line = paint_toast("rewind cannot be stopped", ToastKind::Danger);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], FAILED);
+    }
+
+    #[test]
+    fn paint_toast_always_approve_on_uses_failed() {
+        let line = paint_toast(
+            "\u{26A0} Always-approve ON: all tool actions auto-run",
+            ToastKind::Danger,
+        );
+        assert_fg_only(span_containing(&line, "Always-approve"), FAILED);
+        assert_fg_only(&line.spans[0], FAILED);
+    }
+
+    #[test]
+    fn paint_toast_accept_edits_on_uses_writing() {
+        let line = paint_toast(
+            "\u{26A0} Accept-edits ON: file edits auto-run",
+            ToastKind::Permission,
+        );
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], WRITING);
+    }
+
+    #[test]
+    fn paint_toast_permission_off_uses_branch() {
+        let line = paint_toast("\u{2713} Always-approve: off", ToastKind::Info);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], BRANCH);
+    }
+
+    #[test]
+    fn paint_toast_truncated_keeps_kind() {
+        let line = paint_toast("\u{26A0} Always-appr\u{2026}", ToastKind::Danger);
+        assert_eq!(line.spans.len(), 1);
+        assert_fg_only(&line.spans[0], FAILED);
+        assert_eq!(
+            line.spans[0].content.as_ref(),
+            "\u{26A0} Always-appr\u{2026}"
+        );
+    }
+
+    #[test]
+    fn toast_paints_kind_colors() {
+        let mut v = TuiView::headless_for_test(80, 24);
+
+        v.toast("Copied selection", Duration::from_secs(2), ToastKind::Info);
+        v.draw().unwrap();
+        let y = find_row(&v, "Copied selection").expect("info toast");
+        assert_eq!(fg_of_text(&v, y, "Copied selection"), rgb(BRANCH));
+
+        v.toast(
+            "rewind cannot be stopped",
+            Duration::from_secs(2),
+            ToastKind::Danger,
+        );
+        v.draw().unwrap();
+        let y = find_row(&v, "rewind cannot be stopped").expect("danger toast");
+        assert_eq!(fg_of_text(&v, y, "rewind cannot be stopped"), rgb(FAILED));
+
+        v.toast(
+            "\u{26A0} Accept-edits ON: file edits auto-run",
+            Duration::from_secs(2),
+            ToastKind::Permission,
+        );
+        v.draw().unwrap();
+        let y = find_row(&v, "Accept-edits").expect("permission toast");
+        assert_eq!(fg_of_text(&v, y, "Accept-edits"), rgb(WRITING));
+
+        v.apply_event(&SessionEvent::Notice {
+            text: "skipped binary: bin.dat".into(),
+        });
+        v.draw().unwrap();
+        let y = find_row(&v, "skipped binary: bin.dat").expect("notice toast");
+        assert_eq!(fg_of_text(&v, y, "skipped binary: bin.dat"), rgb(BRANCH));
+
+        v.toast(
+            "\u{26A0} Always-approve ON: all tool actions auto-run",
+            Duration::from_secs(2),
+            ToastKind::Danger,
+        );
+        v.draw().unwrap();
+        let y = find_row(&v, "Always-approve ON").expect("always-approve on");
+        assert_eq!(fg_of_text(&v, y, "Always-approve ON"), rgb(FAILED));
+
+        v.toast(
+            "\u{2713} Always-approve: off",
+            Duration::from_secs(2),
+            ToastKind::Info,
+        );
+        v.draw().unwrap();
+        let y = find_row(&v, "Always-approve: off").expect("always-approve off");
+        assert_eq!(fg_of_text(&v, y, "Always-approve: off"), rgb(BRANCH));
+    }
+
+    fn cursor_cell_after(v: &TuiView, needle: &str) -> (Color, Color) {
+        let y = find_row(v, needle).expect(needle);
+        let buf = v.test_backend().buffer();
+        let mut assembled = String::new();
+        let mut starts = Vec::new();
+        for x in 0..buf.area().width {
+            let symbol = buf[(x, y)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((assembled.len(), x));
+            assembled.push_str(symbol);
+        }
+        let byte_at = assembled.find(needle).expect(needle) + needle.len();
+        let x = starts
+            .iter()
+            .find(|(start, _)| *start == byte_at)
+            .or_else(|| starts.iter().find(|(start, _)| *start >= byte_at))
+            .map(|(_, x)| *x)
+            .expect("column after needle");
+        (buf[(x, y)].fg, buf[(x, y)].bg)
+    }
+
+    #[test]
+    fn streaming_cursor_pulse_peaks_at_half_period() {
+        let trough = (
+            blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
+            blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
+            blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
+        );
+        assert_eq!(cursor_pulse_bg(0), rgb(trough));
+        let peak = (
+            blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+            blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+            blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+        );
+        let at_eight = cursor_pulse_bg(8);
+        let dist_peak = {
+            let Color::Rgb(r, g, b) = at_eight else {
+                panic!("{at_eight:?}")
+            };
+            (r as i32 - peak.0 as i32).abs()
+                + (g as i32 - peak.1 as i32).abs()
+                + (b as i32 - peak.2 as i32).abs()
+        };
+        let dist_trough = {
+            let Color::Rgb(r, g, b) = at_eight else {
+                panic!("{at_eight:?}")
+            };
+            (r as i32 - trough.0 as i32).abs()
+                + (g as i32 - trough.1 as i32).abs()
+                + (b as i32 - trough.2 as i32).abs()
+        };
+        assert!(
+            dist_peak < dist_trough,
+            "tick 8 should sit near the peak: {at_eight:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_cursor_paints_while_responding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta { text: "Hi".into() });
+        v.draw().unwrap();
+        let (fg, bg) = cursor_cell_after(&v, "Hi");
+        assert_eq!(fg, rgb(FG));
+        assert_ne!(bg, Color::Reset);
+        assert_ne!(bg, rgb(BG_RESET.unwrap_or(BACKGROUND)));
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "1".into(),
+            outcome: shell::TurnOutcome::Completed {
+                final_text: "Hi".into(),
+            },
+        });
+        v.draw().unwrap();
+        let (fg, bg) = cursor_cell_after(&v, "Hi");
+        assert_eq!(fg, rgb(FG));
+        assert!(
+            bg == Color::Reset || bg == rgb(BG_RESET.unwrap_or(BACKGROUND)),
+            "caret bg must clear after TurnEnded: {bg:?}"
+        );
+    }
+
+    #[test]
+    fn thought_does_not_paint_streaming_cursor() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "plan".into(),
+        });
+        v.draw().unwrap();
+        assert!(
+            find_row(&v, "Thinking").is_some() || buffer_has(&v, "Thinking"),
+            "thought header should paint\n{}",
+            v.test_backend()
+        );
+        let buf = v.test_backend().buffer();
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                if cell.symbol() == " " {
+                    assert!(
+                        cell.bg == Color::Reset || cell.bg == rgb(BG_RESET.unwrap_or(BACKGROUND)),
+                        "thought must not wash a caret cell at ({x},{y}): {:?}",
+                        cell.bg
+                    );
+                }
+            }
+        }
     }
 
     #[test]

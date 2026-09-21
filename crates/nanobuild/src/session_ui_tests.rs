@@ -14,7 +14,7 @@ use crate::session_ui::{
     PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime,
     SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
 };
-use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind};
+use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
@@ -239,9 +239,9 @@ impl SessionView for RecordingView {
     fn set_session_replace_pending(&mut self, pending: bool) {
         self.inner.set_session_replace_pending(pending);
     }
-    fn toast(&mut self, text: &str, _duration: Duration) {
+    fn toast(&mut self, text: &str, _duration: Duration, kind: ToastKind) {
         self.toasts.lock().expect("toasts").push(text.to_string());
-        self.inner.toast(text, _duration);
+        self.inner.toast(text, _duration, kind);
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         self.inner.set_skill_slash_entries(entries);
@@ -2427,19 +2427,23 @@ async fn slash_permission_modes_notice_uses_always_approve_not_auto_approve() {
     input_tx
         .send(InputEvent::Line("/always-approve".into()))
         .unwrap();
-    wait_for_recorded(&systems, "always-approve on · skip all prompts").await;
+    wait_for_recorded(
+        &systems,
+        "\u{26A0} Always-approve ON: all tool actions auto-run",
+    )
+    .await;
     input_tx
         .send(InputEvent::Line("/always-approve".into()))
         .unwrap();
-    wait_for_recorded(&systems, "always-approve off").await;
+    wait_for_recorded(&systems, "\u{2713} Always-approve: off").await;
     input_tx
         .send(InputEvent::Line("/accept-edits".into()))
         .unwrap();
-    wait_for_recorded(&systems, "accept-edits on · skip file-edit prompts").await;
+    wait_for_recorded(&systems, "\u{26A0} Accept-edits ON: file edits auto-run").await;
     input_tx
         .send(InputEvent::Line("/accept-edits".into()))
         .unwrap();
-    wait_for_recorded(&systems, "accept-edits off").await;
+    wait_for_recorded(&systems, "\u{2713} Accept-edits: off").await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(2), ui)
@@ -2543,11 +2547,15 @@ async fn shift_tab_cycle_notices_land_on_each_mode() {
     let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
 
     input_tx.send(InputEvent::CyclePermission).unwrap();
-    wait_for_recorded(&systems, "accept-edits on · skip file-edit prompts").await;
+    wait_for_recorded(&systems, "\u{26A0} Accept-edits ON: file edits auto-run").await;
     input_tx.send(InputEvent::CyclePermission).unwrap();
-    wait_for_recorded(&systems, "always-approve on · skip all prompts").await;
+    wait_for_recorded(
+        &systems,
+        "\u{26A0} Always-approve ON: all tool actions auto-run",
+    )
+    .await;
     input_tx.send(InputEvent::CyclePermission).unwrap();
-    wait_for_recorded(&systems, "default").await;
+    wait_for_recorded(&systems, "\u{2713} Permission mode: Default").await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(2), ui)

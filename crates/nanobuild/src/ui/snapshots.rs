@@ -90,6 +90,13 @@ pub enum SystemKind {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Danger,
+    Permission,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillSlashEntry {
     pub command: String,

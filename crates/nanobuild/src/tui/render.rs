@@ -15,8 +15,8 @@ use super::transcript::sanitize_user_visible;
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToolStatus, TranscriptEntry,
-    TranscriptModel, WrappedRow, ACCENT_ERROR, TIMESTAMP_COLS, WRITING,
+    ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind, ToolStatus,
+    TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, TIMESTAMP_COLS, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -160,10 +160,10 @@ pub fn permission_label(bypass: bool, accept_edits: bool) -> &'static str {
 
 pub fn permission_toggle_notice(always_approve: bool, on: bool) -> &'static str {
     match (always_approve, on) {
-        (true, true) => "always-approve on · skip all prompts",
-        (true, false) => "always-approve off",
-        (false, true) => "accept-edits on · skip file-edit prompts",
-        (false, false) => "accept-edits off",
+        (true, true) => "\u{26A0} Always-approve ON: all tool actions auto-run",
+        (true, false) => "\u{2713} Always-approve: off",
+        (false, true) => "\u{26A0} Accept-edits ON: file edits auto-run",
+        (false, false) => "\u{2713} Accept-edits: off",
     }
 }
 
@@ -181,7 +181,23 @@ pub fn permission_cycle_notice(bypass: bool, accept_edits: bool) -> &'static str
     match permission_label(bypass, accept_edits) {
         "always-approve" => permission_toggle_notice(true, true),
         "accept-edits" => permission_toggle_notice(false, true),
-        _ => "default",
+        _ => "\u{2713} Permission mode: Default",
+    }
+}
+
+pub fn permission_toggle_kind(always_approve: bool, on: bool) -> ToastKind {
+    match (always_approve, on) {
+        (true, true) => ToastKind::Danger,
+        (false, true) => ToastKind::Permission,
+        (_, false) => ToastKind::Info,
+    }
+}
+
+pub fn permission_cycle_kind(bypass: bool, accept_edits: bool) -> ToastKind {
+    match permission_label(bypass, accept_edits) {
+        "always-approve" => ToastKind::Danger,
+        "accept-edits" => ToastKind::Permission,
+        _ => ToastKind::Info,
     }
 }
 
@@ -275,9 +291,9 @@ pub(crate) fn render_entry_painted_with_members(
 ) -> Vec<PaintedLine> {
     let mut lines = match snapshot {
         TranscriptEntry::User { text, time, .. } => painted_user(text, time.as_deref(), width),
-        TranscriptEntry::Assistant { text, time, .. } => {
-            painted_assistant(text, time.as_deref(), width)
-        }
+        TranscriptEntry::Assistant {
+            text, time, live, ..
+        } => painted_assistant(text, time.as_deref(), width, *live),
         TranscriptEntry::Thought {
             text,
             duration,
@@ -2126,7 +2142,81 @@ fn display_search_line(line: &str, cwd: &Path) -> String {
     line.to_string()
 }
 
-fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
+fn line_content_cols(line: &PaintedLine) -> usize {
+    line.spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+        .sum()
+}
+
+fn streaming_cursor_span() -> PaintedSpan {
+    PaintedSpan {
+        text: " ".into(),
+        style: SpanStyle {
+            role: SpanRole::StreamingCursor,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    }
+}
+
+fn attach_streaming_caret(lines: &mut Vec<PaintedLine>, budget: usize) {
+    if lines.is_empty() {
+        lines.push(painted_line(
+            vec![streaming_cursor_span()],
+            LineStyle::Plain,
+        ));
+        return;
+    }
+    let last = lines.last_mut().unwrap();
+    if line_content_cols(last) < budget {
+        last.spans.push(streaming_cursor_span());
+        return;
+    }
+    split_last_grapheme_as_tail(last);
+}
+
+fn split_last_grapheme_as_tail(line: &mut PaintedLine) {
+    while line.spans.last().is_some_and(|s| s.text.is_empty()) {
+        line.spans.pop();
+    }
+    let Some(span) = line.spans.pop() else {
+        line.spans.push(streaming_cursor_span());
+        return;
+    };
+    let mut graphemes: Vec<&str> = span.text.graphemes(true).collect();
+    let Some(last) = graphemes.pop() else {
+        line.spans.push(streaming_cursor_span());
+        return;
+    };
+    let prefix_len: usize = graphemes.iter().map(|g| g.len()).sum();
+    if !graphemes.is_empty() {
+        let prefix = span.text[..prefix_len].to_string();
+        let prefix_range = span
+            .source_range
+            .as_ref()
+            .map(|r| r.start..r.start + prefix_len as u64);
+        line.spans.push(PaintedSpan {
+            text: prefix,
+            style: span.style,
+            source_range: prefix_range,
+        });
+    }
+    let tail_range = span.source_range.as_ref().map(|r| {
+        let start = r.start + prefix_len as u64;
+        start..r.end
+    });
+    line.spans.push(PaintedSpan {
+        text: last.to_string(),
+        style: SpanStyle {
+            role: SpanRole::StreamingTail,
+            ..span.style
+        },
+        source_range: tail_range,
+    });
+}
+
+fn painted_assistant(text: &str, time: Option<&str>, width: usize, live: bool) -> Vec<PaintedLine> {
     let show_time = width >= 40 && time.is_some(); // paint width, already inset
     let wrap_w = if show_time {
         content_width(width)
@@ -2141,6 +2231,9 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize) -> Vec<Painte
             LineStyle::Plain
         };
         lines.extend(wrap_span_rows(&row.spans, wrap_w, line_style, true));
+    }
+    if live {
+        attach_streaming_caret(&mut lines, wrap_w);
     }
     if show_time {
         if let Some(stamp) = time {
@@ -2742,31 +2835,44 @@ mod tests {
         );
         assert_eq!(
             permission_toggle_notice(true, true),
-            "always-approve on · skip all prompts"
+            "\u{26A0} Always-approve ON: all tool actions auto-run"
         );
-        assert_eq!(permission_toggle_notice(true, false), "always-approve off");
+        assert_eq!(
+            permission_toggle_notice(true, false),
+            "\u{2713} Always-approve: off"
+        );
         assert_eq!(
             permission_toggle_notice(false, true),
-            "accept-edits on · skip file-edit prompts"
+            "\u{26A0} Accept-edits ON: file edits auto-run"
         );
-        assert_eq!(permission_toggle_notice(false, false), "accept-edits off");
+        assert_eq!(
+            permission_toggle_notice(false, false),
+            "\u{2713} Accept-edits: off"
+        );
         assert!(
             !permission_toggle_notice(true, true).contains("auto-approve"),
             "scrollback/toast copy must use always-approve, not auto-approve"
         );
+        assert_eq!(permission_toggle_kind(true, true), ToastKind::Danger);
+        assert_eq!(permission_toggle_kind(false, true), ToastKind::Permission);
+        assert_eq!(permission_toggle_kind(true, false), ToastKind::Info);
         assert_eq!(cycle_permission_mode(false, false), (false, true));
         assert_eq!(cycle_permission_mode(false, true), (true, false));
         assert_eq!(cycle_permission_mode(true, false), (false, false));
         assert_eq!(cycle_permission_mode(true, true), (false, false));
         assert_eq!(
             permission_cycle_notice(false, true),
-            "accept-edits on · skip file-edit prompts"
+            "\u{26A0} Accept-edits ON: file edits auto-run"
         );
         assert_eq!(
             permission_cycle_notice(true, false),
-            "always-approve on · skip all prompts"
+            "\u{26A0} Always-approve ON: all tool actions auto-run"
         );
-        assert_eq!(permission_cycle_notice(false, false), "default");
+        assert_eq!(
+            permission_cycle_notice(false, false),
+            "\u{2713} Permission mode: Default"
+        );
+        assert_eq!(permission_cycle_kind(false, false), ToastKind::Info);
     }
 
     #[test]
@@ -4164,6 +4270,128 @@ diff --git a/script.sql b/script.sql
         );
     }
 
+    fn live_assistant(text: &str) -> TranscriptEntry {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: text.into() },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.entries()[0].clone()
+    }
+
+    fn finished_assistant(text: &str) -> TranscriptEntry {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: text.into() },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "1".into(),
+                outcome: shell::TurnOutcome::Completed {
+                    final_text: text.into(),
+                },
+            },
+            chrono::Local::now(),
+            std::time::Instant::now(),
+        );
+        t.entries()
+            .iter()
+            .find(|e| matches!(e, TranscriptEntry::Assistant { .. }))
+            .expect("assistant")
+            .clone()
+    }
+
+    #[test]
+    fn live_assistant_appends_streaming_cursor_span() {
+        let live = render_entry_painted(&live_assistant("Hi"), 80);
+        let dead = render_entry_painted(&finished_assistant("Hi"), 80);
+        assert_eq!(
+            live.len(),
+            dead.len(),
+            "must not add a PaintedLine: {live:?}"
+        );
+        let last = live.last().expect("line");
+        let cursor_idx = last
+            .spans
+            .iter()
+            .position(|s| s.style.role == SpanRole::StreamingCursor)
+            .expect("cursor span");
+        let span = &last.spans[cursor_idx];
+        assert_eq!(span.text, " ");
+        assert_eq!(span.source_range, None);
+        assert!(
+            last.spans[..cursor_idx]
+                .iter()
+                .any(|s| s.text.contains("Hi")),
+            "cursor after Hi: {:?}",
+            last.spans
+        );
+        let pad = last
+            .spans
+            .get(cursor_idx + 1)
+            .expect("plain pad after cursor");
+        assert_eq!(pad.style.role, SpanRole::Plain);
+        assert!(!pad.text.is_empty());
+        assert!(pad.text.chars().all(|c| c == ' '));
+        assert_eq!(pad.source_range, None);
+    }
+
+    #[test]
+    fn finished_assistant_has_no_streaming_cursor() {
+        let dead = render_entry_painted(&finished_assistant("Hi"), 80);
+        for line in &dead {
+            assert!(
+                line.spans.iter().all(|s| !matches!(
+                    s.style.role,
+                    SpanRole::StreamingCursor | SpanRole::StreamingTail
+                )),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_assistant_full_width_pulses_last_grapheme() {
+        let text = "xxxxxxxxxxxxxxxxxxxx";
+        let width = 20;
+        let live = render_entry_painted(&live_assistant(text), width);
+        let dead = render_entry_painted(&finished_assistant(text), width);
+        assert_eq!(
+            live.len(),
+            dead.len(),
+            "full width must not wrap a caret row"
+        );
+        let last = live.last().expect("line");
+        let span = last.spans.last().expect("tail");
+        assert_eq!(span.text, "x");
+        assert_eq!(span.style.role, SpanRole::StreamingTail);
+        assert!(span.source_range.is_some(), "{span:?}");
+    }
+
+    #[test]
+    fn live_assistant_cursor_leaves_timestamp() {
+        let live = render_entry_painted(&live_assistant("Hi"), 80);
+        assert!(live[0].timestamp.is_some(), "wide paint keeps timestamp");
+        assert!(
+            live[0]
+                .spans
+                .iter()
+                .all(|s| s.style.role != SpanRole::StreamingTail
+                    || s.text != live[0].timestamp.as_deref().unwrap_or("")),
+            "tail must not be the timestamp: {:?}",
+            live[0]
+        );
+        let cursor = live[0]
+            .spans
+            .iter()
+            .find(|s| s.style.role == SpanRole::StreamingCursor)
+            .expect("cursor in content");
+        assert_eq!(cursor.text, " ");
+    }
+
     #[test]
     fn timestamp_padding_does_not_inherit_markdown_style() {
         let mut t = TranscriptModel::default();
@@ -4183,13 +4411,16 @@ diff --git a/script.sql b/script.sql
         let pad = painted[0]
             .spans
             .iter()
-            .find(|s| s.text.chars().all(|c| c == ' ') && !s.text.is_empty());
-        if let Some(pad) = pad {
-            assert!(!pad.style.bold);
-            assert!(!pad.style.italic);
-            assert_eq!(pad.style.role, SpanRole::Plain);
-            assert_eq!(pad.source_range, None);
-        }
+            .find(|s| {
+                s.style.role != SpanRole::StreamingCursor
+                    && s.text.chars().all(|c| c == ' ')
+                    && !s.text.is_empty()
+            })
+            .expect("timestamp pad");
+        assert!(!pad.style.bold);
+        assert!(!pad.style.italic);
+        assert_eq!(pad.style.role, SpanRole::Plain);
+        assert_eq!(pad.source_range, None);
     }
 
     fn task_entry(name: &str, display: ToolDisplayData) -> TranscriptModel {

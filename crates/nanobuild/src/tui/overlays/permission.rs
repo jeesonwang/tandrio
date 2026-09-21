@@ -18,7 +18,7 @@ use crate::tui::text_selection::{
     TextPoint, TextSelection,
 };
 use crate::tui::{tool_label, LineStyle, BRANCH, FG};
-use crate::ui::{InputEvent, SessionView};
+use crate::ui::{InputEvent, SessionView, ToastKind};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PermissionTextSelectionState {
@@ -39,6 +39,7 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
             view,
             "Resize to review command · Esc cancel",
             Duration::from_secs(3),
+            ToastKind::Info,
         );
         return None;
     }
@@ -311,6 +312,7 @@ pub(crate) fn submit_index(view: &mut TuiView, idx: usize) -> Option<InputEvent>
             view,
             "Resize to review command · Esc cancel",
             Duration::from_secs(3),
+            ToastKind::Info,
         );
         return None;
     }

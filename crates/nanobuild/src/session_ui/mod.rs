@@ -15,7 +15,7 @@ use crate::config::{load_model_catalog, ModelCatalogEntry, ModelCatalogLoad};
 #[cfg(test)]
 use crate::extensions_ui::SkillModalGroup;
 #[cfg(test)]
-use crate::tui::SystemKind;
+use crate::tui::{SystemKind, ToastKind};
 #[cfg(test)]
 use mcp::{McpServerInfo, McpServerStatus};
 #[cfg(test)]
@@ -997,9 +997,9 @@ mod tests {
         fn set_session_replace_pending(&mut self, pending: bool) {
             self.inner.set_session_replace_pending(pending);
         }
-        fn toast(&mut self, text: &str, duration: Duration) {
+        fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
             self.toasts.push(text.to_string());
-            self.inner.toast(text, duration);
+            self.inner.toast(text, duration, kind);
         }
         fn overlay(&mut self, cmd: crate::ui::OverlayCommand) -> crate::ui::OverlayAck {
             match cmd {
@@ -1393,26 +1393,30 @@ id = "grok-3"
         super::overlay_build::ephemeral_info(
             &mut hosted,
             crate::tui::permission_toggle_notice(true, true),
+            crate::tui::permission_toggle_kind(true, true),
         );
         super::overlay_build::ephemeral_info(
             &mut hosted,
             crate::tui::permission_toggle_notice(true, false),
+            crate::tui::permission_toggle_kind(true, false),
         );
         super::overlay_build::ephemeral_info(
             &mut hosted,
             crate::tui::permission_toggle_notice(false, true),
+            crate::tui::permission_toggle_kind(false, true),
         );
         super::overlay_build::ephemeral_info(
             &mut hosted,
             crate::tui::permission_toggle_notice(false, false),
+            crate::tui::permission_toggle_kind(false, false),
         );
         assert_eq!(
             hosted.toasts,
             vec![
-                "always-approve on · skip all prompts".to_string(),
-                "always-approve off".to_string(),
-                "accept-edits on · skip file-edit prompts".to_string(),
-                "accept-edits off".to_string(),
+                "\u{26A0} Always-approve ON: all tool actions auto-run".to_string(),
+                "\u{2713} Always-approve: off".to_string(),
+                "\u{26A0} Accept-edits ON: file edits auto-run".to_string(),
+                "\u{2713} Accept-edits: off".to_string(),
             ]
         );
         assert!(
@@ -1433,16 +1437,18 @@ id = "grok-3"
         super::overlay_build::ephemeral_info(
             &mut dump,
             crate::tui::permission_toggle_notice(true, true),
+            crate::tui::permission_toggle_kind(true, true),
         );
         super::overlay_build::ephemeral_info(
             &mut dump,
             crate::tui::permission_toggle_notice(false, false),
+            crate::tui::permission_toggle_kind(false, false),
         );
         assert_eq!(
             dump.systems,
             vec![
-                "always-approve on · skip all prompts".to_string(),
-                "accept-edits off".to_string(),
+                "\u{26A0} Always-approve ON: all tool actions auto-run".to_string(),
+                "\u{2713} Accept-edits: off".to_string(),
             ]
         );
         assert!(dump.toasts.is_empty(), "{:?}", dump.toasts);
