@@ -58,10 +58,10 @@ use super::{
     token_usage_style, tool_label, AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox,
     LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
     SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry,
-    TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BG_RESET, BRANCH,
-    DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED,
-    FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH,
-    USER_BG, WRITING,
+    TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND,
+    BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG,
+    DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER,
+    TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -2426,7 +2426,14 @@ impl TuiView {
                             .line_hit(offset.saturating_add(row))
                             .is_some_and(|hit| hit.target == selected && hit.interactive_header)
                     });
-                let rendered = paint_entry_line(line.clone(), width, self.animation_tick, selected);
+                let rendered = paint_entry_line(
+                    line.clone(),
+                    width,
+                    self.animation_tick,
+                    self.turn_status.animation_tick(),
+                    self.turn_status.streaming_reply_active(),
+                    selected,
+                );
                 if selected && !highlighted {
                     highlighted = true;
                     highlight_selected_line(rendered, width)
@@ -4501,6 +4508,8 @@ fn paint_entry_line(
     line: PaintedLine,
     width: usize,
     animation_tick: u64,
+    status_tick: u64,
+    streaming_reply: bool,
     selected: bool,
 ) -> Line<'static> {
     let frame = line.frame;
@@ -4522,6 +4531,21 @@ fn paint_entry_line(
                 span.text
             };
             let mut style = compose_style(line_style, &span.style, header, selected);
+            if streaming_reply && span.style.role == SpanRole::StreamingCursor {
+                style = style.fg(rgb(FG)).bg(cursor_pulse_bg(status_tick));
+            } else if streaming_reply && span.style.role == SpanRole::StreamingTail {
+                let num = cursor_pulse_intensity(status_tick);
+                let peak = (
+                    blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+                    blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+                    blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+                );
+                style = style.fg(Color::Rgb(
+                    blend_channel(FG.0, peak.0, num, 256),
+                    blend_channel(FG.1, peak.1, num, 256),
+                    blend_channel(FG.2, peak.2, num, 256),
+                ));
+            }
             if running_wave
                 && span.style.role != SpanRole::ToolFailed
                 && matches!(
@@ -4718,6 +4742,31 @@ fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
     let from = u64::from(from);
     let to = u64::from(to);
     ((from * (denominator - numerator) + to * numerator) / denominator) as u8
+}
+
+fn cursor_pulse_intensity(status_tick: u64) -> u64 {
+    let t = (status_tick % 15) as f64 / 15.0;
+    let intensity = 0.5 * (1.0 - (std::f64::consts::PI * 2.0 * t).cos());
+    (intensity * 256.0).round().min(256.0) as u64
+}
+
+fn cursor_pulse_bg(status_tick: u64) -> Color {
+    let num = cursor_pulse_intensity(status_tick);
+    let trough = (
+        blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
+        blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
+        blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
+    );
+    let peak = (
+        blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+        blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+        blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+    );
+    Color::Rgb(
+        blend_channel(trough.0, peak.0, num, 256),
+        blend_channel(trough.1, peak.1, num, 256),
+        blend_channel(trough.2, peak.2, num, 256),
+    )
 }
 
 fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
@@ -4967,7 +5016,7 @@ mod tests {
         };
         let rows = crate::tui::render::render_entry_painted(&entry, 80);
         assert_eq!(rows.len(), 1);
-        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0, true);
+        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0, 0, false, true);
         for (text, color) in [("+6", DIFF_INSERT), ("-1", DIFF_DELETE)] {
             let span = line
                 .spans
@@ -11740,7 +11789,7 @@ mod tests {
             target: None,
             header: Some(bash_status_header(expanded)),
         };
-        let painted = paint_entry_line(line, 8, tick, selected);
+        let painted = paint_entry_line(line, 8, tick, 0, false, selected);
         painted.spans[0].style.fg.expect("diamond fg")
     }
 
@@ -12153,7 +12202,7 @@ mod tests {
             target: None,
             header: None,
         };
-        let painted = paint_entry_line(line, 80, 0, false);
+        let painted = paint_entry_line(line, 80, 0, 0, false, false);
         assert_eq!(
             painted.width(),
             80,
@@ -19001,6 +19050,117 @@ Untracked files:
         v.draw().unwrap();
         let y = find_row(&v, "Always-approve: off").expect("always-approve off");
         assert_eq!(fg_of_text(&v, y, "Always-approve: off"), rgb(BRANCH));
+    }
+
+    fn cursor_cell_after(v: &TuiView, needle: &str) -> (Color, Color) {
+        let y = find_row(v, needle).expect(needle);
+        let buf = v.test_backend().buffer();
+        let mut assembled = String::new();
+        let mut starts = Vec::new();
+        for x in 0..buf.area().width {
+            let symbol = buf[(x, y)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((assembled.len(), x));
+            assembled.push_str(symbol);
+        }
+        let byte_at = assembled.find(needle).expect(needle) + needle.len();
+        let x = starts
+            .iter()
+            .find(|(start, _)| *start == byte_at)
+            .or_else(|| starts.iter().find(|(start, _)| *start >= byte_at))
+            .map(|(_, x)| *x)
+            .expect("column after needle");
+        (buf[(x, y)].fg, buf[(x, y)].bg)
+    }
+
+    #[test]
+    fn streaming_cursor_pulse_peaks_at_half_period() {
+        let trough = (
+            blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
+            blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
+            blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
+        );
+        assert_eq!(cursor_pulse_bg(0), rgb(trough));
+        let peak = (
+            blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+            blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+            blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+        );
+        let at_eight = cursor_pulse_bg(8);
+        let dist_peak = {
+            let Color::Rgb(r, g, b) = at_eight else {
+                panic!("{at_eight:?}")
+            };
+            (r as i32 - peak.0 as i32).abs()
+                + (g as i32 - peak.1 as i32).abs()
+                + (b as i32 - peak.2 as i32).abs()
+        };
+        let dist_trough = {
+            let Color::Rgb(r, g, b) = at_eight else {
+                panic!("{at_eight:?}")
+            };
+            (r as i32 - trough.0 as i32).abs()
+                + (g as i32 - trough.1 as i32).abs()
+                + (b as i32 - trough.2 as i32).abs()
+        };
+        assert!(
+            dist_peak < dist_trough,
+            "tick 8 should sit near the peak: {at_eight:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_cursor_paints_while_responding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TextDelta { text: "Hi".into() });
+        v.draw().unwrap();
+        let (fg, bg) = cursor_cell_after(&v, "Hi");
+        assert_eq!(fg, rgb(FG));
+        assert_ne!(bg, Color::Reset);
+        assert_ne!(bg, rgb(BG_RESET.unwrap_or(BACKGROUND)));
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "1".into(),
+            outcome: shell::TurnOutcome::Completed {
+                final_text: "Hi".into(),
+            },
+        });
+        v.draw().unwrap();
+        let (fg, bg) = cursor_cell_after(&v, "Hi");
+        assert_eq!(fg, rgb(FG));
+        assert!(
+            bg == Color::Reset || bg == rgb(BG_RESET.unwrap_or(BACKGROUND)),
+            "caret bg must clear after TurnEnded: {bg:?}"
+        );
+    }
+
+    #[test]
+    fn thought_does_not_paint_streaming_cursor() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::ReasoningDelta {
+            text: "plan".into(),
+        });
+        v.draw().unwrap();
+        assert!(
+            find_row(&v, "Thinking").is_some() || buffer_has(&v, "Thinking"),
+            "thought header should paint\n{}",
+            v.test_backend()
+        );
+        let buf = v.test_backend().buffer();
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                if cell.symbol() == " " {
+                    assert!(
+                        cell.bg == Color::Reset || cell.bg == rgb(BG_RESET.unwrap_or(BACKGROUND)),
+                        "thought must not wash a caret cell at ({x},{y}): {:?}",
+                        cell.bg
+                    );
+                }
+            }
+        }
     }
 
     #[test]
