@@ -1649,6 +1649,7 @@ impl TuiView {
             self.context_window,
             self.auto_compact_threshold_percent,
         );
+        let footer_line = paint_footer(&footer, self.bypass, self.accept_edits);
         let toast_line = self.toast.as_ref().map(|toast| {
             Line::from(Span::styled(
                 truncate_cols(&toast.text, width),
@@ -2195,9 +2196,7 @@ impl TuiView {
                 }
                 if footer_a.height > 0 {
                     f.render_widget(
-                        Paragraph::new(footer)
-                            .alignment(Alignment::Right)
-                            .style(Style::default().fg(rgb(DIM))),
+                        Paragraph::new(footer_line).alignment(Alignment::Right),
                         footer_a,
                     );
                 }
@@ -18904,6 +18903,30 @@ Untracked files:
         v.set_permission_mode(false, true);
         v.draw().unwrap();
         assert!(buffer_has(&v, "accept-edits"));
+    }
+
+    #[test]
+    fn footer_paints_permission_mode_colors() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_model("instruct_model");
+
+        v.set_permission_mode(true, false);
+        v.draw().unwrap();
+        let y = find_row(&v, "always-approve").expect("always-approve footer");
+        assert_eq!(fg_of_text(&v, y, "always-approve"), rgb(FAILED));
+        assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+
+        v.set_permission_mode(false, true);
+        v.draw().unwrap();
+        let y = find_row(&v, "accept-edits").expect("accept-edits footer");
+        assert_eq!(fg_of_text(&v, y, "accept-edits"), rgb(WRITING));
+        assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+
+        v.set_permission_mode(false, false);
+        v.draw().unwrap();
+        let y = find_row(&v, "instruct_model · default").expect("default footer");
+        assert_eq!(fg_of_text(&v, y, "default"), rgb(DIM));
+        assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
     }
 
     #[test]
