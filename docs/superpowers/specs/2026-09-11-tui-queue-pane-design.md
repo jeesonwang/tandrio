@@ -4,7 +4,8 @@
 状态：待审核  
 范围：查看、编辑、删除、重排排队中的 prompt；Enter 打断当前 turn 立刻发送选中条。  
 参考：Grok 队列窗格（改、删、重排、Send now）；Codex `pending_input_preview`（输入框上方轻量列表）；nanobuild 今日 turn 中 Enter 入队、footer `queued N`、Ctrl+C 取消 turn **并丢掉整队**。  
-姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-copy-status-model-design.md`（叠层）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`（`e` 回输入框的文本可含 `@`）、`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表；取代 8 行 `Queue` 底卡）。
+姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-copy-status-model-design.md`（叠层）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`（`e` 回输入框的文本可含 `@`）、`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表；取代 8 行 `Queue` 底卡）。  
+修订：列表不再画行尾 `skill` 旁注；正文与 `steer` / `steering` / `editing` 着色见 `2026-09-21-tui-queue-list-color-design.md`。Skill 排队项的 `d` / 重排 / Send now / `e` 仍保留 Skill 请求。
 
 ## 1. 目标与非目标
 
