@@ -86,9 +86,11 @@ impl PromptQueueView {
 | `QueueReorder { prompt_id, delta }` | `delta` = ±1，clamp 在队列两端。running 不参与重排 |
 | `QueueSendNow { prompt_id }` | 见 §7 |
 | `QueueTake { prompt_id }` | 与 Remove 相同，但把 `text` 经事件还给调用方。TUI 的 `e` **不再**发这条；可留给测试或其它入口 |
-| `QueueEdit { prompt_id, text }` | 原位改该行文案与 preview；不 Cancelled、不换下标。见 `2026-09-21-queue-edit-in-place-design.md` |
+| `QueueBeginEdit { prompt_id }` | 记下 `queue_edit_hold`；turn 结束不 `start_next_queued` |
+| `QueueAbortEdit` | 清 hold；不改文案；若无 running 则 `start_next_queued` |
+| `QueueEdit { prompt_id, text }` | 原位改文案与 preview；清 hold；若无 running 则 `start_next_queued`。不 Cancelled、不换下标。见 `2026-09-21-queue-edit-in-place-design.md` |
 
-TUI `e`：进入编辑会话（行不离开队列）；composer 换成该行全文；已有草稿 stash。Enter `QueueEdit` 原位保存。Esc 放弃并还草稿。`d`：`QueueRemove`；若删的是正在编辑的那一行则结束会话并还 stash。
+TUI `e`：`QueueBeginEdit` + 编辑会话（行不离开队列）；composer 换成该行全文；已有草稿 stash。Enter `QueueEdit` 原位保存。Esc `QueueAbortEdit` 并还草稿。保存或放弃后若无 running，actor `start_next_queued`。`d`：`QueueRemove`；若删的是正在编辑的那一行则结束会话并还 stash。
 
 Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` 保存只改 `original_input`，**仍是 Skill**。行尾 DIM 旁注 `skill`；正在编辑时旁注改为 `editing`。
 
@@ -133,7 +135,7 @@ Send now 不要求输入框为空。
 - `/queue` 空 toast；有参 InvalidUsage。
 - `j`/`k` 顺序与下一次 turn 的 prompt_id 一致（脚本化 session）。
 - `d` 减少 count；删空则隐藏列表。
-- `e` 填 input 且 count **不变**；input 原先有字时 stash，Esc / 保存后还回；Enter 原位保存。见 `2026-09-21-queue-edit-in-place-design.md`。
+- `e` 填 input 且 count **不变**；input 原先有字时 stash，Esc / 保存后还回；编辑中 turn 结束不开下一轮；Enter 原位保存后若无 running 则开队头。见 `2026-09-21-queue-edit-in-place-design.md`。
 - Send now 在 running 时：running Cancelled，下一条是被选中的 id，第三项仍在队列。
 - Ctrl+C：running + 整队 Cancelled。
 - footer `queued N` 仍只在 N>0 显示。

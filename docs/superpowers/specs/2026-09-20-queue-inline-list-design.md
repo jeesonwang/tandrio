@@ -96,7 +96,7 @@ Steer / Ctrl+Enter 注入条同样走自动显示。
 | Focused 时 Esc | **VisibleUnfocused**（列表仍在）。不武装 rewind / clear |
 | Focused 且选中最后一行再 `↓` | VisibleUnfocused，焦点回 composer |
 | Unfocused 时 Esc | **不**关列表；走今日 composer Esc（clear / rewind 武装） |
-| `e` 编辑 | 行留在原位；全文进 composer；已有草稿 stash。Enter 原位保存（不入队、不开一轮）。Esc 放弃并还草稿。见 `2026-09-21-queue-edit-in-place-design.md` |
+| `e` 编辑 | 行留在原位；全文进 composer；已有草稿 stash。编辑中挡住 drip-feed。Enter 原位保存，Esc 放弃并还草稿；若当时无 running 再 `start_next_queued`。见 `2026-09-21-queue-edit-in-place-design.md` |
 | Send now 成功 | 剩余 → Unfocused；空 → Hidden |
 | Ctrl+C | Hidden（整队丢掉，与今日相同） |
 
@@ -142,7 +142,7 @@ slash、`@`、copy/status/model/rename、权限卡、全屏 modal 打开时：�
 - 再入一条：仍 Unfocused，内部选中新条，无选中底。
 - 空输入 `↑`：聚焦最后一条，出现选中底，hint 消失，footer 含 `Esc back` 不含 `Esc close`；Esc：回到 Unfocused，列表仍在，hint 回来。
 - Unfocused 空 Enter 不是 Send now；Focused 时 Enter 是 Send now。
-- Focused `e`：composer 得到全文；该行仍在原下标；列表 Unfocused；Enter 原位保存。见 `2026-09-21-queue-edit-in-place-design.md`。
+- Focused `e`：composer 得到全文；该行仍在原下标；列表 Unfocused。编辑中 turn 结束不开下一轮；Enter 原位保存后若无 running 则开队头。见 `2026-09-21-queue-edit-in-place-design.md`。
 - 不存在 `⌥ + ↑` / `⇧ + ←` 取回路径；Unfocused 按 `e` 把字母打进 composer。
 - slash 打开时列表不画；关掉 slash 且仍有排队：Unfocused 回来（入队发生在 slash 开着时、当时没有 `Some` 也要 auto-show）。copy/status 打开时同样让出；Queue 不再因为 copy 而走「同一底卡槽互斥关掉」。
 - Help 含 `empty ↑` / unfocus queue；不含 Alt+Up。

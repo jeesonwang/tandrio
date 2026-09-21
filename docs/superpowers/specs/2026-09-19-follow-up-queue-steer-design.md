@@ -17,10 +17,10 @@
 
 | 通道 | 何时进 | 何时出 | transcript |
 | --- | --- | --- | --- |
-| 等待（`inject_target == None`） | 运行中 + Queue 模式 + Enter | 当前 turn **整轮结束** 后 `start_next_queued`（已有） | 该条真正 `start_turn` 时才 `echo_user` |
+| 等待（`inject_target == None`） | 运行中 + Queue 模式 + Enter | 当前 turn **整轮结束** 后 `start_next_queued`（已有）。`queue_edit_hold` 期间跳过，保存或放弃后再开；见 `2026-09-21-queue-edit-in-place-design.md` | 该条真正 `start_turn` 时才 `echo_user` |
 | 注入（`inject_target == Some(current_turn)`） | Steer 模式 Enter，或 Ctrl+Enter / Ctrl+O | 目标 turn 的下一个安全点 | 注入原子写入成功时才 `echo_user` |
 
-空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。
+空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。正在 `e` 编辑排队行时除外：composer Enter 是 `QueueEdit`，不是新的空闲 `Line`。
 
 **组件**
 
