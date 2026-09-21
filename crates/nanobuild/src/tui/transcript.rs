@@ -207,6 +207,7 @@ impl TranscriptModel {
 
     /// Insert a User row only. Does not call `begin_turn` / does not touch `turn_started`.
     pub fn echo_user(&mut self, text: &str, now: DateTime<Local>) {
+        self.finish_assistant();
         let id = self.alloc_id();
         self.push_entry(TranscriptEntry::User {
             id,
@@ -231,6 +232,7 @@ impl TranscriptModel {
             self.bump_revision();
             return;
         }
+        self.finish_assistant();
         let id = self.alloc_id();
         self.push_entry(TranscriptEntry::User {
             id,
@@ -357,6 +359,7 @@ impl TranscriptModel {
     }
 
     pub fn system(&mut self, text: &str, kind: SystemKind) {
+        self.finish_assistant();
         let id = self.alloc_id();
         self.push_entry(TranscriptEntry::System {
             id,
@@ -695,6 +698,7 @@ impl TranscriptModel {
             self.bump_revision();
             return;
         }
+        self.finish_assistant();
         let id = self.alloc_id();
         self.push_entry(TranscriptEntry::Assistant {
             id,
@@ -711,7 +715,6 @@ impl TranscriptModel {
                 if *live {
                     *live = false;
                     finished = true;
-                    break;
                 }
             }
         }
@@ -1731,6 +1734,72 @@ mod tests {
             TranscriptEntry::Thought { live: true, .. } => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn assistant_live_clears_when_user_inserted_mid_stream() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "Hi".into() },
+            now(),
+            tick(),
+        );
+        t.echo_user("steer", now());
+        match &t.entries()[0] {
+            TranscriptEntry::Assistant { live: false, .. } => {}
+            other => panic!("{other:?}"),
+        }
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "more".into(),
+            },
+            now(),
+            tick(),
+        );
+        let live: Vec<_> = t
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Assistant { live: true, .. }))
+            .collect();
+        assert_eq!(live.len(), 1, "{:?}", t.entries());
+        match live[0] {
+            TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "more"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn assistant_live_clears_on_compaction_then_new_delta() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "Hi".into() },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::CompactionCompleted {
+                elapsed: Duration::from_secs(1),
+                before_tokens: 100,
+                after_tokens: 40,
+            },
+            now(),
+            tick(),
+        );
+        match &t.entries()[0] {
+            TranscriptEntry::Assistant { live: false, .. } => {}
+            other => panic!("{other:?}"),
+        }
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "ok".into() },
+            now(),
+            tick(),
+        );
+        let live: Vec<_> = t
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Assistant { live: true, .. }))
+            .collect();
+        assert_eq!(live.len(), 1, "{:?}", t.entries());
     }
 
     #[test]
