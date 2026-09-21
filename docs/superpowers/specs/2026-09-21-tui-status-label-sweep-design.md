@@ -70,8 +70,8 @@
 ```text
 half_width = max(3.0, 0.1 * label_width)
 period     = label_width + 2 * half_width
-t          = (animation_tick % 15) / 15
-pos        = t * period          // tick 0 → 0，中心在左缘
+t          = (animation_tick % 15) as f64 / 15.0   // 实数除法；整数除法会让 t 恒为 0
+pos        = t * period                            // tick 0 → 0，中心在左缘
 ```
 
 `label_width`、每个字的中心都用列宽。字 `i` 的中心 = 该字起始列 + 该字列宽 / 2。

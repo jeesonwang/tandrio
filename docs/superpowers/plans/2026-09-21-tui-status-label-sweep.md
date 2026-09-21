@@ -295,18 +295,17 @@ Every `VisibleLine { ... }` sets `accent` from spec §3. Permission: `accent: BR
 - [ ] **Step 1: Write the failing tests** in the same `mod tests`, reusing Task 1 helpers. Add:
 
 ```rust
+    fn is_right_chrome(span: &Span<'_>) -> bool {
+        span.style.fg == Some(rgb(DIM))
+            && (span.content.contains("Ctrl+C stop")
+                || span.content.contains("⇣")
+                || span.content.as_ref().trim_start().ends_with('s'))
+    }
+
     fn label_spans(line: &Line<'_>) -> &[Span<'_>] {
         let rest = line.spans.get(1..).unwrap_or(&[]);
         match rest.split_last() {
-            Some((last, mid))
-                if last.style.fg == Some(rgb(DIM))
-                    && (last.content.contains("Ctrl+C stop")
-                        || last.content.contains(".0s")
-                        || last.content.contains("m")
-                        || last.content.starts_with(' ')) =>
-            {
-                mid
-            }
+            Some((last, mid)) if is_right_chrome(last) => mid,
             _ => rest,
         }
     }
@@ -319,7 +318,7 @@ Every `VisibleLine { ... }` sets `accent` from spec §3. Permission: `accent: BR
         status.set_activity(ActivityKind::Thinking, t0);
         let line = status.line(t0, 80, None).expect("thinking");
         let spinner = &line.spans[0];
-        assert!(spinner.content.as_ref().contains('⠋') || spinner.content.as_ref().contains('◆'));
+        assert_eq!(spinner.content.as_ref(), "⠋ ");
         assert_eq!(spinner.style.fg, Some(rgb(BRANCH)));
         assert!(spinner.style.add_modifier.contains(Modifier::BOLD));
         let stop = line
@@ -546,7 +545,7 @@ CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild -
 
 Expected: PASS (spinner at `content_x` is still `BRANCH`; this lives in `app.rs`).
 
-If `label_spans` misfires on the thinking line because the pad span is not the last span, fix the helper: skip `spans[0]`, then skip a trailing span only when `fg == rgb(DIM)` **and** its content contains `Ctrl+C stop` or matches `format_elapsed` (`0.0s` / `N.Ns` / `NmNNs`) or is only padding spaces plus those tokens. Do not skip a span whose content is part of `Thinking…`.
+If `label_spans` misfires, keep `is_right_chrome`: trailing span is DIM **and** contains `Ctrl+C stop` / `⇣` / elapsed (`…s`). Do not skip a span whose content is part of `Thinking…`.
 
 - [ ] **Step 5: Commit**
 
