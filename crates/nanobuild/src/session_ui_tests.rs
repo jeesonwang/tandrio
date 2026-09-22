@@ -2538,6 +2538,74 @@ async fn steer_submit_parses_input_instead_of_raw_inject() {
     }
 }
 
+#[tokio::test]
+async fn steer_submit_empty_sends_head_now() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "dummy".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    rt.queue.queued = vec![wait_item("head", "queued text")];
+
+    let mut view = RecordingView::new();
+    view.set_input("");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
+        Ok(SessionCommand::QueueSteer { .. }) => panic!("empty SteerSubmit must not QueueSteer"),
+        Ok(_) => panic!("expected QueueSendNow"),
+        Err(_) => panic!("expected QueueSendNow"),
+    }
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "empty SteerSubmit must not send a second command"
+    );
+
+    view.set_input("   ");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
+        Ok(SessionCommand::QueueSteer { .. }) => {
+            panic!("whitespace SteerSubmit must not QueueSteer")
+        }
+        Ok(_) => panic!("expected QueueSendNow"),
+        Err(_) => panic!("expected QueueSendNow"),
+    }
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "whitespace SteerSubmit must not send a second command"
+    );
+
+    rt.running_key = None;
+    rt.queue.running_prompt_id = Some("running".into());
+    view.set_input("");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
+        Ok(_) => panic!("closed admission must still send the head now"),
+        Err(_) => panic!("closed admission must still send the head now"),
+    }
+
+    rt.queue.running_prompt_id = None;
+    view.set_input("   ");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "idle trim-empty SteerSubmit must not send"
+    );
+}
+
 #[test]
 fn backslash_continues_line() {
     assert_eq!(split_continuation("hello\\"), Some("hello".into()));

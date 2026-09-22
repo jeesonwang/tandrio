@@ -600,6 +600,18 @@ impl SessionActor {
         }
     }
 
+    fn steer_insert_index(&self) -> usize {
+        let len = self.queued.len();
+        let first_plain = self
+            .queued
+            .iter()
+            .position(|row| row.lease_id.is_none() && row.inject_target.is_none());
+        let last_leased = self.queued.iter().rposition(|row| row.lease_id.is_some());
+        first_plain
+            .unwrap_or(len)
+            .max(last_leased.map(|index| index + 1).unwrap_or(0))
+    }
+
     fn enqueue_prompt(
         &mut self,
         prompt_id: String,
@@ -615,13 +627,19 @@ impl SessionActor {
             prompt_id: prompt_id.clone(),
             preview,
         });
-        self.queued.push_back(QueuedPrompt {
+        let prompt = QueuedPrompt {
             prompt_id,
             request,
             respond_to,
             inject_target,
             lease_id: None,
-        });
+        };
+        if prompt.inject_target.is_some() {
+            let index = self.steer_insert_index();
+            self.queued.insert(index, prompt);
+        } else {
+            self.queued.push_back(prompt);
+        }
         self.publish_queue_state();
     }
 

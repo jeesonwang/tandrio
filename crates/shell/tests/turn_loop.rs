@@ -4586,6 +4586,274 @@ async fn assert_terminal_error_downgrades_steer(
 }
 
 #[tokio::test]
+async fn steer_insert_before_first_plain_row() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let _r_rx = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R sample should start");
+    let key = wait_running_key(&mut ev, "R").await;
+
+    let _a_rx = send_prompt(
+        &h,
+        "A",
+        "steer-a",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    let _b_rx = send_prompt(&h, "B", "plain-b", FollowUpRoute::Queue);
+    let _c_rx = send_prompt(&h, "C", "plain-c", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key)
+            && queued.len() == 3
+            && queued[0].prompt_id == "A"
+            && queued[0].inject
+            && queued[1].prompt_id == "B"
+            && !queued[1].inject
+            && queued[2].prompt_id == "C"
+            && !queued[2].inject
+    })
+    .await;
+
+    let _d_rx = send_prompt(
+        &h,
+        "D",
+        "steer-d",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key) && queued.len() == 4
+    })
+    .await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|row| row.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "D", "B", "C"]
+    );
+    assert!(queued[0].inject && !queued[0].leased);
+    assert!(queued[1].inject && !queued[1].leased);
+    assert!(!queued[2].inject && !queued[2].leased);
+    assert!(!queued[3].inject && !queued[3].leased);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn steer_insert_after_leased_row() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let _r_rx = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R sample should start");
+    let key = wait_running_key(&mut ev, "R").await;
+
+    let _b_rx = send_prompt(&h, "B", "plain-b", FollowUpRoute::Queue);
+    let _a_rx = send_prompt(&h, "A", "plain-a", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key)
+            && queued.len() == 2
+            && queued[0].prompt_id == "B"
+            && !queued[0].inject
+            && queued[1].prompt_id == "A"
+            && !queued[1].inject
+    })
+    .await;
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "A".into(),
+        expected_target: key.clone(),
+    });
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2
+            && queued[0].prompt_id == "B"
+            && !queued[0].inject
+            && queued[1].prompt_id == "A"
+            && queued[1].inject
+            && !queued[1].leased
+    })
+    .await;
+    let lease = lease_pending(&h, key.clone())
+        .await
+        .expect("A should lease");
+    assert_eq!(
+        lease
+            .items
+            .iter()
+            .map(|item| item.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A"]
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[1].prompt_id == "A" && queued[1].leased
+    })
+    .await;
+
+    let _d_rx = send_prompt(
+        &h,
+        "D",
+        "steer-d",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key) && queued.len() == 3
+    })
+    .await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|row| row.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["B", "A", "D"]
+    );
+    assert!(!queued[0].inject && !queued[0].leased);
+    assert!(queued[1].inject && queued[1].leased);
+    assert!(queued[2].inject && !queued[2].leased);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn steer_insert_before_plain_among_unleased_inject_rows() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let _r_rx = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R sample should start");
+    let key = wait_running_key(&mut ev, "R").await;
+
+    let _a_rx = send_prompt(
+        &h,
+        "A",
+        "steer-a",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    let _b_rx = send_prompt(&h, "B", "plain-b", FollowUpRoute::Queue);
+    let _c_rx = send_prompt(&h, "C", "plain-c", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 3
+            && queued[0].prompt_id == "A"
+            && queued[1].prompt_id == "B"
+            && queued[2].prompt_id == "C"
+            && !queued[2].inject
+    })
+    .await;
+    h.send(SessionCommand::QueueSteer {
+        prompt_id: "C".into(),
+        expected_target: key.clone(),
+    });
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 3
+            && queued[0].prompt_id == "A"
+            && queued[0].inject
+            && !queued[0].leased
+            && queued[1].prompt_id == "B"
+            && !queued[1].inject
+            && queued[2].prompt_id == "C"
+            && queued[2].inject
+            && !queued[2].leased
+    })
+    .await;
+
+    let _d_rx = send_prompt(
+        &h,
+        "D",
+        "steer-d",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key) && queued.len() == 4
+    })
+    .await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|row| row.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "D", "B", "C"]
+    );
+    assert!(queued[0].inject && !queued[0].leased);
+    assert!(queued[1].inject && !queued[1].leased);
+    assert!(!queued[2].inject && !queued[2].leased);
+    assert!(queued[3].inject && !queued[3].leased);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn steer_insert_skill_prompt_stays_tail_without_inject() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let _r_rx = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R sample should start");
+    let key = wait_running_key(&mut ev, "R").await;
+
+    let _a_rx = send_prompt(
+        &h,
+        "A",
+        "steer-a",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    let _b_rx = send_prompt(&h, "B", "plain-b", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key)
+            && queued.len() == 2
+            && queued[0].prompt_id == "A"
+            && queued[0].inject
+            && queued[1].prompt_id == "B"
+            && !queued[1].inject
+    })
+    .await;
+
+    let (s_tx, _s_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: s_tx,
+    });
+    let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref() == Some(&key) && queued.len() == 3
+    })
+    .await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|row| row.prompt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B", "S"]
+    );
+    assert!(queued[0].inject);
+    assert!(!queued[1].inject);
+    assert_eq!(queued[2].kind, QueuedKind::Skill);
+    assert!(!queued[2].inject);
+    assert!(!queued[2].leased);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn queue_steer_binds_to_running_turn_without_starting() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -4659,8 +4927,8 @@ async fn lease_pending_steers_marks_rows_and_preserves_arrival_order() {
     let _s2_rx = send_prompt(&h, "S2", "steer-2", FollowUpRoute::Queue);
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 4
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S1"
+            && queued[0].prompt_id == "S1"
+            && queued[1].prompt_id == "W"
             && queued[2].prompt_id == "W2"
             && queued[3].prompt_id == "S2"
     })
@@ -4671,9 +4939,9 @@ async fn lease_pending_steers_marks_rows_and_preserves_arrival_order() {
     });
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 4
-            && queued[1].inject
+            && queued[0].inject
             && queued[3].inject
-            && !queued[0].inject
+            && !queued[1].inject
             && !queued[2].inject
     })
     .await;
@@ -4691,7 +4959,7 @@ async fn lease_pending_steers_marks_rows_and_preserves_arrival_order() {
     );
 
     let (_, queued) = wait_queue_snapshot(&mut ev, |_, queued| {
-        queued.len() == 4 && queued[1].leased && queued[3].leased
+        queued.len() == 4 && queued[0].leased && queued[3].leased
     })
     .await;
     assert_eq!(
@@ -4699,10 +4967,10 @@ async fn lease_pending_steers_marks_rows_and_preserves_arrival_order() {
             .iter()
             .map(|row| row.prompt_id.as_str())
             .collect::<Vec<_>>(),
-        ["W", "S1", "W2", "S2"]
+        ["S1", "W", "W2", "S2"]
     );
-    assert!(!queued[0].inject && !queued[0].leased);
-    assert!(queued[1].inject && queued[1].leased);
+    assert!(queued[0].inject && queued[0].leased);
+    assert!(!queued[1].inject && !queued[1].leased);
     assert!(!queued[2].inject && !queued[2].leased);
     assert!(queued[3].inject && queued[3].leased);
     resolve_lease(
@@ -4831,16 +5099,17 @@ async fn send_now_clears_inject_on_remaining_rows() {
     );
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 2
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S"
-            && queued[1].inject
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "W"
+            && !queued[1].inject
     })
     .await;
 
     let lease = lease_pending(&h, a_key.clone())
         .await
         .expect("S should lease");
-    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 2 && queued[1].leased).await;
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 2 && queued[0].leased).await;
 
     h.send(SessionCommand::QueueSendNow {
         prompt_id: "W".into(),
@@ -4922,17 +5191,17 @@ async fn second_send_now_keeps_first_selected_prompt() {
     );
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 3
-            && queued[0].prompt_id == "B"
-            && queued[1].prompt_id == "C"
-            && queued[2].prompt_id == "S"
-            && queued[2].inject
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "B"
+            && queued[2].prompt_id == "C"
     })
     .await;
 
     let lease = lease_pending(&h, a_key.clone())
         .await
         .expect("S should lease");
-    wait_queue_snapshot(&mut ev, |_, queued| queued[2].leased).await;
+    wait_queue_snapshot(&mut ev, |_, queued| queued[0].leased).await;
 
     h.send(SessionCommand::QueueSendNow {
         prompt_id: "B".into(),
@@ -5054,8 +5323,10 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     wait_queue_snapshot(&mut ev, |running, queued| {
         running.as_ref() == Some(&a_key)
             && queued.len() == 2
-            && queued[1].prompt_id == "S"
-            && queued[1].inject
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "B"
+            && !queued[1].inject
     })
     .await;
 
@@ -5073,16 +5344,16 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     );
     timeout(Duration::from_secs(2), started_b.notified())
         .await
-        .expect("B should start as the next ordinary turn");
+        .expect("downgraded S should start as the next ordinary turn");
     let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
-        running.as_ref().is_some_and(|key| key.prompt_id == "B")
+        running.as_ref().is_some_and(|key| key.prompt_id == "S")
             && queued.len() == 1
-            && queued[0].prompt_id == "S"
+            && queued[0].prompt_id == "B"
             && !queued[0].inject
             && !queued[0].leased
     })
     .await;
-    assert_eq!(queued[0].prompt_id, "S");
+    assert_eq!(queued[0].prompt_id, "B");
     assert!(!queued[0].inject);
     assert!(matches!(
         s_rx.try_recv(),
@@ -5090,12 +5361,35 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     ));
     let requests = probe.captured_requests();
     assert!(
+        requests.iter().all(|request| {
+            !request.items.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::User(user)
+                        if user.content == "late-steer" && user.interjection
+                )
+            })
+        }),
+        "S must not be injected into A: {requests:?}"
+    );
+    assert!(
         requests
             .iter()
-            .all(|request| !request_has_text(request, "late-steer")),
-        "S must not be injected into A or B: {requests:?}"
+            .any(|request| request.items.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::User(user)
+                        if user.content == "late-steer" && !user.interjection
+                )
+            })),
+        "downgraded S must sample as its own turn: {requests:?}"
     );
-    assert_steer_absent_from_turn(&probe, "next", "late-steer");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request_has_text(request, "next")),
+        "B must stay queued behind the downgraded steer: {requests:?}"
+    );
     drop(b_rx);
     h.send(SessionCommand::Shutdown);
 }
@@ -5497,13 +5791,13 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
         },
     );
     wait_queue_snapshot(&mut ev, |_, queued| {
-        queued.len() == 2 && queued[0].prompt_id == "W" && queued[1].prompt_id == "S"
+        queued.len() == 2 && queued[0].prompt_id == "S" && queued[1].prompt_id == "W"
     })
     .await;
     let lease = lease_pending(&h, a_key.clone())
         .await
         .expect("S should lease");
-    wait_queue_snapshot(&mut ev, |_, queued| queued[1].leased).await;
+    wait_queue_snapshot(&mut ev, |_, queued| queued[0].leased).await;
 
     h.send(SessionCommand::QueueRemove {
         prompt_id: "S".into(),
@@ -5538,11 +5832,11 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
     let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
         running.as_ref().is_some_and(|key| key.prompt_id == "A")
             && queued.len() == 3
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S"
+            && queued[0].prompt_id == "S"
+            && queued[1].prompt_id == "W"
             && queued[2].prompt_id == "Z"
-            && queued[1].inject
-            && queued[1].leased
+            && queued[0].inject
+            && queued[0].leased
     })
     .await;
     assert_eq!(
@@ -5550,9 +5844,9 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
             .iter()
             .map(|row| row.prompt_id.as_str())
             .collect::<Vec<_>>(),
-        ["W", "S", "Z"]
+        ["S", "W", "Z"]
     );
-    assert!(queued[1].inject && queued[1].leased);
+    assert!(queued[0].inject && queued[0].leased);
     assert!(matches!(
         s_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -6298,9 +6592,10 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
     );
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 2
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S"
-            && queued[1].inject
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "W"
+            && !queued[1].inject
     })
     .await;
     release_a.notify_one();
@@ -6313,9 +6608,9 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
     wait_queue_full(&mut ev, |_, running_key, queued| {
         running_key.is_none()
             && queued.len() == 2
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S"
-            && queued[1].leased
+            && queued[0].prompt_id == "S"
+            && queued[0].leased
+            && queued[1].prompt_id == "W"
     })
     .await;
     resume.notify_one();
@@ -6484,9 +6779,10 @@ async fn send_now_after_batch_commit_before_resolve_keeps_steered_once() {
     );
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 2
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S"
-            && queued[1].inject
+            && queued[0].prompt_id == "S"
+            && queued[0].inject
+            && queued[1].prompt_id == "W"
+            && !queued[1].inject
     })
     .await;
     release_a.notify_one();
@@ -6499,9 +6795,9 @@ async fn send_now_after_batch_commit_before_resolve_keeps_steered_once() {
     wait_queue_full(&mut ev, |_, running_key, queued| {
         running_key.is_none()
             && queued.len() == 2
-            && queued[0].prompt_id == "W"
-            && queued[1].prompt_id == "S"
-            && queued[1].leased
+            && queued[0].prompt_id == "S"
+            && queued[0].leased
+            && queued[1].prompt_id == "W"
     })
     .await;
     resume.notify_one();
@@ -6934,7 +7230,11 @@ async fn quiet_drop_omits_steered_row_and_prompt_sent_after_cancel() {
         },
     );
     wait_queue_snapshot(&mut ev, |_, queued| {
-        queued.len() == 2 && queued[1].prompt_id == "B" && queued[1].inject
+        queued.len() == 2
+            && queued[0].prompt_id == "B"
+            && queued[0].inject
+            && queued[1].prompt_id == "A"
+            && !queued[1].inject
     })
     .await;
     let lease = lease_pending(&h, key.clone())

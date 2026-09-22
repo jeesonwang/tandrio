@@ -2964,6 +2964,11 @@ impl TuiView {
             };
             return self.finish_queue_edit(then);
         }
+        if self.input.buffer().trim().is_empty() {
+            let head = self.running_queue_head();
+            let _ = self.input.submit();
+            return head.map(InputEvent::QueueSendNow);
+        }
         Some(InputEvent::SteerSubmit)
     }
 
@@ -3477,17 +3482,44 @@ impl TuiView {
         })
     }
 
+    fn running_queue_head(&self) -> Option<String> {
+        if self.transcript.running_prompt_id().is_none() || self.queued.is_empty() {
+            return None;
+        }
+        Some(self.queued[0].prompt_id.clone())
+    }
+
     fn submit_composer_or_queue_edit(&mut self) -> Option<InputEvent> {
         if self.editing_queue.is_some() && !self.slash_card_open() && !self.mention_card_open() {
             return self.finish_queue_edit(QueueEditThen::None);
         }
-        let line = self.input.submit().filter(|line| !line.is_empty())?;
+        let head =
+            if self.editing_queue.is_none() && !self.slash_card_open() && !self.mention_card_open()
+            {
+                self.running_queue_head()
+            } else {
+                None
+            };
+        let line = self.input.submit()?;
+        if line.trim().is_empty() {
+            return head.map(InputEvent::QueueSendNow);
+        }
         if is_new_command(&line) {
             self.restore_queue_edit_stash();
             self.editing_queue = None;
         }
         Some(InputEvent::Line(line))
     }
+}
+
+fn newest_queued_index(previous: &[String], queued: &[QueuedPromptView]) -> usize {
+    queued
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, row)| !previous.iter().any(|id| id == &row.prompt_id))
+        .map(|(index, _)| index)
+        .unwrap_or(queued.len().saturating_sub(1))
 }
 
 impl SessionView for TuiView {
@@ -3629,6 +3661,11 @@ impl SessionView for TuiView {
     }
 
     fn set_queue(&mut self, queue: &PromptQueueView) {
+        let previous_ids: Vec<String> = self
+            .queued
+            .iter()
+            .map(|row| row.prompt_id.clone())
+            .collect();
         self.queued = queue.queued.clone();
         let new_len = self.queued.len();
         if new_len == 0 {
@@ -3638,7 +3675,7 @@ impl SessionView for TuiView {
             if let Some(pane) = self.overlays.queue.as_mut() {
                 pane.selected = pane.selected.min(new_len - 1);
                 if new_len > prev_len {
-                    pane.selected = new_len - 1;
+                    pane.selected = newest_queued_index(&previous_ids, &self.queued);
                 }
             }
             self.overlays.queue_prev_len = new_len;
@@ -9512,7 +9549,15 @@ mod tests {
             "must not paint the old card title\n{}",
             v.test_backend()
         );
-        assert!(buffer_has(&v, "Ctrl+Enter steer"), "{}", v.test_backend());
+        assert!(
+            buffer_has(
+                &v,
+                "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc back"
+            ),
+            "{}",
+            v.test_backend()
+        );
+        assert!(!buffer_has(&v, "Ctrl+Enter"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Esc back"), "{}", v.test_backend());
         assert!(!buffer_has(&v, "Esc close"), "{}", v.test_backend());
     }
@@ -9589,15 +9634,153 @@ mod tests {
     }
 
     #[test]
-    fn unfocused_empty_enter_is_not_send_now() {
+    fn empty_enter_send_now_unfocused_sends_head_not_selected() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         assert!(v.input.is_empty());
+        assert!(v
+            .overlays
+            .queue
+            .as_ref()
+            .is_some_and(|pane| !pane.focused && pane.selected == 1));
+        assert!(
+            matches!(
+                v.handle_crossterm(key_enter()),
+                Some(InputEvent::QueueSendNow(ref id)) if id == "a"
+            ),
+            "unfocused empty Enter sends the queue head, not the selected row"
+        );
+        assert!(v
+            .overlays
+            .queue
+            .as_ref()
+            .is_some_and(|pane| !pane.focused && pane.selected == 1));
+    }
+
+    #[test]
+    fn empty_enter_send_now_whitespace_sends_head() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.set_input("   ");
+        assert!(v
+            .overlays
+            .queue
+            .as_ref()
+            .is_some_and(|pane| !pane.focused && pane.selected == 1));
+        assert!(
+            matches!(
+                v.handle_crossterm(key_enter()),
+                Some(InputEvent::QueueSendNow(ref id)) if id == "a"
+            ),
+            "trim-empty composer Enter sends the queue head, not the selected row"
+        );
+    }
+
+    #[test]
+    fn empty_ctrl_enter_send_now_unfocused_sends_head() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Some(InputEvent::QueueSendNow(ref id)) if id == "a"
+        ));
+    }
+
+    #[test]
+    fn empty_ctrl_o_send_now_whitespace_sends_head() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.set_input("   ");
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            Some(InputEvent::QueueSendNow(ref id)) if id == "a"
+        ));
+    }
+
+    #[test]
+    fn empty_ctrl_enter_send_now_idle_is_none() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: None,
+            queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
+        });
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL))
+            .is_none());
+    }
+
+    #[test]
+    fn queue_growth_selects_inserted_row_not_the_old_tail() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![
+                queued_view("a", "alpha"),
+                queued_view("d", "delta"),
+                queued_view("b", "beta"),
+            ],
+        });
+        let pane = v.overlays.queue.as_ref().expect("list stays open");
+        assert_eq!(pane.selected, 1);
+        assert_eq!(v.queued[pane.selected].prompt_id, "d");
+    }
+
+    #[test]
+    fn queue_growth_selects_appended_tail() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![
+                queued_view("a", "alpha"),
+                queued_view("b", "beta"),
+                queued_view("c", "gamma"),
+            ],
+        });
+        assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(2));
+    }
+
+    #[test]
+    fn empty_enter_send_now_idle_is_none() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: None,
+            queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
+        });
+        assert!(v.transcript.running_prompt_id().is_none());
+        assert!(!v.queued.is_empty());
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
         assert!(
             v.handle_crossterm(key_enter()).is_none(),
-            "unfocused empty Enter must not Send now"
+            "idle empty Enter must not Send now"
         );
-        assert!(v.overlays.queue.is_some());
+        v.set_input("   ");
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "idle whitespace Enter must not emit Line"
+        );
+    }
+
+    #[test]
+    fn empty_enter_send_now_while_editing_is_none() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.handle_crossterm(key('e'));
+        v.set_input("");
+        assert!(v.editing_queue.is_some());
+        assert!(v.transcript.running_prompt_id().is_some());
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "empty Enter while editing stays a noop"
+        );
+        assert!(v.editing_queue.is_some());
     }
 
     #[test]
@@ -10025,17 +10208,18 @@ mod tests {
         v.overlays.queue.as_mut().expect("pane").selected = 1;
         let event = v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL));
         assert!(
-            matches!(event, Some(InputEvent::QueueSteer(ref id)) if id == "b"),
-            "queue pane Ctrl+Enter must steer the selected row, not Send now: {event:?}"
+            event.is_none(),
+            "focused queue Ctrl+Enter is a noop, not Send now or Steer: {event:?}"
         );
         assert!(
-            !matches!(event, Some(InputEvent::QueueSendNow(_))),
-            "queue pane Ctrl+Enter must not emit Send now"
+            !matches!(
+                event,
+                Some(InputEvent::QueueSendNow(_) | InputEvent::QueueSteer(_))
+            ),
+            "queue pane Ctrl+Enter must not emit Send now or Steer"
         );
-        assert!(
-            v.overlays.queue.is_some(),
-            "Ctrl+Enter steer must not close the pane like Send now"
-        );
+        let pane = v.overlays.queue.as_ref().expect("pane stays open");
+        assert!(pane.focused, "Ctrl+Enter noop must stay focused");
     }
 
     #[test]
@@ -10044,17 +10228,20 @@ mod tests {
         seed_two_queued(&mut v);
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         v.overlays.queue.as_mut().expect("pane").selected = 1;
+        let event = v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(
-            matches!(
-                v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
-                Some(InputEvent::QueueSteer(ref id)) if id == "b"
+            event.is_none(),
+            "focused queue Ctrl+O is a noop, not Send now or Steer: {event:?}"
+        );
+        assert!(
+            !matches!(
+                event,
+                Some(InputEvent::QueueSendNow(_) | InputEvent::QueueSteer(_))
             ),
-            "queue pane Ctrl+O must steer the selected row"
+            "queue pane Ctrl+O must not emit Send now or Steer"
         );
-        assert!(
-            v.overlays.queue.is_some(),
-            "Ctrl+O steer must keep the pane open"
-        );
+        let pane = v.overlays.queue.as_ref().expect("pane stays open");
+        assert!(pane.focused, "Ctrl+O noop must stay focused");
     }
 
     #[test]

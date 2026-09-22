@@ -27,8 +27,9 @@ pub(crate) fn handle_key(
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
 ) -> Option<InputEvent> {
+    // Ctrl+Enter is KeyCode::Enter; return before the Enter arm so it is not Send now.
     if is_ctrl_enter(&key) || is_ctrl_o(&key) {
-        return steer_selected(state, ctx);
+        return None;
     }
     if overlay_blocks_modified_char(&key) {
         return None;
@@ -88,14 +89,6 @@ fn unlocked_id(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<String> {
     selected_item(state, ctx)
         .filter(|item| !item.leased)
         .map(|item| item.prompt_id.clone())
-}
-
-fn steer_selected(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
-    let item = selected_item(state, ctx)?;
-    if item.leased || item.inject {
-        return None;
-    }
-    Some(InputEvent::QueueSteer(item.prompt_id.clone()))
 }
 
 fn row_detail(item: &QueuedPromptView, editing: bool) -> &'static str {

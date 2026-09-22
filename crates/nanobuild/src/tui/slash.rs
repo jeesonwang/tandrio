@@ -327,9 +327,15 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             "dismiss overlay or unfocus queue; draft arms clear; empty input arms rewind",
         ),
         ("Esc Esc", "rewind or clear draft"),
-        ("Enter", "submit; queue or steer while turn running"),
+        (
+            "Enter",
+            "submit; queue or steer while turn running; empty sends queue head now",
+        ),
         ("empty ↑", "focus queued follow-ups"),
-        ("Ctrl+Enter / Ctrl+O", "steer into current turn"),
+        (
+            "Ctrl+Enter / Ctrl+O",
+            "steer into current turn; empty sends queue head now",
+        ),
         ("Shift+Enter", "newline"),
         ("Tab", "complete slash or @ / focus scrollback"),
         ("Shift+Tab", "cycle default / accept-edits / always-approve"),
@@ -647,6 +653,22 @@ mod tests {
         assert!(commands.iter().any(|row| row.label == "/exit"), "has /exit");
         assert!(!keyboard.iter().any(|row| row.heading));
         assert!(!commands.iter().any(|row| row.heading));
+        let enter = keyboard
+            .iter()
+            .find(|row| row.label == "Enter")
+            .expect("Enter help row");
+        assert_eq!(
+            enter.detail,
+            "submit; queue or steer while turn running; empty sends queue head now"
+        );
+        let ctrl_enter = keyboard
+            .iter()
+            .find(|row| row.label == "Ctrl+Enter / Ctrl+O")
+            .expect("Ctrl+Enter / Ctrl+O help row");
+        assert_eq!(
+            ctrl_enter.detail,
+            "steer into current turn; empty sends queue head now"
+        );
     }
 
     #[test]
@@ -676,7 +698,7 @@ mod tests {
             .find(|row| row.label == "Enter")
             .expect("Enter help row");
         assert_eq!(
-            enter.detail, "submit; queue or steer while turn running",
+            enter.detail, "submit; queue or steer while turn running; empty sends queue head now",
             "Enter must describe queue/steer while running: {}",
             enter.detail
         );
@@ -684,7 +706,10 @@ mod tests {
             .iter()
             .find(|row| row.label == "Ctrl+Enter / Ctrl+O")
             .expect("Ctrl+Enter / Ctrl+O help row");
-        assert_eq!(ctrl_enter.detail, "steer into current turn");
+        assert_eq!(
+            ctrl_enter.detail,
+            "steer into current turn; empty sends queue head now"
+        );
         let tab = rows
             .iter()
             .find(|row| row.label == "Tab")
