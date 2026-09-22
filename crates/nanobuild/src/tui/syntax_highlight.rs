@@ -1,21 +1,24 @@
 use std::ops::Range;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::OnceLock;
 
-use syntect::highlighting::{FontStyle, Highlighter, ThemeSet};
+use syntect::highlighting::{
+    Color, FontStyle, Highlighter, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings,
+};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use super::{MdSpan, SpanRole, SpanStyle, TerminalColor};
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+static THEME: OnceLock<Theme> = OnceLock::new();
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-fn theme_set() -> &'static ThemeSet {
-    THEME_SET.get_or_init(ThemeSet::load_defaults)
+fn syntax_theme() -> &'static Theme {
+    THEME.get_or_init(build_syntax_theme)
 }
 
 #[allow(dead_code)]
@@ -38,15 +41,7 @@ pub fn highlight_file_line(path: impl AsRef<Path>, text: &str) -> Vec<MdSpan> {
 pub fn highlight_file_lines(path: impl AsRef<Path>, lines: &[&str]) -> Vec<Vec<MdSpan>> {
     let syntax_set = syntax_set();
     let syntax = syntax_for_file(syntax_set, path.as_ref());
-    let themes = theme_set();
-    let Some(theme) = themes
-        .themes
-        .get("base16-ocean.dark")
-        .or_else(|| themes.themes.values().next())
-    else {
-        return lines.iter().map(|line| plain_fallback(line)).collect();
-    };
-    let highlighter = Highlighter::new(theme);
+    let highlighter = Highlighter::new(syntax_theme());
     let mut parse_state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut highlighted = Vec::with_capacity(lines.len());
@@ -86,12 +81,7 @@ fn syntax_for_file<'a>(set: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference {
 
 fn highlight_with(syntax: &SyntaxReference, text: &str) -> Option<Vec<MdSpan>> {
     let syntax_set = syntax_set();
-    let themes = theme_set();
-    let theme = themes
-        .themes
-        .get("base16-ocean.dark")
-        .or_else(|| themes.themes.values().next())?;
-    let highlighter = Highlighter::new(theme);
+    let highlighter = Highlighter::new(syntax_theme());
     let mut parse_state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut spans = Vec::new();
@@ -141,16 +131,80 @@ fn highlight_line_with_state(
     Some(spans)
 }
 
+/// Tokyo Night hues. base16-ocean stays near-gray on the dark background.
+fn build_syntax_theme() -> Theme {
+    Theme {
+        name: Some("nanobuild".into()),
+        author: None,
+        settings: ThemeSettings {
+            foreground: Some(theme_rgb(0xC0, 0xCA, 0xF5)),
+            background: Some(theme_rgb(0x03, 0x03, 0x04)),
+            ..ThemeSettings::default()
+        },
+        scopes: vec![
+            theme_rule("comment", 0x56, 0x5F, 0x89, true),
+            theme_rule("string", 0x9E, 0xCE, 0x6A, false),
+            theme_rule(
+                "constant.numeric, constant.language",
+                0xFF,
+                0x9E,
+                0x64,
+                false,
+            ),
+            theme_rule("keyword, storage", 0xBB, 0x9A, 0xF7, false),
+            theme_rule("keyword.operator, punctuation", 0x89, 0xDD, 0xFF, false),
+            theme_rule(
+                "entity.name.function, support.function, variable.function",
+                0x7A,
+                0xA2,
+                0xF7,
+                false,
+            ),
+            theme_rule("support.macro", 0xF7, 0x76, 0x8E, false),
+            // Rust's bundled grammar leaves named types on meta.generic / meta.path.
+            theme_rule(
+                "support.type, support.class, entity.name.type, entity.name.struct, entity.name.class, meta.generic, meta.path",
+                0x2A,
+                0xC3,
+                0xDE,
+                false,
+            ),
+            theme_rule(
+                "variable.other.member, variable.other.property",
+                0x7D,
+                0xCF,
+                0xFF,
+                false,
+            ),
+            theme_rule("variable.parameter", 0xE0, 0xAF, 0x68, false),
+        ],
+    }
+}
+
+fn theme_rule(selector: &str, r: u8, g: u8, b: u8, italic: bool) -> ThemeItem {
+    ThemeItem {
+        scope: ScopeSelectors::from_str(selector)
+            .unwrap_or_else(|err| panic!("syntax theme selector {selector:?}: {err}")),
+        style: StyleModifier {
+            foreground: Some(theme_rgb(r, g, b)),
+            background: None,
+            font_style: italic.then_some(FontStyle::ITALIC),
+        },
+    }
+}
+
+fn theme_rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 0xFF }
+}
+
 fn span_for(text: &str, start: usize, stack: &ScopeStack, highlighter: &Highlighter<'_>) -> MdSpan {
     let role = role_from_stack(stack);
     let syn = highlighter.style_for_stack(stack.as_slice());
     let mut style = SpanStyle {
         role,
+        fg: syntect_color(syn.foreground),
         ..SpanStyle::default()
     };
-    if role == SpanRole::Plain {
-        style.fg = syntect_color(syn.foreground);
-    }
     if syn.font_style.contains(FontStyle::BOLD) {
         style.bold = true;
     }
@@ -507,6 +561,78 @@ mod tests {
         let source = "\"\\é";
         let spans = highlight_bash(source);
         assert_eq!(concat(&spans), source);
+    }
+
+    #[test]
+    fn rust_highlight_keeps_saturated_keyword_type_string_and_operator_colors() {
+        let source = "fn attach(lines: &mut Vec<PaintedLine>, n: usize) {\n    lines.is_empty();\n    LineStyle::Plain;\n    let s = \"hi\";\n}";
+        let spans = highlight_file_lines(Path::new("app.rs"), &source.lines().collect::<Vec<_>>());
+        assert_eq!(
+            spans
+                .iter()
+                .flat_map(|line| line.iter().map(|span| span.text.as_str()))
+                .collect::<String>(),
+            source.replace('\n', "")
+        );
+        let colored = spans
+            .iter()
+            .flatten()
+            .filter_map(|span| match span.style.fg {
+                Some(TerminalColor::Rgb(r, g, b)) => Some((span.text.as_str(), (r, g, b))),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let color_of = |needle: &str| {
+            colored
+                .iter()
+                .find(|(text, _)| *text == needle || text.contains(needle))
+                .map(|(_, color)| *color)
+        };
+        assert_eq!(
+            color_of("fn"),
+            Some((0xBB, 0x9A, 0xF7)),
+            "keyword: {colored:?}"
+        );
+        assert_eq!(
+            color_of("let"),
+            Some((0xBB, 0x9A, 0xF7)),
+            "let: {colored:?}"
+        );
+        assert_eq!(
+            color_of("attach"),
+            Some((0x7A, 0xA2, 0xF7)),
+            "function: {colored:?}"
+        );
+        assert_eq!(
+            color_of("is_empty"),
+            Some((0x7A, 0xA2, 0xF7)),
+            "call: {colored:?}"
+        );
+        assert_eq!(
+            color_of("Vec"),
+            Some((0x2A, 0xC3, 0xDE)),
+            "type: {colored:?}"
+        );
+        assert_eq!(
+            color_of("PaintedLine"),
+            Some((0x2A, 0xC3, 0xDE)),
+            "type arg: {colored:?}"
+        );
+        assert_eq!(
+            color_of("LineStyle"),
+            Some((0x2A, 0xC3, 0xDE)),
+            "path: {colored:?}"
+        );
+        assert_eq!(
+            color_of("&"),
+            Some((0x89, 0xDD, 0xFF)),
+            "operator: {colored:?}"
+        );
+        assert_eq!(
+            color_of("hi"),
+            Some((0x9E, 0xCE, 0x6A)),
+            "string: {colored:?}"
+        );
     }
 
     #[test]

@@ -605,7 +605,7 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             expanded: !*collapsed,
             group: false,
             status_diamond: name == "bash",
-            keep_expanded_bright: name == "load_skill",
+            keep_expanded_bright: name == "load_skill" || name == "search_replace",
         }),
         TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
             expanded: !*collapsed,
@@ -1223,10 +1223,12 @@ fn painted_edit_header(
         ToolStatus::Running => " running",
         ToolStatus::Failed => " failed",
     };
-    // Started displays are placeholders; never claim that zero lines changed
-    // before an edit completes. Create previews do not carry diff counts either.
-    let counts =
-        edit.kind == EditKind::Update && edit.preview.is_none() && status == ToolStatus::Ok;
+    // Diffstat belongs on the collapsed one-liner. An expanded diff already
+    // shows the change, and a create preview has no counts to report.
+    let counts = collapsed
+        && edit.kind == EditKind::Update
+        && edit.preview.is_none()
+        && status == ToolStatus::Ok;
     let added = format!("+{}", edit.additions);
     let deleted = format!("-{}", edit.deletions);
     let prefix_cols = display_cols(&format!("◆ {} ", tool_label(name)));
@@ -2647,10 +2649,7 @@ mod tests {
         }
 
         let expanded = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
-        assert_eq!(
-            painted_text(&expanded[0]),
-            "◆ Edit docs/guide/progress.md +6/-0"
-        );
+        assert_eq!(painted_text(&expanded[0]), "◆ Edit docs/guide/progress.md");
 
         if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
             *collapsed = true;
@@ -2669,7 +2668,8 @@ mod tests {
             .join("\n");
         assert!(!text.contains("legacy"), "{text}");
         assert!(!text.contains("Update  "), "{text}");
-        assert_eq!(text.matches("@@ sample @@").count(), 1);
+        assert!(!text.contains("updated progress.md"), "{text}");
+        assert!(!text.contains("@@"), "{text}");
     }
 
     #[test]

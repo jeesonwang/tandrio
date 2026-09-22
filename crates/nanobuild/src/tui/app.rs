@@ -12180,6 +12180,46 @@ mod tests {
     }
 
     #[test]
+    fn expanded_edit_header_stays_bright_until_collapsed() {
+        let mut edit = TuiView::headless_for_test(100, 24);
+        edit.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            summary: "crates/nanobuild/src/tui/transcript.rs".into(),
+            display: None,
+        });
+        edit.apply_event(&SessionEvent::ToolFinished {
+            call_id: "e1".into(),
+            name: "search_replace".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "crates/nanobuild/src/tui/transcript.rs".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "crates/nanobuild/src/tui/transcript.rs".into(),
+                kind: tools::EditKind::Update,
+                hunks: Vec::new(),
+                additions: 1,
+                deletions: 0,
+                line_count: None,
+                preview: None,
+            })),
+        });
+        edit.draw().expect("draw expanded edit");
+        let y = find_row(&edit, "transcript.rs").expect("expanded path");
+        assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(FG));
+        assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(TOOL_PATH));
+
+        let id = edit.transcript.interactive_ids()[0];
+        edit.transcript.set_collapsed(id, true);
+        edit.draw().expect("draw collapsed edit");
+        let y = find_row(&edit, "transcript.rs").expect("collapsed path");
+        assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(DIM));
+        assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(DIM));
+    }
+
+    #[test]
     fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
         let mut edit = TuiView::headless_for_test(80, 24);
         edit.apply_event(&SessionEvent::ToolStarted {

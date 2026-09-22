@@ -5,7 +5,9 @@ use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplay
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
-use crate::tui::theme::{DIFF_DELETE, DIFF_DELETE_BG, DIFF_INSERT, DIFF_INSERT_BG};
+use crate::tui::theme::{DIFF_DELETE_BG, DIFF_INSERT_BG};
+
+const CONTENT_GAP: &str = "  ";
 use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
 use crate::tui::{MdSpan, SpanRole, SpanStyle, TerminalColor};
 
@@ -27,7 +29,9 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
 }
 
 fn reason_lines(output: &str, has_hunks: bool) -> Vec<ToolLogicalLine> {
-    if output.is_empty() || (has_hunks && looks_like_unified_diff(output)) {
+    if output.is_empty()
+        || (has_hunks && (looks_like_unified_diff(output) || is_edit_status(output)))
+    {
         return Vec::new();
     }
     output
@@ -39,6 +43,15 @@ fn reason_lines(output: &str, has_hunks: bool) -> Vec<ToolLogicalLine> {
             hanging_indent: 0,
         })
         .collect()
+}
+
+/// `updated path` is the tool's status line. The structured diff already names the file.
+fn is_edit_status(text: &str) -> bool {
+    let line = text.trim();
+    let Some((verb, rest)) = line.split_once(' ') else {
+        return false;
+    };
+    matches!(verb, "updated" | "created" | "deleted") && !rest.is_empty() && !line.contains('\n')
 }
 
 fn looks_like_unified_diff(text: &str) -> bool {
@@ -55,14 +68,11 @@ fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
         return lines;
     }
 
-    let (old_width, new_width) = gutter_widths(&display.hunks);
     for (index, hunk) in display.hunks.iter().enumerate() {
         if index > 0 {
-            lines.push(marker_line("…"));
+            lines.push(gap_line(hunk_gap(&display.hunks[index - 1], hunk)));
         }
-        if !hunk.header.is_empty() {
-            lines.push(marker_line(&hunk.header));
-        }
+        let width = gutter_width(hunk);
         // A diff interleaves two versions. Context advances both parsers; a
         // truncation marker starts a fresh segment because text was omitted.
         for segment in hunk
@@ -82,6 +92,10 @@ fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
             let mut old_styles = highlight_file_lines(Path::new(&display.path), &old).into_iter();
             let mut new_styles = highlight_file_lines(Path::new(&display.path), &new).into_iter();
             for line in segment {
+                if line.kind == DiffLineKind::Hunk {
+                    lines.push(marker_line(&line.text));
+                    continue;
+                }
                 let content = match line.kind {
                     DiffLineKind::Delete => old_styles.next(),
                     DiffLineKind::Insert => new_styles.next(),
@@ -92,11 +106,34 @@ fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
                     DiffLineKind::Hunk => None,
                 }
                 .unwrap_or_default();
-                lines.push(hunk_line(line, content, old_width, new_width));
+                lines.push(diff_line(line, content, width));
             }
         }
     }
     lines
+}
+
+/// New-file lines omitted between two hunks. Deletes have no new-file number.
+fn hunk_gap(prev: &DiffHunk, next: &DiffHunk) -> Option<usize> {
+    let anchor = |line: &DiffLine| match line.kind {
+        DiffLineKind::Context | DiffLineKind::Insert => line.new_line,
+        DiffLineKind::Delete | DiffLineKind::Hunk => None,
+    };
+    let prev_last = prev.lines.iter().rev().find_map(anchor)?;
+    let next_first = next.lines.iter().find_map(anchor)?;
+    next_first
+        .checked_sub(prev_last)
+        .and_then(|distance| distance.checked_sub(1))
+        .filter(|n| *n > 0)
+}
+
+fn gap_line(gap: Option<usize>) -> ToolLogicalLine {
+    let text = match gap {
+        Some(1) => "… 1 unchanged line".to_string(),
+        Some(n) => format!("… {n} unchanged lines"),
+        None => "…".to_string(),
+    };
+    marker_line(&text)
 }
 
 fn details_line(display: &EditDisplay) -> ToolLogicalLine {
@@ -128,36 +165,33 @@ fn preview_lines(preview: &str) -> Vec<ToolLogicalLine> {
         .collect()
 }
 
-fn hunk_line(
-    line: &DiffLine,
-    mut content: Vec<MdSpan>,
-    old_width: usize,
-    new_width: usize,
-) -> ToolLogicalLine {
-    if line.kind == DiffLineKind::Hunk {
-        return marker_line(&line.text);
-    }
-    let hanging = old_width + 1 + new_width + 1 + 2;
-    let mut spans = vec![
-        gutter_span(line.old_line, old_width),
-        plain(" "),
-        gutter_span(line.new_line, new_width),
-        plain(" "),
-    ];
-    let mut sign = vec![plain(match line.kind {
-        DiffLineKind::Insert => "+ ",
-        DiffLineKind::Delete => "- ",
-        DiffLineKind::Context | DiffLineKind::Hunk => "  ",
-    })];
-    overlay_diff(&mut sign, line.kind);
-    spans.extend(sign);
+fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLogicalLine {
+    let hanging = width + CONTENT_GAP.len();
+    let number = match line.kind {
+        DiffLineKind::Delete => line.old_line,
+        DiffLineKind::Insert | DiffLineKind::Context => line.new_line.or(line.old_line),
+        DiffLineKind::Hunk => None,
+    };
+    let gutter_role = match line.kind {
+        DiffLineKind::Delete => SpanRole::ToolDiffDelete,
+        DiffLineKind::Insert => SpanRole::ToolDiffInsert,
+        DiffLineKind::Context | DiffLineKind::Hunk => SpanRole::ToolAuxiliary,
+    };
+    let mut spans = vec![gutter_span(number, width, gutter_role), plain(CONTENT_GAP)];
     for span in &mut content {
         span.source_range = None;
     }
     content.retain(|span| !span.text.is_empty());
     if content.is_empty() {
-        content.push(plain(&line.text));
+        let text = if line.text.is_empty() {
+            " "
+        } else {
+            line.text.as_str()
+        };
+        content.push(plain(text));
     }
+    // Background carries the diff. Syntax foreground stays so a markdown
+    // list marker or a keyword does not get repainted as the whole line.
     overlay_diff(&mut content, line.kind);
     spans.extend(content);
     ToolLogicalLine {
@@ -177,27 +211,24 @@ fn marker_line(text: &str) -> ToolLogicalLine {
     }
 }
 
-fn gutter_widths(hunks: &[DiffHunk]) -> (usize, usize) {
-    let mut old_max = 1usize;
-    let mut new_max = 1usize;
-    for hunk in hunks {
-        for line in &hunk.lines {
-            if let Some(n) = line.old_line {
-                old_max = old_max.max(n);
-            }
-            if let Some(n) = line.new_line {
-                new_max = new_max.max(n);
-            }
+fn gutter_width(hunk: &DiffHunk) -> usize {
+    let mut max_line = 1usize;
+    for line in &hunk.lines {
+        if let Some(n) = line.old_line {
+            max_line = max_line.max(n);
+        }
+        if let Some(n) = line.new_line {
+            max_line = max_line.max(n);
         }
     }
-    (digit_width(old_max), digit_width(new_max))
+    digit_width(max_line)
 }
 
 fn digit_width(n: usize) -> usize {
     n.to_string().len()
 }
 
-fn gutter_span(number: Option<usize>, width: usize) -> MdSpan {
+fn gutter_span(number: Option<usize>, width: usize, role: SpanRole) -> MdSpan {
     let text = match number {
         Some(n) => format!("{n:>width$}"),
         None => " ".repeat(width),
@@ -205,11 +236,7 @@ fn gutter_span(number: Option<usize>, width: usize) -> MdSpan {
     MdSpan {
         text,
         style: SpanStyle {
-            role: if number.is_some() {
-                SpanRole::ToolNumber
-            } else {
-                SpanRole::ToolAuxiliary
-            },
+            role,
             ..SpanStyle::default()
         },
         source_range: None,
@@ -217,30 +244,19 @@ fn gutter_span(number: Option<usize>, width: usize) -> MdSpan {
 }
 
 fn overlay_diff(spans: &mut [MdSpan], kind: DiffLineKind) {
-    let Some((role, fg, bg)) = diff_style(kind) else {
+    let Some((role, bg)) = diff_style(kind) else {
         return;
     };
     for span in spans {
         span.style.role = role;
         span.style.bg = Some(bg);
-        // Diff semantics take precedence over syntax foregrounds (Markdown
-        // lists, for example, may otherwise paint an added line red).
-        span.style.fg = Some(fg);
     }
 }
 
-fn diff_style(kind: DiffLineKind) -> Option<(SpanRole, TerminalColor, TerminalColor)> {
+fn diff_style(kind: DiffLineKind) -> Option<(SpanRole, TerminalColor)> {
     match kind {
-        DiffLineKind::Insert => Some((
-            SpanRole::ToolDiffInsert,
-            rgb(DIFF_INSERT),
-            rgb(DIFF_INSERT_BG),
-        )),
-        DiffLineKind::Delete => Some((
-            SpanRole::ToolDiffDelete,
-            rgb(DIFF_DELETE),
-            rgb(DIFF_DELETE_BG),
-        )),
+        DiffLineKind::Insert => Some((SpanRole::ToolDiffInsert, rgb(DIFF_INSERT_BG))),
+        DiffLineKind::Delete => Some((SpanRole::ToolDiffDelete, rgb(DIFF_DELETE_BG))),
         DiffLineKind::Context | DiffLineKind::Hunk => None,
     }
 }
@@ -380,48 +396,73 @@ mod tests {
         assert!(!text.contains("+++ "), "{text}");
     }
 
+    fn row_text(line: &ToolLogicalLine) -> String {
+        line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
     #[test]
-    fn edit_hunk_has_separate_old_and_new_gutters() {
+    fn edit_hunk_uses_one_line_number_and_no_sign() {
         let lines = render_edit(&sample_update_display());
-        assert!(lines.iter().any(|line| {
-            line.spans.iter().any(|span| span.text.contains("1")) && line.hanging_indent > 0
+        let text = lines.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert_eq!(text, "1  old\n1  new");
+        assert!(lines.iter().all(|line| line.hanging_indent == 3));
+        let delete = &lines[0];
+        let insert = &lines[1];
+        assert!(delete.spans.iter().any(|span| {
+            span.text == "1"
+                && span.style.role == SpanRole::ToolDiffDelete
+                && span.style.bg.is_none()
         }));
-        assert!(lines.iter().any(|line| {
-            line.spans.iter().any(|span| {
-                span.style.bg.is_some()
-                    && matches!(span.style.role, SpanRole::ToolDiffInsert | SpanRole::Plain)
-            })
+        assert!(insert.spans.iter().any(|span| {
+            span.text == "1"
+                && span.style.role == SpanRole::ToolDiffInsert
+                && span.style.bg.is_none()
+        }));
+        assert!(insert.spans.iter().any(|span| {
+            span.text == "new"
+                && span.style.role == SpanRole::ToolDiffInsert
+                && span.style.bg == Some(super::rgb(super::DIFF_INSERT_BG))
         }));
     }
 
     #[test]
-    fn edit_hunk_header_does_not_use_diff_roles() {
-        let lines = render_edit(&sample_update_display());
-        let header = &lines[0];
-        assert_eq!(
-            header
-                .spans
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect::<String>(),
-            "@@ -1,1 +1,1 @@"
-        );
-        assert!(header.spans.iter().all(|span| {
-            !matches!(
-                span.style.role,
-                SpanRole::ToolDiffInsert | SpanRole::ToolDiffDelete
-            )
-        }));
-        assert!(lines.iter().any(|line| {
-            line.spans
-                .iter()
-                .any(|span| span.style.role == SpanRole::ToolDiffInsert)
-        }));
-        assert!(lines.iter().any(|line| {
-            line.spans
-                .iter()
-                .any(|span| span.style.role == SpanRole::ToolDiffDelete)
-        }));
+    fn edit_hunk_omits_headers_and_collapses_the_gap() {
+        let mut display = sample_update_display();
+        display.hunks.push(DiffHunk {
+            header: "@@ -20,1 +40,1 @@".into(),
+            lines: vec![DiffLine {
+                old_line: Some(20),
+                new_line: Some(40),
+                kind: DiffLineKind::Context,
+                text: "later".into(),
+            }],
+        });
+        let lines = render_edit(&display);
+        let text = lines.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains("@@"), "{text}");
+        assert!(text.contains("… 38 unchanged lines"), "{text}");
+        assert!(text.contains("40  later"), "{text}");
+    }
+
+    #[test]
+    fn edit_hunk_gap_uses_singular_for_one_line() {
+        let mut display = sample_update_display();
+        display.hunks.push(DiffHunk {
+            header: String::new(),
+            lines: vec![DiffLine {
+                old_line: Some(3),
+                new_line: Some(3),
+                kind: DiffLineKind::Context,
+                text: "next".into(),
+            }],
+        });
+        let text = render_edit(&display)
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("… 1 unchanged line\n"), "{text}");
+        assert!(!text.contains("unchanged lines"), "{text}");
     }
 
     #[test]
@@ -458,28 +499,29 @@ mod tests {
     }
 
     #[test]
-    fn edit_markdown_diff_uses_semantic_colors_and_separate_signs() {
+    fn edit_markdown_diff_keeps_syntax_color_on_the_wash() {
         let mut display = sample_update_display();
         display.path = "progress.md".into();
         for line in &mut display.hunks[0].lines {
             line.text = "- **item** — description".into();
         }
         let lines = render_edit(&display);
-        for (role, sign, color) in [
-            (SpanRole::ToolDiffInsert, "+ ", super::DIFF_INSERT),
-            (SpanRole::ToolDiffDelete, "- ", super::DIFF_DELETE),
-        ] {
+        for role in [SpanRole::ToolDiffInsert, SpanRole::ToolDiffDelete] {
             let row = lines
                 .iter()
-                .find(|line| line.spans.iter().any(|s| s.style.role == role))
+                .find(|line| line.spans.iter().any(|span| span.style.role == role))
                 .unwrap();
-            assert!(row
+            assert_eq!(row_text(row), "1  - **item** — description");
+            let body: Vec<_> = row
                 .spans
                 .iter()
-                .any(|s| s.text == sign && s.style.role == role));
-            for span in row.spans.iter().filter(|s| s.style.role == role) {
-                assert_eq!(span.style.fg, Some(super::rgb(color)), "{span:?}");
-            }
+                .filter(|span| span.text.contains("item"))
+                .collect();
+            assert!(!body.is_empty());
+            assert!(body
+                .iter()
+                .all(|span| span.style.role == role && span.style.bg.is_some()));
+            assert!(body.iter().any(|span| span.style.fg.is_some()));
         }
     }
 }
