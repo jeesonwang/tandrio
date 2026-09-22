@@ -310,7 +310,9 @@ impl SessionRuntime {
                     return None;
                 };
                 if text.trim().is_empty() {
-                    if self.running_key.is_some() {
+                    let turn_running =
+                        self.running_key.is_some() || self.queue.running_prompt_id.is_some();
+                    if turn_running {
                         if let Some(head) = self.queue.queued.first() {
                             self.handle.queue_send_now(head.prompt_id.clone());
                         }

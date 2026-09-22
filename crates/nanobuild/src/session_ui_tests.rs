@@ -2586,6 +2586,24 @@ async fn steer_submit_empty_sends_head_now() {
         cmd_rx.try_recv().is_err(),
         "whitespace SteerSubmit must not send a second command"
     );
+
+    rt.running_key = None;
+    rt.queue.running_prompt_id = Some("running".into());
+    view.set_input("");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
+        Ok(_) => panic!("closed admission must still send the head now"),
+        Err(_) => panic!("closed admission must still send the head now"),
+    }
+
+    rt.queue.running_prompt_id = None;
+    view.set_input("   ");
+    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "idle trim-empty SteerSubmit must not send"
+    );
 }
 
 #[test]
