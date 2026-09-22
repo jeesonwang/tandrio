@@ -22,10 +22,11 @@ pub struct InjectTestPause {
     pub after_lease: Option<Arc<Notify>>,
     pub after_persist: Option<Arc<Notify>>,
     pub after_empty_lease: Option<Arc<Notify>>,
+    pub after_usage: Option<Arc<Notify>>,
     pub resume: Arc<Notify>,
 }
 
-async fn await_inject_pause(
+pub(crate) async fn await_inject_pause(
     ctx: &TurnCtx,
     select: impl Fn(&InjectTestPause) -> Option<Arc<Notify>>,
 ) {

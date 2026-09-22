@@ -5035,6 +5035,7 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
         after_lease: None,
         after_persist: None,
         after_empty_lease: Some(after_empty.clone()),
+        after_usage: None,
         resume: resume.clone(),
     }));
     release_a.notify_one();
@@ -6001,6 +6002,7 @@ async fn inject_persist_failure_preserves_unwritten_in_place() {
         after_lease: None,
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -6195,6 +6197,7 @@ async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
         after_lease: Some(after_lease.clone()),
         after_persist: None,
         after_empty_lease: None,
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -6275,6 +6278,7 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
         after_lease: Some(after_lease.clone()),
         after_persist: None,
         after_empty_lease: None,
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -6379,6 +6383,7 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
         after_lease: None,
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -6459,6 +6464,7 @@ async fn send_now_after_batch_commit_before_resolve_keeps_steered_once() {
         after_lease: None,
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -6590,6 +6596,7 @@ async fn inject_pause_is_session_local() {
         after_lease: Some(after_lease.clone()),
         after_persist: None,
         after_empty_lease: None,
+        after_usage: None,
         resume: resume.clone(),
     }));
 
@@ -7030,6 +7037,7 @@ async fn quiet_drop_submit_while_worker_still_running_restores_text() {
         after_lease: None,
         after_persist: None,
         after_empty_lease: Some(pause_at.clone()),
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7125,6 +7133,7 @@ async fn quiet_drop_second_cancel_clears_cutoff_with_the_episode() {
         after_lease: None,
         after_persist: None,
         after_empty_lease: Some(pause_at.clone()),
+        after_usage: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7188,6 +7197,121 @@ async fn quiet_drop_second_cancel_clears_cutoff_with_the_episode() {
             .unwrap(),
         TurnOutcome::Completed { .. }
     ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn quiet_drop_submit_during_completion_joins_batch() {
+    let started = Arc::new(Notify::new());
+    let after_usage = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let running_rx = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R should start");
+    let _ = wait_running_key(&mut ev, "R").await;
+    let a_rx = send_prompt(&h, "A", "A", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("R") && queued.len() == 1 && queued[0].prompt_id == "A"
+    })
+    .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: None,
+        after_usage: Some(after_usage.clone()),
+        resume: resume.clone(),
+    }));
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), after_usage.notified())
+        .await
+        .expect("completion should pause after usage, with the queue already drained");
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("queued A must be cancelled before the usage pause")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+
+    let late_rx = send_prompt(&h, "L", "late", FollowUpRoute::Queue);
+    resume.notify_one();
+    let batch = timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("quiet ack")
+        .unwrap();
+    assert_eq!(
+        batch,
+        vec![
+            RestoredQueueItem {
+                prompt_id: "A".into(),
+                text: "A".into(),
+            },
+            RestoredQueueItem {
+                prompt_id: "L".into(),
+                text: "late".into(),
+            },
+        ]
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), late_rx)
+            .await
+            .expect("L oneshot")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), running_rx)
+            .await
+            .expect("R oneshot")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+
+    let mut saw_started_l = false;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = ev.recv().await.expect("event channel closed");
+            if let SessionEvent::PromptStarted { prompt_id, .. } = &event {
+                if prompt_id == "L" {
+                    saw_started_l = true;
+                }
+            }
+            if let SessionEvent::PromptQueueState {
+                running_prompt_id,
+                queued,
+                ..
+            } = &event
+            {
+                if running_prompt_id.is_none() && queued.is_empty() {
+                    assert!(
+                        queued.iter().all(|row| row.prompt_id != "L"),
+                        "L must not be queued"
+                    );
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("queue should be idle after the quiet ack");
+    while let Ok(event) = ev.try_recv() {
+        if let SessionEvent::PromptStarted { prompt_id, .. } = event {
+            if prompt_id == "L" {
+                saw_started_l = true;
+            }
+        }
+    }
+    assert!(!saw_started_l, "L must not start");
+    h.set_inject_test_pause(None);
     h.send(SessionCommand::Shutdown);
 }
 
