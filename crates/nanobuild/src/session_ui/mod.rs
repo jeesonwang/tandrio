@@ -37,6 +37,7 @@ mod commands;
 mod event_loop;
 mod input;
 mod overlay_build;
+mod restore;
 mod runtime;
 mod session_ops;
 
