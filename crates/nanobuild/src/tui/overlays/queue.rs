@@ -5,9 +5,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::tui::card::{plain_selection_row_with_detail, MAX_BODY_ROWS};
-use crate::tui::{DIM, FG, SLASH_SEL};
+use crate::tui::{DIM, FG, SLASH_SEL, WRITING};
 use crate::ui::InputEvent;
-use shell::{QueuedKind, QueuedPromptView};
+use shell::QueuedPromptView;
 
 pub(crate) const LIST_TITLE: &str = "Queued follow-up inputs";
 pub(crate) const LIST_HINT: &str = "↑ to review";
@@ -105,8 +105,6 @@ fn row_detail(item: &QueuedPromptView, editing: bool) -> &'static str {
         "steering"
     } else if item.inject {
         "steer"
-    } else if item.kind == QueuedKind::Skill {
-        "skill"
     } else {
         ""
     }
@@ -157,10 +155,11 @@ pub(crate) fn render_list(
             plain_selection_row_with_detail(&item.preview, detail, inner_w, !detail.is_empty());
         let mut spans = vec![Span::styled(prefix, Style::default().fg(rgb(DIM)))];
         for (i, span) in body.spans.into_iter().enumerate() {
-            let mut style = Style::default().fg(rgb(DIM));
-            if i == 0 {
-                style = style.add_modifier(Modifier::ITALIC);
-            }
+            let style = if i == 0 {
+                Style::default().fg(rgb(FG)).add_modifier(Modifier::ITALIC)
+            } else {
+                Style::default().fg(rgb(WRITING))
+            };
             spans.push(Span::styled(span.content, style));
         }
         let mut line = Line::from(spans);
@@ -188,6 +187,7 @@ pub(crate) fn render_list(
 mod tests {
     use super::{handle_key, list_height, render_list, QueueState};
     use crate::tui::overlays::OverlayCtx;
+    use crate::tui::{DIM, FG, SLASH_SEL, WRITING};
     use crate::ui::InputEvent;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::style::Modifier;
@@ -300,12 +300,16 @@ mod tests {
         leased.leased = true;
         leased.inject = true;
         leased.kind = QueuedKind::Skill;
-        let text = line_text(&render_list(&[leased], 40, false, 0, 0, 8, None)[1]);
+        let line = &render_list(&[leased], 40, false, 0, 0, 8, None)[1];
+        let text = line_text(line);
         assert!(
             text.contains("steering"),
             "leased rows must badge steering: {text}"
         );
-        assert!(!text.contains("skill"), "leased wins over skill: {text}");
+        assert!(
+            !line.spans.iter().any(|span| span.content.trim() == "skill"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -313,15 +317,19 @@ mod tests {
         let mut inject = item("a", "alpha");
         inject.inject = true;
         inject.kind = QueuedKind::Skill;
-        let text = line_text(&render_list(&[inject], 40, false, 0, 0, 8, None)[1]);
+        let line = &render_list(&[inject], 40, false, 0, 0, 8, None)[1];
+        let text = line_text(line);
         assert!(
             text.contains("steer"),
             "inject rows must badge steer: {text}"
         );
-        assert!(!text.contains("skill"), "inject wins over skill: {text}");
         assert!(
             !text.contains("steering"),
             "unleased inject is steer, not steering: {text}"
+        );
+        assert!(
+            !line.spans.iter().any(|span| span.content.trim() == "skill"),
+            "{text}"
         );
     }
 
@@ -339,6 +347,159 @@ mod tests {
                 .any(|span| span.content.trim() == "skill"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn render_list_preview_uses_fg_italic() {
+        let lines = render_list(&[item("a", "继续")], 40, false, 0, 0, 8, None);
+        let row = &lines[1];
+        let prefix = row
+            .spans
+            .iter()
+            .find(|span| span.content.contains('↳'))
+            .expect("prefix");
+        assert_eq!(prefix.style.fg, Some(rgb(DIM)));
+        assert!(!prefix.style.add_modifier.contains(Modifier::ITALIC));
+        let preview = row
+            .spans
+            .iter()
+            .find(|span| span.content.contains("继续"))
+            .expect("preview");
+        assert_eq!(preview.style.fg, Some(rgb(FG)));
+        assert!(preview.style.add_modifier.contains(Modifier::ITALIC));
+        let hint = lines.last().expect("hint");
+        assert_eq!(line_text(hint).trim(), "↑ to review");
+        assert_eq!(hint.spans[0].style.fg, Some(rgb(DIM)));
+        assert!(!hint.spans[0].style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn render_list_steer_suffix_uses_writing() {
+        let mut steer = item("s", "继续");
+        steer.inject = true;
+        let row = &render_list(&[steer], 40, false, 0, 0, 8, None)[1];
+        let text = line_text(row);
+        assert!(
+            text.contains("继续 steer"),
+            "suffix stays one space after the preview, not right-aligned: {text}"
+        );
+        let preview = row
+            .spans
+            .iter()
+            .find(|span| span.content.contains("继续"))
+            .expect("preview");
+        assert_eq!(preview.style.fg, Some(rgb(FG)));
+        assert!(preview.style.add_modifier.contains(Modifier::ITALIC));
+        let badge = row
+            .spans
+            .iter()
+            .find(|span| span.content.trim() == "steer")
+            .expect("steer");
+        assert_eq!(badge.style.fg, Some(rgb(WRITING)));
+        assert!(!badge.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn render_list_steering_and_editing_use_writing() {
+        let mut leased = item("l", "夏季");
+        leased.leased = true;
+        leased.inject = true;
+        let leased_row = &render_list(&[leased], 40, false, 0, 0, 8, None)[1];
+        let steering = leased_row
+            .spans
+            .iter()
+            .find(|span| span.content.trim() == "steering")
+            .expect("steering");
+        assert_eq!(steering.style.fg, Some(rgb(WRITING)));
+        assert!(!steering.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(
+            !leased_row
+                .spans
+                .iter()
+                .any(|span| span.content.trim() == "steer"),
+            "leased wins over inject"
+        );
+
+        let mut editing = item("e", "记");
+        editing.leased = true;
+        editing.inject = true;
+        let editing_row = &render_list(&[editing], 40, false, 0, 0, 8, Some("e"))[1];
+        let badge = editing_row
+            .spans
+            .iter()
+            .find(|span| span.content.trim() == "editing")
+            .expect("editing");
+        assert_eq!(badge.style.fg, Some(rgb(WRITING)));
+        assert!(!badge.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(
+            !editing_row.spans.iter().any(|span| {
+                let trimmed = span.content.trim();
+                trimmed == "steering" || trimmed == "steer"
+            }),
+            "editing covers lease and inject"
+        );
+    }
+
+    #[test]
+    fn render_list_skill_kind_has_no_skill_suffix() {
+        let mut skill = item("s", "/skill review");
+        skill.kind = QueuedKind::Skill;
+        let row = &render_list(&[skill], 40, false, 0, 0, 8, None)[1];
+        let text = line_text(row);
+        assert!(text.contains("/skill review"), "{text}");
+        assert!(
+            !row.spans.iter().any(|span| span.content.trim() == "skill"),
+            "{text}"
+        );
+        let body: Vec<_> = row
+            .spans
+            .iter()
+            .filter(|span| !span.content.contains('↳'))
+            .collect();
+        assert_eq!(body.len(), 1, "only the preview body span: {text}");
+        assert!(body[0].content.contains("/skill review"));
+    }
+
+    #[test]
+    fn render_list_focused_selected_keeps_fg_on_slash_sel() {
+        let row = &render_list(&[item("a", "继续")], 40, true, 0, 0, 8, None)[1];
+        let preview = row
+            .spans
+            .iter()
+            .find(|span| span.content.contains("继续"))
+            .expect("preview");
+        assert_eq!(preview.style.fg, Some(rgb(FG)));
+        assert!(preview.style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(preview.style.bg, Some(rgb(SLASH_SEL)));
+
+        // §4: the SLASH_SEL pass must not rebuild styles. Prefix stays DIM, suffix stays WRITING.
+        let mut steer = item("s", "继续");
+        steer.inject = true;
+        let selected = &render_list(&[steer], 40, true, 0, 0, 8, None)[1];
+        let prefix = selected
+            .spans
+            .iter()
+            .find(|span| span.content.contains('↳'))
+            .expect("prefix");
+        assert_eq!(prefix.style.fg, Some(rgb(DIM)));
+        assert!(!prefix.style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(prefix.style.bg, Some(rgb(SLASH_SEL)));
+        let body = selected
+            .spans
+            .iter()
+            .find(|span| span.content.contains("继续"))
+            .expect("preview");
+        assert_eq!(body.style.fg, Some(rgb(FG)));
+        assert!(body.style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(body.style.bg, Some(rgb(SLASH_SEL)));
+        let badge = selected
+            .spans
+            .iter()
+            .find(|span| span.content.trim() == "steer")
+            .expect("steer");
+        assert_eq!(badge.style.fg, Some(rgb(WRITING)));
+        assert!(!badge.style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(badge.style.bg, Some(rgb(SLASH_SEL)));
     }
 
     #[test]
