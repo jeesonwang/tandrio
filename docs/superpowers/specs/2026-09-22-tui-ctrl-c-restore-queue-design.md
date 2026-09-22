@@ -38,7 +38,7 @@ Ctrl+C 停掉当前这一轮之后，排队的句子回到输入框，等用户�
 | 提交 | 只 `set_input`，不 `take_input`、不 `send_prompt` | 等用户按 Enter |
 | 普通 Ctrl+C 的队列 | 静默丢掉 | oneshot `Cancelled`，清 `queue_edit_hold`；不发 `SkillInvocationUpdated` |
 | 手动 compact / 退出 | 仍是今日 `fail_queue` | 那些路径本来就要丢，且不把队列拼进输入框。compact 时若正在编辑，先恢复 stash |
-| 等待拼回结果时继续打字 | 不覆盖已经改过的正文 | 结果晚到时不能把用户新打的字或刚提交的草稿抹掉 |
+| 等待拼回结果时继续打字 | 保留已经改过的正文，再接上其它取回行；正在编辑时再接一次 stash | 结果晚到时不能盖掉新文字，也不能把被换下来的原草稿弄丢 |
 | 权限卡 `n` | 不改 | `Deny` 结束回合后仍走 `Finish`，可能 drip-feed。本文只改 Ctrl+C |
 | 第二次 Ctrl+C（ack 未到） | 仍退出码 1 | 沿用今日；拼回的草稿随进程退出丢掉 |
 
@@ -55,9 +55,10 @@ Ctrl+C 停掉当前这一轮之后，排队的句子回到输入框，等用户�
 
 - 这行就是当时正在编辑的那一行，且 `S0` 去空白后非空：用 `S0`。否则用交回的全文。
 - 正在编辑的那一行若没有被交回（已经 `Steered`）：不要把 `S0` 当成队列段。
-- 被 `e` 换下来的 stash 不算队列行。这行被交回时，stash 接在队列各段后面；没有 stash 则到队列段结束。这行没有被交回时，若 `S0` 仍在输入框里，用 stash 换掉它（没有 stash 就清空这一段未保存编辑）。
-- 没在编辑时，按下时的草稿 `S0` 接在队列段后面。
-- actor 交回的批次为空、也没有需要换回的 stash：不要 `set_input`。正在跑的 turn 配上已有草稿时，草稿、光标和 mention chip 都保持原样。
+- 被 `e` 换下来的 stash 不算队列行。输入框仍等于 `S0` 时：这行被交回，stash 接在队列各段后面；没有 stash 则到队列段结束。这行没有被交回，用 stash 换掉 `S0`（没有 stash 就清空这一段未保存编辑）。
+- 没在编辑、输入框仍等于 `S0` 时，按下时的草稿 `S0` 接在队列段后面。
+- 按下之后输入框已经不是 `S0`（继续打过字，或已经按 Enter）：不替换当前正文。交回批次里不是正在编辑的那一行，按顺序接在当前正文后面。正在编辑的那一行不接，当前正文已经是它的未保存修改。若当时有 stash，再接在这些行后面，只接一次。同一 `prompt_id` 只出现一次。stash 和队列行各算一段，不因为文字相同就并成一段。
+- actor 交回的批次为空、也没有需要换回或追加的 stash：不要 `set_input`。正在跑的 turn 配上已有草稿时，草稿、光标和 mention chip 都保持原样。
 
 例：队列 `继续`、`/skill review`，草稿 `等等`。结果：
 
@@ -75,6 +76,14 @@ d
 等等
 ```
 
+例：正在编辑，按下时输入框是 `A2`，stash 是 `D`，交回前改成 `A3`。交回 A、B。结果：
+
+```text
+A3
+B
+D
+```
+
 `set_input` 之后焦点在输入框，光标在末尾。`@` 仍是正文里的字符，不在这次重建 mention chip。
 
 ## 4. 命令
@@ -89,7 +98,11 @@ d
 | `/exit`、`/new`、Delete、无头 interrupt | `true` | `false` | 不动 | 沿用今日 |
 | Send now | 仍是 `QueueSendNow` | — | 不动 | — |
 
-`quiet_drop: true` 的丢队发生在活动 lease 结算之后。没有活动 lease 时立刻做。结算时已经持久化的行先按今日变成 `Steered` 并离开队列，不进入交回批次。然后清 `queue_edit_hold`，把剩下的 `queued` 排空，每条 oneshot 送 `TurnOutcome::Cancelled`，发布空的队列状态，**不**发送 `SkillInvocationUpdated`。回复把这批实际丢掉的条目按当时顺序交回，每条是 `prompt_id` 加全文。`Cancel` 处理之前已经在 actor 邮箱里的入队算进这批；`close_admission` 之后不再接受新的等待项。`quiet_drop: false` 仍走今日 `fail_queue`（含 Skill 的 cancelled 事件），不交回条目。
+`quiet_drop: true` 的丢队发生在活动 lease 结算之后。没有活动 lease 时立刻做。结算时已经持久化的行先按今日变成 `Steered` 并离开队列，不进入交回批次。然后清 `queue_edit_hold`，把剩下的 `queued` 排空，每条 oneshot 送 `TurnOutcome::Cancelled`，发布空的队列状态，**不**发送 `SkillInvocationUpdated`。回复把这批实际丢掉的条目按当时顺序交回，每条是 `prompt_id` 加全文。`Cancel` 处理之前已经在 actor 邮箱里的入队算进这批。`quiet_drop: false` 仍走今日 `fail_queue`（含 Skill 的 cancelled 事件），不交回条目。
+
+一次 `drop_queue` 取消，从被接受到这次取消的 oneshot 发出，是同一段过程。拒绝新等待项的 cutoff，和这次要交回的批次，都属于这段过程。第一次 drain 之后不要清 cutoff。同一段过程里再来的 `Cancel` 不另开一段，也不把 cutoff 重新置上却留到结束之后。cutoff 和批次只在发出这些 oneshot 的完成路径上一起清掉。
+
+这段过程还没结束时，新的 Prompt / Skill 不进入 `queued`。`Cancel` 完成后不 `maybe_start_next`，若这时入队，这句话会留在队列里。quiet 取消把这句话的全文追加进尚未发出的交回批次（每个 `prompt_id` 一次），它自己的 oneshot 仍是 `Cancelled`，文字因此会随拼回进 composer。不能只取消、不把文字放回。lease 还没结算时到达的新提交先记在这段过程里，drain 时排在已经丢掉的队列行后面，同样不留在 `queued`。loud 取消不把这些文字放进交回批次。手动 compact 不打开这段长期 cutoff：它当场按今日丢队，结束时原有的 `maybe_start_next` 仍可以开走 compact 期间后来的入队。空闲 Ctrl+C 在同一次处理里 drain、发出 oneshot 并结束这段过程，后面的邮箱命令不再被 cutoff 挡住。
 
 `complete_running_turn` 里任何 `Cancel { .. }` 仍不 `maybe_start_next`。普通 Ctrl+C 现在把队列排空，这一点只是不再留下可被稍后 `Finish` 开走的行。
 
@@ -114,9 +127,10 @@ session_ui 在今日 rewind / delete / replace 拦截之后：
 
 交回到达时只处理这一代。拼回规则见 §3，再加上：
 
-- composer 仍等于 `S0`：按 §3 `set_input` 或换回 stash。
-- composer 已经不是 `S0`（用户继续打过字，或已经按 Enter 提交过）：不替换现有正文。交回批次里、还不是这段 `S0` 的行，按顺序用 `\n` 接在当前 composer 后面。正在编辑的那一行若 `S0` 就是它的未保存正文，不要再接一次。
-- 同一 `prompt_id` 只拼一次。空闲等待期间再按 Ctrl+C 不退出、也不再发一次丢队；仍等第一次的交回。
+- composer 仍等于 `S0`：按 §3 整段替换，或在编辑行未被交回时换回 stash。
+- composer 已经不是 `S0`：不替换当前正文。其它取回行接在后面；正在编辑则再接一次 stash。正在编辑的那一行不接。同一 `prompt_id` 和这份 stash 都只出现一次。
+- 等待期间按 Enter 发出的 Prompt / Skill 走 §4 的这段取消过程：不留在 `queued`。quiet 时它的全文进入交回批次，拼回后能在 composer 里看到。不能只得到 `Cancelled`、文字却消失。
+- 空闲等待期间再按 Ctrl+C 不退出、也不再发一次丢队；仍等第一次的交回。
 
 rewind /「rewind cannot be stopped」/ delete / Creating 这些拦截若消费了按键：不拼回、不静默丢队。若当时在编辑，按今日把 stash 放回，并 `QueueAbortEdit { drain: false }`，避免 hold 留下。
 
@@ -133,9 +147,12 @@ rewind /「rewind cannot be stopped」/ delete / Creating 这些拦截若消费�
 7. **`manual_compact_ctrl_c_editing_restores_stash_then_drops`**：compact 中正在编辑 A，输入框是 `A2`，stash 是 D，队列里还有 B。Ctrl+C 后 composer 为 D，A 与 B 被丢掉，`A2` 不留在输入框里，也不另开一轮。
 8. **`ctrl_c_restore_includes_row_not_yet_in_ui`**：A 已经进了 actor 队列，UI 的 `PromptQueueState` 还没有 A。Ctrl+C 的交回批次含 A，composer 含 A 的全文。
 9. **`ctrl_c_restore_omits_row_steered_before_drop`**：B 已租约、随后持久化为 `Steered`，A 仍只是等待。Ctrl+C 与这次结算交错。交回批次只有 A；composer 含 A、不含 B。B 的 oneshot 为 `Steered`，A 为 `Cancelled`。
-10. **`ctrl_c_restore_typing_while_waiting_does_not_overwrite`**：按下后、交回前把 `S0` 改成别的字。结果到达时原草稿不被整段替换；交回的其它行接在新文字之后，且只接一次。
+10. **`ctrl_c_restore_typing_while_waiting_does_not_overwrite`**：正在编辑 A，按下时输入框是 `A2`，stash 是 D，队列还有 B。交回前把输入框改成 `A3`。交回 A、B。composer 为 `A3\nB\nD`。A 不重复，D 出现一次。不在编辑、没有 stash 时，只把其它取回行接在新文字后面。
 11. **`queue_send_now_still_starts_selected`**：回归。Send now 不把其余行拼进 composer。
 12. **`second_ctrl_c_before_ack_exits`**：回归。有退出 ack 时第二次仍返回 1，在途交回不再 `set_input`。
+13. **`quiet_drop_submit_while_worker_still_running_restores_text`**：没有活动 lease，队列已经 drain，worker 还没结束。此时再提交 L。L 不留在 `queued`，交回批次含 L 的全文，L 的 oneshot 为 `Cancelled`。这次取消完成后，新的 Prompt 能再开一轮。
+14. **`quiet_drop_second_cancel_clears_cutoff_with_the_episode`**：同一轮里连续两个 quiet `Cancel`。两份 ack 都含已经丢掉的队列行。完成后新的 Prompt 能再开一轮。
+15. **`ctrl_c_restore_turn_ended_before_ack_splices_once`**：走真实 session 循环。先处理 `TurnEnded`，这时还不拼回；随后 oneshot 带到批次，composer 只被 `set_input` 一次。
 
 ## 6. 非目标
 
