@@ -8,7 +8,8 @@
 不抄：Codex 双队列三段标题、`⌥ + ↑` / `⇧ + ←` 取回最后一条、Grok `#1` 紫色行、Grok dock、第一次 Send now toast。不在列表单元格里改字；`e` 用 composer，保存时原位写回（见 `2026-09-21-queue-edit-in-place-design.md`）。  
 修订：条目正文 `FG` 斜体、旁注 `steer` / `steering` / `editing` 用 `WRITING`、不再画 `skill` 旁注，见 `2026-09-21-tui-queue-list-color-design.md`。`•` / `↳` / hint / `SLASH_SEL` 底仍以本文 §3 为准。  
 修订：Ctrl+C 不再 Hidden / 丢队；列表留在 Unfocused，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。  
-修订：普通 Ctrl+C 改为拼回 composer，列表随空队列消失，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。
+修订：普通 Ctrl+C 改为拼回 composer，列表随空队列消失，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。  
+修订：聚焦 footer 去掉 `Ctrl+Enter steer`。Unfocused 且 turn 正在跑时，空 Enter / 空 Ctrl+Enter 是 Send now 队头。列表聚焦时 Ctrl+Enter / Ctrl+O 为 noop。见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。编辑中的空 Enter 仍不发送。
 
 ## 1. 目标
 
@@ -105,16 +106,16 @@ Steer / Ctrl+Enter 注入条同样走自动显示。
 
 没有「关掉非空 Unfocused 列表」的键。列表一直亮到队列空，或被更高叠层 Yielded。
 
-Unfocused 时 **不要**把空 composer 的 Enter 当成 Send now。Send now 只在 VisibleFocused。空 composer + Ctrl+Enter / Ctrl+O 仍是提升队头（composer 语义）。
+Unfocused、turn 正在跑、不在 `e` 编辑时，空 composer 的 Enter 与 Ctrl+Enter / Ctrl+O 是 Send now **队头**。没有 running 时不要把空 Enter 当成 Send now。选中条的 Send now 只在 VisibleFocused。
 
 Unfocused：字符、换行、提交、Tab、粘贴、Ctrl+Enter 全走 composer。`j`/`k`/`d`/`e` 当普通字符进输入框。
 
-Focused：今日键表不变（↑↓ 选中、`j`/`k` 重排、`d` 删、`e` 进入原位编辑、Enter Send now、Ctrl+Enter / Ctrl+O 对选中行 `QueueSteer`、PageUp/Down）。leased 行规则不变。编辑会话中 composer Enter / Esc 见 queue-edit-in-place spec。
+Focused：↑↓ 选中、`j`/`k` 重排、`d` 删、`e` 进入原位编辑、Enter Send now 选中条、PageUp/Down。Ctrl+Enter / Ctrl+O 是 noop，不是 `QueueSteer`，也不是 Send now。leased 行规则不变。编辑会话中 composer Enter / Esc / Ctrl+Enter 见 queue-edit-in-place spec。
 
 Footer：Unfocused 仍是 model · permission · 可选 `steer` · `queued N`。Focused：
 
-- 宽：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back`
-- 窄：`Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d`
+- 宽：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc back`
+- 窄：`Enter send · Esc back · ↑↓ · j/k · e · d`
 
 不要写 `Esc close`：Esc 只取消聚焦，列表仍在。
 
@@ -144,7 +145,7 @@ slash、`@`、copy/status/model/rename、权限卡、全屏 modal 打开时：�
 - 运行中 Enter 入队：画出 `Queued follow-up inputs` 与 `↳` preview，无 `Queue` 标题、无圆角框；`focused=false`；随后按字符进 composer；不 echo user；hint 含 `↑ to review`。
 - 再入一条：仍 Unfocused，内部选中新条，无选中底。
 - 空输入 `↑`：聚焦最后一条，出现选中底，hint 消失，footer 含 `Esc back` 不含 `Esc close`；Esc：回到 Unfocused，列表仍在，hint 回来。
-- Unfocused 空 Enter 不是 Send now；Focused 时 Enter 是 Send now。
+- Unfocused、有 running、不在编辑：空 Enter 是 Send now 队头。没有 running 时空 Enter 不是 Send now。Focused 时 Enter 是 Send now 选中条。Focused 的 Ctrl+Enter 不是 Send now，footer 不含 `Ctrl+Enter`。
 - Focused `e`：composer 得到全文；该行仍在原下标；列表 Unfocused。编辑中 turn 结束不开下一轮；Enter 原位保存后若无 running 则开队头。见 `2026-09-21-queue-edit-in-place-design.md`。
 - 不存在 `⌥ + ↑` / `⇧ + ←` 取回路径；Unfocused 按 `e` 把字母打进 composer。
 - slash 打开时列表不画；关掉 slash 且仍有排队：Unfocused 回来（入队发生在 slash 开着时、当时没有 `Some` 也要 auto-show）。copy/status 打开时同样让出；Queue 不再因为 copy 而走「同一底卡槽互斥关掉」。

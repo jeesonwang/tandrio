@@ -6,7 +6,8 @@
 参考：Grok `crates/codegen/xai-grok-pager/src/views/queue_pane.rs`（`prev_len` 边沿、`reset_auto_show_edge`）；`agent_view/queue.rs`（`try_focus_queue_from_prompt`、`hide_queue_pane`）；nanobuild `tui/overlays/queue.rs`、`OverlayHost`、`TuiView::set_queue` / `dispatch_key` / `modal_overlay_open`。  
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`/Send now）；`2026-09-19-follow-up-queue-steer-design.md`（默认 Queue、延迟 echo）；`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表）。本文改的是 **何时亮、谁收键**。路由、注入、echo 不变。  
 不抄：Grok 双队列 / dock 常驻区 / Ctrl-; 开关 / 第一次排队 Send now 教学 toast / 卡内原地编辑。  
-修订：Ctrl+C 不再清空队列、也不 `reset_auto_show_edge` 藏列表，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。`/new` `/exit` 仍 Hidden。
+修订：Ctrl+C 不再清空队列、也不 `reset_auto_show_edge` 藏列表，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。`/new` `/exit` 仍 Hidden。  
+修订：Unfocused 且 turn 正在跑时，空 Enter 改为 Send now 队头；列表聚焦时 Ctrl+Enter 不再 `QueueSteer`。见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。
 
 ## 1. 目标
 
@@ -64,11 +65,11 @@ Steer / Ctrl+Enter 注入条也在 `queued` 里（`inject: true`），条数增�
 | Send now 成功 | 剩余 → Unfocused；空 → Hidden |
 | `e` 编辑 | 行留在原位；全文进 composer；列表 Unfocused。保存 / Esc 见 `2026-09-21-queue-edit-in-place-design.md` |
 
-Unfocused 时 **不要** 把空 composer 的 Enter 当成 Send now。Send now 只在 VisibleFocused。空 composer + Ctrl+Enter / Ctrl+O 仍是提升队头（composer 语义，不依赖列表聚焦）。
+Unfocused、turn 正在跑、不在 `e` 编辑时，空 composer 的 Enter 与 Ctrl+Enter / Ctrl+O 是 Send now **队头**（composer 语义，不依赖列表聚焦）。没有 running 时不要把空 Enter 当成 Send now。选中条的 Send now 只在 VisibleFocused。
 
 Unfocused 时：字符、换行、提交、Tab、粘贴、Ctrl+Enter 全走 composer。`j`/`k`/`d`/`e` 当普通字符进输入框，不操作队列。
 
-Focused 时：今日列表键表不变（含 Ctrl+Enter 对选中行 `QueueSteer`）。footer 用队列 hint。Unfocused 时 footer 仍是 model · permission · 可选 `steer` · `queued N`，**不要** 换成队列 hint。
+Focused 时：列表键表里 Ctrl+Enter / Ctrl+O 是 noop，不再对选中行 `QueueSteer`。footer 用队列 hint，且不含 `Ctrl+Enter`。Unfocused 时 footer 仍是 model · permission · 可选 `steer` · `queued N`，**不要** 换成队列 hint。
 
 `modal_overlay_open`：仅 VisibleFocused 的 Queue 为真。Unfocused 时 Ctrl+D 空输入仍可 EOF；点击 transcript / 输入框不被列表吞掉。Focused 时点击 composer → Unfocused 并还键；点击 transcript → Unfocused 再走 scrollback 点击。
 
@@ -92,7 +93,7 @@ slash 下拉、`@` 下拉、copy/status/model/rename、全屏 modal：打开时�
 - 运行中 Enter 入队：列表可见、`focused=false`、随后按字符进 composer、不 echo user。
 - 再入一条：仍 Unfocused，选中新条。
 - 空输入 `↑`：聚焦；Esc：回到 Unfocused，列表仍在。
-- Unfocused 时空 Enter **不是** Send now；Focused 时 Enter 是 Send now。
+- Unfocused、有 running、不在编辑：空 Enter 是 Send now 队头。没有 running 时空 Enter 不是 Send now。Focused 时 Enter 是 Send now 选中条。
 - Unfocused 时 footer 含 `queued N`、不含 `send now` hint。
 - 队列空：列表关闭。
 - slash 打开时列表让出；关掉 slash 且仍有排队：Unfocused 回来。

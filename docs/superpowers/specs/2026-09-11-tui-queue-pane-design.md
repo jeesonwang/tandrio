@@ -7,7 +7,8 @@
 姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-copy-status-model-design.md`（叠层）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`（`e` 回输入框的文本可含 `@`）、`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表；取代 8 行 `Queue` 底卡）。  
 修订：列表不再画行尾 `skill` 旁注；正文与 `steer` / `steering` / `editing` 着色见 `2026-09-21-tui-queue-list-color-design.md`。Skill 排队项的 `d` / 重排 / Send now / `e` 仍保留 Skill 请求。  
 修订：Ctrl+C 只取消当前 turn、等待队列留下且不立刻开下一句，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。Send now、`/new` `/exit` 丢队仍以本文为准。  
-修订：普通 Ctrl+C 改为拼回 composer 并静默丢队，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。
+修订：普通 Ctrl+C 改为拼回 composer 并静默丢队，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。  
+修订：聚焦 footer 去掉 `Ctrl+Enter steer`；运行中空 composer 的 Enter 改为 Send now 队头。按键与插入位置见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。
 
 ## 1. 目标与非目标
 
@@ -114,7 +115,7 @@ Skill 排队项：`d` / 重排 / Send now 保留 Skill 请求。`e` 保存只改
 | Esc | 回到 Unfocused，队列不变 |
 | PageUp/Down | 按 8 行翻选中 |
 
-Focused footer：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back`（窄版 `Esc back` 不是 `Esc close`）。Unfocused 不换 footer，列表下画 `↑ to review`。聚焦默认选中最后一条；Enter Send now 发选中条。
+Focused footer：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc back`（窄版 `Enter send · Esc back · ↑↓ · j/k · e · d`；`Esc back` 不是 `Esc close`）。Unfocused 不换 footer，列表下画 `↑ to review`。聚焦默认选中最后一条；Enter Send now 发选中条。列表上的 Ctrl+Enter 不再注入。
 
 ## 7. Send now 与 Ctrl+C
 

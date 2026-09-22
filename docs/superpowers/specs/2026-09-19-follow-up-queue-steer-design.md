@@ -1,12 +1,13 @@
 # nanobuild follow-up：Queue 与 Steer
 
 日期：2026-09-19  
-状态：已修订，待实现
+状态：主体已落地。2026-09-22 修订待实现。
 范围：Turn 进行中的 follow-up 默认排队；可持久化切到 Steer；Ctrl+Enter / Ctrl+O 在下一个安全点注入当前 turn（不取消）。修正排队时立刻 `echo_user` 的观感。  
 参考：Grok `FollowUpBehavior`（默认 queue）与 mid-turn interjection；本仓 `crates/shell/src/session/actor.rs`、`turn.rs`、`events.rs`；`crates/nanobuild/src/session_ui/commands.rs`、`tui/overlays/queue.rs`。  
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`、Send now、Ctrl+C 丢队）；`2026-09-20-queue-pane-unfocused-auto-show-design.md`（入队自动亮、Unfocused 不抢 composer）；`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表）。本文改的是「Enter 进哪条通道、何时 echo、如何注入」。Send now 取消语义保持队列 spec。  
 不抄：Grok 本地/服务双队列、combine follow-ups、ACP/leader、第一次排队教学 toast、设置弹窗、`<user_query>` 包装。  
-修订：TUI 列表不再画 `skill` 旁注；`steer` / `steering` 着色见 `2026-09-21-tui-queue-list-color-design.md`。`QueuedKind::Skill`、中途 skill 只等待、`QueueSteer` 走 `original_input` 仍以本文为准。  
+修订：TUI 列表不再画 `skill` 旁注；`steer` / `steering` 着色见 `2026-09-21-tui-queue-list-color-design.md`。`QueuedKind::Skill`、中途 skill 只等待仍以本文为准。  
+修订（2026-09-22）：运行中、composer 为空时 Enter 与 Ctrl+Enter / Ctrl+O 都是 Send now **队头**（取消当前 turn）。有正文的 Ctrl+Enter / Ctrl+O，以及 Steer 模式下有正文的 Enter，把新消息插在 steer / steering 前缀之后、普通等待行之前。列表聚焦时 Enter 仍 Send now 选中条；列表上的 Ctrl+Enter / Ctrl+O 改为 noop，不再 `QueueSteer`。聚焦 footer 去掉 `Ctrl+Enter steer`。`/skill` 始终追加到队尾且不注入。编辑中的 Enter / Ctrl+Enter 仍以 `2026-09-21-queue-edit-in-place-design.md` 为准。  
 修订：TUI Ctrl+C 改为 `drop_queue: false`（清 inject、留队列、不开下一句），见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。合并优先级与 `/exit` 的 `drop_queue: true` 仍以本文为准。  
 修订：普通 Ctrl+C 改为 `drop_queue: true` 且 `quiet_drop`，全文拼回 composer，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。`/exit` 的丢队与合并优先级仍以本文为准。
 
@@ -21,9 +22,9 @@
 | 通道 | 何时进 | 何时出 | transcript |
 | --- | --- | --- | --- |
 | 等待（`inject_target == None`） | 运行中 + Queue 模式 + Enter | 当前 turn **整轮结束** 后 `start_next_queued`（已有）。`queue_edit_hold` 期间跳过，保存或放弃后再开；见 `2026-09-21-queue-edit-in-place-design.md` | 该条真正 `start_turn` 时才 `echo_user` |
-| 注入（`inject_target == Some(current_turn)`） | Steer 模式 Enter，或 Ctrl+Enter / Ctrl+O | 目标 turn 的下一个安全点 | 注入原子写入成功时才 `echo_user` |
+| 注入（`inject_target == Some(current_turn)`） | 运行中、composer 有正文：Steer 模式 Enter，或 Ctrl+Enter / Ctrl+O。`/skill` 除外，见 §2.6 | 目标 turn 的下一个安全点 | 注入原子写入成功时才 `echo_user` |
 
-空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。正在 `e` 编辑排队行时除外：composer Enter 是 `QueueEdit`，不是新的空闲 `Line`，也不能再入队一句新的。slash/@ 下拉开着时 Enter 仍是补全/命令。
+空闲时 Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`，无信封。运行中且 composer trim 后为空：Enter 与 Ctrl+Enter / Ctrl+O 都是 Send now 队头，不是 `start_turn`，也不是注入（§2.3）。正在 `e` 编辑排队行时除外：composer Enter 是 `QueueEdit`，不是新的空闲 `Line`，也不能再入队一句新的；编辑中的空 Enter 仍 noop。slash/@ 下拉开着时 Enter 仍是补全/命令。
 
 **组件**
 
@@ -48,7 +49,7 @@
 
 ### 2.1 空闲
 
-没有 running turn：Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`。composer 清空。仍立刻 `echo_user`（与今日空闲路径相同）。
+没有 running turn、composer 有正文：Enter 与 Ctrl+Enter / Ctrl+O 都立刻 `start_turn`。composer 清空。仍立刻 `echo_user`（与今日空闲路径相同）。没有 running 且 composer trim 后为空：不发送，也不 Send now。
 
 ### 2.2 Turn 正在跑，composer 有内容
 
@@ -59,7 +60,11 @@
 
 Composer 清空。transcript 先不画用户气泡。条目出现在队列面板；注入条目标 `steer`。
 
-`SessionCommand::Prompt` 增加 `route: FollowUpRoute::{Queue, SteerCurrent { expected_target: TurnKey }}`。`SkillPrompt` 始终 `Queue`（中途 skill 只等待；要注入走队列上的 `QueueSteer { expected_target }`，用 `original_input`）。actor **不读** `follow_up_behavior`。UI 带回的 key 只是不可伪造新目标的 capability：actor 必须用自己的 running 状态校验它，绝不能因为命令处理时已经换到 B 就把原本针对 A 的输入重绑到 B。key 缺失、closed 或不匹配时，带正文的 Prompt 降级为普通等待（若已 idle 则普通开 turn）；`QueueSteer` 保持原行不变并 noop。设置只活在 session_ui。
+新的 `SteerCurrent` 不追加到队尾。插入下标取这两个位置里更靠后的那个：从队头数，第一条「未 lease 且 `inject_target == None`」的普通等待行；没有这种行则用队尾。以及最后一条 `lease_id.is_some()` 的下一格；没有 leased 行则用 0。已在队列里的条目不因这次提交而改标记或挪位。
+
+因此新 steer 尽量排在普通等待行前面，但绝不会插到已经 lease 的行前面。`j`/`k` 把普通行排到某条尚未 lease 的 steer 前面时，新 steer 停在那条普通行前，不越过它去归并更后面的、尚未 lease 的 steer。编辑中的 Ctrl+Enter 不挪位，所以 leased 行可以不在队头；这时普通行若排在 leased 行前面，新 steer 改插到最后一条 leased 行之后。整队都已是 steer 或 steering 时，插入下标就是队尾。
+
+`SessionCommand::Prompt` 增加 `route: FollowUpRoute::{Queue, SteerCurrent { expected_target: TurnKey }}`。`SkillPrompt` 始终 `Queue`，并且始终 `push_back`（中途 skill 只等待，不进 steer 前缀）。actor **不读** `follow_up_behavior`。UI 带回的 key 只是不可伪造新目标的 capability：actor 必须用自己的 running 状态校验它，绝不能因为命令处理时已经换到 B 就把原本针对 A 的输入重绑到 B。key 缺失、closed 或不匹配时，带正文的 Prompt 降级为普通等待并 `push_back`（若已 idle 则普通开 turn）；`QueueSteer` 保持原行不变并 noop。设置只活在 session_ui。
 
 注入成功后该条的 `respond_to` 必须正常发送 `TurnOutcome::Steered { target_prompt_id }`；禁止通过丢 sender / `RecvError` 表示成功。`RecvError` 仍只表示 actor 异常退出。本轮仍由 running 那条 oneshot 在真正 `TurnEnded` 时回复。禁止对注入条发送 `Completed`，也禁止把 `Steered` 放进 `SessionEvent::TurnEnded`；headless/transcript 等穷举匹配要显式处理这个“只用于 prompt completion”的变体。技能行见 §2.6。
 
@@ -67,8 +72,10 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 
 | 操作 | 行为 |
 | --- | --- |
-| Enter | 不发送。队列列表 **Focused** 时，Enter **永远是 Send now**（取消当前 turn），**即使** steer 模式开着。Unfocused 时 Enter 仍是 composer：空则不发送 |
-| Ctrl+Enter / Ctrl+O | `QueueSteer { expected_target }` 队列头；队列空或 UI 没有 running key 则 noop |
+| Enter | 有 running、列表 **Unfocused**、不在 `e` 编辑：Send now **队头**。取消当前 turn，**不** `fail_queue`；按 §2.5 清掉整队针对旧 turn 的 `inject_target`，队头按今日 `QueueSendNow` 立刻开（Skill 行仍是 Skill）。队头已 lease 时走同一条 Send now 门控。Steer 模式开着也是 Send now，不是注入。队列空或没有 running：noop，不另开一轮。列表 **Focused** 时 Enter 是 Send now **选中条**（§2.4），不是队头。正在 `e` 编辑：空 Enter noop |
+| Ctrl+Enter / Ctrl+O | 只在 composer 收键时与本表的空 Enter 相同：Send now 队头，不再 `QueueSteer` 队头。列表 **Focused** 时这两键是 noop（§2.4），不是 Send now 选中条，也不是 Send now 队头。正在 `e` 编辑时不走本表，见 `2026-09-21-queue-edit-in-place-design.md` |
+
+权限卡、slash / `@` 下拉，以及 Help、status、model 等已经吃掉按键的叠层：空 Enter 与 Ctrl+Enter / Ctrl+O 都不是 Send now 队头。队头是 Skill 时，Send now 仍走今日 `QueueSendNow`，请求保持 Skill，不改成普通 Prompt。
 
 ### 2.4 队列面板
 
@@ -79,26 +86,26 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 | `d` | 删除选中（等待或尚未 lease 的注入都从这一条队列拿走） |
 | `e` | 取回 composer（同上，尚未 lease 的注入一并撤回） |
 | `j` / `k` | 按当前 deque 顺序重排整队（等待与注入混排）；任一 lease 活动时暂时 noop |
-| Enter（无 Ctrl） | Send now：取消 running，**不** `fail_queue`；选中条移到队头并作为**普通新 turn** 立刻开（无信封）。Steer 模式开着也是 Send now，不是注入 |
-| Ctrl+Enter | `QueueSteer { prompt_id, expected_target }` 选中行。必须和裸 Enter 分开：今日卡内 `KeyCode::Enter` 不看修饰键，不改的话 Ctrl+Enter 会变成 Send now |
-| Ctrl+O | 同上 `QueueSteer`。必须在 `overlay_blocks_modified_char` **之前**处理：该守卫会吞掉 `Ctrl+Char`，否则卡内 Ctrl+O 是 noop |
+| Enter（无 Ctrl） | Send now：取消 running，**不** `fail_queue`；选中条移到队头并作为**普通新 turn** 立刻开（无信封）。按 §2.5 清掉整队针对旧 turn 的 `inject_target`，选中条不会再安全点插入。Steer 模式开着也是 Send now，不是注入 |
+| Ctrl+Enter | noop。必须在裸 `KeyCode::Enter` 之前拦住：该键不看修饰键，不拦就会变成 Send now |
+| Ctrl+O | noop。必须在 `overlay_blocks_modified_char` **之前**处理：该守卫会吞掉 `Ctrl+Char` |
 | Esc | 回到 Unfocused（列表仍在） |
 
-队列列表 **Focused** 时 composer 不收键；Ctrl+Enter / Ctrl+O 只作用于选中行。**Unfocused** 时 composer 收键，空 Ctrl+Enter 仍提升队头。见 `2026-09-20-queue-pane-unfocused-auto-show-design.md` 与 `2026-09-20-queue-inline-list-design.md`。
+队列列表 **Focused** 时 composer 不收键；Ctrl+Enter / Ctrl+O 不作用于选中行。**Unfocused** 且有 running、不在编辑时，空 Enter 与空 Ctrl+Enter / Ctrl+O 都是 Send now 队头。见 `2026-09-20-queue-pane-unfocused-auto-show-design.md` 与 `2026-09-20-queue-inline-list-design.md`。
 
 面板顺序 = actor 当前 deque 顺序。`QueuedPromptView` 增加 `inject: bool`（由 `inject_target.is_some()` 派生）与 `leased: bool`。行标记：`inject` 时标 `steer`；lease 后的极短窗口标 `steering`。leased 行不可 `d`/`e`/Send now/重复 steer；只要任一行 leased，整队 `j`/`k` 暂停，防止已复制 payload 的顺序与 UI 顺序分叉。锁定必须由 actor 再校验，不能只靠可能落后的 UI view。仅 skill 且未注入时标 `skill`；同时是 skill 又强制注入时只标 `steer`（注入走 `original_input` 原文，本轮不再 skill 展开）。
 
 ### 2.5 FIFO 与插队
 
 - 强制 Steer 不把等待条目提前开成下一轮。
-- 它只把「这一条」绑定到当前 `TurnKey`；其余 `inject_target == None` 仍等本轮（含注入后的续跑）全部结束。
+- 它只把「这一条」绑定到当前 `TurnKey`，并按 §2.2 插在 steer / steering 前缀之后；其余 `inject_target == None` 仍等本轮（含注入后的续跑）全部结束，相对顺序不变。
 - 同一安全点 `LeasePendingSteers { target }` lease **当时所有绑定该 target** 的条目（穿过夹在中间的等待项），按当前 deque 顺序各写一组 reminder+User，然后 **一次** sample。不把正文合并。
 - 无 running 时 `QueueSteer` 忽略；`expected_target` 已关闭或与当前 running 不同也忽略，不得重新绑定到新 turn。
 - Send now 仍是插队：取消当前 turn；按 §3.5 先挂起终态、等待活动 lease resolve，并**清掉整队针对旧 target 的 `inject_target`**，选中条作为普通新 turn。其余条目保留为等待。
 
 ### 2.6 中途 skill
 
-`/skill` 与技能 slash 只进等待队列（`inject_target == None`）。Ctrl+Enter / `QueueSteer` 打在技能行上：把 `original_input` 当普通文本注入，不在本轮做 skill 展开。
+`/skill` 与技能 slash 只进等待队列（`inject_target == None`），并且始终 `push_back` 到队尾。Ctrl+Enter / Ctrl+O 与 Steer 模式都不把新的 skill 提交插进 steer 前缀，也不在本轮做 skill 展开。列表聚焦时不再对选中的技能行 `QueueSteer`。正在 `e` 编辑的那一行按 `2026-09-21-queue-edit-in-place-design.md`：Ctrl+Enter 保存后 `QueueSteer` 这一行（技能行走 `original_input`），行留在原下标。
 
 今日 `submit_skill_turn` 在 `queue.busy()` 时仍立刻 `echo_skill_user`。必须改成和普通 prompt 一样：运行中提交 **不** echo；该 skill 真正 `start_turn` 时再 `echo_skill_user`（`PromptStarted` 带 skill 名）。注入技能行走原文，用 `echo_user` / `PromptSteered`，不画 skill 卡片。
 
@@ -106,7 +113,7 @@ Composer 清空。transcript 先不画用户气泡。条目出现在队列面板
 
 ### 2.7 Overlay
 
-权限卡、slash/@、Help/status/model 等 modal **不**把 Ctrl+Enter / Ctrl+O 当成注入。队列列表除外（§2.4）。
+权限卡、slash/@、Help/status/model 等 modal **不**把 Ctrl+Enter / Ctrl+O 当成注入。队列列表聚焦时这两键也不是注入，而是 noop（§2.4）。
 
 权限卡今日 `KeyCode::Enter` 不看 Ctrl，Ctrl+Enter 会走 **确认允许**。必须改成：权限卡上 Ctrl+Enter 与 Ctrl+O 都是 **noop**（不确认、不拒绝、不注入）。Ctrl+O 已会被 `overlay_blocks_modified_char` 吞掉；Ctrl+Enter 要在 `submit_selection` 之前拦掉。
 
@@ -262,14 +269,14 @@ Toast（`ephemeral_info`，不进 scrollback System 行）：
 
 | 键 | 行为 |
 | --- | --- |
-| Enter | 空闲发送；运行中跟设置走 |
-| Ctrl+Enter、Ctrl+O | 空闲与 Enter 相同；运行中强制注入；空 composer 提升队头；队列列表提升选中行 |
+| Enter | 空闲发送；运行中且有正文时跟设置走；运行中且 composer 为空、列表未聚焦、不在编辑时 Send now 队头 |
+| Ctrl+Enter、Ctrl+O | 空闲与 Enter 相同；运行中且有正文时强制注入（插在 steer 前缀后）；运行中且 composer 为空时 Send now 队头；队列列表聚焦时 noop |
 | Shift+Enter / Alt+Enter | 换行，不发送 |
 
 Help Keyboard：
 
-- 新增：`Ctrl+Enter / Ctrl+O` → `steer into current turn`
-- Enter 改为：`submit; queue or steer while turn running`
+- 新增：`Ctrl+Enter / Ctrl+O` → `steer into current turn; empty sends queue head now`
+- Enter 改为：`submit; queue or steer while turn running; empty sends queue head now`
 
 ### 4.4 Footer / 队列列表 / status / README
 
@@ -277,14 +284,14 @@ Footer：`queued N` 照旧（N=0 不写）。仅 steer 模式加 `· steer`，�
 
 队列列表 Focused footer：
 
-- 正常：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back`
-- 窄：`Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d`
+- 正常：`↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc back`
+- 窄：`Enter send · Esc back · ↑↓ · j/k · e · d`
 
 Esc 只取消聚焦，不是关列表。
 
 `/status` 增加一行 `follow-up`：`queue` 或 `steer`。
 
-README（中英）：turn 中 Enter 默认入等待队列且不立刻画用户气泡；`/steer` 切模式并写配置；Ctrl+Enter / Ctrl+O 注入当前 turn。队列列表按键表补 Ctrl+Enter steer。
+README（中英）：turn 中有正文的 Enter 默认入等待队列且不立刻画用户气泡；`/steer` 切模式并写配置；有正文的 Ctrl+Enter / Ctrl+O 注入当前 turn。运行中空 Enter / 空 Ctrl+Enter 是 Send now 队头。队列列表 Enter 仍是 Send now 选中条，footer 不写 Ctrl+Enter。
 
 不做：第一次排队的 send-now 教学 toast；Grok 式设置弹窗。
 
@@ -306,9 +313,9 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - **busy：** `queued` 含注入条，`queue.busy()` 仍为真。`/compact`、`/rewind`、`/model`、skill enable 等继续拒绝。`/steer` 可在 busy 时切换。
 - **权限卡：** 工具批次未结束，不是安全点。Steer 只进队。y/a/w/n 仍有效。Ctrl+Enter / Ctrl+O 在权限卡上是 noop。
 - **Compact：** 压缩过程中不注入；压完 loop 顶再取。注入后的下一次 sample 走现有预采样闸。骨架锚点仍是 opening User（§3.3）。
-- **队列列表 vs 输入框：** 仅 Focused 时输入框不收键；Unfocused 时输入框收键。Focused 时 Ctrl+Enter 只用当前 `running_key` 发 `QueueSteer` 选中行。key 已过期时 actor noop。Steer 模式不改变 Focused 列表内 Enter = Send now。
-- **重复提交：** 一条不会既等待又注入。已绑定 `inject_target` 或已 lease 的行再 Ctrl+Enter：noop。
-- **空白：** 与今日一样不发送。空 composer 的 Ctrl+Enter 只提升队头。
+- **队列列表 vs 输入框：** 仅 Focused 时输入框不收键；Unfocused 时输入框收键。Focused 时 Ctrl+Enter / Ctrl+O 是 noop，不发 `QueueSteer`。key 已过期时 actor 对仍会到达的 `QueueSteer` noop。Steer 模式不改变 Focused 列表内 Enter = Send now，也不改变空 composer 的 Send now 队头。
+- **重复提交：** 一条不会既等待又注入。已绑定 `inject_target` 或已 lease 的行，编辑中的 Ctrl+Enter 再 `QueueSteer`：noop。Send now 清掉被发送那条的 `inject_target`，它只作为普通新 turn。
+- **空白：** 有正文才入队或注入。运行中空 composer 的 Enter / Ctrl+Enter / Ctrl+O 是 Send now 队头；没有 running 时不发送。编辑中的空 Enter 仍 noop。
 - **Headless `-p`：** 单发，无中途第二句。配置仍可读。
 - **NullView：** 运行中提交不 echo；队列非空时 `/queue` 仍按当前队列顺序打印 `1. {preview}`（与今日相同，不另打 `steer` 标签）。无交互键。
 
@@ -321,7 +328,11 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - 无 tool 的最终回复：先落盘助手，再注入，再 sample，而不是立刻 `Completed`。
 - `Empty` / `StationarityEnded` / `MaxTurnsReached`：有待注入则先注入再 continue，不直接结束。硬停检查在取出之后。
 - 注入成功后 identical tool-call 计数清零；同一工具再空转才重新累加。
-- 同一安全点两条 steer：两条 User + 两条 reminder，一次 sample，正文不合并。
+- 同一安全点两条 steer：两条 User + 两条 reminder，一次 sample，正文不合并。deque 顺序是插入顺序：已有 steer 前缀时，新 steer 在前缀末尾、普通等待行之前。
+- 队列是 `[steer A, 等待 B, 等待 C]` 时再 Ctrl+Enter 一条 D：顺序变成 `[A, D, B, C]`，只有 A 与 D 带 `inject_target`。A 已 lease 时 D 仍排在 A 后、B 前。
+- 队列是 `[等待 B, leased A]` 时再插入 D：顺序变成 `[B, A, D]`。D 不插到 A 前面。
+- 队列是 `[steer A, 等待 B, steer C]` 且都未 lease 时再插入 D：顺序变成 `[A, D, B, C]`。D 不越过 B 去跟 C 排在一起。
+- `/skill` 在 Steer 模式或 Ctrl+Enter 下仍 `push_back` 且 `inject_target == None`，不插进前缀。
 - 第二个 batch persist 失败：第一条留下；失败条 reminder/User 都不可见；失败条及未写条在 deque 原位置转回等待。
 - 注入条的 `respond_to` 得到 `TurnOutcome::Steered { target_prompt_id }`，不得是 `RecvError`；running 的 oneshot 仍在本轮真正结束时回复。技能行注入不发 `SkillInvocationUpdated`。
 - Ctrl+C `drop_queue`：覆盖 lease 后、batch 前取消，以及 batch commit 后、session actor resolve 前取消；前者未写条 `Cancelled`，后者已写条仍 `Steered`，不得重复排队。
@@ -340,9 +351,10 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 - 运行中 Enter：不 `echo_user`，footer `queued N`，面板看得到。
 - 轮到 / 注入后才出现用户气泡。
 - `/steer` 写 `follow_up_behavior`、toast、footer `· steer`；再一次回到 queue；非法 toml 回落 `queue`；写回保留文件其它键。
-- Ctrl+Enter 与 Ctrl+O：有字进注入；空输入提升队头；面板提升选中行。
-- 队列列表：裸 Enter 仍 Send now（会取消 turn）；Ctrl+Enter 不触发 Send now；Ctrl+O 不是 noop。
-- 权限卡：Ctrl+Enter / Ctrl+O 不确认、不注入。slash/@ overlay 不触发注入。队列列表不吞这两键。
+- Ctrl+Enter 与 Ctrl+O：有字进注入，并排在 steer 前缀之后；运行中空输入 Send now 队头，不 `QueueSteer`；没有 running 时空输入不发送。
+- 队列列表：裸 Enter 仍 Send now 选中条（会取消 turn）；Ctrl+Enter 与 Ctrl+O 都是 noop，不触发 Send now。
+- Unfocused、有 running、不在编辑：空 Enter 是 Send now 队头。编辑中空 Enter 仍不保存、不 Send now。
+- 权限卡：Ctrl+Enter / Ctrl+O 不确认、不注入。slash/@ overlay 不触发注入。队列列表把这两键拦成 noop。
 - Help、队列 footer、`/status` 文案。
 - `mid_turn_can_submit` 仍为 true（运行中可提交，只是不 echo）。
 
@@ -352,8 +364,9 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 
 - `crates/nanobuild/src/config.rs`：读/写 `follow_up_behavior`
 - `crates/nanobuild/src/input.rs`、`tui/slash.rs`：`/steer`、Help
-- `crates/nanobuild/src/session_ui/commands.rs`：运行中不 echo、投递 `inject`、空 Ctrl+Enter 提升队头
-- `crates/nanobuild/src/tui/app.rs`、`overlays/queue.rs`、`overlays/mod.rs`、`render.rs`：键、footer、列表标记；Focused 时 Ctrl+Enter ≠ Send now；Ctrl+O 绕过 `overlay_blocks_modified_char`
+- `crates/nanobuild/src/session_ui/commands.rs`：运行中不 echo、投递 `inject`、空 Enter / 空 Ctrl+Enter Send now 队头；`SteerCurrent` 按前缀插入
+- `crates/shell/src/session/actor.rs`：`enqueue_prompt` 对带 `inject_target` 的普通 Prompt 插在第一条普通等待行之前
+- `crates/nanobuild/src/tui/app.rs`、`overlays/queue.rs`、`overlays/mod.rs`、`render.rs`：键、footer、列表标记；Focused 时 Ctrl+Enter / Ctrl+O 是 noop 且不等于 Send now；Ctrl+O 仍在 `overlay_blocks_modified_char` 之前被列表消费
 - `crates/shell/src/session/commands.rs`、`actor.rs`、`events.rs`：`FollowUpRoute`、`TurnKey`、原地 lease/resolve、pending transition、finish admission 关闭、显式 `Steered` 回执、队列广播、start/steer 事件
 - `crates/shell/src/session/turn.rs`、`mentions.rs`：安全点（含 Empty / stationarity / max turns）、cancel-aware lease guard、信封、附件绑定、注入后复位 stationarity
 - `crates/chat/src/actor.rs`、`handle.rs`：原子 `push_items_batch`

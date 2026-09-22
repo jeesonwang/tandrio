@@ -1,5 +1,7 @@
 # Follow-up Queue and Steer Implementation Plan
 
+> 2026-09-22 修订的空 Enter Send now、steer 前缀插入、列表 Ctrl+Enter noop、聚焦 footer 去掉 `Ctrl+Enter steer`，见 [2026-09-22-follow-up-send-routes.md](2026-09-22-follow-up-send-routes.md)。本文已落地的任务不要按旧的「空 Ctrl+Enter 提升队头 / 列表 Ctrl+Enter steer」再实现一遍。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Mid-turn Enter queues without echoing a user bubble; `/steer` and Ctrl+Enter/Ctrl+O inject at the next turn-loop safe point without cancelling the running turn.

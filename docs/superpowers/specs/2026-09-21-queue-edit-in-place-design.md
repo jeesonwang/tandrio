@@ -7,7 +7,8 @@
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`、`2026-09-20-queue-inline-list-design.md`、`2026-09-20-queue-pane-unfocused-auto-show-design.md`、`2026-09-19-follow-up-queue-steer-design.md`。本文覆盖 **`e` / 保存 / Esc / Ctrl+Enter / 编辑中的 drip-feed**；列表绘制、auto-show、Send now 打断、lease、延迟 echo 仍以姊妹文为准。  
 修订：编辑中行尾旁注仍是 `editing`（盖过 `steer` / `steering`）；前景 `WRITING`，且不再有 `skill` 旁注可盖，见 `2026-09-21-tui-queue-list-color-design.md`。  
 修订：Ctrl+C 还 stash、清 hold，**排队项留下**；`/new` 仍整队丢掉。见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。  
-修订：普通 Ctrl+C 改为把未保存编辑和 stash 一起拼回 composer 并静默丢队，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。
+修订：普通 Ctrl+C 改为把未保存编辑和 stash 一起拼回 composer 并静默丢队，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。  
+修订：不在编辑时，空 Enter / 空 Ctrl+Enter 改为 Send now 队头，列表 Ctrl+Enter 不再注入。编辑会话中的空 Enter、非空 Enter、Ctrl+Enter 仍以本文为准（空 Enter noop；Ctrl+Enter 保存后 `QueueSteer` 这一行，行不挪位）。见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。
 
 不抄：Grok 脏锁、切走 composer 的确认框、共享队列 `QueueHoldEdit` RPC、双队列、列表单元格内改字。本 actor 仍需要 **进程内** `queue_edit_hold`（不是 Grok 那条 RPC），否则 turn 结束会把正在改的队头开走。编辑中 footer 不换成 `Enter save · Esc discard`（仍是 Unfocused `queued N`）。
 
