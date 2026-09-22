@@ -522,19 +522,23 @@ pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) {
 }
 
 pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<CancelWait>) {
-    if cancel_wait.is_none() {
-        let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Cancel {
-            drop_queue: true,
-            quiet_drop: false,
-            respond_to: tx,
-        });
-        *cancel_wait = Some(CancelWait {
-            rx,
-            restore: None,
-            exit_ack: true,
-        });
+    if let Some(wait) = cancel_wait.as_mut() {
+        // /clear and /new must finish the in-flight quiet wait without splicing.
+        wait.restore = None;
+        wait.exit_ack = true;
+        return;
     }
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: tx,
+    });
+    *cancel_wait = Some(CancelWait {
+        rx,
+        restore: None,
+        exit_ack: true,
+    });
 }
 
 pub(crate) fn remember_exit_after_cancel(after_cancel: &mut AfterCancel, code: i32) {

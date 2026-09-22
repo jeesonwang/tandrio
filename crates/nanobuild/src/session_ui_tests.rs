@@ -1834,6 +1834,140 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
 }
 
 #[tokio::test]
+async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let inject = event_tx.clone();
+    let saw_quiet_cancel = Arc::new(Notify::new());
+    let release_restore = Arc::new(Notify::new());
+    let saw_for_actor = saw_quiet_cancel.clone();
+    let release_for_actor = release_restore.clone();
+    tokio::spawn(async move {
+        let mut held_quiet = false;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to, .. } if !held_quiet => {
+                    held_quiet = true;
+                    saw_for_actor.notify_one();
+                    let release = release_for_actor.clone();
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let _ = respond_to.send(vec![shell::RestoredQueueItem {
+                            prompt_id: "A".into(),
+                            text: "a".into(),
+                        }]);
+                    });
+                }
+                SessionCommand::Cancel { respond_to, .. } => {
+                    let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                other => drop(other),
+            }
+        }
+    });
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "restore-clear".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/restore-clear.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    let input_text = view.input_text.clone();
+    let input_sets = view.input_sets.clone();
+    input_sets.store(0, Ordering::SeqCst);
+    let ui_ops = view.ui_ops.clone();
+    let cancelling = view.cancelling.clone();
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    inject
+        .send(SessionEvent::PromptQueueState {
+            running_prompt_id: None,
+            running_key: None,
+            queued: vec![wait_item("A", "a")],
+        })
+        .unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), saw_quiet_cancel.notified())
+        .await
+        .expect("idle Ctrl+C must send the quiet cancel before /clear");
+    assert_eq!(cancelling.load(Ordering::SeqCst), 0);
+
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while cancelling.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("/clear must enter Cancelling before the quiet oneshot");
+    assert_eq!(input_text.lock().unwrap().as_deref(), Some("D"));
+    assert_eq!(input_sets.load(Ordering::SeqCst), 0);
+
+    release_restore.notify_one();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let ready = ui_ops.lock().expect("ui_ops").last().copied()
+                == Some(Some(UiOperation::ClearingSession));
+            if ready {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the upgraded ack must enter Creating");
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(input_text.lock().unwrap().as_deref(), Some("D"));
+    assert_eq!(
+        input_sets.load(Ordering::SeqCst),
+        0,
+        "a loud /clear must not splice the quiet batch"
+    );
+    assert_ne!(input_text.lock().unwrap().as_deref(), Some("a\nD"));
+
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui).await.unwrap().unwrap();
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
 async fn queue_send_now_still_starts_selected() {
     let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.queue.running_prompt_id = Some("C".into());
