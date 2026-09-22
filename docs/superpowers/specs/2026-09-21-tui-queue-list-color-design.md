@@ -99,14 +99,17 @@ Focused：同一套前景；选中行每个 span 加 `SLASH_SEL` 底；不画 hi
 
 改断言：
 
-- `queue_row_leased_badge_is_steering` / `queue_row_inject_badge_is_steer_over_skill`：preview 用 `alpha` 时行文本仍含 `steering` / `steer`，且 **没有** trim 后等于 `skill` 的 span。`text.contains("skill")` 在 preview 不含该词时仍成立。
-- `render_list_editing_suffix_covers_skill`：preview `/skill review`、`editing_id` 命中时仍有 `editing` 旁注；没有任何 span 的 `content.trim() == "skill"`。
+- `queue_row_leased_badge_is_steering` / `queue_row_inject_badge_is_steer_over_skill`：preview 仍是 `alpha`。leased 行文本含 `steering`；inject 行文本含 `steer`，且不含 `steering`（保留现有这条否定）。两条都改为：没有任何 span 的 `content.trim() == "skill"`。不要写 `text.contains("skill")`，也不要把它当成正向断言。preview 不含该词时，行里本来就没有 `skill`。
+
+保持现有断言，不要改：
+
+- `render_list_editing_suffix_covers_skill`：preview 已是 `/skill review`，`editing_id` 命中。源码已经断言行里有 `editing`，且没有任何 span 的 `content.trim() == "skill"`。整行文本含有单词 `skill`（来自 preview）。不要改成 `!text.contains("skill")`。
 
 新增（`queue.rs` 单测，画 `Line`，对 span 读 `fg` / `add_modifier` / `bg`）：
 
 1. **`render_list_preview_uses_fg_italic`**：普通 Prompt `"继续"`。preview span `fg == FG` 且带 `ITALIC`；前缀 `↳` 为 `DIM`、无 `ITALIC`；hint 为 `DIM`。
 2. **`render_list_steer_suffix_uses_writing`**：`inject`。含 `steer` 的 span `fg == WRITING`、无 `ITALIC`；preview 仍 `FG` + `ITALIC`。
-3. **`render_list_steering_and_editing_use_writing`**：leased → `steering` 为 `WRITING`；`editing_id` 命中 → `editing` 为 `WRITING`（盖过 inject/lease）。
+3. **`render_list_steering_and_editing_use_writing`**：两次 `render_list`，不要在同一次绘制里同时要求看到 `steering` 和 `editing`。第一次只有 `leased`（可同时 `inject`）：旁注 span `content.trim() == "steering"`，`style.fg == Some(rgb(WRITING))`，无 `ITALIC`。第二次 `editing_id` 命中，且该行同时 `leased` 或 `inject`：旁注 span `content.trim() == "editing"`，`style.fg == Some(rgb(WRITING))`，无 `ITALIC`；该行没有任何 span 的 `content.trim()` 等于 `steering` 或 `steer`。
 4. **`render_list_skill_kind_has_no_skill_suffix`**：`QueuedKind::Skill`、preview `/skill review`、未 inject、未编辑。行文本含 `/skill review`；没有任何 span 的 `content.trim() == "skill"`；只有 preview 一个 body span。
 5. **`render_list_focused_selected_keeps_fg_on_slash_sel`**：Focused 选中普通行。preview 仍 `FG` + `ITALIC`，且 `bg == SLASH_SEL`。
 
