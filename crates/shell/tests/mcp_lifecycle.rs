@@ -174,6 +174,7 @@ async fn cancel_hanging_initialize_without_prompt() {
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(3), rx)
@@ -239,6 +240,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(3), ack_rx)
@@ -262,6 +264,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(3), ack_rx)
@@ -321,6 +324,7 @@ async fn cancel_hanging_list_changed_refresh() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(3), ack_rx)

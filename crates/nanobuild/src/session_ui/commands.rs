@@ -62,6 +62,7 @@ impl SessionRuntime {
                 text,
                 skill_name,
             } => {
+                self.queue.unconfirmed.retain(|id| id != prompt_id);
                 if self.echoed.insert(prompt_id.clone()) {
                     view.begin_turn();
                     match skill_name {
@@ -71,6 +72,7 @@ impl SessionRuntime {
                 }
             }
             SessionEvent::PromptSteered { prompt_id, text } => {
+                self.queue.unconfirmed.retain(|id| id != prompt_id);
                 if self.echoed.insert(prompt_id.clone()) {
                     view.echo_user(text);
                 }
@@ -168,7 +170,8 @@ impl SessionRuntime {
                 if !busy {
                     self.echoed.insert(prompt_id.clone());
                 }
-                self.queue.mark_submitted(prompt_id);
+                self.queue.mark_submitted(prompt_id.clone());
+                self.queue.note_unconfirmed(prompt_id);
                 view.set_queue(&self.queue);
             }
             ParsedInput::Slash(SlashCommand::Help) => {
@@ -274,7 +277,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &mut self.cancel_ack,
+                    &mut self.cancel_wait,
                     &mut self.replace_phase,
                     &self.factory,
                     view,
@@ -292,7 +295,7 @@ impl SessionRuntime {
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
                 } else if cancellable_busy(&self.queue, &self.compact_rx) {
-                    request_cancel(&self.handle, &mut self.cancel_ack);
+                    request_cancel(&self.handle, &mut self.cancel_wait);
                     if self.queue.busy() {
                         view.set_cancelling();
                     }

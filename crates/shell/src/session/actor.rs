@@ -9,11 +9,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::commands::{
-    merge_pending_transition, FollowUpRoute, PendingTurnTransition, SteerLease, SteerPayload,
-    SteerResolveReason, TurnKey,
+    merge_pending_transition, FollowUpRoute, PendingTurnTransition, RestoredQueueItem, SteerLease,
+    SteerPayload, SteerResolveReason, TurnKey,
 };
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
+use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
@@ -28,6 +29,12 @@ struct QueuedPrompt {
     respond_to: oneshot::Sender<TurnOutcome>,
     inject_target: Option<TurnKey>,
     lease_id: Option<u64>,
+}
+
+struct CancelEpisode {
+    quiet: bool,
+    drained: bool,
+    restore: Vec<RestoredQueueItem>,
 }
 
 struct InFlightExtension {
@@ -62,8 +69,12 @@ pub(crate) struct SessionActor {
     queued: VecDeque<QueuedPrompt>,
     // When Some, skip drip-feed until this queued id is saved, aborted, or dropped.
     queue_edit_hold: Option<String>,
+    // Open from a drop_queue cancel until its oneshots are sent. Presence is the cutoff.
+    cancel_episode: Option<CancelEpisode>,
     // Receives commands sent to the session actor.
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
+    // Pulled from the mailbox while a cancel ack is still unsent. Run after that ack.
+    deferred: VecDeque<SessionCommand>,
     // Sends commands back to this actor (extension completion).
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     // Sends notifications when a turn supervisor finishes.
@@ -95,7 +106,9 @@ impl SessionActor {
             running: None,
             queued: VecDeque::new(),
             queue_edit_hold: None,
+            cancel_episode: None,
             mailbox,
+            deferred: VecDeque::new(),
             cmd_tx,
             finished_tx,
             finished_rx,
@@ -202,6 +215,10 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
+        if self.cancel_episode.is_some() {
+            self.capture_submit_during_episode(prompt_id, text, respond_to);
+            return;
+        }
         let inject_target = match route {
             FollowUpRoute::Queue => None,
             FollowUpRoute::SteerCurrent { expected_target } => self
@@ -338,16 +355,22 @@ impl SessionActor {
             .filter(|run| run.key == *target)
             .and_then(|run| run.pending.clone());
         match pending {
-            Some(PendingTurnTransition::Cancel { drop_queue: true })
-            | Some(PendingTurnTransition::Shutdown)
-            | Some(PendingTurnTransition::Delete) => {
+            Some(PendingTurnTransition::Cancel {
+                drop_queue: true,
+                quiet_drop,
+            }) => {
+                self.drain_cancel_episode(quiet_drop);
+            }
+            Some(PendingTurnTransition::Shutdown) | Some(PendingTurnTransition::Delete) => {
                 self.fail_queue(TurnOutcome::Cancelled);
             }
             Some(PendingTurnTransition::QueueSendNow { prompt_id }) => {
                 self.move_queued_to_front(&prompt_id);
                 self.clear_target(target);
             }
-            Some(PendingTurnTransition::Cancel { drop_queue: false })
+            Some(PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            })
             | Some(PendingTurnTransition::Finish)
             | Some(PendingTurnTransition::TerminalError) => {
                 self.clear_target(target);
@@ -405,6 +428,112 @@ impl SessionActor {
         for queued in drained {
             self.complete_queued(queued, outcome.clone());
         }
+    }
+
+    fn begin_cancel_episode(&mut self, quiet: bool) {
+        if self.cancel_episode.is_none() {
+            self.cancel_episode = Some(CancelEpisode {
+                quiet,
+                drained: false,
+                restore: Vec::new(),
+            });
+        }
+    }
+
+    fn quiet_drop_queue(&mut self) -> Vec<RestoredQueueItem> {
+        self.queue_edit_hold = None;
+        let drained: Vec<_> = self.queued.drain(..).collect();
+        let mut restored = Vec::with_capacity(drained.len());
+        for queued in drained {
+            restored.push(RestoredQueueItem {
+                prompt_id: queued.prompt_id.clone(),
+                text: queued_text(&queued),
+            });
+            let _ = queued.respond_to.send(TurnOutcome::Cancelled);
+        }
+        restored
+    }
+
+    fn drain_cancel_episode(&mut self, quiet: bool) {
+        if self.cancel_episode.is_none()
+            || self
+                .cancel_episode
+                .as_ref()
+                .is_some_and(|episode| episode.drained)
+        {
+            return;
+        }
+        let mut batch = if quiet {
+            self.quiet_drop_queue()
+        } else {
+            self.fail_queue(TurnOutcome::Cancelled);
+            Vec::new()
+        };
+        let episode = self.cancel_episode.as_mut().expect("episode");
+        batch.append(&mut episode.restore);
+        episode.restore = batch;
+        episode.drained = true;
+    }
+
+    fn finish_cancel_episode(&mut self) -> Vec<RestoredQueueItem> {
+        self.cancel_episode
+            .take()
+            .map(|episode| episode.restore)
+            .unwrap_or_default()
+    }
+
+    fn absorb_mailbox_submits_during_episode(&mut self) {
+        if self.cancel_episode.is_none() {
+            return;
+        }
+        while let Ok(cmd) = self.mailbox.try_recv() {
+            match cmd {
+                SessionCommand::Prompt {
+                    prompt_id,
+                    text,
+                    respond_to,
+                    ..
+                } => {
+                    self.capture_submit_during_episode(prompt_id, text, respond_to);
+                }
+                SessionCommand::SkillPrompt {
+                    prompt_id,
+                    original_input,
+                    respond_to,
+                    ..
+                } => {
+                    self.capture_submit_during_episode(prompt_id, original_input, respond_to);
+                }
+                other => self.deferred.push_back(other),
+            }
+        }
+    }
+
+    fn ack_finished_cancel_episode(
+        &mut self,
+        acks: &mut Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
+    ) {
+        self.absorb_mailbox_submits_during_episode();
+        let restored = self.finish_cancel_episode();
+        for ack in acks.drain(..) {
+            let _ = ack.send(restored.clone());
+        }
+    }
+
+    fn capture_submit_during_episode(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) -> bool {
+        let Some(episode) = self.cancel_episode.as_mut() else {
+            return false;
+        };
+        if episode.quiet && episode.restore.iter().all(|row| row.prompt_id != prompt_id) {
+            episode.restore.push(RestoredQueueItem { prompt_id, text });
+        }
+        let _ = respond_to.send(TurnOutcome::Cancelled);
+        true
     }
 
     fn start_turn(
@@ -694,24 +823,42 @@ impl SessionActor {
         self.publish_queue_state();
     }
 
-    fn handle_cancel(&mut self, drop_queue: bool, respond_to: oneshot::Sender<()>) {
+    fn handle_cancel(
+        &mut self,
+        drop_queue: bool,
+        quiet_drop: bool,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    ) {
+        let quiet_drop = drop_queue && quiet_drop;
         if !drop_queue {
             self.queue_edit_hold = None;
         }
         if self.running.is_none() {
             if drop_queue {
-                self.fail_queue(TurnOutcome::Cancelled);
+                self.begin_cancel_episode(quiet_drop);
+                self.drain_cancel_episode(quiet_drop);
                 self.publish_queue_state();
+                self.cancel_extension_op();
+                self.cancel_skills_reload();
+                let _ = respond_to.send(self.finish_cancel_episode());
             } else {
                 self.publish_queue_state();
+                self.cancel_extension_op();
+                self.cancel_skills_reload();
+                let _ = respond_to.send(Vec::new());
             }
-            self.cancel_running(respond_to);
             return;
         }
         self.close_admission();
-        self.merge_running_pending(PendingTurnTransition::Cancel { drop_queue });
+        self.merge_running_pending(PendingTurnTransition::Cancel {
+            drop_queue,
+            quiet_drop,
+        });
+        if drop_queue {
+            self.begin_cancel_episode(quiet_drop);
+        }
         if drop_queue && !self.has_active_lease_for_running() {
-            self.fail_queue(TurnOutcome::Cancelled);
+            self.drain_cancel_episode(quiet_drop);
             self.publish_queue_state();
         }
         if !drop_queue && !self.has_active_lease_for_running() {
@@ -722,7 +869,7 @@ impl SessionActor {
         self.cancel_running(respond_to);
     }
 
-    fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
+    fn cancel_running(&mut self, respond_to: oneshot::Sender<Vec<RestoredQueueItem>>) {
         if let Some(run) = self.running.as_mut() {
             run.cancel.cancel();
             if let Some(id) = self.turn_ctx.current_request_id.lock().unwrap().clone() {
@@ -733,7 +880,7 @@ impl SessionActor {
         } else {
             self.cancel_extension_op();
             self.cancel_skills_reload();
-            let _ = respond_to.send(());
+            let _ = respond_to.send(Vec::new());
             return;
         }
         self.cancel_skills_reload();
@@ -772,16 +919,22 @@ impl SessionActor {
         };
         let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
         match &pending {
-            PendingTurnTransition::Cancel { drop_queue: true }
-            | PendingTurnTransition::Shutdown
-            | PendingTurnTransition::Delete => {
+            PendingTurnTransition::Cancel {
+                drop_queue: true,
+                quiet_drop,
+            } => {
+                self.drain_cancel_episode(*quiet_drop);
+            }
+            PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {
                 self.fail_queue(TurnOutcome::Cancelled);
             }
             PendingTurnTransition::QueueSendNow { prompt_id } => {
                 self.move_queued_to_front(prompt_id);
                 self.clear_target(&run.key);
             }
-            PendingTurnTransition::Cancel { drop_queue: false }
+            PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            }
             | PendingTurnTransition::Finish
             | PendingTurnTransition::TerminalError => {
                 self.clear_target(&run.key);
@@ -793,6 +946,7 @@ impl SessionActor {
                 .unwrap_or(TurnOutcome::Cancelled),
         );
         self.turn_ctx.emit_usage().await;
+        await_inject_pause(&self.turn_ctx, |pause| pause.after_usage.clone()).await;
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
             prompt_id: run.prompt_id,
             outcome: outcome.clone(),
@@ -800,9 +954,7 @@ impl SessionActor {
         if let Some(reply) = run.prompt_reply.take() {
             let _ = reply.send(outcome);
         }
-        for ack in run.cancel_acks.drain(..) {
-            let _ = ack.send(());
-        }
+        self.ack_finished_cancel_episode(&mut run.cancel_acks);
         if matches!(
             pending,
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
@@ -904,9 +1056,7 @@ impl SessionActor {
         if let Some(reply) = run.prompt_reply.take() {
             let _ = reply.send(outcome);
         }
-        for ack in run.cancel_acks.drain(..) {
-            let _ = ack.send(());
-        }
+        self.ack_finished_cancel_episode(&mut run.cancel_acks);
     }
 
     async fn shutdown_session(&mut self) {
@@ -1264,6 +1414,7 @@ impl SessionActor {
         );
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
+        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
         let mut delete_reply = None;
 
@@ -1277,9 +1428,18 @@ impl SessionActor {
                         self.publish_queue_state();
                         cancel.cancel();
                     }
-                    Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
+                    Some(SessionCommand::Cancel {
+                        drop_queue,
+                        quiet_drop,
+                        respond_to,
+                    }) => {
                         if drop_queue {
-                            self.fail_queue(TurnOutcome::Cancelled);
+                            if quiet_drop {
+                                quiet_cancel_batch = Some(self.quiet_drop_queue());
+                            } else {
+                                self.fail_queue(TurnOutcome::Cancelled);
+                                quiet_cancel_batch = None;
+                            }
                             self.publish_queue_state();
                         }
                         self.cancel_extension_op();
@@ -1415,8 +1575,9 @@ impl SessionActor {
             Err(error) => Err(error.to_string()),
         };
         let _ = respond_to.send(command_result);
+        let batch = quiet_cancel_batch.unwrap_or_default();
         for ack in cancel_acks {
-            let _ = ack.send(());
+            let _ = ack.send(batch.clone());
         }
 
         if shutting_down {
@@ -1441,191 +1602,238 @@ impl SessionActor {
     pub(crate) async fn run(mut self) {
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
+        let mut stop = false;
         loop {
-            tokio::select! {
-                cmd = self.mailbox.recv() => match cmd {
-                    None => {
-                        self.shutdown_session().await;
-                        break;
+            let cmd = if let Some(cmd) = self.deferred.pop_front() {
+                Some(cmd)
+            } else if stop {
+                break;
+            } else {
+                tokio::select! {
+                    cmd = self.mailbox.recv() => cmd,
+                    fin = self.finished_rx.recv() => {
+                        let Some(TurnFinished { prompt_id, outcome }) = fin else {
+                            if self.begin_shutdown_or_delete(None).await {
+                                stop = true;
+                            }
+                            continue;
+                        };
+                        if self.handle_turn_finished(prompt_id, outcome).await {
+                            stop = true;
+                        }
+                        continue;
                     }
-                    Some(SessionCommand::Prompt {
-                        prompt_id,
-                        text,
-                        route,
-                        respond_to,
-                    }) => {
-                        self.handle_prompt(prompt_id, text, route, respond_to, true);
+                }
+            };
+            match cmd {
+                None => {
+                    self.shutdown_session().await;
+                    stop = true;
+                }
+                Some(SessionCommand::Prompt {
+                    prompt_id,
+                    text,
+                    route,
+                    respond_to,
+                }) => {
+                    self.handle_prompt(prompt_id, text, route, respond_to, true);
+                }
+                Some(SessionCommand::SkillPrompt {
+                    prompt_id,
+                    name,
+                    args,
+                    original_input,
+                    respond_to,
+                }) => {
+                    if self.cancel_episode.is_some() {
+                        self.capture_submit_during_episode(prompt_id, original_input, respond_to);
+                        continue;
                     }
-                    Some(SessionCommand::SkillPrompt {
-                        prompt_id,
+                    let request = TurnRequest::Skill {
                         name,
                         args,
                         original_input,
-                        respond_to,
-                    }) => {
-                        let request = TurnRequest::Skill {
-                            name,
-                            args,
-                            original_input,
-                        };
-                        if self.running.is_some() {
-                            self.enqueue_prompt(prompt_id, request, respond_to, None);
-                            continue;
-                        }
-                        self.start_turn(prompt_id, request, respond_to);
-                        self.publish_queue_state();
+                    };
+                    if self.running.is_some() {
+                        self.enqueue_prompt(prompt_id, request, respond_to, None);
+                        continue;
                     }
-                    Some(SessionCommand::Compact { focus, respond_to }) => {
-                        if self.extension_op.is_some() || self.skills_reload.is_some() {
-                            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
-                            continue;
-                        }
-                        if self.running.is_some() || !self.queued.is_empty() {
-                            let _ = respond_to.send(Err(
-                                "a turn or queued prompt is already pending".into(),
-                            ));
-                            continue;
-                        }
-                        if self.run_manual_compact(focus, respond_to).await {
-                            break;
-                        }
+                    self.start_turn(prompt_id, request, respond_to);
+                    self.publish_queue_state();
+                }
+                Some(SessionCommand::Compact { focus, respond_to }) => {
+                    if self.extension_op.is_some() || self.skills_reload.is_some() {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                        continue;
                     }
-                    Some(SessionCommand::Rewind { target, respond_to }) => {
-                        if self.extension_op.is_some() || self.skills_reload.is_some() {
-                            let _ = respond_to.send(RewindReport::error(EXTENSION_BUSY));
-                            continue;
-                        }
-                        if self.running.is_some() || !self.queued.is_empty() {
-                            let _ = respond_to.send(RewindReport::error(
-                                "a turn or queued prompt is already pending",
-                            ));
-                            continue;
-                        }
-                        let guard = SessionOperationGuard::start(
-                            self.turn_ctx.events.clone(),
-                            SessionOperation::Rewinding,
-                        );
-                        let report = run_rewind(&self.turn_ctx, target).await;
-                        if report.message == "rewound" {
-                            self.turn_ctx.emit_usage().await;
-                            self.turn_ctx.compact.clear_sticky();
-                        }
-                        drop(guard);
-                        let _ = respond_to.send(report);
+                    if self.running.is_some() || !self.queued.is_empty() {
+                        let _ = respond_to
+                            .send(Err("a turn or queued prompt is already pending".into()));
+                        continue;
                     }
-                    Some(SessionCommand::GetItems { respond_to }) => {
-                        let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
-                        let _ = respond_to.send(result);
+                    if self.run_manual_compact(focus, respond_to).await {
+                        stop = true;
                     }
-                    Some(SessionCommand::Delete { respond_to }) => {
-                        if self.begin_shutdown_or_delete(Some(respond_to)).await {
-                            break;
-                        }
+                }
+                Some(SessionCommand::Rewind { target, respond_to }) => {
+                    if self.extension_op.is_some() || self.skills_reload.is_some() {
+                        let _ = respond_to.send(RewindReport::error(EXTENSION_BUSY));
+                        continue;
                     }
-                    Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
-                        self.handle_cancel(drop_queue, respond_to);
+                    if self.running.is_some() || !self.queued.is_empty() {
+                        let _ = respond_to.send(RewindReport::error(
+                            "a turn or queued prompt is already pending",
+                        ));
+                        continue;
                     }
-                    Some(SessionCommand::QueueRemove { prompt_id }) => {
-                        self.queue_remove(prompt_id);
+                    let guard = SessionOperationGuard::start(
+                        self.turn_ctx.events.clone(),
+                        SessionOperation::Rewinding,
+                    );
+                    let report = run_rewind(&self.turn_ctx, target).await;
+                    if report.message == "rewound" {
+                        self.turn_ctx.emit_usage().await;
+                        self.turn_ctx.compact.clear_sticky();
                     }
-                    Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
-                        self.queue_reorder(prompt_id, delta);
+                    drop(guard);
+                    let _ = respond_to.send(report);
+                }
+                Some(SessionCommand::GetItems { respond_to }) => {
+                    let result = self
+                        .turn_ctx
+                        .chat
+                        .items()
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = respond_to.send(result);
+                }
+                Some(SessionCommand::Delete { respond_to }) => {
+                    if self.begin_shutdown_or_delete(Some(respond_to)).await {
+                        stop = true;
                     }
-                    Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
-                        self.queue_take(prompt_id, respond_to);
+                }
+                Some(SessionCommand::Cancel {
+                    drop_queue,
+                    quiet_drop,
+                    respond_to,
+                }) => {
+                    self.handle_cancel(drop_queue, quiet_drop, respond_to);
+                }
+                Some(SessionCommand::QueueRemove { prompt_id }) => {
+                    self.queue_remove(prompt_id);
+                }
+                Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
+                    self.queue_reorder(prompt_id, delta);
+                }
+                Some(SessionCommand::QueueTake {
+                    prompt_id,
+                    respond_to,
+                }) => {
+                    self.queue_take(prompt_id, respond_to);
+                }
+                Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                    self.queue_begin_edit(prompt_id);
+                }
+                Some(SessionCommand::QueueAbortEdit { drain }) => {
+                    self.queue_abort_edit(drain);
+                }
+                Some(SessionCommand::QueueEdit {
+                    prompt_id,
+                    text,
+                    drain,
+                }) => {
+                    self.queue_edit(prompt_id, text, drain);
+                }
+                Some(SessionCommand::QueueSendNow { prompt_id }) => {
+                    self.queue_send_now(prompt_id, true);
+                }
+                Some(SessionCommand::QueueSteer {
+                    prompt_id,
+                    expected_target,
+                }) => {
+                    self.queue_steer(prompt_id, expected_target);
+                }
+                Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
+                    self.lease_pending_steers(target, respond_to, true);
+                }
+                Some(SessionCommand::ResolveSteerLease {
+                    lease_id,
+                    persisted_prompt_ids,
+                    reason,
+                }) => {
+                    if self
+                        .resolve_steer_lease(lease_id, persisted_prompt_ids, reason)
+                        .await
+                    {
+                        stop = true;
                     }
-                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
-                        self.queue_begin_edit(prompt_id);
-                    }
-                    Some(SessionCommand::QueueAbortEdit { drain }) => {
-                        self.queue_abort_edit(drain);
-                    }
-                    Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
-                        self.queue_edit(prompt_id, text, drain);
-                    }
-                    Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, true);
-                    }
-                    Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
-                        self.queue_steer(prompt_id, expected_target);
-                    }
-                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                        self.lease_pending_steers(target, respond_to, true);
-                    }
-                    Some(SessionCommand::ResolveSteerLease {
-                        lease_id,
-                        persisted_prompt_ids,
-                        reason,
-                    }) => {
-                        if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
-                            break;
-                        }
-                    }
-                    Some(SessionCommand::Reconnect {
+                }
+                Some(SessionCommand::Reconnect {
+                    operation_id,
+                    server,
+                    respond_to,
+                }) => {
+                    self.submit_idle_extension_op(
+                        ExtensionOperationKind::Reconnect,
                         operation_id,
+                        respond_to,
                         server,
-                        respond_to,
-                    }) => {
-                        self.submit_idle_extension_op(
-                            ExtensionOperationKind::Reconnect,
-                            operation_id,
-                            respond_to,
-                            server,
-                        );
-                    }
-                    Some(SessionCommand::Reload {
+                    );
+                }
+                Some(SessionCommand::Reload {
+                    operation_id,
+                    respond_to,
+                }) => {
+                    self.submit_idle_extension_op(
+                        ExtensionOperationKind::Reload,
                         operation_id,
                         respond_to,
-                    }) => {
-                        self.submit_idle_extension_op(
-                            ExtensionOperationKind::Reload,
-                            operation_id,
-                            respond_to,
-                            None,
-                        );
+                        None,
+                    );
+                }
+                Some(SessionCommand::SkillsReload { respond_to, .. }) => {
+                    self.run_skills_reload(respond_to);
+                }
+                Some(SessionCommand::SetSkillEnabled {
+                    name,
+                    enabled,
+                    respond_to,
+                }) => {
+                    if self.running.is_some() || self.skills_reload.is_some() {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                        continue;
                     }
-                    Some(SessionCommand::SkillsReload {
-                        respond_to,
-                        ..
-                    }) => {
-                        self.run_skills_reload(respond_to);
-                    }
-                    Some(SessionCommand::SetSkillEnabled {
-                        name,
-                        enabled,
-                        respond_to,
-                    }) => {
-                        if self.running.is_some() || self.skills_reload.is_some() {
-                            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
-                            continue;
-                        }
-                        self.turn_ctx.extensions.set_skill_enabled(&name, enabled);
-                        self.turn_ctx
-                            .extensions
-                            .publish_skills(&self.turn_ctx.bridge);
-                        let _ = respond_to.send(Ok(()));
-                    }
-                    Some(SessionCommand::SetModel {
-                        model,
-                        context_window,
-                        max_completion_tokens,
-                        respond_to,
-                    }) => {
-                        self.apply_set_model(
-                            model,
-                            context_window,
-                            max_completion_tokens,
-                            respond_to,
-                        );
-                    }
-                    Some(SessionCommand::SkillsReloadCompleted {
-                        operation_id,
-                        epoch,
-                        result,
-                    }) => {
-                        self.apply_skills_reload_completed(operation_id, epoch, result);
-                    }
-                    Some(SessionCommand::ExtensionCompleted {
+                    self.turn_ctx.extensions.set_skill_enabled(&name, enabled);
+                    self.turn_ctx
+                        .extensions
+                        .publish_skills(&self.turn_ctx.bridge);
+                    let _ = respond_to.send(Ok(()));
+                }
+                Some(SessionCommand::SetModel {
+                    model,
+                    context_window,
+                    max_completion_tokens,
+                    respond_to,
+                }) => {
+                    self.apply_set_model(model, context_window, max_completion_tokens, respond_to);
+                }
+                Some(SessionCommand::SkillsReloadCompleted {
+                    operation_id,
+                    epoch,
+                    result,
+                }) => {
+                    self.apply_skills_reload_completed(operation_id, epoch, result);
+                }
+                Some(SessionCommand::ExtensionCompleted {
+                    operation_id,
+                    epoch,
+                    generation,
+                    kind,
+                    result,
+                    status,
+                    next_generation,
+                }) => {
+                    self.apply_extension_completed(
                         operation_id,
                         epoch,
                         generation,
@@ -1633,32 +1841,11 @@ impl SessionActor {
                         result,
                         status,
                         next_generation,
-                    }) => {
-                        self.apply_extension_completed(
-                            operation_id,
-                            epoch,
-                            generation,
-                            kind,
-                            result,
-                            status,
-                            next_generation,
-                        );
-                    }
-                    Some(SessionCommand::Shutdown) => {
-                        if self.begin_shutdown_or_delete(None).await {
-                            break;
-                        }
-                    }
-                },
-                fin = self.finished_rx.recv() => {
-                    let Some(TurnFinished { prompt_id, outcome }) = fin else {
-                        if self.begin_shutdown_or_delete(None).await {
-                            break;
-                        }
-                        continue;
-                    };
-                    if self.handle_turn_finished(prompt_id, outcome).await {
-                        break;
+                    );
+                }
+                Some(SessionCommand::Shutdown) => {
+                    if self.begin_shutdown_or_delete(None).await {
+                        stop = true;
                     }
                 }
             }

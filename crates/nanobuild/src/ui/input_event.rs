@@ -46,6 +46,8 @@ pub enum InputEvent {
     CyclePermission,
     CtrlC {
         queue_edit_aborted: bool,
+        editing_prompt_id: Option<String>,
+        edit_stash: Option<String>,
     },
     Eof,
     Error(String),

@@ -46,6 +46,9 @@ pub trait SessionView: Send {
     }
     fn tick(&mut self, now: Instant);
     fn input_is_empty(&self) -> bool;
+    fn input_text(&self) -> String {
+        String::new()
+    }
     fn clear_input(&mut self);
     fn set_input(&mut self, text: &str);
     fn take_input(&mut self) -> Option<String> {

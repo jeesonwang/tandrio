@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mcp::McpServerInfo;
-use shell::{RewindReport, SessionHandle, TurnKey};
+use shell::{RestoredQueueItem, RewindReport, SessionHandle, TurnKey};
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
@@ -11,7 +11,16 @@ use crate::config::{FollowUpBehavior, ModelCatalogLoad};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::ui::PromptQueueView;
 
+use super::restore::RestoreCapture;
 use super::session_ops::{SessionFactory, SessionReplacePhase};
+
+pub(crate) struct CancelWait {
+    pub rx: oneshot::Receiver<Vec<RestoredQueueItem>>,
+    pub restore: Option<RestoreCapture>,
+    pub exit_ack: bool,
+    /// This ack must clear prompts that never appeared in the queue view.
+    pub ack_clears_unconfirmed: bool,
+}
 
 pub(crate) struct StatusSnapshot {
     pub(crate) model: String,
@@ -38,7 +47,7 @@ pub(crate) struct SessionRuntime {
     pub skill_home: Option<PathBuf>,
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
-    pub cancel_ack: Option<oneshot::Receiver<()>>,
+    pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,
     pub mcp_rx: Option<oneshot::Receiver<Result<(), String>>>,

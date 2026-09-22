@@ -910,6 +910,7 @@ async fn startup_cancel_observes_zero_samples_and_reaps() {
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(3), rx)
@@ -953,6 +954,7 @@ async fn tool_cancel_does_not_retry_rpc() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(3), ack_rx)
@@ -1041,6 +1043,7 @@ async fn stale_refresh_generation_stays_until_next_turn() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(3), ack_rx)

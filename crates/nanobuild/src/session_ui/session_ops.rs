@@ -8,8 +8,8 @@ use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use sampler::SamplerConfig;
 use shell::{
-    AgentHost, HostError, RewindReport, SessionCommand, SessionEventReceiver, SessionHandle,
-    SessionWiring,
+    AgentHost, HostError, RestoredQueueItem, RewindReport, SessionCommand, SessionEventReceiver,
+    SessionHandle, SessionWiring,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
@@ -19,7 +19,8 @@ use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
-use super::runtime::AfterCancel;
+use super::restore::{apply_planned_restore, plan_restore, RestoreCapture};
+use super::runtime::{AfterCancel, CancelWait};
 use super::UiOperation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,25 +206,95 @@ pub(crate) fn ctrl_c_work_outstanding(
 pub(crate) fn handle_ctrl_c(
     handle: &SessionHandle,
     active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_wait: &mut Option<CancelWait>,
     work_outstanding: bool,
     drop_queue: bool,
+    quiet_drop: bool,
+    restore: Option<RestoreCapture>,
 ) -> Option<i32> {
-    if cancel_ack.is_some() {
-        return Some(1);
+    if let Some(wait) = cancel_wait.as_mut() {
+        if wait.exit_ack {
+            wait.restore = None;
+            return Some(1);
+        }
+        return None;
     }
     if let Some(ask) = active_ask.take() {
         let _ = ask.reply.send(PermissionDecision::Cancelled);
     }
-    if work_outstanding {
+    if work_outstanding || quiet_drop {
+        let exit_ack = !quiet_drop || work_outstanding;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Cancel {
             drop_queue,
+            quiet_drop,
             respond_to: tx,
         });
-        *cancel_ack = Some(rx);
+        *cancel_wait = Some(CancelWait {
+            rx,
+            restore,
+            exit_ack,
+            ack_clears_unconfirmed: quiet_drop,
+        });
     }
     None
+}
+
+pub(crate) fn apply_restore_rows(
+    view: &mut dyn SessionView,
+    capture: Option<RestoreCapture>,
+    rows: &[RestoredQueueItem],
+) {
+    if let Some(capture) = capture {
+        let current = view.input_text();
+        apply_planned_restore(view, plan_restore(&current, &capture, rows));
+    }
+}
+
+pub(crate) enum TurnEndedRestore {
+    Pending,
+    Settled {
+        splice: Option<(Option<RestoreCapture>, Vec<RestoredQueueItem>)>,
+        exit_ack: bool,
+        ack_clears_unconfirmed: bool,
+    },
+}
+
+pub(crate) fn take_turn_ended_restore(wait: &mut Option<CancelWait>) -> TurnEndedRestore {
+    let probed = match wait.as_mut() {
+        None => None,
+        Some(pending) if pending.restore.is_none() => {
+            Some((None, pending.exit_ack, pending.ack_clears_unconfirmed, true))
+        }
+        Some(pending) => match pending.rx.try_recv() {
+            Ok(rows) => {
+                let exit_ack = pending.exit_ack;
+                let clear = pending.ack_clears_unconfirmed;
+                let restore = pending.restore.take();
+                Some((Some((restore, rows)), exit_ack, clear, true))
+            }
+            Err(oneshot::error::TryRecvError::Empty) => Some((None, false, false, false)),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some((None, pending.exit_ack, pending.ack_clears_unconfirmed, true))
+            }
+        },
+    };
+    match probed {
+        None => TurnEndedRestore::Settled {
+            splice: None,
+            exit_ack: true,
+            ack_clears_unconfirmed: false,
+        },
+        Some((_, _, _, false)) => TurnEndedRestore::Pending,
+        Some((splice, exit_ack, ack_clears_unconfirmed, true)) => {
+            wait.take();
+            TurnEndedRestore::Settled {
+                splice,
+                exit_ack,
+                ack_clears_unconfirmed,
+            }
+        }
+    }
 }
 
 pub(crate) fn delete_pending(
@@ -285,7 +356,7 @@ pub(crate) fn request_session_replace(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_wait: &mut Option<CancelWait>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
     view: &mut dyn SessionView,
@@ -294,7 +365,7 @@ pub(crate) fn request_session_replace(
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
     let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx);
     if (busy.queue || busy.compact) && !busy.rewind {
-        request_cancel(handle, cancel_ack);
+        request_cancel(handle, cancel_wait);
     }
     let phase = start_session_replace(request, busy, factory);
     apply_replace_phase_to_view(&phase, view);
@@ -308,7 +379,7 @@ pub(crate) fn install_prepared_session(
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_wait: &mut Option<CancelWait>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -334,7 +405,7 @@ pub(crate) fn install_prepared_session(
     *events = prepared.events;
     *queue = PromptQueueView::default();
     *active_ask = None;
-    *cancel_ack = None;
+    *cancel_wait = None;
     *compact_rx = None;
     *rewind_rx = None;
     *mcp_rx = None;
@@ -456,23 +527,32 @@ pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     let _ = rx.await;
 }
 
-pub(crate) fn request_cancel(
-    handle: &SessionHandle,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
-) {
-    if cancel_ack.is_none() {
-        let (tx, rx) = oneshot::channel();
-        handle.send(SessionCommand::Cancel {
-            drop_queue: true,
-            respond_to: tx,
-        });
-        *cancel_ack = Some(rx);
+pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<CancelWait>) {
+    if let Some(wait) = cancel_wait.as_mut() {
+        // /clear and /new must finish the in-flight quiet wait without splicing.
+        // ack_clears_unconfirmed stays as the original wait set it.
+        wait.restore = None;
+        wait.exit_ack = true;
+        return;
     }
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: tx,
+    });
+    *cancel_wait = Some(CancelWait {
+        rx,
+        restore: None,
+        exit_ack: true,
+        ack_clears_unconfirmed: false,
+    });
 }
 
 pub(crate) fn remember_exit_after_cancel(after_cancel: &mut AfterCancel, code: i32) {

@@ -64,10 +64,16 @@ pub enum SteerResolveReason {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredQueueItem {
+    pub prompt_id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingTurnTransition {
     Shutdown,
     Delete,
-    Cancel { drop_queue: bool },
+    Cancel { drop_queue: bool, quiet_drop: bool },
     QueueSendNow { prompt_id: String },
     TerminalError,
     Finish,
@@ -77,9 +83,13 @@ impl PendingTurnTransition {
     fn priority(&self) -> u8 {
         match self {
             Self::Shutdown | Self::Delete => 0,
-            Self::Cancel { drop_queue: true } => 1,
+            Self::Cancel {
+                drop_queue: true, ..
+            } => 1,
             Self::QueueSendNow { .. } => 2,
-            Self::Cancel { drop_queue: false } => 3,
+            Self::Cancel {
+                drop_queue: false, ..
+            } => 3,
             Self::TerminalError => 4,
             Self::Finish => 5,
         }
@@ -113,7 +123,8 @@ pub enum SessionCommand {
     },
     Cancel {
         drop_queue: bool,
-        respond_to: oneshot::Sender<()>,
+        quiet_drop: bool,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     },
     QueueRemove {
         prompt_id: String,

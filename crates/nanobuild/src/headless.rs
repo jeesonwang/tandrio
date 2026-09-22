@@ -1,6 +1,8 @@
 use std::io::Write;
 
-use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle, TurnOutcome};
+use shell::{
+    FollowUpRoute, RestoredQueueItem, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
+};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -23,13 +25,17 @@ pub async fn run_headless(
 
     let mut outcome = None;
     let mut saw_turn_end = false;
-    let mut cancel_ack = None::<oneshot::Receiver<()>>;
+    let mut cancel_ack = None::<oneshot::Receiver<Vec<RestoredQueueItem>>>;
     let mut sent_cancel = false;
     while outcome.is_none() || !saw_turn_end || cancel_ack.is_some() {
         tokio::select! {
             _ = interrupt.cancelled(), if !sent_cancel => {
                 let (tx, rx) = oneshot::channel();
-                handle.send(SessionCommand::Cancel { drop_queue: true, respond_to: tx });
+                handle.send(SessionCommand::Cancel {
+                    drop_queue: true,
+                    quiet_drop: false,
+                    respond_to: tx,
+                });
                 cancel_ack = Some(rx);
                 sent_cancel = true;
             }
