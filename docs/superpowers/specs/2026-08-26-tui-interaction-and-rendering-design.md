@@ -255,7 +255,7 @@ enum Focus {
 
 每帧只为可见 Tool/Thought header 建立 `(EntryId, Rect)` 命中区：
 
-- 左键点击 header：选择该块并切换折叠状态，同时把焦点切到 Scrollback。
+- 左键点击 header：焦点切到 Scrollback 并选中。标题在按下时已经是 scrollback 选中项，松开才切换折叠；未选中（含输入焦点下残留的 selection）只选中。拖选不切换。
 - 点击正文只选择，不切换。
 - 滚轮按“权限卡 → 斜杠卡 → transcript”的顺序路由：权限卡滚 body，斜杠卡移动选择，只有没有卡片拥有事件时才滚 transcript 并关闭 follow。
 - resize 或模型更新后重建命中区；旧 Rect 不得跨帧复用。

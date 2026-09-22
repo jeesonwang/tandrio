@@ -237,6 +237,9 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
+    /// Header already selected in scrollback on mouse-down. Release toggles
+    /// that header only; a click that merely selects does not.
+    header_toggle_arm: Option<InteractionTarget>,
     modal_pointer_capture: bool,
     #[cfg(test)]
     draw_count: usize,
@@ -350,6 +353,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
+            header_toggle_arm: None,
             modal_pointer_capture: false,
             #[cfg(test)]
             draw_count: 0,
@@ -1150,6 +1154,7 @@ impl TuiView {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.pointer_dragged = false;
+                self.header_toggle_arm = None;
                 self.modal_pointer_capture = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
@@ -1189,6 +1194,7 @@ impl TuiView {
                     return None;
                 }
                 self.pointer_dragged = true;
+                self.header_toggle_arm = None;
                 if self.permission.is_some() {
                     self.permission_press = None;
                     self.last_permission_click = None;
@@ -1199,6 +1205,7 @@ impl TuiView {
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.modal_pointer_capture {
                     self.modal_pointer_capture = false;
+                    self.header_toggle_arm = None;
                     return None;
                 }
                 if self.modal_is_open()
@@ -1206,6 +1213,7 @@ impl TuiView {
                     && self.overlays.delete.is_none()
                     && self.overlays.rewind.is_none()
                 {
+                    self.header_toggle_arm = None;
                     return None;
                 }
                 let transcript_dragged =
@@ -1217,6 +1225,7 @@ impl TuiView {
                 self.finish_text_selection(mouse.column, mouse.row);
                 self.pointer_dragged = false;
                 if transcript_dragged || permission_dragged {
+                    self.header_toggle_arm = None;
                     if permission_dragged {
                         self.permission_press = None;
                         self.last_permission_click = None;
@@ -1228,6 +1237,7 @@ impl TuiView {
                         Position::new(mouse.column, mouse.row),
                     );
                     if permission.is_some() {
+                        self.header_toggle_arm = None;
                         permission
                     } else {
                         self.handle_header_release(mouse.column, mouse.row);
@@ -1276,10 +1286,13 @@ impl TuiView {
             {
                 self.overlays.disarm_resume_delete();
                 self.overlays.modal_list.search_active = false;
+                let already_selected = self.overlays.modal_list.selected == idx;
                 self.overlays.modal_list.selected = idx;
                 self.overlays.modal_list.fresh = false;
-                if let Some(group_id) = group_id {
-                    toggle_fold(&mut self.overlays.modal_list, &group_id);
+                if already_selected {
+                    if let Some(group_id) = group_id {
+                        toggle_fold(&mut self.overlays.modal_list, &group_id);
+                    }
                 }
                 self.dirty = true;
             }
@@ -2771,20 +2784,27 @@ impl TuiView {
             return None;
         }
         if let Some(&(target, _)) = self.header_hits.iter().find(|(_, rect)| rect.contains(pos)) {
-            self.focus = Focus::Scrollback;
-            self.selection = Some(target);
-            self.dirty = true;
+            self.header_toggle_arm = (self.focus == Focus::Scrollback
+                && self.selection == Some(target))
+            .then_some(target);
+            self.select_transcript_target(target);
             return None;
         }
         if let Some(&(target, _)) = self.body_hits.iter().find(|(_, rect)| rect.contains(pos)) {
-            self.focus = Focus::Scrollback;
-            self.selection = Some(target);
-            self.dirty = true;
+            self.select_transcript_target(target);
         }
         None
     }
 
+    fn select_transcript_target(&mut self, target: InteractionTarget) {
+        self.focus = Focus::Scrollback;
+        self.selection = Some(target);
+        self.leave_follow_for_selection();
+        self.dirty = true;
+    }
+
     fn handle_header_release(&mut self, col: u16, row: u16) {
+        let armed = self.header_toggle_arm.take();
         let pos = Position::new(col, row);
         if self.modal_overlay_open()
             || self.slash_card_open()
@@ -2800,7 +2820,12 @@ impl TuiView {
         };
         self.focus = Focus::Scrollback;
         self.selection = Some(target);
-        self.toggle_selected_collapsed();
+        if armed == Some(target) {
+            self.toggle_selected_collapsed();
+        } else {
+            self.leave_follow_for_selection();
+            self.dirty = true;
+        }
     }
 
     fn tool_animation_active(&self) -> bool {
@@ -5324,6 +5349,13 @@ mod tests {
             "mouse-down must not toggle the group"
         );
         assert!(v.handle_crossterm(mouse_up(2, header_y)).is_none());
+        assert_eq!(
+            v.activity_state.expanded(first),
+            expanded,
+            "first click on an unselected group header only selects"
+        );
+        assert!(v.handle_crossterm(mouse_down(2, header_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(2, header_y)).is_none());
         assert!(!v.activity_state.expanded(first));
         assert!(matches!(
             v.transcript.entry(first),
@@ -5356,6 +5388,22 @@ mod tests {
             v.activity_state.expanded(first),
             "member click must not fold the group"
         );
+        assert!(
+            matches!(
+                v.transcript.entry(first),
+                Some(TranscriptEntry::Tool {
+                    collapsed: false,
+                    ..
+                })
+            ),
+            "first click on an unselected member header only selects"
+        );
+        assert!(v.handle_crossterm(mouse_down(2, member_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(2, member_y)).is_none());
+        assert!(
+            v.activity_state.expanded(first),
+            "folding a member must not fold the group"
+        );
         assert!(matches!(
             v.transcript.entry(first),
             Some(TranscriptEntry::Tool {
@@ -5373,6 +5421,13 @@ mod tests {
 
         let _ = v.draw();
         let header_y = find_row(&v, "Read 2 files").expect("header after member click");
+        assert!(v.handle_crossterm(mouse_down(2, header_y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(2, header_y)).is_none());
+        assert_eq!(v.selection, Some(InteractionTarget::GroupHeader(first)));
+        assert!(
+            v.activity_state.expanded(first),
+            "selecting the group header must not toggle it"
+        );
         let expanded = v.activity_state.expanded(first);
         let text_x = content_x(&v).saturating_add(2);
         assert!(v.handle_crossterm(mouse_down(text_x, header_y)).is_none());
@@ -7874,11 +7929,23 @@ mod tests {
             matches!(
                 v.transcript.entry(id),
                 Some(TranscriptEntry::Tool {
+                    collapsed: false,
+                    ..
+                })
+            ),
+            "unselected header click must not collapse while mention is open"
+        );
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+        assert!(
+            matches!(
+                v.transcript.entry(id),
+                Some(TranscriptEntry::Tool {
                     collapsed: true,
                     ..
                 })
             ),
-            "header release must toggle collapse while mention is open"
+            "second click on the selected header still toggles while mention is open"
         );
 
         let input = v.input_area;
@@ -8216,6 +8283,64 @@ mod tests {
         assert!(v.overlays.help.is_none(), "click outside must close");
         assert_eq!(v.focus, Focus::Input);
         assert!(v.selection.is_none());
+    }
+
+    #[test]
+    fn modal_group_header_click_selects_before_fold() {
+        let mut project = overlay_skill(true, true);
+        project.name = "proj-skill".into();
+        let mut user_skill = overlay_skill(true, true);
+        user_skill.name = "user-skill".into();
+        let mut v = TuiView::headless_for_test(80, 40);
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+                items: vec![
+                    overlay_item(project, SkillModalGroup::Project),
+                    overlay_item(user_skill, SkillModalGroup::User),
+                ],
+            })),
+            OverlayAck::Hosted
+        );
+        let _ = v.draw();
+        let project_header = v
+            .modal_row_hits
+            .iter()
+            .find(|(_, _, id)| id.as_deref() == Some("project"))
+            .cloned()
+            .expect("project group header");
+        let user_header = v
+            .modal_row_hits
+            .iter()
+            .find(|(_, _, id)| id.as_deref() == Some("user"))
+            .cloned()
+            .expect("user group header");
+        assert_ne!(v.overlays.modal_list.selected, project_header.0);
+        assert!(v.overlays.modal_list.collapsed.is_empty());
+
+        let click = |v: &mut TuiView, rect: ratatui::layout::Rect| {
+            assert!(v.handle_crossterm(mouse_down(rect.x + 2, rect.y)).is_none());
+            assert!(v.handle_crossterm(mouse_up(rect.x + 2, rect.y)).is_none());
+        };
+        click(&mut v, project_header.1);
+        assert_eq!(v.overlays.modal_list.selected, project_header.0);
+        assert!(
+            !v.overlays.modal_list.collapsed.contains("project"),
+            "first click on an unselected group header only selects"
+        );
+
+        click(&mut v, user_header.1);
+        assert_eq!(v.overlays.modal_list.selected, user_header.0);
+        assert!(
+            v.overlays.modal_list.collapsed.is_empty(),
+            "clicking another group header only selects"
+        );
+
+        click(&mut v, user_header.1);
+        assert!(
+            v.overlays.modal_list.collapsed.contains("user"),
+            "second click on the selected group header folds it"
+        );
+        assert!(!v.overlays.modal_list.collapsed.contains("project"));
     }
 
     #[test]
@@ -16358,6 +16483,12 @@ Untracked files:
         let y = find_row(&v, "Read 2 files").expect("group header");
         assert!(v.handle_crossterm(mouse_down(2, y)).is_none());
         assert!(v.handle_crossterm(mouse_up(2, y)).is_none());
+        assert!(
+            !v.activity_state.expanded(first),
+            "first click on an unselected group header only selects"
+        );
+        assert!(v.handle_crossterm(mouse_down(2, y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(2, y)).is_none());
         assert!(v.activity_state.expanded(first));
         assert!(
             !v.follow,
@@ -17124,6 +17255,18 @@ Untracked files:
             }
         )));
         v.handle_crossterm(mouse_up(2, header_y));
+        assert!(
+            v.transcript.entry(id).is_some_and(|e| matches!(
+                e,
+                TranscriptEntry::Tool {
+                    collapsed: false,
+                    ..
+                }
+            )),
+            "first click on an unselected header only selects"
+        );
+        v.handle_crossterm(mouse_down(2, header_y));
+        v.handle_crossterm(mouse_up(2, header_y));
         assert!(v.transcript.entry(id).is_some_and(|e| matches!(
             e,
             TranscriptEntry::Tool {
@@ -17144,6 +17287,115 @@ Untracked files:
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn unselected_tool_header_click_selects_without_expanding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        finish_view_tool(&mut v, "r1", "read_file", "render.rs");
+        finish_view_tool(&mut v, "b1", "bash", "echo other-tool");
+        let read = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "read_file"),
+        );
+        let bash = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "bash"),
+        );
+        assert_eq!(v.member_collapsed(read), Some(true));
+        assert_eq!(v.member_collapsed(bash), Some(false));
+        v.draw().expect("draw");
+
+        let read_y = find_row(&v, "render.rs").expect("read header");
+        let title_x = content_x(&v);
+        v.handle_crossterm(mouse_down(title_x, read_y));
+        v.handle_crossterm(mouse_up(title_x, read_y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(read)));
+        assert_eq!(
+            v.member_collapsed(read),
+            Some(true),
+            "unselected header click must select without expanding"
+        );
+
+        v.handle_crossterm(mouse_down(title_x, read_y));
+        v.handle_crossterm(mouse_up(title_x, read_y));
+        assert_eq!(
+            v.member_collapsed(read),
+            Some(false),
+            "clicking the selected header expands it"
+        );
+
+        v.draw().expect("redraw after expand");
+        let bash_y = find_row(&v, "other-tool").expect("bash header");
+        v.handle_crossterm(mouse_down(title_x, bash_y));
+        v.handle_crossterm(mouse_up(title_x, bash_y));
+        assert_eq!(v.selection, Some(InteractionTarget::Member(bash)));
+        assert_eq!(
+            v.member_collapsed(bash),
+            Some(false),
+            "clicking a different header selects it without collapsing"
+        );
+        assert_eq!(v.member_collapsed(read), Some(false));
+
+        v.focus = Focus::Input;
+        v.selection = Some(InteractionTarget::Member(read));
+        v.draw().expect("input focus hides the selection");
+        let read_y = find_row(&v, "render.rs").expect("read header still visible");
+        v.handle_crossterm(mouse_down(title_x, read_y));
+        v.handle_crossterm(mouse_up(title_x, read_y));
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(read)));
+        assert_eq!(
+            v.member_collapsed(read),
+            Some(false),
+            "input focus does not count as selected, so the click must not collapse"
+        );
+    }
+
+    #[test]
+    fn transcript_click_pins_viewport_without_folding() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        finish_view_tool(&mut v, "r1", "read_file", "render.rs");
+        let read = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "read_file"),
+        );
+        v.draw().expect("draw");
+        assert!(v.follow);
+        let y = find_row(&v, "render.rs").expect("read header at the bottom");
+        let x = content_x(&v);
+        assert!(v.handle_crossterm(mouse_down(x, y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(x, y)).is_none());
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert_eq!(v.selection, Some(InteractionTarget::Member(read)));
+        assert_eq!(
+            v.member_collapsed(read),
+            Some(true),
+            "selecting the header must not expand it"
+        );
+        assert!(
+            !v.follow,
+            "selecting a block must stop following the bottom"
+        );
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        fill_users(&mut v, 40);
+        let user = entry_id_of(
+            &v,
+            |e| matches!(e, TranscriptEntry::User { text, .. } if text == "line 39"),
+        );
+        v.draw().expect("draw");
+        assert!(v.follow);
+        let y = find_row(&v, "line 39").expect("last user");
+        assert!(v.handle_crossterm(mouse_down(content_x(&v), y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(content_x(&v), y)).is_none());
+        assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+        assert!(
+            !v.follow,
+            "clicking a message must stop following the bottom"
+        );
     }
 
     #[tokio::test]

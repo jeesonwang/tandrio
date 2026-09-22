@@ -421,7 +421,7 @@ busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 �
 | 目标 | 行为 |
 | --- | --- |
 | `[X]` | 关窗（§5.5） |
-| 可见组头 | 选中该行并切换折叠（与键盘 Enter 相同） |
+| 可见组头 | 未选中时只选中该行；该行已是选中项时再点击才切换折叠（与键盘 Enter 相同） |
 | 可见叶子标题 | 选中该行；不触发 Enter；Resume **不**展开 |
 | Resume 详情行 | 按绘制 y 命中所属会话：选中该会话，不切换展开、不 resume |
 | MCP 工具行 | 吞掉，不改选中 |

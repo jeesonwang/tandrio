@@ -144,7 +144,7 @@ session replace 仍清 selection；条目消失走现有 `resolved_selection`。
 
 PageUp / PageDown / Home / End 仍只滚 viewport，不改 selection。
 
-**鼠标**：User / Assistant 行没有 tool header，进入 `body_hits`。单击：焦点到 scrollback 并选中，不折叠。带 skill 的标题行仍走 `header_hits`：按下选中，松开切换折叠。命中矩形含左右 outer inset（第 0 列和第 `width-1` 列），点框线与点正文一样选中。点输入框、cue、overlay 不变。空隙行仍无 `line_hit`，点角所在的空隙不选中。
+**鼠标**：User / Assistant 行没有 tool header，进入 `body_hits`。单击：焦点到 scrollback 并选中，不折叠，并停止 follow。带 skill 的标题行仍走 `header_hits`，和 Tool / Thought / 活动组一样：未选中时单击只选中；按下时已经是 scrollback 选中项，松开才切换折叠。输入焦点下不画选中，这时单击只选中。命中矩形含左右 outer inset（第 0 列和第 `width-1` 列），点框线与点正文一样选中。点输入框、cue、overlay 不变。空隙行仍无 `line_hit`，点角所在的空隙不选中。
 
 ## 6. 模块
 
