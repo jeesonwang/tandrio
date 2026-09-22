@@ -7,7 +7,8 @@
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`、Send now、Ctrl+C 丢队）；`2026-09-20-queue-pane-unfocused-auto-show-design.md`（入队自动亮、Unfocused 不抢 composer）；`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表）。本文改的是「Enter 进哪条通道、何时 echo、如何注入」。Send now 取消语义保持队列 spec。  
 不抄：Grok 本地/服务双队列、combine follow-ups、ACP/leader、第一次排队教学 toast、设置弹窗、`<user_query>` 包装。  
 修订：TUI 列表不再画 `skill` 旁注；`steer` / `steering` 着色见 `2026-09-21-tui-queue-list-color-design.md`。`QueuedKind::Skill`、中途 skill 只等待、`QueueSteer` 走 `original_input` 仍以本文为准。  
-修订：TUI Ctrl+C 改为 `drop_queue: false`（清 inject、留队列、不开下一句），见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。合并优先级与 `/exit` 的 `drop_queue: true` 仍以本文为准。
+修订：TUI Ctrl+C 改为 `drop_queue: false`（清 inject、留队列、不开下一句），见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。合并优先级与 `/exit` 的 `drop_queue: true` 仍以本文为准。  
+修订：普通 Ctrl+C 改为 `drop_queue: true` 且 `quiet_drop`，全文拼回 composer，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。`/exit` 的丢队与合并优先级仍以本文为准。
 
 ## 1. 目标与架构
 

@@ -2,6 +2,7 @@
 
 日期：2026-09-21  
 状态：已选定  
+修订：普通 Ctrl+C 改为把排队全文拼回 composer 并静默丢队、不自动提交，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。手动 `/compact`、`/new` `/exit`、Send now 仍以本文为准。  
 范围：用户按 Ctrl+C **打断正在跑的 turn** 时，等待队列还在不在、列表还画不画、会不会立刻开下一句；同时覆盖保留队列后的空闲 Ctrl+C 与编辑退出。Send now、`e` 的保存 / Esc、lease 写入规则、`/new` `/exit` 丢队不变；手动 `/compact` 的 Ctrl+C 仍丢队。
 
 参考：今日 TUI `app.rs` Ctrl+C 立刻 `hide_queue()`；`session_ui/input.rs` `handle_ctrl_c` 发 `Cancel { drop_queue: true }`；actor `fail_queue` + `complete_running_turn` 末尾 `maybe_start_next`。Grok 交互取消保留 `pending_inputs`（`cancel_running_task_interactive_preserves_queued_work`）；Codex interrupt 把排队拼回 composer 且不自动提交。  
