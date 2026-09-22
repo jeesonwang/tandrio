@@ -23,9 +23,9 @@ use sampler::{
 };
 use shell::{
     merge_pending_transition, AgentHost, FollowUpRoute, InjectTestPause, PendingTurnTransition,
-    QueuedKind, QueuedPromptView, RewindReport, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionWiring, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation,
-    INTERJECTION_NOTE,
+    QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport, SessionCommand, SessionEvent,
+    SessionEventReceiver, SessionHandle, SessionWiring, SteerResolveReason, TurnKey, TurnOutcome,
+    TurnPreparation, INTERJECTION_NOTE,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -2084,6 +2084,7 @@ async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     timeout(Duration::from_secs(2), cancel_rx)
@@ -2206,6 +2207,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     let outcome = timeout(Duration::from_secs(5), prompt_rx)
@@ -2572,6 +2574,7 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     assert_eq!(
@@ -2635,6 +2638,7 @@ async fn keep_queued_on_cancel_false_without_starting() {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: false,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     assert_eq!(
@@ -2706,6 +2710,7 @@ async fn keep_queued_finish_after_cancel_starts_head() {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: false,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
@@ -2747,6 +2752,7 @@ async fn keep_queued_clears_inject_keeps_row() {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: false,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
@@ -2802,6 +2808,7 @@ async fn keep_queued_clears_edit_hold_while_running() {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: false,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
@@ -2869,6 +2876,7 @@ async fn keep_queued_idle_cancel_false_clears_hold_without_starting() {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: false,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
@@ -2976,6 +2984,7 @@ async fn keep_queued_manual_compact_cancel_true_drops_rows() {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
@@ -5200,6 +5209,7 @@ async fn closing_admission_publishes_no_running_key_while_still_busy() {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: false,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     let (running_prompt_id, running_key, queued) = wait_queue_full(&mut ev, |_, key, queued| {
@@ -6212,6 +6222,7 @@ async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
     let (cancel_tx, _cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     wait_queue_full(&mut ev, |_, running_key, queued| {
@@ -6395,6 +6406,7 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
     let (cancel_tx, _cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     wait_queue_full(&mut ev, |_, running_key, queued| {
@@ -6744,25 +6756,470 @@ async fn skill_row_inject_does_not_emit_skill_failed() {
     h.send(SessionCommand::Shutdown);
 }
 
+#[tokio::test]
+async fn quiet_drop_returns_mailbox_prompt_not_yet_observed() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let running_rx = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R should start");
+    let _ = wait_running_key(&mut ev, "R").await;
+
+    let queued_rx = send_prompt(&h, "A", "alpha\nbeta-tail", FollowUpRoute::Queue);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    let batch = timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("quiet ack")
+        .unwrap();
+    assert_eq!(
+        batch,
+        vec![RestoredQueueItem {
+            prompt_id: "A".into(),
+            text: "alpha\nbeta-tail".into(),
+        }]
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), queued_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), running_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn quiet_drop_skill_omits_invocation_event() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _running = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R should start");
+    let _ = wait_running_key(&mut ev, "R").await;
+
+    let (skill_tx, skill_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src\nmore".into(),
+        respond_to: skill_tx,
+    });
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    let batch = timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("quiet ack")
+        .unwrap();
+    assert_eq!(
+        batch,
+        vec![RestoredQueueItem {
+            prompt_id: "S".into(),
+            text: "/skill review src\nmore".into(),
+        }]
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), skill_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let mut saw_skill = false;
+    while let Ok(Some(event)) = timeout(Duration::from_millis(100), ev.recv()).await {
+        if matches!(event, SessionEvent::SkillInvocationUpdated { .. }) {
+            saw_skill = true;
+        }
+    }
+    assert!(
+        !saw_skill,
+        "quiet drop must not emit SkillInvocationUpdated"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn quiet_drop_loud_still_emits_skill_cancelled_and_empty_ack() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _running = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R should start");
+    let _ = wait_running_key(&mut ev, "R").await;
+    let (skill_tx, skill_rx) = oneshot::channel();
+    h.send(SessionCommand::SkillPrompt {
+        prompt_id: "S".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review".into(),
+        respond_to: skill_tx,
+    });
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    let batch = timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("loud ack")
+        .unwrap();
+    assert!(batch.is_empty());
+    assert_eq!(
+        timeout(Duration::from_secs(2), skill_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let mut saw_skill = false;
+    while let Ok(Some(event)) = timeout(Duration::from_millis(200), ev.recv()).await {
+        if matches!(
+            event,
+            SessionEvent::SkillInvocationUpdated { prompt_id, .. } if prompt_id == "S"
+        ) {
+            saw_skill = true;
+        }
+    }
+    assert!(saw_skill, "loud drop must keep the skill cancelled event");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn quiet_drop_omits_steered_row_and_prompt_sent_after_cancel() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _running = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("R should start");
+    let key = wait_running_key(&mut ev, "R").await;
+    let a_rx = send_prompt(&h, "A", "wait-a", FollowUpRoute::Queue);
+    let b_rx = send_prompt(
+        &h,
+        "B",
+        "steer-b",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 2 && queued[1].prompt_id == "B" && queued[1].inject
+    })
+    .await;
+    let lease = lease_pending(&h, key.clone())
+        .await
+        .expect("B should lease");
+    wait_queue_full(&mut ev, |_, _, queued| {
+        queued.iter().any(|row| row.prompt_id == "B" && row.leased)
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    wait_queue_full(&mut ev, |_, running_key, queued| {
+        running_key.is_none()
+            && queued.iter().any(|row| row.prompt_id == "A")
+            && queued.iter().any(|row| row.prompt_id == "B" && row.leased)
+    })
+    .await;
+
+    let (late_tx, late_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "L".into(),
+        text: "late".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: late_tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), late_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled,
+        "a prompt sent after Cancel must not stay queued"
+    );
+
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        vec!["B".into()],
+        SteerResolveReason::Cancelled,
+    );
+    let batch = timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("quiet ack after lease resolve")
+        .unwrap();
+    assert_eq!(
+        batch,
+        vec![
+            RestoredQueueItem {
+                prompt_id: "A".into(),
+                text: "wait-a".into(),
+            },
+            RestoredQueueItem {
+                prompt_id: "L".into(),
+                text: "late".into(),
+            },
+        ]
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), b_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "R".into(),
+        }
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn quiet_drop_submit_while_worker_still_running_restores_text() {
+    let started_r = Arc::new(Notify::new());
+    let pause_at = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let started_n = Arc::new(Notify::new());
+    let release_n = Arc::new(Notify::new());
+    // A pre-sample cancel does not submit, so it does not consume a scripted response.
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_n.clone(),
+            release: release_n.clone(),
+            events: vec![completed_event("from-n")],
+        },
+        gated_until_cancel(started_r.clone()),
+    ])
+    .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: Some(pause_at.clone()),
+        resume: resume.clone(),
+    }));
+    let mut ev = h.subscribe().unwrap();
+    let _running = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), pause_at.notified())
+        .await
+        .expect("worker should pause before the sampler, with no active lease");
+    let _ = wait_running_key(&mut ev, "R").await;
+    let _a = send_prompt(&h, "A", "wait-a", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("R") && queued.len() == 1
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    let (late_tx, late_rx) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "L".into(),
+        text: "late-text".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: late_tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), late_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled,
+        "L must be finished while the worker is still paused"
+    );
+    resume.notify_one();
+    let batch = timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("quiet ack")
+        .unwrap();
+    assert_eq!(
+        batch,
+        vec![
+            RestoredQueueItem {
+                prompt_id: "A".into(),
+                text: "wait-a".into(),
+            },
+            RestoredQueueItem {
+                prompt_id: "L".into(),
+                text: "late-text".into(),
+            },
+        ]
+    );
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.is_empty()
+    })
+    .await;
+    h.set_inject_test_pause(None);
+
+    let n_rx = send_prompt(&h, "N", "next", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_n.notified())
+        .await
+        .expect("the episode must be clear so N can start");
+    release_n.notify_one();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), n_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn quiet_drop_second_cancel_clears_cutoff_with_the_episode() {
+    let started_r = Arc::new(Notify::new());
+    let pause_at = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let started_n = Arc::new(Notify::new());
+    let release_n = Arc::new(Notify::new());
+    // A pre-sample cancel does not submit, so it does not consume a scripted response.
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started_n.clone(),
+            release: release_n.clone(),
+            events: vec![completed_event("from-n")],
+        },
+        gated_until_cancel(started_r.clone()),
+    ])
+    .await;
+    h.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: Some(pause_at.clone()),
+        resume: resume.clone(),
+    }));
+    let mut ev = h.subscribe().unwrap();
+    let _running = send_prompt(&h, "R", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), pause_at.notified())
+        .await
+        .expect("worker should pause with no active lease");
+    let _ = wait_running_key(&mut ev, "R").await;
+    let _a = send_prompt(&h, "A", "wait-a", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("R") && queued.len() == 1
+    })
+    .await;
+
+    let (first_tx, first_rx) = oneshot::channel();
+    let (second_tx, second_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: first_tx,
+    });
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: second_tx,
+    });
+    resume.notify_one();
+    let want = vec![RestoredQueueItem {
+        prompt_id: "A".into(),
+        text: "wait-a".into(),
+    }];
+    assert_eq!(
+        timeout(Duration::from_secs(2), first_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        want
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), second_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        want,
+        "the second Cancel must not replace the episode with an empty drain"
+    );
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.is_empty()
+    })
+    .await;
+    h.set_inject_test_pause(None);
+    let n_rx = send_prompt(&h, "N", "next", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_n.notified())
+        .await
+        .expect("cutoff must not stay set after the episode completes");
+    release_n.notify_one();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), n_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    h.send(SessionCommand::Shutdown);
+}
+
 #[test]
 fn pending_transition_merge_is_monotonic() {
     let all = [
         PendingTurnTransition::Shutdown,
         PendingTurnTransition::Delete,
-        PendingTurnTransition::Cancel { drop_queue: true },
+        PendingTurnTransition::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+        },
         PendingTurnTransition::QueueSendNow {
             prompt_id: "x".into(),
         },
-        PendingTurnTransition::Cancel { drop_queue: false },
+        PendingTurnTransition::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+        },
         PendingTurnTransition::TerminalError,
         PendingTurnTransition::Finish,
     ];
     fn rank(kind: &PendingTurnTransition) -> u8 {
         match kind {
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => 0,
-            PendingTurnTransition::Cancel { drop_queue: true } => 1,
+            PendingTurnTransition::Cancel {
+                drop_queue: true, ..
+            } => 1,
             PendingTurnTransition::QueueSendNow { .. } => 2,
-            PendingTurnTransition::Cancel { drop_queue: false } => 3,
+            PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            } => 3,
             PendingTurnTransition::TerminalError => 4,
             PendingTurnTransition::Finish => 5,
         }
@@ -6799,5 +7256,21 @@ fn pending_transition_merge_is_monotonic() {
             prompt_id: "B".into()
         },
         "equal-priority Send now must keep the first selected prompt"
+    );
+    assert_eq!(
+        merge_pending_transition(
+            Some(PendingTurnTransition::Cancel {
+                drop_queue: true,
+                quiet_drop: true,
+            }),
+            PendingTurnTransition::Cancel {
+                drop_queue: true,
+                quiet_drop: false,
+            },
+        ),
+        PendingTurnTransition::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+        }
     );
 }

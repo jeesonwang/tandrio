@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mcp::McpServerInfo;
-use shell::{RewindReport, SessionHandle, TurnKey};
+use shell::{RestoredQueueItem, RewindReport, SessionHandle, TurnKey};
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
@@ -38,7 +38,7 @@ pub(crate) struct SessionRuntime {
     pub skill_home: Option<PathBuf>,
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
-    pub cancel_ack: Option<oneshot::Receiver<()>>,
+    pub cancel_ack: Option<oneshot::Receiver<Vec<RestoredQueueItem>>>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,
     pub mcp_rx: Option<oneshot::Receiver<Result<(), String>>>,

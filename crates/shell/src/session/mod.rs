@@ -15,8 +15,8 @@ pub mod turn;
 
 pub use commands::{
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, PendingTurnTransition,
-    RewindReport, SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
-    TurnOutcome, TurnPreparation, TurnRequest,
+    RestoredQueueItem, RewindReport, SessionCommand, SteerLease, SteerPayload, SteerResolveReason,
+    TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use compact_policy::CompactPolicy;
@@ -93,7 +93,7 @@ pub struct RunningTurn {
     pub cancel: CancellationToken,
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
-    pub cancel_acks: Vec<oneshot::Sender<()>>,
+    pub cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
     pub admission_open: bool,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,

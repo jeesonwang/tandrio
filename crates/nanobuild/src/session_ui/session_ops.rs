@@ -8,8 +8,8 @@ use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use sampler::SamplerConfig;
 use shell::{
-    AgentHost, HostError, RewindReport, SessionCommand, SessionEventReceiver, SessionHandle,
-    SessionWiring,
+    AgentHost, HostError, RestoredQueueItem, RewindReport, SessionCommand, SessionEventReceiver,
+    SessionHandle, SessionWiring,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
@@ -205,7 +205,7 @@ pub(crate) fn ctrl_c_work_outstanding(
 pub(crate) fn handle_ctrl_c(
     handle: &SessionHandle,
     active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_ack: &mut Option<oneshot::Receiver<Vec<RestoredQueueItem>>>,
     work_outstanding: bool,
     drop_queue: bool,
 ) -> Option<i32> {
@@ -219,6 +219,7 @@ pub(crate) fn handle_ctrl_c(
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Cancel {
             drop_queue,
+            quiet_drop: false,
             respond_to: tx,
         });
         *cancel_ack = Some(rx);
@@ -285,7 +286,7 @@ pub(crate) fn request_session_replace(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_ack: &mut Option<oneshot::Receiver<Vec<RestoredQueueItem>>>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
     view: &mut dyn SessionView,
@@ -308,7 +309,7 @@ pub(crate) fn install_prepared_session(
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
     queue: &mut PromptQueueView,
     active_ask: &mut Option<PermissionAsk>,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_ack: &mut Option<oneshot::Receiver<Vec<RestoredQueueItem>>>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -456,6 +457,7 @@ pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     let _ = rx.await;
@@ -463,12 +465,13 @@ pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) {
 
 pub(crate) fn request_cancel(
     handle: &SessionHandle,
-    cancel_ack: &mut Option<oneshot::Receiver<()>>,
+    cancel_ack: &mut Option<oneshot::Receiver<Vec<RestoredQueueItem>>>,
 ) {
     if cancel_ack.is_none() {
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Cancel {
             drop_queue: true,
+            quiet_drop: false,
             respond_to: tx,
         });
         *cancel_ack = Some(rx);

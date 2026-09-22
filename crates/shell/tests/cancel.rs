@@ -245,6 +245,7 @@ async fn cancel_during_http() {
     let (ctx, crx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ctx,
     });
     assert_eq!(
@@ -276,6 +277,7 @@ async fn cancel_immediately_after_prompt_cannot_miss_sampler_submit() {
         let (ctx, crx) = oneshot::channel();
         h.send(SessionCommand::Cancel {
             drop_queue: true,
+            quiet_drop: false,
             respond_to: ctx,
         });
         let outcome = timeout(Duration::from_secs(2), prx).await.unwrap().unwrap();
@@ -307,6 +309,7 @@ async fn cancel_during_retry_backoff_completes_promptly() {
     let (ctx, crx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ctx,
     });
     assert!(matches!(
@@ -353,6 +356,7 @@ async fn cancel_during_permission() {
     let (ctx, crx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ctx,
     });
     assert_eq!(
@@ -398,6 +402,7 @@ async fn cancel_during_bash() {
     let (ctx, crx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ctx,
     });
     assert_eq!(
@@ -495,6 +500,7 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
     let (ctx, crx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ctx,
     });
 
@@ -628,6 +634,7 @@ async fn cancel_drops_queued_prompt() {
     let (c_tx, c_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: c_tx,
     });
 

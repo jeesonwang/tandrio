@@ -454,7 +454,7 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Delete { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -528,7 +528,7 @@ fn spawn_latched_handle_at(
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Compact {
@@ -3076,6 +3076,7 @@ fn spawn_latched_compact_handle(
                 SessionCommand::Cancel {
                     drop_queue,
                     respond_to,
+                    ..
                 } => {
                     *last_drop_queue.lock().unwrap() = Some(drop_queue);
                     cancel_count.fetch_add(1, Ordering::SeqCst);
@@ -3083,7 +3084,7 @@ fn spawn_latched_compact_handle(
                         let _ = rx.await;
                     }
                     drop(compact_respond.take());
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Prompt { respond_to, .. }
                 | SessionCommand::SkillPrompt { respond_to, .. } => {
@@ -3365,7 +3366,7 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Prompt { respond_to, .. }
                 | SessionCommand::SkillPrompt { respond_to, .. } => {
@@ -4070,7 +4071,7 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact {
                     focus: _,
@@ -4140,7 +4141,7 @@ fn spawn_latched_counted_handle(
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
@@ -4218,7 +4219,7 @@ fn spawn_gated_delete_handle(
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
@@ -4298,7 +4299,7 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Prompt { respond_to, .. }
                 | SessionCommand::SkillPrompt { respond_to, .. } => {
@@ -4370,7 +4371,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     break;
                 }
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Prompt { respond_to, .. }
                 | SessionCommand::SkillPrompt { respond_to, .. } => {
@@ -4756,7 +4757,7 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact {
                     focus: _,
@@ -4923,7 +4924,7 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact { respond_to, .. } => {
                     let _ = respond_to.send(Ok(false));
@@ -5296,7 +5297,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact { respond_to, .. } => {
                     let _ = respond_to.send(Ok(false));

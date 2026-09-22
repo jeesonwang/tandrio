@@ -124,6 +124,7 @@ async fn cancel_without_turn_acks_immediately() {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     rx.await.unwrap();

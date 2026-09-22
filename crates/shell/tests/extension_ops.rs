@@ -165,6 +165,7 @@ async fn cancel_ends_hanging_initialize_without_user_prompt() {
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx)
@@ -287,6 +288,7 @@ async fn cancel_during_turn_preparation_does_not_sample() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(2), ack_rx)
@@ -440,6 +442,7 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(2), ack_rx)
@@ -632,6 +635,7 @@ async fn stale_epoch_completion_does_not_commit_ready() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(2), ack_rx)
@@ -681,6 +685,7 @@ async fn stale_generation_completion_does_not_commit_or_clear_current_op() {
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ack_tx,
     });
     timeout(Duration::from_secs(2), ack_rx)
@@ -952,6 +957,7 @@ async fn cancel_during_turn_does_not_publish_held_skills_reload() {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: cancel_tx,
     });
     timeout(Duration::from_secs(2), cancel_rx)
@@ -995,6 +1001,7 @@ async fn cancelled_skills_reload_does_not_publish_catalog() {
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx)

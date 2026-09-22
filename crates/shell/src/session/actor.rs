@@ -9,8 +9,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::commands::{
-    merge_pending_transition, FollowUpRoute, PendingTurnTransition, SteerLease, SteerPayload,
-    SteerResolveReason, TurnKey,
+    merge_pending_transition, FollowUpRoute, PendingTurnTransition, RestoredQueueItem, SteerLease,
+    SteerPayload, SteerResolveReason, TurnKey,
 };
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
@@ -28,6 +28,12 @@ struct QueuedPrompt {
     respond_to: oneshot::Sender<TurnOutcome>,
     inject_target: Option<TurnKey>,
     lease_id: Option<u64>,
+}
+
+struct CancelEpisode {
+    quiet: bool,
+    drained: bool,
+    restore: Vec<RestoredQueueItem>,
 }
 
 struct InFlightExtension {
@@ -62,6 +68,8 @@ pub(crate) struct SessionActor {
     queued: VecDeque<QueuedPrompt>,
     // When Some, skip drip-feed until this queued id is saved, aborted, or dropped.
     queue_edit_hold: Option<String>,
+    // Open from a drop_queue cancel until its oneshots are sent. Presence is the cutoff.
+    cancel_episode: Option<CancelEpisode>,
     // Receives commands sent to the session actor.
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
     // Sends commands back to this actor (extension completion).
@@ -95,6 +103,7 @@ impl SessionActor {
             running: None,
             queued: VecDeque::new(),
             queue_edit_hold: None,
+            cancel_episode: None,
             mailbox,
             cmd_tx,
             finished_tx,
@@ -202,6 +211,10 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
+        if self.cancel_episode.is_some() {
+            self.capture_submit_during_episode(prompt_id, text, respond_to);
+            return;
+        }
         let inject_target = match route {
             FollowUpRoute::Queue => None,
             FollowUpRoute::SteerCurrent { expected_target } => self
@@ -338,16 +351,22 @@ impl SessionActor {
             .filter(|run| run.key == *target)
             .and_then(|run| run.pending.clone());
         match pending {
-            Some(PendingTurnTransition::Cancel { drop_queue: true })
-            | Some(PendingTurnTransition::Shutdown)
-            | Some(PendingTurnTransition::Delete) => {
+            Some(PendingTurnTransition::Cancel {
+                drop_queue: true,
+                quiet_drop,
+            }) => {
+                self.drain_cancel_episode(quiet_drop);
+            }
+            Some(PendingTurnTransition::Shutdown) | Some(PendingTurnTransition::Delete) => {
                 self.fail_queue(TurnOutcome::Cancelled);
             }
             Some(PendingTurnTransition::QueueSendNow { prompt_id }) => {
                 self.move_queued_to_front(&prompt_id);
                 self.clear_target(target);
             }
-            Some(PendingTurnTransition::Cancel { drop_queue: false })
+            Some(PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            })
             | Some(PendingTurnTransition::Finish)
             | Some(PendingTurnTransition::TerminalError) => {
                 self.clear_target(target);
@@ -405,6 +424,74 @@ impl SessionActor {
         for queued in drained {
             self.complete_queued(queued, outcome.clone());
         }
+    }
+
+    fn begin_cancel_episode(&mut self, quiet: bool) {
+        if self.cancel_episode.is_none() {
+            self.cancel_episode = Some(CancelEpisode {
+                quiet,
+                drained: false,
+                restore: Vec::new(),
+            });
+        }
+    }
+
+    fn quiet_drop_queue(&mut self) -> Vec<RestoredQueueItem> {
+        self.queue_edit_hold = None;
+        let drained: Vec<_> = self.queued.drain(..).collect();
+        let mut restored = Vec::with_capacity(drained.len());
+        for queued in drained {
+            restored.push(RestoredQueueItem {
+                prompt_id: queued.prompt_id.clone(),
+                text: queued_text(&queued),
+            });
+            let _ = queued.respond_to.send(TurnOutcome::Cancelled);
+        }
+        restored
+    }
+
+    fn drain_cancel_episode(&mut self, quiet: bool) {
+        if self.cancel_episode.is_none()
+            || self
+                .cancel_episode
+                .as_ref()
+                .is_some_and(|episode| episode.drained)
+        {
+            return;
+        }
+        let mut batch = if quiet {
+            self.quiet_drop_queue()
+        } else {
+            self.fail_queue(TurnOutcome::Cancelled);
+            Vec::new()
+        };
+        let episode = self.cancel_episode.as_mut().expect("episode");
+        batch.append(&mut episode.restore);
+        episode.restore = batch;
+        episode.drained = true;
+    }
+
+    fn finish_cancel_episode(&mut self) -> Vec<RestoredQueueItem> {
+        self.cancel_episode
+            .take()
+            .map(|episode| episode.restore)
+            .unwrap_or_default()
+    }
+
+    fn capture_submit_during_episode(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) -> bool {
+        let Some(episode) = self.cancel_episode.as_mut() else {
+            return false;
+        };
+        if episode.quiet && episode.restore.iter().all(|row| row.prompt_id != prompt_id) {
+            episode.restore.push(RestoredQueueItem { prompt_id, text });
+        }
+        let _ = respond_to.send(TurnOutcome::Cancelled);
+        true
     }
 
     fn start_turn(
@@ -694,24 +781,42 @@ impl SessionActor {
         self.publish_queue_state();
     }
 
-    fn handle_cancel(&mut self, drop_queue: bool, respond_to: oneshot::Sender<()>) {
+    fn handle_cancel(
+        &mut self,
+        drop_queue: bool,
+        quiet_drop: bool,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    ) {
+        let quiet_drop = drop_queue && quiet_drop;
         if !drop_queue {
             self.queue_edit_hold = None;
         }
         if self.running.is_none() {
             if drop_queue {
-                self.fail_queue(TurnOutcome::Cancelled);
+                self.begin_cancel_episode(quiet_drop);
+                self.drain_cancel_episode(quiet_drop);
                 self.publish_queue_state();
+                self.cancel_extension_op();
+                self.cancel_skills_reload();
+                let _ = respond_to.send(self.finish_cancel_episode());
             } else {
                 self.publish_queue_state();
+                self.cancel_extension_op();
+                self.cancel_skills_reload();
+                let _ = respond_to.send(Vec::new());
             }
-            self.cancel_running(respond_to);
             return;
         }
         self.close_admission();
-        self.merge_running_pending(PendingTurnTransition::Cancel { drop_queue });
+        self.merge_running_pending(PendingTurnTransition::Cancel {
+            drop_queue,
+            quiet_drop,
+        });
+        if drop_queue {
+            self.begin_cancel_episode(quiet_drop);
+        }
         if drop_queue && !self.has_active_lease_for_running() {
-            self.fail_queue(TurnOutcome::Cancelled);
+            self.drain_cancel_episode(quiet_drop);
             self.publish_queue_state();
         }
         if !drop_queue && !self.has_active_lease_for_running() {
@@ -722,7 +827,7 @@ impl SessionActor {
         self.cancel_running(respond_to);
     }
 
-    fn cancel_running(&mut self, respond_to: oneshot::Sender<()>) {
+    fn cancel_running(&mut self, respond_to: oneshot::Sender<Vec<RestoredQueueItem>>) {
         if let Some(run) = self.running.as_mut() {
             run.cancel.cancel();
             if let Some(id) = self.turn_ctx.current_request_id.lock().unwrap().clone() {
@@ -733,7 +838,7 @@ impl SessionActor {
         } else {
             self.cancel_extension_op();
             self.cancel_skills_reload();
-            let _ = respond_to.send(());
+            let _ = respond_to.send(Vec::new());
             return;
         }
         self.cancel_skills_reload();
@@ -772,16 +877,22 @@ impl SessionActor {
         };
         let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
         match &pending {
-            PendingTurnTransition::Cancel { drop_queue: true }
-            | PendingTurnTransition::Shutdown
-            | PendingTurnTransition::Delete => {
+            PendingTurnTransition::Cancel {
+                drop_queue: true,
+                quiet_drop,
+            } => {
+                self.drain_cancel_episode(*quiet_drop);
+            }
+            PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {
                 self.fail_queue(TurnOutcome::Cancelled);
             }
             PendingTurnTransition::QueueSendNow { prompt_id } => {
                 self.move_queued_to_front(prompt_id);
                 self.clear_target(&run.key);
             }
-            PendingTurnTransition::Cancel { drop_queue: false }
+            PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            }
             | PendingTurnTransition::Finish
             | PendingTurnTransition::TerminalError => {
                 self.clear_target(&run.key);
@@ -800,8 +911,9 @@ impl SessionActor {
         if let Some(reply) = run.prompt_reply.take() {
             let _ = reply.send(outcome);
         }
+        let restored = self.finish_cancel_episode();
         for ack in run.cancel_acks.drain(..) {
-            let _ = ack.send(());
+            let _ = ack.send(restored.clone());
         }
         if matches!(
             pending,
@@ -904,8 +1016,9 @@ impl SessionActor {
         if let Some(reply) = run.prompt_reply.take() {
             let _ = reply.send(outcome);
         }
+        let restored = self.finish_cancel_episode();
         for ack in run.cancel_acks.drain(..) {
-            let _ = ack.send(());
+            let _ = ack.send(restored.clone());
         }
     }
 
@@ -1264,6 +1377,7 @@ impl SessionActor {
         );
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
+        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
         let mut delete_reply = None;
 
@@ -1277,9 +1391,18 @@ impl SessionActor {
                         self.publish_queue_state();
                         cancel.cancel();
                     }
-                    Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
+                    Some(SessionCommand::Cancel {
+                        drop_queue,
+                        quiet_drop,
+                        respond_to,
+                    }) => {
                         if drop_queue {
-                            self.fail_queue(TurnOutcome::Cancelled);
+                            if quiet_drop {
+                                quiet_cancel_batch = Some(self.quiet_drop_queue());
+                            } else {
+                                self.fail_queue(TurnOutcome::Cancelled);
+                                quiet_cancel_batch = None;
+                            }
                             self.publish_queue_state();
                         }
                         self.cancel_extension_op();
@@ -1415,8 +1538,9 @@ impl SessionActor {
             Err(error) => Err(error.to_string()),
         };
         let _ = respond_to.send(command_result);
+        let batch = quiet_cancel_batch.unwrap_or_default();
         for ack in cancel_acks {
-            let _ = ack.send(());
+            let _ = ack.send(batch.clone());
         }
 
         if shutting_down {
@@ -1463,6 +1587,14 @@ impl SessionActor {
                         original_input,
                         respond_to,
                     }) => {
+                        if self.cancel_episode.is_some() {
+                            self.capture_submit_during_episode(
+                                prompt_id,
+                                original_input,
+                                respond_to,
+                            );
+                            continue;
+                        }
                         let request = TurnRequest::Skill {
                             name,
                             args,
@@ -1522,8 +1654,12 @@ impl SessionActor {
                             break;
                         }
                     }
-                    Some(SessionCommand::Cancel { drop_queue, respond_to }) => {
-                        self.handle_cancel(drop_queue, respond_to);
+                    Some(SessionCommand::Cancel {
+                        drop_queue,
+                        quiet_drop,
+                        respond_to,
+                    }) => {
+                        self.handle_cancel(drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id);

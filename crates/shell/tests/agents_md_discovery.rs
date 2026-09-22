@@ -455,6 +455,7 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
     let (ctx, crx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
         drop_queue: true,
+        quiet_drop: false,
         respond_to: ctx,
     });
     let outcome = timeout(Duration::from_secs(5), prx)
