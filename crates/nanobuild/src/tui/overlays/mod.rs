@@ -41,9 +41,8 @@ pub(crate) use status::StatusState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
 pub(crate) const QUEUE_FOOTER_HINT: &str =
-    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Ctrl+Enter steer · Esc back";
-pub(crate) const QUEUE_FOOTER_COMPACT: &str =
-    "Enter send · Ctrl+Enter steer · Esc back · ↑↓ · j/k · e · d";
+    "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc back";
+pub(crate) const QUEUE_FOOTER_COMPACT: &str = "Enter send · Esc back · ↑↓ · j/k · e · d";
 
 #[derive(Clone, Copy)]
 pub(crate) struct OverlayCtx<'a> {

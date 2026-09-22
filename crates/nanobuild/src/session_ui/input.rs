@@ -309,13 +309,10 @@ impl SessionRuntime {
                 let Some(text) = view.take_input() else {
                     return None;
                 };
-                if text.is_empty() {
-                    if let Some(expected_target) = self.running_key.clone() {
+                if text.trim().is_empty() {
+                    if self.running_key.is_some() {
                         if let Some(head) = self.queue.queued.first() {
-                            self.handle.send(SessionCommand::QueueSteer {
-                                prompt_id: head.prompt_id.clone(),
-                                expected_target,
-                            });
+                            self.handle.queue_send_now(head.prompt_id.clone());
                         }
                     }
                     return None;
