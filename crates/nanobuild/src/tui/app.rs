@@ -54,14 +54,14 @@ use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
 use super::turn_status::TurnStatus;
 use super::{
-    fmt_tokens, render_footer, render_header, shorten_cwd, slash_ghost, slash_matches_with,
-    token_usage_style, tool_label, AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox,
-    LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
-    SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry,
-    TranscriptModel, WordStyle, ACCENT_BLEND_BG, ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND,
-    BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG,
-    DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS, OK, RUNNING, SELECT_BG, TOOL_NUMBER,
-    TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
+    slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
+    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
+    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
+    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
+    ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
+    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -1546,7 +1546,7 @@ impl TuiView {
                 .map(|entry| slash_ghost(&buffer, entry.command(), entry.ghost()))
                 .unwrap_or_default()
         } else {
-            String::new()
+            slash_argument_ghost(&buffer, cursor)
         };
         let estimated = layout_input(
             &buffer,
@@ -8038,11 +8038,33 @@ mod tests {
         assert!(
             (0..v.test_backend().buffer().area().height).any(|y| {
                 let row = buffer_row(&v, y);
-                row.contains("/compact [focus]") && !row.contains("conversation")
+                row.contains("/compact compaction instructions") && !row.contains("conversation")
             }),
             "ghost missing\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn completed_compact_keeps_compaction_instructions_ghost() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        for ch in "/comp".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), "/compact ");
+        let _ = v.draw();
+        let row = find_row(&v, "compaction instructions").expect("argument ghost");
+        let text = buffer_row(&v, row);
+        assert!(
+            text.contains("/compact") && !text.contains("[focus]"),
+            "{text}"
+        );
+        let command_x = text.find("/compact").expect("command column") as u16;
+        let hint_x = text.find("compaction").expect("hint column") as u16;
+        let buffer = v.test_backend().buffer();
+        assert_eq!(buffer[(command_x, row)].fg, rgb(BRANCH));
+        assert_eq!(buffer[(hint_x, row)].fg, rgb(DIM));
     }
 
     fn card_body_gutter_cells(v: &TuiView) -> Vec<(String, Color)> {

@@ -107,9 +107,9 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/compact",
-        help: "Compact conversation [focus]",
+        help: "Compact conversation history",
         tab: "/compact ",
-        ghost: " [focus]",
+        ghost: " compaction instructions",
     },
     SlashEntry {
         command: "/rewind",
@@ -277,6 +277,29 @@ pub fn slash_ghost(buffer: &str, command: &str, ghost: &str) -> String {
     let mut out = command[buffer.len()..].to_string();
     out.push_str(ghost);
     out
+}
+
+/// Argument hint after a completed `/command ` while the user has not typed args.
+/// The leading space lives in the buffer, so the returned hint has none.
+pub fn slash_argument_ghost(buffer: &str, cursor: usize) -> String {
+    let known = |cmd: &str| slash_commands().iter().any(|entry| entry.command == cmd);
+    let Some((start, end)) = slash_completed_command_range(buffer, cursor, known) else {
+        return String::new();
+    };
+    if cursor != buffer.len() {
+        return String::new();
+    }
+    let rest = &buffer[end..];
+    if rest.is_empty() || !rest.chars().all(|c| c == ' ' || c == '\t') {
+        return String::new();
+    }
+    let command = &buffer[start..end];
+    slash_commands()
+        .iter()
+        .find(|entry| entry.command == command)
+        .map(|entry| entry.ghost.trim_start().to_string())
+        .filter(|hint| !hint.is_empty())
+        .unwrap_or_default()
 }
 
 pub struct HelpRow {
@@ -521,12 +544,23 @@ mod tests {
             .unwrap();
         assert_eq!(
             slash_ghost("/comp", compact.command, compact.ghost),
-            "act [focus]"
+            "act compaction instructions"
         );
         assert_eq!(
             slash_ghost("/compact", compact.command, compact.ghost),
-            " [focus]"
+            " compaction instructions"
         );
+        assert_eq!(
+            slash_argument_ghost("/compact ", "/compact ".len()),
+            "compaction instructions"
+        );
+        assert_eq!(slash_argument_ghost("/compact", "/compact".len()), "");
+        assert_eq!(
+            slash_argument_ghost("/compact focus", "/compact focus".len()),
+            ""
+        );
+        assert_eq!(slash_argument_ghost("/compact ", "/compact".len()), "");
+        assert_eq!(slash_argument_ghost("/resume ", "/resume ".len()), "");
         let resume = slash_commands()
             .iter()
             .find(|entry| entry.command == "/resume")
@@ -567,9 +601,9 @@ mod tests {
                 ("/delete", "Delete this session", "/delete ", ""),
                 (
                     "/compact",
-                    "Compact conversation [focus]",
+                    "Compact conversation history",
                     "/compact ",
-                    " [focus]"
+                    " compaction instructions"
                 ),
                 ("/rewind", "Rewind to a previous turn", "/rewind ", " [N]"),
                 (
