@@ -11,7 +11,14 @@ use crate::config::{FollowUpBehavior, ModelCatalogLoad};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::ui::PromptQueueView;
 
+use super::restore::RestoreCapture;
 use super::session_ops::{SessionFactory, SessionReplacePhase};
+
+pub(crate) struct CancelWait {
+    pub rx: oneshot::Receiver<Vec<RestoredQueueItem>>,
+    pub restore: Option<RestoreCapture>,
+    pub exit_ack: bool,
+}
 
 pub(crate) struct StatusSnapshot {
     pub(crate) model: String,
@@ -38,7 +45,7 @@ pub(crate) struct SessionRuntime {
     pub skill_home: Option<PathBuf>,
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
-    pub cancel_ack: Option<oneshot::Receiver<Vec<RestoredQueueItem>>>,
+    pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,
     pub mcp_rx: Option<oneshot::Receiver<Result<(), String>>>,

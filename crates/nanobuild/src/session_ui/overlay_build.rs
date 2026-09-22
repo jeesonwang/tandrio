@@ -589,7 +589,8 @@ pub(crate) fn submit_skill_turn(
     tokio::spawn(async move {
         let _ = submitted.completion.await;
     });
-    queue.mark_submitted(prompt_id);
+    queue.mark_submitted(prompt_id.clone());
+    queue.note_unconfirmed(prompt_id);
     view.set_queue(queue);
 }
 

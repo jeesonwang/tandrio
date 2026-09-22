@@ -64,13 +64,13 @@ pub(crate) use overlay_build::{
 #[allow(unused_imports)]
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
-pub(crate) use runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
+pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot};
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
-    advance_cancelling_to_creating, apply_replaced_session_to_view, host_session_factory,
-    install_prepared_session, reject_compact_message, session_busy, start_session_replace,
-    PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase,
-    SessionReplaceRequest, UninstalledHandleGuard,
+    advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
+    host_session_factory, install_prepared_session, reject_compact_message, session_busy,
+    start_session_replace, PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory,
+    SessionReplacePhase, SessionReplaceRequest, UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
 
@@ -1147,6 +1147,7 @@ name = "Grok 3"
         let mut status = sample_status("grok-4");
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("turn-1".into()),
             queued: vec![],
         };

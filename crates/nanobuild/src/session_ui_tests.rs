@@ -9,10 +9,10 @@ use crate::config::{FollowUpBehavior, ModelCatalogLoad};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    handle_clear, handle_exit, open_session_picker, resume_picker_entries, run_session_loop,
-    run_session_loop_with_factory, run_session_ui_with_input, AfterCancel, InputEvent,
-    PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime,
-    SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
+    apply_restore_rows, handle_clear, handle_exit, open_session_picker, resume_picker_entries,
+    run_session_loop, run_session_loop_with_factory, run_session_ui_with_input, AfterCancel,
+    CancelWait, InputEvent, PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry,
+    SessionRuntime, SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
 };
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
@@ -103,6 +103,7 @@ struct RecordingView {
     turn_ended: Arc<AtomicUsize>,
     turn_begun: Arc<AtomicUsize>,
     input_text: Arc<Mutex<Option<String>>>,
+    input_sets: Arc<AtomicUsize>,
     systems: Arc<Mutex<Vec<String>>>,
     delete_overlay: Arc<Mutex<Option<()>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
@@ -125,6 +126,7 @@ impl RecordingView {
             turn_ended: Arc::new(AtomicUsize::new(0)),
             turn_begun: Arc::new(AtomicUsize::new(0)),
             input_text: Arc::new(Mutex::new(None)),
+            input_sets: Arc::new(AtomicUsize::new(0)),
             systems: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
@@ -219,7 +221,15 @@ impl SessionView for RecordingView {
         *self.input_text.lock().expect("input_text") = Some(String::new());
         self.inner.clear_input();
     }
+    fn input_text(&self) -> String {
+        self.input_text
+            .lock()
+            .expect("input_text")
+            .clone()
+            .unwrap_or_default()
+    }
     fn set_input(&mut self, text: &str) {
+        self.input_sets.fetch_add(1, Ordering::SeqCst);
         *self.input_text.lock().expect("input_text") = Some(text.to_string());
         self.inner.set_input(text);
     }
@@ -363,7 +373,7 @@ fn test_runtime() -> SessionRuntime {
         skill_home: None,
         queue: PromptQueueView::default(),
         active_ask: None,
-        cancel_ack: None,
+        cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
         mcp_rx: None,
@@ -1413,80 +1423,456 @@ async fn queue_edit_steer_keeps_drain_fallback_for_stale_target() {
     ));
 }
 
-#[tokio::test]
-async fn ctrl_c_keep_queue_idle_clears_draft() {
-    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
-    rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
-    assert!(rt.queue.busy());
-    let mut view = RecordingView::new();
-    let cancelling = view.cancelling.clone();
-    view.set_input("D");
-    let code = rt
-        .dispatch_input(
-            InputEvent::CtrlC {
-                queue_edit_aborted: false,
-            },
-            &mut view,
-        )
-        .await;
-    assert!(code.is_none());
-    assert!(
-        cmd_rx.try_recv().is_err(),
-        "idle wait-queue must not Cancel"
-    );
-    assert!(rt.cancel_ack.is_none());
-    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some(""));
-    assert_eq!(rt.queue.queued_count(), 2);
-    assert_eq!(cancelling.load(Ordering::SeqCst), 0);
+fn ctrl_c(editing: bool, id: Option<&str>, stash: Option<&str>) -> InputEvent {
+    InputEvent::CtrlC {
+        queue_edit_aborted: editing,
+        editing_prompt_id: id.map(str::to_string),
+        edit_stash: stash.map(str::to_string),
+    }
+}
+
+fn apply_restore_rows_from_wait(
+    wait: &mut Option<CancelWait>,
+    view: &mut dyn SessionView,
+    rows: Vec<shell::RestoredQueueItem>,
+) {
+    let capture = wait.take().and_then(|pending| pending.restore);
+    apply_restore_rows(view, capture, &rows);
 }
 
 #[tokio::test]
-async fn ctrl_c_keep_queue_idle_edit_sends_abort_false() {
-    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
-    rt.queue.queued = vec![wait_item("A", "first-queued")];
-    let mut view = RecordingView::new();
-    view.set_input("D");
-    let code = rt
-        .dispatch_input(
-            InputEvent::CtrlC {
-                queue_edit_aborted: true,
-            },
-            &mut view,
-        )
-        .await;
-    assert!(code.is_none());
-    assert!(matches!(
-        cmd_rx.try_recv(),
-        Ok(SessionCommand::QueueAbortEdit { drain: false })
-    ));
-    assert!(cmd_rx.try_recv().is_err());
-    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some("D"));
-    assert!(rt.cancel_ack.is_none());
-}
-
-#[tokio::test]
-async fn ctrl_c_keep_queue_running_edit_sends_only_cancel_false() {
+async fn ctrl_c_restores_queue_text_without_submit() {
     let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.queue.running_prompt_id = Some("C".into());
-    rt.queue.queued = vec![wait_item("A", "first-queued")];
+    rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
     let mut view = RecordingView::new();
     view.set_input("D");
-    rt.dispatch_input(
-        InputEvent::CtrlC {
-            queue_edit_aborted: true,
-        },
+    let code = rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    assert!(code.is_none());
+    assert_eq!(view.input_text(), "D");
+    let respond_to = match cmd_rx.try_recv() {
+        Ok(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            respond_to,
+        }) => respond_to,
+        other => panic!("expected quiet cancel, ok={}", other.is_ok()),
+    };
+    assert!(cmd_rx.try_recv().is_err());
+    assert!(rt.cancel_wait.as_ref().is_some_and(|wait| wait.exit_ack));
+    assert!(view.cancelling.load(Ordering::SeqCst) > 0);
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
         &mut view,
-    )
-    .await;
+        vec![
+            shell::RestoredQueueItem {
+                prompt_id: "A".into(),
+                text: "a".into(),
+            },
+            shell::RestoredQueueItem {
+                prompt_id: "B".into(),
+                text: "b".into(),
+            },
+        ],
+    );
+    assert_eq!(view.input_text(), "a\nb\nD");
+    let _ = respond_to;
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_keeps_unsaved_edit_then_stash() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "saved-a"), wait_item("B", "b")];
+    let mut view = RecordingView::new();
+    view.set_input("A2");
+    rt.dispatch_input(ctrl_c(true, Some("A"), Some("D")), &mut view)
+        .await;
     assert!(matches!(
         cmd_rx.try_recv(),
         Ok(SessionCommand::Cancel {
-            drop_queue: false,
+            drop_queue: true,
+            quiet_drop: true,
             ..
         })
     ));
     assert!(cmd_rx.try_recv().is_err(), "must not also Abort");
-    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some("D"));
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![
+            shell::RestoredQueueItem {
+                prompt_id: "A".into(),
+                text: "saved-a".into(),
+            },
+            shell::RestoredQueueItem {
+                prompt_id: "B".into(),
+                text: "b".into(),
+            },
+        ],
+    );
+    assert_eq!(view.input_text(), "A2\nb\nD");
+}
+
+#[tokio::test]
+async fn idle_ctrl_c_restores_queue_without_ack() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.queued = vec![wait_item("A", "a")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    let cancelling = view.cancelling.clone();
+    assert!(rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await
+        .is_none());
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            ..
+        })
+    ));
+    assert!(rt.cancel_wait.as_ref().is_some_and(|wait| !wait.exit_ack));
+    assert_eq!(cancelling.load(Ordering::SeqCst), 0);
+    assert_eq!(view.input_text(), "D");
+    assert!(rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await
+        .is_none());
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "second idle Ctrl+C must not Cancel again"
+    );
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![shell::RestoredQueueItem {
+            prompt_id: "A".into(),
+            text: "a".into(),
+        }],
+    );
+    assert_eq!(view.input_text(), "a\nD");
+    rt.queue.queued.clear();
+    rt.queue.clear_unconfirmed();
+    assert!(rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await
+        .is_none());
+    assert_eq!(view.input_text(), "");
+    assert!(cmd_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn manual_compact_ctrl_c_drops_without_restore() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let (_tx, rx) = oneshot::channel();
+    rt.compact_rx = Some(rx);
+    rt.queue.queued = vec![wait_item("A", "a")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    assert_eq!(view.input_text(), "D");
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+            ..
+        })
+    ));
+    assert!(rt
+        .cancel_wait
+        .as_ref()
+        .is_some_and(|wait| wait.restore.is_none() && wait.exit_ack));
+}
+
+#[tokio::test]
+async fn manual_compact_ctrl_c_editing_restores_stash_then_drops() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let (_tx, rx) = oneshot::channel();
+    rt.compact_rx = Some(rx);
+    rt.queue.queued = vec![wait_item("A", "saved-a"), wait_item("B", "b")];
+    let mut view = RecordingView::new();
+    view.set_input("A2");
+    rt.dispatch_input(ctrl_c(true, Some("A"), Some("D")), &mut view)
+        .await;
+    assert_eq!(view.input_text(), "D");
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+            ..
+        })
+    ));
+    assert!(cmd_rx.try_recv().is_err());
+    assert!(rt
+        .cancel_wait
+        .as_ref()
+        .is_some_and(|wait| wait.restore.is_none()));
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_includes_row_not_yet_in_ui() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.note_unconfirmed("A".into());
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            ..
+        })
+    ));
+    assert!(!rt.queue.has_unconfirmed());
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![shell::RestoredQueueItem {
+            prompt_id: "A".into(),
+            text: "hidden-full".into(),
+        }],
+    );
+    assert_eq!(view.input_text(), "hidden-full\nD");
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_omits_row_steered_before_drop() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![shell::RestoredQueueItem {
+            prompt_id: "A".into(),
+            text: "a".into(),
+        }],
+    );
+    assert_eq!(view.input_text(), "a\nD");
+    assert!(!view.input_text().contains('b'));
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_typing_while_waiting_does_not_overwrite() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "saved-a"), wait_item("B", "B")];
+    let mut view = RecordingView::new();
+    view.set_input("A2");
+    rt.dispatch_input(ctrl_c(true, Some("A"), Some("D")), &mut view)
+        .await;
+    view.set_input("A3");
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![
+            shell::RestoredQueueItem {
+                prompt_id: "A".into(),
+                text: "saved-a".into(),
+            },
+            shell::RestoredQueueItem {
+                prompt_id: "B".into(),
+                text: "B".into(),
+            },
+        ],
+    );
+    assert_eq!(view.input_text(), "A3\nB\nD");
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let inject = event_tx.clone();
+    let release_restore = Arc::new(Notify::new());
+    let release_for_actor = release_restore.clone();
+    tokio::spawn(async move {
+        let mut delayed_restore = false;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to, .. } if !delayed_restore => {
+                    delayed_restore = true;
+                    let _ = event_tx.send(SessionEvent::TurnEnded {
+                        prompt_id: "C".into(),
+                        outcome: TurnOutcome::Cancelled,
+                    });
+                    let release = release_for_actor.clone();
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let _ = respond_to.send(vec![
+                            shell::RestoredQueueItem {
+                                prompt_id: "A".into(),
+                                text: "a".into(),
+                            },
+                            shell::RestoredQueueItem {
+                                prompt_id: "B".into(),
+                                text: "b".into(),
+                            },
+                        ]);
+                    });
+                }
+                SessionCommand::Cancel { respond_to, .. } => {
+                    let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Prompt { respond_to, .. }
+                | SessionCommand::SkillPrompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                other => drop(other),
+            }
+        }
+    });
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "restore".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/restore.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    let input_text = view.input_text.clone();
+    let input_sets = view.input_sets.clone();
+    input_sets.store(0, Ordering::SeqCst);
+    let turn_ended = view.turn_ended.clone();
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    inject
+        .send(SessionEvent::PromptQueueState {
+            running_prompt_id: Some("C".into()),
+            running_key: None,
+            queued: vec![wait_item("A", "a"), wait_item("B", "b")],
+        })
+        .unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while turn_ended.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("TurnEnded must be applied before the restore oneshot");
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(input_text.lock().unwrap().as_deref(), Some("D"));
+    assert_eq!(
+        input_sets.load(Ordering::SeqCst),
+        0,
+        "TurnEnded must not splice"
+    );
+
+    release_restore.notify_one();
+    timeout(Duration::from_secs(2), async {
+        while input_sets.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the restore oneshot must splice");
+    assert_eq!(input_text.lock().unwrap().as_deref(), Some("a\nb\nD"));
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        input_sets.load(Ordering::SeqCst),
+        1,
+        "the batch is applied once"
+    );
+
+    inject
+        .send(SessionEvent::PromptQueueState {
+            running_prompt_id: None,
+            running_key: None,
+            queued: Vec::new(),
+        })
+        .unwrap();
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui).await.unwrap().unwrap();
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn queue_send_now_still_starts_selected() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    rt.dispatch_input(InputEvent::QueueSendNow("A".into()), &mut view)
+        .await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::QueueSendNow { .. })
+    ));
+    assert!(cmd_rx.try_recv().is_err());
+    assert_eq!(view.input_text(), "D");
+    assert!(rt.cancel_wait.is_none());
+}
+
+#[tokio::test]
+async fn second_ctrl_c_before_ack_exits() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "a")];
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    let code = rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    assert_eq!(code, Some(1));
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![shell::RestoredQueueItem {
+            prompt_id: "A".into(),
+            text: "a".into(),
+        }],
+    );
+    assert_eq!(view.input_text(), "D");
 }
 
 #[tokio::test]
@@ -1495,15 +1881,14 @@ async fn ctrl_c_keep_queue_second_before_ack_exits() {
     rt.queue.queued = vec![wait_item("A", "a")];
     rt.queue.running_prompt_id = None;
     let (tx, rx) = oneshot::channel();
-    rt.cancel_ack = Some(rx);
+    rt.cancel_wait = Some(CancelWait {
+        rx,
+        restore: None,
+        exit_ack: true,
+    });
     let _keep_ack = tx;
     let code = rt
-        .dispatch_input(
-            InputEvent::CtrlC {
-                queue_edit_aborted: false,
-            },
-            &mut RecordingView::new(),
-        )
+        .dispatch_input(ctrl_c(false, None, None), &mut RecordingView::new())
         .await;
     assert_eq!(code, Some(1));
 }
@@ -1515,14 +1900,9 @@ async fn ctrl_c_keep_queue_rewind_intercept_aborts_edit() {
     rt.rewind_rx = Some(rx);
     rt.queue.queued = vec![wait_item("A", "first-queued")];
     let mut view = RecordingView::new();
-    view.set_input("D");
+    view.set_input("A2");
     let code = rt
-        .dispatch_input(
-            InputEvent::CtrlC {
-                queue_edit_aborted: true,
-            },
-            &mut view,
-        )
+        .dispatch_input(ctrl_c(true, Some("A"), Some("D")), &mut view)
         .await;
     assert!(code.is_none());
     assert!(view
@@ -1535,7 +1915,11 @@ async fn ctrl_c_keep_queue_rewind_intercept_aborts_edit() {
         cmd_rx.try_recv(),
         Ok(SessionCommand::QueueAbortEdit { drain: false })
     ));
-    assert_eq!(view.input_text.lock().unwrap().as_deref(), Some("D"));
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "rewind intercept must not Cancel"
+    );
+    assert_eq!(view.input_text(), "D");
 }
 
 #[tokio::test]
@@ -2078,6 +2462,8 @@ async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
 
@@ -2114,6 +2500,8 @@ async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
 
@@ -3227,6 +3615,8 @@ async fn ctrl_c_during_compact_sends_cancel_without_exiting() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     assert_ui_still_running(&mut ui, "first ctrl-c during compact").await;
@@ -3253,6 +3643,8 @@ async fn ctrl_c_keep_queue_compact_sends_true() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     assert_ui_still_running(&mut ui, "first ctrl-c during compact").await;
@@ -3810,6 +4202,8 @@ async fn ctrl_c_dismisses_delete_overlay() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     timeout(Duration::from_secs(2), async {
@@ -3849,6 +4243,8 @@ async fn ctrl_c_aborts_pending_delete_after_confirm() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     assert_ui_still_running(&mut ui, "ctrl-c after delete confirm").await;
@@ -3914,6 +4310,8 @@ async fn permission_ask_dismisses_delete_overlay_and_ctrl_c_cancels_ask() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     let decision = timeout(Duration::from_secs(2), request)
@@ -4577,6 +4975,8 @@ async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     sleep(Duration::from_millis(50)).await;
@@ -5061,6 +5461,8 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     timeout(Duration::from_secs(2), async {
@@ -5422,6 +5824,8 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     timeout(Duration::from_secs(2), async {
@@ -5586,6 +5990,8 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     input_tx
         .send(InputEvent::CtrlC {
             queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
         })
         .unwrap();
     timeout(Duration::from_secs(2), async {

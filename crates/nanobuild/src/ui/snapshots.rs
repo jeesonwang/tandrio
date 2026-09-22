@@ -48,6 +48,7 @@ pub enum SkillsOverlayItem {
 pub struct PromptQueueView {
     pub running_prompt_id: Option<String>,
     pub queued: Vec<QueuedPromptView>,
+    pub unconfirmed: Vec<String>,
 }
 
 impl PromptQueueView {
@@ -60,7 +61,32 @@ impl PromptQueueView {
         {
             self.running_prompt_id = running_prompt_id.clone();
             self.queued = queued.clone();
+            self.unconfirmed.retain(|id| {
+                self.running_prompt_id.as_deref() != Some(id.as_str())
+                    && !self.queued.iter().any(|row| row.prompt_id == *id)
+            });
         }
+    }
+
+    pub fn note_unconfirmed(&mut self, prompt_id: String) {
+        if self.running_prompt_id.as_deref() == Some(prompt_id.as_str()) {
+            return;
+        }
+        if self.queued.iter().any(|row| row.prompt_id == prompt_id) {
+            return;
+        }
+        if self.unconfirmed.iter().any(|id| id == &prompt_id) {
+            return;
+        }
+        self.unconfirmed.push(prompt_id);
+    }
+
+    pub fn clear_unconfirmed(&mut self) {
+        self.unconfirmed.clear();
+    }
+
+    pub fn has_unconfirmed(&self) -> bool {
+        !self.unconfirmed.is_empty()
     }
 
     pub fn queued_count(&self) -> usize {

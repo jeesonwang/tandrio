@@ -11,6 +11,7 @@ use shell::SessionCommand;
 use super::overlay_build::{
     ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
 };
+use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
     cancellable_busy, ctrl_c_work_outstanding, delete_pending, dismiss_delete_overlay,
@@ -19,6 +20,25 @@ use super::session_ops::{
     SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
+
+fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<String>) {
+    match stash {
+        Some(text) => view.set_input(text),
+        None => view.clear_input(),
+    }
+}
+
+fn abort_queued_edit(
+    handle: &shell::SessionHandle,
+    view: &mut dyn SessionView,
+    aborted: bool,
+    stash: &Option<String>,
+) {
+    if aborted {
+        restore_edit_stash(view, stash);
+        handle.queue_abort_edit(false);
+    }
+}
 
 impl SessionRuntime {
     pub(crate) async fn dispatch_input(
@@ -76,7 +96,7 @@ impl SessionRuntime {
                     return None;
                 }
                 if cancellable_busy(&self.queue, &self.compact_rx) {
-                    request_cancel(&self.handle, &mut self.cancel_ack);
+                    request_cancel(&self.handle, &mut self.cancel_wait);
                     self.after_cancel = AfterCancel::Delete;
                     if self.queue.busy() {
                         view.set_cancelling();
@@ -166,7 +186,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &mut self.cancel_ack,
+                    &mut self.cancel_wait,
                     &mut self.replace_phase,
                     &self.factory,
                     view,
@@ -316,31 +336,31 @@ impl SessionRuntime {
                 );
                 None
             }
-            InputEvent::CtrlC { queue_edit_aborted } => {
+            InputEvent::CtrlC {
+                queue_edit_aborted,
+                editing_prompt_id,
+                edit_stash,
+            } => {
+                let s0 = view.input_text();
                 if self.pending_rewind.take().is_some() {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
-                    if queue_edit_aborted {
-                        self.handle.queue_abort_edit(false);
-                    }
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }
                 if self.active_ask.is_some() {
                     dismiss_delete_overlay(&mut self.pending_delete, view);
                 } else if std::mem::take(&mut self.pending_delete) {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
-                    if queue_edit_aborted {
-                        self.handle.queue_abort_edit(false);
-                    }
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }
                 if matches!(self.after_cancel, AfterCancel::Delete) {
                     self.after_cancel = AfterCancel::None;
-                    if queue_edit_aborted {
-                        self.handle.queue_abort_edit(false);
-                    }
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }
                 if self.delete_rx.is_some() {
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }
                 if self.rewind_rx.is_some() {
@@ -349,53 +369,78 @@ impl SessionRuntime {
                         Duration::from_secs(2),
                         ToastKind::Danger,
                     );
-                    if queue_edit_aborted {
-                        self.handle.queue_abort_edit(false);
-                    }
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }
                 if matches!(
                     self.replace_phase,
                     Some(SessionReplacePhase::Creating { .. })
                 ) {
-                    if queue_edit_aborted {
-                        self.handle.queue_abort_edit(false);
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if let Some(wait) = self.cancel_wait.as_mut() {
+                    if wait.exit_ack {
+                        wait.restore = None;
+                        return Some(1);
                     }
                     return None;
                 }
-                if self.cancel_ack.is_some() {
-                    return Some(1);
-                }
                 let had_ask = self.active_ask.is_some();
-                let connecting = self.handle.extension_snapshot().in_flight.is_some();
-                let extension_busy =
-                    connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
-                let compacting = self.compact_rx.is_some();
-                let work =
-                    ctrl_c_work_outstanding(&self.queue, &self.compact_rx, had_ask, extension_busy);
-                if work {
+                if self.compact_rx.is_some() {
+                    if queue_edit_aborted {
+                        restore_edit_stash(view, &edit_stash);
+                    }
                     if let Some(code) = handle_ctrl_c(
                         &self.handle,
                         &mut self.active_ask,
-                        &mut self.cancel_ack,
+                        &mut self.cancel_wait,
                         true,
-                        compacting,
+                        true,
+                        false,
+                        None,
                     ) {
                         return Some(code);
                     }
                     if had_ask {
                         view.set_permission_ask(None);
                     }
-                    if had_ask
-                        || self.queue.running_prompt_id.is_some()
-                        || compacting
-                        || extension_busy
-                    {
+                    view.set_cancelling();
+                    return None;
+                }
+                let connecting = self.handle.extension_snapshot().in_flight.is_some();
+                let extension_busy =
+                    connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
+                let outstanding =
+                    ctrl_c_work_outstanding(&self.queue, &self.compact_rx, had_ask, extension_busy);
+                if outstanding || !self.queue.queued.is_empty() || self.queue.has_unconfirmed() {
+                    self.queue.clear_unconfirmed();
+                    let capture = RestoreCapture {
+                        s0,
+                        editing_prompt_id,
+                        edit_stash,
+                    };
+                    if let Some(code) = handle_ctrl_c(
+                        &self.handle,
+                        &mut self.active_ask,
+                        &mut self.cancel_wait,
+                        outstanding,
+                        true,
+                        true,
+                        Some(capture),
+                    ) {
+                        return Some(code);
+                    }
+                    if had_ask {
+                        view.set_permission_ask(None);
+                    }
+                    if outstanding {
                         view.set_cancelling();
                     }
                     return None;
                 }
                 if queue_edit_aborted {
+                    restore_edit_stash(view, &edit_stash);
                     self.handle.queue_abort_edit(false);
                     return None;
                 }

@@ -387,9 +387,10 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
-                let queue_edit_aborted = self.editing_queue.is_some();
-                self.restore_queue_edit_stash();
-                self.editing_queue = None;
+                let editing = self.editing_queue.take();
+                let editing_prompt_id = editing.as_ref().map(|session| session.prompt_id.clone());
+                let edit_stash = editing.and_then(|session| session.stash);
+                let queue_edit_aborted = editing_prompt_id.is_some();
                 self.cancel_esc_arm();
                 self.close_modal();
                 self.overlays.copy = None;
@@ -397,7 +398,11 @@ impl TuiView {
                 self.overlays.model = None;
                 self.overlays.rename = None;
                 self.overlays.unfocus_queue();
-                Some(InputEvent::CtrlC { queue_edit_aborted })
+                Some(InputEvent::CtrlC {
+                    queue_edit_aborted,
+                    editing_prompt_id,
+                    edit_stash,
+                })
             }
             Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
                 if self.modal_overlay_open() {
@@ -3719,6 +3724,10 @@ impl SessionView for TuiView {
 
     fn input_is_empty(&self) -> bool {
         self.input.is_empty()
+    }
+
+    fn input_text(&self) -> String {
+        self.input.buffer().to_string()
     }
 
     fn clear_input(&mut self) {
@@ -8881,6 +8890,7 @@ mod tests {
     fn ctrl_enter_while_running_is_steer_submit() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![],
         });
@@ -9176,6 +9186,7 @@ mod tests {
             leased: false,
         };
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("r1".into()),
             queued: vec![item.clone()],
         });
@@ -9195,6 +9206,7 @@ mod tests {
 
     fn seed_two_queued(v: &mut TuiView) {
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
         });
@@ -9245,11 +9257,13 @@ mod tests {
     fn set_queue_growth_keeps_unfocused_and_selects_newest() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha")],
         });
         v.overlays.queue.as_mut().expect("pane").focused = false;
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
         });
@@ -9263,6 +9277,7 @@ mod tests {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![],
         });
@@ -9457,6 +9472,7 @@ mod tests {
     fn queue_pane_j_swaps_local_rows_before_actor_ack() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![
                 queued_view("a", "alpha"),
@@ -9512,6 +9528,7 @@ mod tests {
             "j must move selection with the swapped row"
         );
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("b", "beta"), queued_view("a", "alpha")],
         });
@@ -9522,6 +9539,7 @@ mod tests {
         ));
         assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(0));
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
         });
@@ -9545,6 +9563,7 @@ mod tests {
         ));
         assert!(v.overlays.queue.is_some());
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("b", "beta")],
         });
@@ -9554,6 +9573,7 @@ mod tests {
             Some(InputEvent::QueueRemove(ref id)) if id == "b"
         ));
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![],
         });
@@ -9701,6 +9721,7 @@ mod tests {
         v.overlays.queue.as_mut().expect("pane").selected = 1;
         let _ = v.handle_crossterm(key('e'));
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha")],
         });
@@ -9725,6 +9746,7 @@ mod tests {
         v.set_input("edited-a");
         let _ = v.handle_crossterm(key_enter());
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("a".into()),
             queued: vec![queued_view("b", "beta")],
         });
@@ -10048,6 +10070,7 @@ mod tests {
         v.handle_crossterm(key('/'));
         assert!(v.slash_card_open());
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued: vec![queued_view("a", "alpha")],
         });
@@ -10072,7 +10095,9 @@ mod tests {
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC {
-                queue_edit_aborted: false
+                queue_edit_aborted: false,
+                editing_prompt_id: None,
+                edit_stash: None,
             })
         ));
         assert!(
@@ -10104,12 +10129,18 @@ mod tests {
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC {
-                queue_edit_aborted: true
-            })
+                queue_edit_aborted: true,
+                editing_prompt_id: Some(id),
+                edit_stash: Some(stash),
+            }) if id == "a" && stash == "old draft"
         ));
-        assert_eq!(v.input.buffer(), "old draft");
+        assert_eq!(v.input.buffer(), "half-edited");
         assert!(v.editing_queue.is_none());
-        assert!(v.overlays.queue.is_some());
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+            "Ctrl+C unfocuses and keeps the list"
+        );
+        assert_eq!(v.overlays.queue_prev_len, 2);
     }
 
     #[test]
@@ -10124,10 +10155,12 @@ mod tests {
         assert!(matches!(
             v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputEvent::CtrlC {
-                queue_edit_aborted: true
+                queue_edit_aborted: true,
+                editing_prompt_id: Some(_),
+                edit_stash: None,
             })
         ));
-        assert!(v.input.buffer().is_empty());
+        assert_eq!(v.input.buffer(), "half-edited");
         assert!(v.editing_queue.is_none());
         assert!(v.overlays.queue.is_some());
     }
@@ -10186,6 +10219,7 @@ mod tests {
             .map(|i| queued_view(&format!("id-{i}"), &format!("queued-item-{i:02}")))
             .collect();
         v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
             running_prompt_id: Some("running".into()),
             queued,
         });

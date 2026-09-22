@@ -21,10 +21,11 @@ use super::overlay_build::{
 };
 use super::runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
 use super::session_ops::{
-    apply_after_cancel, cancellable_busy, clear_replace_ui, delete_pending, dismiss_delete_overlay,
-    finish_session_loop, handle_exit, host_session_factory, install_prepared_session,
-    maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
-    remember_exit_after_cancel, SessionFactory, SessionReplacePhase,
+    apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui, delete_pending,
+    dismiss_delete_overlay, finish_session_loop, handle_exit, host_session_factory,
+    install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
+    remember_exit_after_cancel, take_turn_ended_restore, SessionFactory, SessionReplacePhase,
+    TurnEndedRestore,
 };
 use super::TerminalEvents;
 
@@ -154,7 +155,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         skill_home,
         queue: PromptQueueView::default(),
         active_ask: None,
-        cancel_ack: None,
+        cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
         mcp_rx: None,
@@ -199,7 +200,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             view.begin_turn();
             let prompt_id = send_prompt(&rt.handle, text, rt.route_for_submit(false));
             rt.echoed.insert(prompt_id.clone());
-            rt.queue.mark_submitted(prompt_id);
+            rt.queue.mark_submitted(prompt_id.clone());
+            rt.queue.note_unconfirmed(prompt_id);
             view.set_queue(&rt.queue);
         }
     }
@@ -257,20 +259,31 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         );
                     }
                     if let SessionEvent::TurnEnded { .. } = &event {
-                        rt.cancel_ack = None;
-                        maybe_enter_creating_from_cancel(
-                            &mut rt.replace_phase,
-                            &rt.factory,
-                            view,
-                        );
-                        if let Some(code) = apply_after_cancel(
-                            &mut rt.after_cancel,
-                            &rt.handle,
-                            &mut rt.delete_rx,
-                        )
-                        .await
-                        {
-                            return finish_session_loop(view, rt.replace_phase, code);
+                        // The actor sends TurnEnded before the restore oneshot.
+                        // An empty receiver must stay so this arm does not splice.
+                        match take_turn_ended_restore(&mut rt.cancel_wait) {
+                            TurnEndedRestore::Pending => {}
+                            TurnEndedRestore::Settled { splice, exit_ack } => {
+                                if let Some((restore, rows)) = splice {
+                                    apply_restore_rows(view, restore, &rows);
+                                }
+                                if exit_ack {
+                                    maybe_enter_creating_from_cancel(
+                                        &mut rt.replace_phase,
+                                        &rt.factory,
+                                        view,
+                                    );
+                                }
+                                if let Some(code) = apply_after_cancel(
+                                    &mut rt.after_cancel,
+                                    &rt.handle,
+                                    &mut rt.delete_rx,
+                                )
+                                .await
+                                {
+                                    return finish_session_loop(view, rt.replace_phase, code);
+                                }
+                            }
                         }
                     }
                 }
@@ -279,22 +292,33 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     return finish_session_loop(view, rt.replace_phase, 1);
                 }
             },
-            _ack = async {
-                match rt.cancel_ack.as_mut() {
-                    Some(rx) => rx.await.ok(),
-                    None => None,
-                }
-            }, if rt.cancel_ack.is_some() => {
-                rt.cancel_ack = None;
-                maybe_enter_creating_from_cancel(&mut rt.replace_phase, &rt.factory, view);
-                if let Some(code) = apply_after_cancel(
-                    &mut rt.after_cancel,
-                    &rt.handle,
-                    &mut rt.delete_rx,
-                )
-                .await
-                {
-                    return finish_session_loop(view, rt.replace_phase, code);
+            restored = async {
+                let Some(wait) = rt.cancel_wait.as_mut() else {
+                    return None;
+                };
+                let rx = &mut wait.rx;
+                rx.await.ok()
+            }, if rt.cancel_wait.is_some() => {
+                if let Some(pending) = rt.cancel_wait.take() {
+                    if let Some(rows) = restored {
+                        apply_restore_rows(view, pending.restore, &rows);
+                    }
+                    if pending.exit_ack {
+                        maybe_enter_creating_from_cancel(
+                            &mut rt.replace_phase,
+                            &rt.factory,
+                            view,
+                        );
+                    }
+                    if let Some(code) = apply_after_cancel(
+                        &mut rt.after_cancel,
+                        &rt.handle,
+                        &mut rt.delete_rx,
+                    )
+                    .await
+                    {
+                        return finish_session_loop(view, rt.replace_phase, code);
+                    }
                 }
             },
             compact = async {
@@ -483,7 +507,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             &mut asks_rx,
                             &mut rt.queue,
                             &mut rt.active_ask,
-                            &mut rt.cancel_ack,
+                            &mut rt.cancel_wait,
                             &mut rt.compact_rx,
                             &mut rt.rewind_rx,
                             &mut rt.mcp_rx,
