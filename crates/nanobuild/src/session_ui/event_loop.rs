@@ -29,6 +29,14 @@ use super::session_ops::{
 };
 use super::TerminalEvents;
 
+fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
+    if !clear {
+        return;
+    }
+    queue.clear_unconfirmed();
+    view.set_queue(queue);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_loop(
     handle: SessionHandle,
@@ -263,10 +271,19 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         // An empty receiver must stay so this arm does not splice.
                         match take_turn_ended_restore(&mut rt.cancel_wait) {
                             TurnEndedRestore::Pending => {}
-                            TurnEndedRestore::Settled { splice, exit_ack } => {
+                            TurnEndedRestore::Settled {
+                                splice,
+                                exit_ack,
+                                ack_clears_unconfirmed,
+                            } => {
                                 if let Some((restore, rows)) = splice {
                                     apply_restore_rows(view, restore, &rows);
                                 }
+                                clear_unconfirmed_on_ack(
+                                    &mut rt.queue,
+                                    view,
+                                    ack_clears_unconfirmed,
+                                );
                                 if exit_ack {
                                     maybe_enter_creating_from_cancel(
                                         &mut rt.replace_phase,
@@ -303,6 +320,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     if let Some(rows) = restored {
                         apply_restore_rows(view, pending.restore, &rows);
                     }
+                    clear_unconfirmed_on_ack(
+                        &mut rt.queue,
+                        view,
+                        pending.ack_clears_unconfirmed,
+                    );
                     if pending.exit_ack {
                         maybe_enter_creating_from_cancel(
                             &mut rt.replace_phase,

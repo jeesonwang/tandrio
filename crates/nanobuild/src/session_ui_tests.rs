@@ -1968,6 +1968,201 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
 }
 
 #[tokio::test]
+async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let inject = event_tx.clone();
+    let saw_cancel = Arc::new(Notify::new());
+    let release_restore = Arc::new(Notify::new());
+    let saw_for_actor = saw_cancel.clone();
+    let release_for_actor = release_restore.clone();
+    let late = Arc::new(Mutex::new(None));
+    let late_for_actor = late.clone();
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let cancels_for_actor = cancels.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to, .. } => {
+                    let n = cancels_for_actor.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        saw_for_actor.notify_one();
+                        let release = release_for_actor.clone();
+                        let late = late_for_actor.clone();
+                        tokio::spawn(async move {
+                            release.notified().await;
+                            let (prompt_id, text) = late
+                                .lock()
+                                .expect("late")
+                                .clone()
+                                .unwrap_or_else(|| ("missing".into(), "missing".into()));
+                            let _ = respond_to.send(vec![
+                                shell::RestoredQueueItem {
+                                    prompt_id: "A".into(),
+                                    text: "a".into(),
+                                },
+                                shell::RestoredQueueItem { prompt_id, text },
+                            ]);
+                        });
+                    } else {
+                        let _ = respond_to.send(Vec::new());
+                    }
+                }
+                SessionCommand::Prompt {
+                    prompt_id,
+                    text,
+                    respond_to,
+                    ..
+                } => {
+                    *late_for_actor.lock().expect("late") = Some((prompt_id, text));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::Shutdown => break,
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::SkillPrompt { respond_to, .. } => {
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                other => drop(other),
+            }
+        }
+    });
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "restore-enter".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/restore-enter.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.set_input("D");
+    let input_text = view.input_text.clone();
+    let queue = view.queue.clone();
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    inject
+        .send(SessionEvent::PromptQueueState {
+            running_prompt_id: Some("C".into()),
+            running_key: None,
+            queued: vec![wait_item("A", "a")],
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !queue.lock().expect("queue").busy() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("queue must be busy before Ctrl+C");
+
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), saw_cancel.notified())
+        .await
+        .expect("quiet Ctrl+C must send Cancel");
+
+    input_tx.send(InputEvent::Line("late".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let noted = !queue.lock().expect("queue").unconfirmed.is_empty();
+            let captured = late.lock().expect("late").is_some();
+            if noted && captured {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Enter during the wait must note the prompt before the ack");
+    let captured = late.lock().expect("late").clone();
+    assert_eq!(
+        captured.as_ref().map(|(_, text)| text.as_str()),
+        Some("late")
+    );
+
+    release_restore.notify_one();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = input_text.lock().expect("input_text").clone();
+            let cleared = queue.lock().expect("queue").unconfirmed.is_empty();
+            if text.as_deref() == Some("a\nlate\nD") && cleared {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the quiet ack must splice late and clear unconfirmed");
+    let spliced = input_text.lock().expect("input_text").clone().unwrap();
+    assert_eq!(spliced.matches("late").count(), 1);
+    assert!(queue.lock().expect("queue").unconfirmed.is_empty());
+
+    inject
+        .send(SessionEvent::PromptQueueState {
+            running_prompt_id: None,
+            running_key: None,
+            queued: Vec::new(),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while queue.lock().expect("queue").busy() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an empty queue snapshot must make the composer idle");
+    assert!(queue.lock().expect("queue").unconfirmed.is_empty());
+
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while input_text.lock().expect("input_text").as_deref() != Some("") {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the next idle Ctrl+C must clear the composer");
+    assert_eq!(cancels.load(Ordering::SeqCst), 1, "must not Cancel again");
+
+    drop(input_tx);
+    let code = timeout(Duration::from_secs(2), ui).await.unwrap().unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn queue_send_now_still_starts_selected() {
     let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.queue.running_prompt_id = Some("C".into());
@@ -2019,6 +2214,7 @@ async fn ctrl_c_keep_queue_second_before_ack_exits() {
         rx,
         restore: None,
         exit_ack: true,
+        ack_clears_unconfirmed: false,
     });
     let _keep_ack = tx;
     let code = rt

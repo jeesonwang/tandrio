@@ -234,6 +234,7 @@ pub(crate) fn handle_ctrl_c(
             rx,
             restore,
             exit_ack,
+            ack_clears_unconfirmed: quiet_drop,
         });
     }
     None
@@ -255,32 +256,43 @@ pub(crate) enum TurnEndedRestore {
     Settled {
         splice: Option<(Option<RestoreCapture>, Vec<RestoredQueueItem>)>,
         exit_ack: bool,
+        ack_clears_unconfirmed: bool,
     },
 }
 
 pub(crate) fn take_turn_ended_restore(wait: &mut Option<CancelWait>) -> TurnEndedRestore {
     let probed = match wait.as_mut() {
         None => None,
-        Some(pending) if pending.restore.is_none() => Some((None, pending.exit_ack, true)),
+        Some(pending) if pending.restore.is_none() => {
+            Some((None, pending.exit_ack, pending.ack_clears_unconfirmed, true))
+        }
         Some(pending) => match pending.rx.try_recv() {
             Ok(rows) => {
                 let exit_ack = pending.exit_ack;
+                let clear = pending.ack_clears_unconfirmed;
                 let restore = pending.restore.take();
-                Some((Some((restore, rows)), exit_ack, true))
+                Some((Some((restore, rows)), exit_ack, clear, true))
             }
-            Err(oneshot::error::TryRecvError::Empty) => Some((None, false, false)),
-            Err(oneshot::error::TryRecvError::Closed) => Some((None, pending.exit_ack, true)),
+            Err(oneshot::error::TryRecvError::Empty) => Some((None, false, false, false)),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some((None, pending.exit_ack, pending.ack_clears_unconfirmed, true))
+            }
         },
     };
     match probed {
         None => TurnEndedRestore::Settled {
             splice: None,
             exit_ack: true,
+            ack_clears_unconfirmed: false,
         },
-        Some((_, _, false)) => TurnEndedRestore::Pending,
-        Some((splice, exit_ack, true)) => {
+        Some((_, _, _, false)) => TurnEndedRestore::Pending,
+        Some((splice, exit_ack, ack_clears_unconfirmed, true)) => {
             wait.take();
-            TurnEndedRestore::Settled { splice, exit_ack }
+            TurnEndedRestore::Settled {
+                splice,
+                exit_ack,
+                ack_clears_unconfirmed,
+            }
         }
     }
 }
@@ -524,6 +536,7 @@ pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) {
 pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<CancelWait>) {
     if let Some(wait) = cancel_wait.as_mut() {
         // /clear and /new must finish the in-flight quiet wait without splicing.
+        // ack_clears_unconfirmed stays as the original wait set it.
         wait.restore = None;
         wait.exit_ack = true;
         return;
@@ -538,6 +551,7 @@ pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<Ca
         rx,
         restore: None,
         exit_ack: true,
+        ack_clears_unconfirmed: false,
     });
 }
 

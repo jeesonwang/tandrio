@@ -18,6 +18,8 @@ pub(crate) struct CancelWait {
     pub rx: oneshot::Receiver<Vec<RestoredQueueItem>>,
     pub restore: Option<RestoreCapture>,
     pub exit_ack: bool,
+    /// This ack must clear prompts that never appeared in the queue view.
+    pub ack_clears_unconfirmed: bool,
 }
 
 pub(crate) struct StatusSnapshot {
