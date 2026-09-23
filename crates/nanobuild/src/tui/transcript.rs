@@ -337,7 +337,8 @@ impl TranscriptModel {
             | SessionEvent::Usage { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. }
-            | SessionEvent::Notice { .. } => {}
+            | SessionEvent::Notice { .. }
+            | SessionEvent::TodosUpdated { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,

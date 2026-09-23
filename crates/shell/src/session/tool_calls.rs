@@ -435,6 +435,12 @@ impl Coordinator<'_> {
             executed.ok,
             executed.outcome == InvocationOutcome::Succeeded
         );
+        if slot.name == "todo_write" && executed.ok {
+            let _ = self.ctx.events.send(SessionEvent::TodosUpdated {
+                items: self.ctx.bridge.todo_items(),
+                prompt_text: executed.content.clone(),
+            });
+        }
         let _ = self.ctx.events.send(SessionEvent::tool_finished(
             slot.id.clone(),
             slot.name.clone(),
