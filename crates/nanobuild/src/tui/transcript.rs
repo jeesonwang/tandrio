@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use super::tool_display::ToolProfile;
+use crate::config::RunEditCards;
 
 const TOOL_SUMMARY_COLS: usize = 80;
 const TOOL_OUTPUT_BYTES: usize = 16 * 1024;
@@ -114,6 +115,7 @@ pub struct TranscriptModel {
     thought_started: Option<Instant>,
     pending_permission: Option<EntryId>,
     running_prompt_id: Option<String>,
+    run_edit_cards: RunEditCards,
 }
 
 impl Default for TranscriptModel {
@@ -128,6 +130,7 @@ impl Default for TranscriptModel {
             thought_started: None,
             pending_permission: None,
             running_prompt_id: None,
+            run_edit_cards: RunEditCards::Expanded,
         }
     }
 }
@@ -135,6 +138,10 @@ impl Default for TranscriptModel {
 impl TranscriptModel {
     pub fn set_cwd(&mut self, cwd: &Path) {
         self.cwd = cwd.to_path_buf();
+    }
+
+    pub fn set_run_edit_cards(&mut self, cards: RunEditCards) {
+        self.run_edit_cards = cards;
     }
 
     pub fn entries(&self) -> &[TranscriptEntry] {
@@ -442,7 +449,7 @@ impl TranscriptModel {
             output: String::new(),
             output_base_offset: 0,
             output_truncated: false,
-            collapsed: default_collapsed(name, &display),
+            collapsed: default_collapsed(name, &display, self.run_edit_cards),
             status: ToolStatus::Running,
             display,
         });
@@ -614,7 +621,7 @@ impl TranscriptModel {
                             output,
                             output_base_offset,
                             output_truncated,
-                            collapsed: default_collapsed(&call.name, &display),
+                            collapsed: default_collapsed(&call.name, &display, self.run_edit_cards),
                             status,
                             display,
                         });
@@ -824,7 +831,7 @@ impl TranscriptModel {
             output: String::new(),
             output_base_offset: 0,
             output_truncated: false,
-            collapsed: default_collapsed(name, &display),
+            collapsed: default_collapsed(name, &display, self.run_edit_cards),
             status: ToolStatus::Running,
             display,
         });
@@ -1095,7 +1102,7 @@ impl TranscriptModel {
                 output: String::new(),
                 output_base_offset: 0,
                 output_truncated: false,
-                collapsed: default_collapsed(name, &display),
+                collapsed: default_collapsed(name, &display, self.run_edit_cards),
                 status: ToolStatus::Running,
                 display: None,
             });
@@ -1316,8 +1323,9 @@ fn readonly_tool(name: &str) -> bool {
     matches!(name, "read_file" | "list_dir" | "grep")
 }
 
-fn default_collapsed(name: &str, display: &Option<ToolDisplayData>) -> bool {
-    readonly_tool(name)
+fn default_collapsed(name: &str, display: &Option<ToolDisplayData>, cards: RunEditCards) -> bool {
+    (cards == RunEditCards::Collapsed && matches!(name, "bash" | "search_replace"))
+        || readonly_tool(name)
         || name == "write_file"
         || matches!(
             display,
@@ -1603,6 +1611,7 @@ fn truncate_display(text: &str, max_cols: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RunEditCards;
     use crate::tui::render::render_entry;
     use chrono::TimeZone;
     use protocol::{ApiBackend, ProviderScope, ReasoningItem};
@@ -1862,6 +1871,21 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn tool_collapsed(model: &TranscriptModel, call_id: &str) -> bool {
+        model
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool {
+                    call_id: Some(id),
+                    collapsed,
+                    ..
+                } if id == call_id => Some(*collapsed),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing tool {call_id}"))
     }
 
     fn start_named_tool(t: &mut TranscriptModel, call_id: &str, name: &str) {
@@ -3339,6 +3363,41 @@ mod tests {
             TranscriptEntry::Tool { summary, .. } => assert_eq!(summary, ""),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn settings_run_edit_collapsed_applies_to_new_and_replay_only() {
+        let mut live = TranscriptModel::default();
+        start_named_tool(&mut live, "bash-open", "bash");
+        live.set_run_edit_cards(RunEditCards::Collapsed);
+        assert!(matches!(
+            &live.entries()[0],
+            TranscriptEntry::Tool { name, collapsed: false, .. } if name == "bash"
+        ));
+        start_named_tool(&mut live, "bash-new", "bash");
+        start_named_tool(&mut live, "edit-new", "search_replace");
+        start_named_tool(&mut live, "write-new", "write_file");
+        start_named_tool(&mut live, "read-new", "read_file");
+        assert!(tool_collapsed(&live, "bash-new"));
+        assert!(tool_collapsed(&live, "edit-new"));
+        assert!(tool_collapsed(&live, "write-new"));
+        assert!(tool_collapsed(&live, "read-new"));
+        assert!(!tool_collapsed(&live, "bash-open"));
+
+        let mut replay = TranscriptModel::default();
+        replay.set_run_edit_cards(RunEditCards::Collapsed);
+        replay.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "replay-bash".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("replay-bash", "ok"),
+        ]);
+        assert!(tool_collapsed(&replay, "replay-bash"));
     }
 
     #[test]

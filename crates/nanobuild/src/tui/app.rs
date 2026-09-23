@@ -3691,6 +3691,8 @@ impl SessionView for TuiView {
 
     fn set_run_edit_cards(&mut self, cards: RunEditCards) {
         self.run_edit = cards;
+        self.transcript.set_run_edit_cards(cards);
+        self.dirty = true;
     }
 
     fn set_cancelling(&mut self) {
