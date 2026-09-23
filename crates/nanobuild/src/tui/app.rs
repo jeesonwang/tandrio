@@ -1180,9 +1180,6 @@ impl TuiView {
                 self.text_selection = None;
                 self.permission_text_selection = None;
                 let pos = Position::new(mouse.column, mouse.row);
-                if self.todo_list_area.height > 0 && self.todo_list_area.contains(pos) {
-                    return None;
-                }
                 if self.permission.is_some()
                     || self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some()
@@ -1192,6 +1189,9 @@ impl TuiView {
                 }
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
+                }
+                if self.todo_list_area.height > 0 && self.todo_list_area.contains(pos) {
+                    return None;
                 }
                 if self.overlays.queue_focused() && self.input_area.contains(pos) {
                     self.overlays.unfocus_queue();
@@ -20419,5 +20419,53 @@ Untracked files:
         v.clear_todos();
         v.draw().unwrap();
         assert!(!buffer_has(&v, "read registry"));
+    }
+
+    #[test]
+    fn help_modal_click_over_the_todo_band_reaches_the_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "a".into(),
+                content: "read registry".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: "- [pending] a: read registry\n".into(),
+        });
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "sess-1".into(),
+            })),
+            OverlayAck::Hosted
+        );
+        v.draw().unwrap();
+        assert!(
+            v.todo_list_area.height > 0,
+            "todo band must be painted\n{}",
+            v.test_backend()
+        );
+        let popup = v.overlays.modal_chrome.popup_area.expect("help chrome");
+        assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
+        let band = v.todo_list_area;
+        let mut hit = None;
+        for row in band.y..band.bottom() {
+            for col in band.x..band.right() {
+                let pos = Position::new(col, row);
+                if band.contains(pos) && popup.contains(pos) {
+                    hit = Some((col, row));
+                    break;
+                }
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        let (col, row) = hit.expect("help popup must cover the todo band");
+        assert!(!v.modal_pointer_capture);
+        assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+        assert!(
+            v.modal_pointer_capture,
+            "a click inside both the todo band and the help popup must reach handle_modal_click"
+        );
     }
 }
