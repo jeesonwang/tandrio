@@ -49,12 +49,13 @@ pub use crate::ui::{
 };
 pub use shell::{QueuedKind, QueuedPromptView};
 
+#[cfg(test)]
 pub(crate) use commands::{apply_setting_cycle, show_settings};
 pub use event_loop::run_session_loop;
+#[cfg(test)]
+pub(crate) use event_loop::run_session_loop_with_factory;
 #[allow(unused_imports)]
-pub(crate) use event_loop::{
-    run_session_loop_with_factory, run_session_loop_with_max_turns, spawn_crossterm_events,
-};
+pub(crate) use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
 #[allow(unused_imports)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,

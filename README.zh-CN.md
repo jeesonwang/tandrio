@@ -69,11 +69,13 @@ nanobuild --resume <id>
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
 
-交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/copy`、`/status`、`/model`、`/rename`、`/queue`、`/steer`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开居中浮窗（可搜索、按组折叠），不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。`@` 提及工作区文件，提交时把内容交给模型；超限或二进制会跳过并以 toast 提示。turn 中有文字时 Enter 入队，或在 `/steer` 开启时注入，且不立刻画用户气泡；`/steer` 写配置；有文字时 Ctrl+Enter / Ctrl+O 注入；turn 进行中空 Enter / Ctrl+Enter / Ctrl+O 立即 send now 队首。`/queue` 或空输入 ↑ 查看（`e` 编辑、`d` 删、`j`/`k` 重排、Enter send now）。Ctrl-C 取消当前 turn 并丢队列；Send now 只取消当前 turn。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按最后一次 `/rename` 的标题（否则第一句用户话）和相对 mtime 用近全屏浮窗列出其它会话（可搜索，可用 ←/→ 展开详情）；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。`/copy`（或 `/copy last`）打开助手回复卡片（新到旧），复制选中条的完整 content。`/status` 打开只读会话卡（model、permission、tokens、session id、cwd、endpoint host）。`/model` 列出 `config.toml` 的 `[[models]]`（打开时重读；名单来自该文件，不是 `{base_url}/models`），仅切换当前会话、不写回配置；`/model <id>` 在 id 在名单中或等于当前模型时不打开卡直接切换。`/rename [title | --reset]` 设定 resume 列表标题（取最后一次 `/rename`，否则第一句用户话）；无参数打开输入卡。回放时 User/Assistant 在存在 `created_at` 时显示本地钟点（旧会话可能没有）。顶栏在收到用量后显示 used / window token；该数值在自动压缩阈值变为警告色，接近窗口耗尽变为错误色。footer 会随叠层补上操作 hint。
+交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/copy`、`/status`、`/model`、`/rename`、`/queue`、`/steer`、`/settings`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开居中浮窗（可搜索、按组折叠），不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。`@` 提及工作区文件，提交时把内容交给模型；超限或二进制会跳过并以 toast 提示。turn 中有文字时 Enter 入队，或在 `/steer` 开启时注入，且不立刻画用户气泡；`/steer` 写配置；有文字时 Ctrl+Enter / Ctrl+O 注入；turn 进行中空 Enter / Ctrl+Enter / Ctrl+O 立即 send now 队首。`/queue` 或空输入 ↑ 查看（`e` 编辑、`d` 删、`j`/`k` 重排、Enter send now）。Ctrl-C 取消当前 turn 并丢队列；Send now 只取消当前 turn。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按最后一次 `/rename` 的标题（否则第一句用户话）和相对 mtime 用近全屏浮窗列出其它会话（可搜索，可用 ←/→ 展开详情）；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。`/copy`（或 `/copy last`）打开助手回复卡片（新到旧），复制选中条的完整 content。`/status` 打开只读会话卡（model、permission、tokens、session id、cwd、endpoint host）。`/model` 列出 `config.toml` 的 `[[models]]`（打开时重读；名单来自该文件，不是 `{base_url}/models`），仅切换当前会话、不写回配置；`/model <id>` 在 id 在名单中或等于当前模型时不打开卡直接切换。`/settings` 打开居中的偏好浮窗。权限模式只改本会话。Follow-up、启动用的 `model`、自动压缩阈值、Run 和 Edit 卡片、主题写回 `config.toml`。`/rename [title | --reset]` 设定 resume 列表标题（取最后一次 `/rename`，否则第一句用户话）；无参数打开输入卡。回放时 User/Assistant 在存在 `created_at` 时显示本地钟点（旧会话可能没有）。顶栏在收到用量后显示 used / window token；该数值在自动压缩阈值变为警告色，接近窗口耗尽变为错误色。footer 会随叠层补上操作 hint。
 
 ## 配置
 
 一般配置优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。对于 `context_window` 和 `max_completion_tokens`，若用户未在前三层显式配置，nanobuild 会先从 `{base_url}/models` 自动发现，未发现时再使用内置默认值。
+
+`/settings` 会写入 `follow_up_behavior`、`model`、`auto_compact_threshold_percent`、`theme` 和 `run_edit_cards`。下次启动时命令行旗标和 `NANOBUILD_*` 仍然优先。
 
 API key 不走命令行，只来自 `NANOBUILD_API_KEY` 或 toml 里的 `api_key`。配置 `auth_scheme = "none"` 时不需要 key，也不会发送任何鉴权头。
 
@@ -86,6 +88,9 @@ model = "grok-4"
 context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
+
+# theme = "oscura"                 # 或 "terminal"
+# run_edit_cards = "expanded"      # 或 "collapsed"；只作用于 bash 和 search_replace
 
 # 可选的 provider 兼容字段
 # auth_scheme = "bearer"          # "bearer" / "x_api_key" / "none"；默认跟随 api

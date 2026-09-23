@@ -6756,3 +6756,52 @@ fn settings_write_failure_keeps_follow_up() {
     assert!(texts.iter().any(|text| text.starts_with("config.toml:")));
     assert!(kinds.iter().any(|kind| *kind == ToastKind::Danger));
 }
+
+#[test]
+fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"custom\"\n\n[[models]]\nid = 1\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.startup_choices = vec!["grok-4".into(), "grok-3".into()];
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(rt.startup_model, "custom");
+    assert_eq!(
+        rt.startup_choices,
+        vec!["custom".to_string(), "grok-4".into(), "grok-3".into()]
+    );
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.startup_model, "grok-4");
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("model = \"grok-4\""));
+}
+
+#[test]
+fn settings_missing_config_path_keeps_persisted_rows() {
+    let mut rt = test_runtime();
+    assert!(rt.config_path.is_none());
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
+    assert!(rt.permission.accept_edits() && !rt.permission.bypass());
+    apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::Threshold, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::RunEdit, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::Theme, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(rt.status.auto_compact_threshold_percent, 85);
+    assert_eq!(rt.live_auto_compact_threshold.load(Ordering::SeqCst), 85);
+    assert_eq!(rt.run_edit, RunEditCards::Expanded);
+    assert_eq!(rt.theme, ThemePreference::Oscura);
+    assert_eq!(rt.startup_model, "grok-4");
+    let texts = view.toasts.lock().expect("toasts");
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "config.toml: missing config path")
+            .count(),
+        5
+    );
+}

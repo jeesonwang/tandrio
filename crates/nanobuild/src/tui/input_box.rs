@@ -1101,6 +1101,13 @@ mod tests {
         assert!(!box_.overlay_open());
     }
 
+    fn slash_index(box_: &InputBox, command: &str) -> usize {
+        box_.slash_hits()
+            .iter()
+            .position(|entry| entry.command() == command)
+            .unwrap_or_else(|| panic!("slash list missing {command}"))
+    }
+
     #[test]
     fn slash_select_changes_index_without_submitting() {
         let mut box_ = InputBox::default();
@@ -1109,13 +1116,13 @@ mod tests {
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/help")
         );
-        box_.select_slash(16);
+        box_.select_slash(slash_index(&box_, "/exit"));
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/exit")
         );
         assert_eq!(box_.buffer(), "/");
-        box_.select_slash(2);
+        box_.select_slash(slash_index(&box_, "/accept-edits"));
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/accept-edits")

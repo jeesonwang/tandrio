@@ -206,6 +206,7 @@ fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
         .unwrap_or(1)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_key(
     snapshot: &SettingsSnapshot,
     key: KeyEvent,

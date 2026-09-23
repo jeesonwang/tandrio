@@ -695,7 +695,7 @@ match rt.config_path.as_deref() {
                 }
                 Err(err) => {
                     model_notice(view, &format!("config.toml: {err}"));
-                    rt.startup_choices.clone()
+                    startup_choices(&rt.startup_model, &rt.startup_choices)
                 }
             };
         }
@@ -720,7 +720,7 @@ Then `view.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }))`. O
 | RunEdit | `write_top_level_string(path, "run_edit_cards", next.run_edit.as_str())` | `rt.run_edit`, `view.set_run_edit_cards` |
 | Theme | `write_top_level_string(path, "theme", next.theme.as_str())` | `rt.theme`, `view.set_theme` |
 
-When `config_path` is `None`, skip the disk write and still apply the live update. Startup model with no path toasts `config.toml: missing config path` and does not change `startup_model`. When the write returns `Err`, toast `config.toml: {err}` as Danger and do not apply the live update.
+When `config_path` is `None`, every persisted row toasts `config.toml: missing config path` and does not apply the live update. Permission still cycles. When the write returns `Err`, toast `config.toml: {err}` as Danger and do not apply the live update.
 
 Duplicate catalog ids use `model_notice`, the same helper `/model` uses (`overlay_build.rs`). That is a Danger toast when the view hosts overlays. Do not drop `load.warnings`.
 

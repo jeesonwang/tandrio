@@ -63,22 +63,23 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
     }
 }
 
+fn toast_config(view: &mut dyn SessionView, text: &str) {
+    view.toast(text, Duration::from_secs(2), ToastKind::Danger);
+}
+
 fn write_or_toast(
     path: Option<&Path>,
     view: &mut dyn SessionView,
     write: impl FnOnce(&Path) -> Result<(), ConfigWriteError>,
 ) -> bool {
     let Some(path) = path else {
-        return true;
+        toast_config(view, "config.toml: missing config path");
+        return false;
     };
     match write(path) {
         Ok(()) => true,
         Err(err) => {
-            view.toast(
-                &format!("config.toml: {err}"),
-                Duration::from_secs(2),
-                ToastKind::Danger,
-            );
+            toast_config(view, &format!("config.toml: {err}"));
             false
         }
     }
@@ -113,7 +114,7 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
                     }
                     Err(err) => {
                         model_notice(view, &format!("config.toml: {err}"));
-                        rt.startup_choices.clone()
+                        startup_choices(&rt.startup_model, &rt.startup_choices)
                     }
                 };
             }
@@ -173,20 +174,12 @@ pub(crate) fn apply_setting_cycle(
         }
         SettingId::StartupModel => match rt.config_path.clone() {
             None => {
-                view.toast(
-                    "config.toml: missing config path",
-                    Duration::from_secs(2),
-                    ToastKind::Danger,
-                );
+                toast_config(view, "config.toml: missing config path");
                 false
             }
             Some(path) => {
                 if let Err(err) = write_top_level_string(&path, "model", &next.startup_model) {
-                    view.toast(
-                        &format!("config.toml: {err}"),
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    toast_config(view, &format!("config.toml: {err}"));
                     false
                 } else {
                     rt.startup_model = next.startup_model;

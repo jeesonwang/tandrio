@@ -88,6 +88,7 @@ pub async fn run_session_loop(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvents>(
     handle: SessionHandle,
