@@ -221,6 +221,21 @@ mod tests {
     }
 
     #[test]
+    fn todo_write_empty_id_is_a_real_id() {
+        let mut state = TodoState::default();
+        apply_todos(&mut state, false, &[upd("", None, None)]).unwrap();
+        assert_eq!(state.items(), &[item("", "", TodoStatus::Pending)]);
+        let error = apply_todos(
+            &mut state,
+            true,
+            &[upd("", None, None), upd("", Some("x"), None)],
+        )
+        .unwrap_err();
+        assert!(error.contains("\"\""));
+        assert_eq!(state.items().len(), 1);
+    }
+
+    #[test]
     fn todo_write_empty_array_merges_or_clears() {
         let mut state = TodoState::default();
         apply_todos(&mut state, false, &[upd("a", Some("read"), None)]).unwrap();
@@ -411,7 +426,7 @@ fn new_item(update: &TodoUpdate) -> TodoItem {
 
 Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib todo_write_`
 
-Expected: PASS, 8 tests.
+Expected: PASS, 9 tests.
 
 - [ ] **Step 5: Commit**
 
@@ -466,6 +481,17 @@ async fn todo_write_tool_shares_bridge_state_and_rejects_bad_args() {
     assert_eq!(ok.summary, "todos");
     assert_eq!(ok.prompt_text, "- [pending] a: read\n");
     assert!(ok.display.is_none());
+
+    let extra = bridge
+        .call(
+            ToolContext::new(cwd.clone(), CancellationToken::new()),
+            "todo_write",
+            serde_json::json!({"todos":[{"id":"a","content":null}],"note":true}),
+            "c1b",
+        )
+        .await;
+    assert!(extra.ok, "unknown fields and null content stay valid");
+    assert_eq!(extra.prompt_text, "- [pending] a: read\n");
 
     let merged = bridge
         .call(
@@ -971,6 +997,26 @@ git commit -m "feat: print todo_write results in headless mode"
 #[test]
 fn todo_write_does_not_insert_a_card_and_closes_live_assistant() {
     let mut t = TranscriptModel::default();
+    t.apply_event(
+        &SessionEvent::ReasoningDelta { text: "hmm".into() },
+        now(),
+        tick(),
+    );
+    t.apply_event(
+        &SessionEvent::ToolCallPrepared {
+            call_id: "c1".into(),
+            name: "todo_write".into(),
+            summary: "todos".into(),
+            display: None,
+        },
+        now(),
+        tick(),
+    );
+    assert!(t.entries().iter().all(|entry| !matches!(entry, TranscriptEntry::Tool { .. })));
+    assert!(matches!(
+        t.entries().last(),
+        Some(TranscriptEntry::Thought { live: false, .. })
+    ));
     t.apply_event(&SessionEvent::TextDelta { text: "working".into() }, now(), tick());
     t.apply_event(
         &SessionEvent::ToolStarted {
@@ -1002,6 +1048,42 @@ fn todo_write_does_not_insert_a_card_and_closes_live_assistant() {
         tick(),
     );
     assert!(t.entries().iter().all(|entry| !matches!(entry, TranscriptEntry::Tool { .. })));
+}
+
+#[test]
+fn todo_write_between_reads_leaves_them_adjacent() {
+    let mut t = TranscriptModel::default();
+    for (id, name) in [("r1", "read_file"), ("c1", "todo_write"), ("r2", "read_file")] {
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: id.into(),
+                name: name.into(),
+                summary: name.into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: id.into(),
+                name: name.into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: name.into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+    }
+    let names: Vec<_> = t.entries().iter().filter_map(|entry| match entry {
+        TranscriptEntry::Tool { name, .. } => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(names, ["read_file", "read_file"]);
 }
 
 #[test]
@@ -1054,7 +1136,7 @@ In `replace_items`, before pushing a tool entry for an assistant tool call, `con
 
 Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_`
 
-Expected: PASS for `todo_write_does_not_insert_a_card_and_closes_live_assistant` and `todo_write_replay_skips_the_card`. The headless test from Task 4 also matches this filter and must still pass.
+Expected: PASS for `todo_write_does_not_insert_a_card_and_closes_live_assistant`, `todo_write_between_reads_leaves_them_adjacent`, and `todo_write_replay_skips_the_card`. The headless test from Task 4 also matches this filter and must still pass.
 
 - [ ] **Step 5: Commit**
 
@@ -1146,8 +1228,9 @@ git commit -m "feat: label todo_write while it is streaming"
 - Produces:
   - `todo_list_rows(items: &[TodoItem]) -> u16`
   - `render_todo_list(items: &[TodoItem], width: usize) -> Vec<Line<'static>>`
-  - `TuiView.todos: Vec<tools::TodoItem>`
+  - `pub(crate) TuiView.todos: Vec<tools::TodoItem>` so `session_ui` can assert it. `app.rs` tests can read a private field; `session_ui` cannot.
   - `TuiView.todo_list_area: Rect`
+  - `pub(crate) fn clear_todos(&mut self)` on `TuiView`. `SessionView::clear_todos` calls it.
   - `SessionView::clear_todos(&mut self)` with a default empty body
   - `LayoutRequest.todo_list_rows: u16`
   - `ScreenLayout.todo_list: Rect` between `status` and `queue_list`
@@ -1272,7 +1355,12 @@ fn allocate_screen_places_todo_list_between_status_and_queue() {
 
 #[test]
 fn allocate_screen_shrinks_todo_list_before_queue() {
-    let mut r = req(80, 12);
+    // Height 10 has no vertical pad, so pack_h is 10. Header, status,
+    // footer, a 3-row composer, and 3 queue rows already use 9, plus the
+    // reserved transcript row. A 4-row todo band cannot fit, so it drops
+    // to 0 while the queue stays at 3. Height 12 still leaves room for
+    // 2 todo rows and does not prove the band yields first.
+    let mut r = req(80, 10);
     r.status = true;
     r.todo_list_rows = 4;
     r.queue_list_rows = 3;
@@ -1337,8 +1425,22 @@ fn apply_replaced_session_clears_todos_and_rewind_replace_keeps_them() {
     });
     v.replace_items(&[]);
     assert_eq!(v.todos.len(), 1);
-    apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
-    assert!(v.todos.is_empty());
+    apply_replaced_session_to_view(
+        &mut v,
+        &PromptQueueView::default(),
+        &[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "todo_write".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "UNIQUE_TODO_RESULT"),
+        ],
+    );
+    assert!(v.todos.is_empty(), "history must not refill the pane");
 }
 ```
 

@@ -106,7 +106,7 @@ SessionEvent::TodosUpdated { items, prompt_text }
 
 同一次成功里，`TodosUpdated` 和这次调用的 `ToolFinished` 都在下一段助手文本之前送达。面板用 `items`，不解析 `prompt_text`。
 
-`/new`、`/clear`、`/resume` 换上新的 bridge 和新的界面，清单从空开始。旧会话里的 `prompt_text` 仍在那份会话的工具结果中。`/rewind` 留在同一个 bridge。滚动区按现有回放重建；输入框上方仍画这份 bridge 里的最新清单。重建界面时从 bridge 再拷一次，不留空，也不从历史工具结果推导。权限拒绝，或调用在写入清单之前被取消，清单不变，不发 `TodosUpdated`。
+`/new`、`/clear`、`/resume` 换上新的 bridge，并走 `apply_replaced_session_to_view`。这一步清空界面上的清单。旧会话里的 `prompt_text` 仍在那份会话的工具结果中。`/rewind` 和压缩留在同一个 bridge、同一个界面：`replace_items` 只重建滚动区，不碰清单，也不从历史工具结果把清单填回来。权限拒绝，或调用在写入清单之前被取消，清单不变，不发 `TodosUpdated`。
 
 并行的两次 `todo_write` 串行更新同一份清单。面板显示后到达的那次快照。
 
