@@ -65,7 +65,7 @@ Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`
 
 | 状态 | 菱形 | 标题其余部分 |
 | --- | --- | --- |
-| `Ok` | 基色 `ACCENT_SUCCESS`（Grok Oscura `#50B48C`）。**展开**（bash 默认）或选中：满色。**折叠且未选中**：按 Grok `dim_accent=0.5` 与 `#030304` 混合（`#2A5C48`） | **展开**或选中：动词 `FG` + bold，摘要 `FG`。**折叠且未选中**：`DIM` |
+| `Ok` | 基色 `ACCENT_SUCCESS`（Grok Oscura `#50B48C`）。**展开**（bash 默认）或选中：满色。**折叠且未选中**：按 Grok `dim_accent=0.5` 与 `#030304` 混合（`#2A5C48`） | **展开**或选中：动词 `FG` + bold，摘要 `FG`。**折叠且未选中**：`MUTED` `#81868F` |
 | `Running` | 蓝色亮度波纹（`RUNNING` `#79C0FF`，现有 `running_wave_color`） | 同上；无 ` running` |
 | `Failed` | 基色 `ACCENT_ERROR`（Grok Oscura `#DC5A64`）。**展开**或选中：满色。**折叠且未选中**：50% 混向 `#030304`（`#702F34`） | 同上；无 ` failed` |
 
@@ -80,9 +80,9 @@ bash 单卡保持 `◆`，选中也不换成 `›` / `⌄`。
 | 情况 | 轨 |
 | --- | --- |
 | 折叠任意工具 | 无 |
-| 单条 Read | 展开有 `│` 静态 `DIM`；折叠无。展开的单卡（含 List / Search / Write）未选中时标题保持亮；折叠且未选中整行 `DIM` |
+| 单条 Read | 展开有 `│` 静态 `DIM`；折叠无。展开的单卡（含 List / Search / Write）未选中时标题保持亮；折叠且未选中整行 `MUTED` |
 | 活动组头 / 折叠成员 / Thought | 无 |
-| 组内展开的 Read / List / Search | `│` 静态 `DIM`；标题与单卡展开相同。折叠后整行 `DIM`、无轨 |
+| 组内展开的 Read / List / Search | `│` 静态 `DIM`；标题与单卡展开相同。折叠后整行 `MUTED`、无轨 |
 | 其余展开工具（含 bash / Edit，以及单卡展开的 Search / List；Thought 本来无轨） | `│` 静态 `DIM`（`#6A6A6A`），不随状态变色、不波动 |
 
 2026-09-22：单条 Read 并入「其余展开工具」的左轨，并与展开的 Edit 一样在未选中时保持亮标题。组内展开的 Read / List / Search 同样保持亮标题并使用这条左轨。组头、折叠成员和 Thought 不在此列。
@@ -109,7 +109,7 @@ bash 单卡保持 `◆`，选中也不换成 `›` / `⌄`。
 
 `HeaderPresentation` 增加 `status_diamond: bool`。`annotate_card_lines` 在 `name == "bash"` 时为 true，其余工具、Thought、活动组、skill 用户卡为 false。
 
-`compose_header_style` 在把未选中标题打成 `DIM`、把选中 `ToolIndicator` 打成 `FG` 之前，若 `status_diamond && role == ToolIndicator`，按该行 `LineStyle::ToolHeader(status)` 上色：
+`compose_header_style` 在把未选中标题打成 `MUTED`、把选中 `ToolIndicator` 打成 `FG` 之前，若 `status_diamond && role == ToolIndicator`，按该行 `LineStyle::ToolHeader(status)` 上色：
 
 - `Ok` → 展开或选中 `ACCENT_SUCCESS`（`#50B48C`）；折叠未选中 50% 混向 `#030304`
 - `Failed` → 展开或选中 `ACCENT_ERROR`（`#DC5A64`）；折叠未选中 50% 混向 `#030304`
@@ -133,7 +133,7 @@ bash 标题组装（`painted_tool_status_header` / `status_suffix_span` 的 bash
 1. 保留其它工具的 `ToolFailed` / `ToolRunning` 后缀色。
 2. bash `ToolIndicator` 按状态上色（运行再套波纹）。
 3. 展开组头常亮、选中语义色。
-4. 未选中普通标题片段 `DIM`（不得盖掉步骤 2 的菱形）。
+4. 未选中普通标题片段 `MUTED`（不得盖掉步骤 2 的菱形）。
 
 ## 边界
 
@@ -149,11 +149,11 @@ bash 标题组装（`painted_tool_status_header` / `status_suffix_span` 的 bash
 动态场景按事件顺序构建。至少覆盖：
 
 1. 运行 / 成功 / 失败 bash 标题含 `Run`，不含 `Bash`，不含 `running` / `failed` / `ok`。
-2. **展开**未选中成功菱形为满色 `#50B48C`、失败菱形为满色 `#DC5A64`；**折叠**未选中成功菱形为 `#2A5C48`、失败菱形为 `#702F34`，都不是 `DIM`。未选中运行菱形随 tick 在波纹范围内变化（与现有 `running_wave_color` 一致），不固定 `DIM`，也不减半。展开未选中标题为 `FG`，折叠未选中标题为 `DIM`。命令输出 Plain 为 `TOOL_OUTPUT`。
+2. **展开**未选中成功菱形为满色 `#50B48C`、失败菱形为满色 `#DC5A64`；**折叠**未选中成功菱形为 `#2A5C48`、失败菱形为 `#702F34`，都不是 `DIM`。未选中运行菱形随 tick 在波纹范围内变化（与现有 `running_wave_color` 一致），不固定 `DIM`，也不减半。展开未选中标题为 `FG`，折叠未选中标题为 `MUTED`。命令输出 Plain 为 `TOOL_OUTPUT`。
 3. 选中成功菱形为满色 `#50B48C`；选中失败为满色 `#DC5A64`；选中运行仍是状态色，不是 `FG`。
 4. 展开 bash / Edit 等带轨卡片的 `│` 为 `DIM`；运行和失败也不把轨画成蓝波纹或红。折叠 bash 无轨。
-5. 单条展开 Read 和组内展开的工具有静态 `DIM` 左轨，折叠无轨，展开未选中标题为亮、折叠未选中标题为 `DIM`；活动组头、折叠成员和 Thought 无轨。
-6. Edit / Search 成功无状态词、失败仍以 `failed` 结尾、运行仍以 `running` 结尾；其未选中菱形仍为 `DIM`。
+5. 单条展开 Read 和组内展开的工具有静态 `DIM` 左轨，折叠无轨，展开未选中标题为亮、折叠未选中标题为 `MUTED`；活动组头、折叠成员和 Thought 无轨。
+6. Edit / Search 成功无状态词、失败仍以 `failed` 结尾、运行仍以 `running` 结尾；折叠且未选中的菱形为 `MUTED`，展开未选中的菱形为 `FG`。
 7. 权限卡可见 `Run`；复制文本含 `Run`、不含 `◆`、不含 `│`、不含 `Bash`。
 8. 现有 bash 命令 / 输出 / 截断 / 默认展开 / 手动折叠保持的测试更新文案后仍通过。
 

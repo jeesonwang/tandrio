@@ -61,7 +61,7 @@ use super::{
     ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
     ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
     DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -4453,7 +4453,11 @@ fn compose_header_style(
         || (header.expanded
             && (header.group || header.status_diamond || header.keep_expanded_bright));
     if !bright {
-        return Style::default().fg(rgb(DIM));
+        let mut style = Style::default().fg(rgb(MUTED));
+        if span.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        return style;
     }
     let mut style = compose_body_style(line, span);
     if span.role == SpanRole::ToolIndicator || (header.group && span.role == SpanRole::Plain) {
@@ -5540,8 +5544,8 @@ mod tests {
         );
         assert_eq!(
             fg_of_text(&v, read_y, "unique-read.rs"),
-            rgb(DIM),
-            "unselected Read path should mute to DIM\n{}",
+            rgb(MUTED),
+            "unselected Read path should mute to MUTED\n{}",
             v.test_backend()
         );
         let header_y = find_row(&v, "Read 1 file").expect("group header");
@@ -12021,7 +12025,7 @@ mod tests {
                 false
             )
             .fg,
-            Some(rgb(DIM))
+            Some(rgb(MUTED))
         );
         assert_eq!(
             compose_style(
@@ -12095,9 +12099,17 @@ mod tests {
                 false
             )
             .fg,
-            Some(rgb(DIM)),
-            "collapsed unselected skill stays dim"
+            Some(rgb(MUTED)),
+            "collapsed unselected skill stays muted"
         );
+        let collapsed_verb = compose_style(
+            LineStyle::ToolHeader(ToolStatus::Ok),
+            &verb,
+            collapsed,
+            false,
+        );
+        assert_eq!(collapsed_verb.fg, Some(rgb(MUTED)));
+        assert!(collapsed_verb.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -12296,7 +12308,7 @@ mod tests {
                 false
             )
             .fg,
-            Some(rgb(DIM))
+            Some(rgb(MUTED))
         );
     }
 
@@ -12346,7 +12358,7 @@ mod tests {
         );
         assert_eq!(
             fg_of_text(&v, collapsed_y, "Run"),
-            rgb(DIM),
+            rgb(MUTED),
             "collapsed unselected Run verb is muted\n{}",
             v.test_backend()
         );
@@ -12583,8 +12595,8 @@ mod tests {
         edit.transcript.set_collapsed(id, true);
         edit.draw().expect("draw collapsed edit");
         let y = find_row(&edit, "transcript.rs").expect("collapsed path");
-        assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(DIM));
-        assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(DIM));
+        assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(MUTED));
+        assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(MUTED));
     }
 
     #[test]
@@ -12604,8 +12616,8 @@ mod tests {
         );
         read.draw().expect("draw collapsed read");
         let y = find_row(&read, "render.rs").expect("collapsed path");
-        assert_eq!(fg_of_text(&read, y, "Read"), rgb(DIM));
-        assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(DIM));
+        assert_eq!(fg_of_text(&read, y, "Read"), rgb(MUTED));
+        assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(MUTED));
         assert!(
             !buffer_row(&read, y).contains('│'),
             "collapsed read has no rail\n{}",
@@ -12650,8 +12662,8 @@ mod tests {
         });
         list.draw().expect("draw collapsed list");
         let y = find_row(&list, "src").expect("collapsed list");
-        assert_eq!(fg_of_text(&list, y, "List"), rgb(DIM));
-        assert_eq!(fg_of_text(&list, y, "src"), rgb(DIM));
+        assert_eq!(fg_of_text(&list, y, "List"), rgb(MUTED));
+        assert_eq!(fg_of_text(&list, y, "src"), rgb(MUTED));
         let id = list.transcript.interactive_ids()[0];
         list.transcript.set_collapsed(id, false);
         list.draw().expect("draw expanded list");
@@ -12672,8 +12684,8 @@ mod tests {
         });
         search.draw().expect("draw collapsed search");
         let y = find_row(&search, "needle").expect("collapsed search");
-        assert_eq!(fg_of_text(&search, y, "Search"), rgb(DIM));
-        assert_eq!(fg_of_text(&search, y, "needle"), rgb(DIM));
+        assert_eq!(fg_of_text(&search, y, "Search"), rgb(MUTED));
+        assert_eq!(fg_of_text(&search, y, "needle"), rgb(MUTED));
         let id = search.transcript.interactive_ids()[0];
         search.transcript.set_collapsed(id, false);
         search.draw().expect("draw expanded search");
@@ -12701,8 +12713,8 @@ mod tests {
         write.transcript.set_collapsed(id, true);
         write.draw().expect("draw collapsed write");
         let y = find_row(&write, "a.rs").expect("collapsed write");
-        assert_eq!(fg_of_text(&write, y, "Write"), rgb(DIM));
-        assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(DIM));
+        assert_eq!(fg_of_text(&write, y, "Write"), rgb(MUTED));
+        assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(MUTED));
     }
 
     #[test]
@@ -12741,8 +12753,11 @@ mod tests {
         grouped.activity_state.set_expanded(list_id, true);
         grouped.draw().expect("draw collapsed members");
         let collapsed_list = find_row(&grouped, "src/tools").expect("collapsed list");
-        assert_eq!(fg_of_text(&grouped, collapsed_list, "List"), rgb(DIM));
-        assert_eq!(fg_of_text(&grouped, collapsed_list, "src/tools"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, collapsed_list, "List"), rgb(MUTED));
+        assert_eq!(
+            fg_of_text(&grouped, collapsed_list, "src/tools"),
+            rgb(MUTED)
+        );
         assert!(
             !buffer_row(&grouped, collapsed_list).contains('│'),
             "collapsed member has no rail\n{}",
@@ -12794,8 +12809,8 @@ mod tests {
         grouped.transcript.set_collapsed(read_id, true);
         grouped.draw().expect("draw collapsed read member");
         let collapsed_read = find_row(&grouped, "one.rs").expect("collapsed read");
-        assert_eq!(fg_of_text(&grouped, collapsed_read, "Read"), rgb(DIM));
-        assert_eq!(fg_of_text(&grouped, collapsed_read, "one.rs"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, collapsed_read, "Read"), rgb(MUTED));
+        assert_eq!(fg_of_text(&grouped, collapsed_read, "one.rs"), rgb(MUTED));
         assert!(
             !buffer_row(&grouped, collapsed_read).contains('│'),
             "collapsed member drops the rail\n{}",
