@@ -205,6 +205,9 @@ pub enum SessionCommand {
     SetAutoCompactThreshold {
         percent: u8,
     },
+    ReadAutoCompactThreshold {
+        respond_to: oneshot::Sender<u8>,
+    },
     SkillsReloadCompleted {
         operation_id: String,
         epoch: u64,

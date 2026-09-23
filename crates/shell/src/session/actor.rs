@@ -1551,6 +1551,10 @@ impl SessionActor {
                             .sampler
                             .set_auto_compact_threshold_percent(percent);
                     }
+                    Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
+                        let _ = respond_to
+                            .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+                    }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
@@ -1844,6 +1848,9 @@ impl SessionActor {
                     self.turn_ctx
                         .sampler
                         .set_auto_compact_threshold_percent(percent);
+                }
+                Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
+                    let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                 }
                 Some(SessionCommand::SkillsReloadCompleted {
                     operation_id,

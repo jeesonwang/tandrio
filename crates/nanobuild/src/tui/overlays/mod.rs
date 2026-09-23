@@ -23,6 +23,7 @@ use super::modal_window::{
     modal_list_row_line, modal_list_row_line_with, ModalListBadge, ModalListRightAlign,
     ModalListRowKind, ModalWindowState,
 };
+use crate::settings_menu::SettingsSnapshot;
 use crate::tui::clipboard::CopyKind;
 use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
 use shell::QueuedPromptView;
@@ -76,6 +77,7 @@ pub(crate) struct OverlayHost {
     pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
     pub delete: Option<DeleteState>,
+    pub settings: Option<SettingsSnapshot>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
     clipboard_copy: Option<(CopyKind, String)>,
@@ -97,6 +99,7 @@ impl Default for OverlayHost {
             queue_prev_len: 0,
             rewind: None,
             delete: None,
+            settings: None,
             modal_list: ModalListState::new(),
             modal_chrome: ModalWindowState::new(),
             clipboard_copy: None,
@@ -192,6 +195,12 @@ impl OverlayHost {
                 self.delete = Some(DeleteState::confirm());
                 OverlayAck::Hosted
             }
+            OverlayOpen::Settings { snapshot } => {
+                self.settings = Some(snapshot);
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -230,6 +239,10 @@ impl OverlayHost {
                 }
                 OverlayAck::Hosted
             }
+            OverlayRefresh::Settings { snapshot } => {
+                self.settings = Some(snapshot);
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -246,6 +259,7 @@ impl OverlayHost {
             OverlayKind::Queue => self.hide_queue(),
             OverlayKind::Rewind => self.rewind = None,
             OverlayKind::Delete => self.delete = None,
+            OverlayKind::Settings => self.settings = None,
         }
         if matches!(
             kind,
@@ -268,6 +282,7 @@ impl OverlayHost {
         self.hide_queue();
         self.rewind = None;
         self.delete = None;
+        self.settings = None;
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();
     }
@@ -330,6 +345,7 @@ impl OverlayHost {
             OverlayKind::Queue => self.queue.is_some(),
             OverlayKind::Rewind => self.rewind.is_some(),
             OverlayKind::Delete => self.delete.is_some(),
+            OverlayKind::Settings => self.settings.is_some(),
         }
     }
 
@@ -608,6 +624,9 @@ impl OverlayHost {
         }
         if keep != OverlayKind::Resume {
             self.resume = None;
+        }
+        if keep != OverlayKind::Settings {
+            self.settings = None;
         }
         self.copy = None;
         self.status = None;

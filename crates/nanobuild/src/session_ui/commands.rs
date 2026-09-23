@@ -1,17 +1,31 @@
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
-use crate::config::{write_follow_up_behavior, FollowUpBehavior};
+use crate::config::{
+    load_model_catalog, read_startup_model, write_follow_up_behavior, write_top_level_string,
+    write_top_level_u8, ConfigWriteError, FollowUpBehavior,
+};
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
-use crate::tui::{permission_toggle_kind, permission_toggle_notice, SystemKind, ToastKind};
-use crate::ui::{OverlayCommand, OverlayKind, OverlayOpen, SessionView};
+use crate::settings_menu::{cycle, startup_choices, SettingId, SettingsSnapshot};
+use crate::tui::{
+    permission_cycle_kind, permission_cycle_notice, permission_toggle_kind,
+    permission_toggle_notice, SystemKind, ToastKind,
+};
+use crate::ui::{
+    OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh, SessionView,
+};
 use tools::PermissionDecision;
 
 use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_model_command, handle_queue_command,
     handle_rename_command, handle_status_command, is_removed_skill_slash, mcp_tools_map,
-    open_mcps_overlay, open_session_picker, open_skills_overlay, rewind_picks_from_items,
-    show_help, start_mcp_reconnect, start_skills_reload, try_invoke_skill, unknown_skill_parts,
+    model_notice, open_mcps_overlay, open_session_picker, open_skills_overlay,
+    rewind_picks_from_items, show_help, start_mcp_reconnect, start_skills_reload, try_invoke_skill,
+    unknown_skill_parts,
 };
 use super::runtime::SessionRuntime;
 use super::session_ops::{
@@ -34,6 +48,192 @@ pub(crate) fn send_prompt(handle: &SessionHandle, text: String, route: FollowUpR
         let _ = rx.await;
     });
     prompt_id
+}
+
+fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
+    SettingsSnapshot {
+        permission_bypass: rt.permission.bypass(),
+        permission_accept_edits: rt.permission.accept_edits(),
+        follow_up: rt.follow_up,
+        startup_model: rt.startup_model.clone(),
+        startup_choices: rt.startup_choices.clone(),
+        threshold: rt.status.auto_compact_threshold_percent,
+        run_edit: rt.run_edit,
+        theme: rt.theme,
+    }
+}
+
+fn write_or_toast(
+    path: Option<&Path>,
+    view: &mut dyn SessionView,
+    write: impl FnOnce(&Path) -> Result<(), ConfigWriteError>,
+) -> bool {
+    let Some(path) = path else {
+        return true;
+    };
+    match write(path) {
+        Ok(()) => true,
+        Err(err) => {
+            view.toast(
+                &format!("config.toml: {err}"),
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
+            false
+        }
+    }
+}
+
+fn refresh_settings_if_open(rt: &SessionRuntime, view: &mut dyn SessionView) {
+    if view.overlay_open(OverlayKind::Settings) {
+        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+            snapshot: settings_snapshot(rt),
+        }));
+    }
+}
+
+pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    if let Some(path) = rt.config_path.clone() {
+        match read_startup_model(&path) {
+            Ok(model) => {
+                rt.startup_model = model;
+                rt.startup_choices = match load_model_catalog(&path, &rt.startup_model) {
+                    Ok(load) => {
+                        for warning in &load.warnings {
+                            model_notice(view, warning);
+                        }
+                        startup_choices(
+                            &rt.startup_model,
+                            &load
+                                .entries
+                                .iter()
+                                .map(|entry| entry.id.clone())
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    Err(err) => {
+                        model_notice(view, &format!("config.toml: {err}"));
+                        rt.startup_choices.clone()
+                    }
+                };
+            }
+            Err(err) => {
+                view.toast(
+                    &format!("config.toml: {err}"),
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+            }
+        }
+    }
+    let snapshot = settings_snapshot(rt);
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }))
+        == OverlayAck::Unhosted
+    {
+        view.system("settings require a TUI", SystemKind::Info);
+    }
+}
+
+pub(crate) fn apply_setting_cycle(
+    rt: &mut SessionRuntime,
+    id: SettingId,
+    view: &mut dyn SessionView,
+) {
+    let next = cycle(&settings_snapshot(rt), id);
+    let applied = match id {
+        SettingId::Permission => {
+            rt.permission.set_bypass(next.permission_bypass);
+            rt.permission.set_accept_edits(next.permission_accept_edits);
+            view.set_permission_mode(next.permission_bypass, next.permission_accept_edits);
+            ephemeral_info(
+                view,
+                permission_cycle_notice(next.permission_bypass, next.permission_accept_edits),
+                permission_cycle_kind(next.permission_bypass, next.permission_accept_edits),
+            );
+            true
+        }
+        SettingId::FollowUp => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_follow_up_behavior(path, next.follow_up)
+            }) {
+                false
+            } else {
+                rt.follow_up = next.follow_up;
+                view.set_follow_up_behavior(next.follow_up);
+                ephemeral_info(
+                    view,
+                    match next.follow_up {
+                        FollowUpBehavior::Steer => "steer on · inject follow-ups mid-turn",
+                        FollowUpBehavior::Queue => "steer off · queue until turn ends",
+                    },
+                    ToastKind::Info,
+                );
+                true
+            }
+        }
+        SettingId::StartupModel => match rt.config_path.clone() {
+            None => {
+                view.toast(
+                    "config.toml: missing config path",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+                false
+            }
+            Some(path) => {
+                if let Err(err) = write_top_level_string(&path, "model", &next.startup_model) {
+                    view.toast(
+                        &format!("config.toml: {err}"),
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    false
+                } else {
+                    rt.startup_model = next.startup_model;
+                    true
+                }
+            }
+        },
+        SettingId::Threshold => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_top_level_u8(path, "auto_compact_threshold_percent", next.threshold)
+            }) {
+                false
+            } else {
+                rt.status.auto_compact_threshold_percent = next.threshold;
+                rt.live_auto_compact_threshold
+                    .store(next.threshold, Ordering::SeqCst);
+                view.set_auto_compact_threshold_percent(next.threshold);
+                rt.handle.set_auto_compact_threshold(next.threshold);
+                true
+            }
+        }
+        SettingId::RunEdit => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_top_level_string(path, "run_edit_cards", next.run_edit.as_str())
+            }) {
+                false
+            } else {
+                rt.run_edit = next.run_edit;
+                view.set_run_edit_cards(next.run_edit);
+                true
+            }
+        }
+        SettingId::Theme => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_top_level_string(path, "theme", next.theme.as_str())
+            }) {
+                false
+            } else {
+                rt.theme = next.theme;
+                view.set_theme(next.theme);
+                true
+            }
+        }
+    };
+    if applied {
+        refresh_settings_if_open(rt, view);
+    }
 }
 
 impl SessionRuntime {
@@ -409,7 +609,7 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::Settings) => {
-                view.system("settings require a TUI", SystemKind::Info);
+                show_settings(self, view);
             }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
                 view.system(

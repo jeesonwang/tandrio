@@ -216,6 +216,12 @@ impl SessionHandle {
         self.send(SessionCommand::SetAutoCompactThreshold { percent });
     }
 
+    pub async fn auto_compact_threshold_percent(&self) -> Result<u8, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::ReadAutoCompactThreshold { respond_to: tx });
+        rx.await.map_err(|_| "session actor closed".to_string())
+    }
+
     pub fn extension_snapshot(&self) -> ExtensionSnapshot {
         self.extensions.snapshot()
     }

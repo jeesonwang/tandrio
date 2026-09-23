@@ -1,4 +1,5 @@
 use crate::config::ModelCatalogEntry;
+use crate::settings_menu::SettingsSnapshot;
 
 use super::snapshots::{McpsServerSnapshot, RewindPick, SessionPickerEntry, SkillsOverlayItem};
 
@@ -23,6 +24,7 @@ pub enum OverlayKind {
     Queue,
     Rewind,
     Delete,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,9 @@ pub enum OverlayOpen {
         preview: String,
     },
     Delete,
+    Settings {
+        snapshot: SettingsSnapshot,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,4 +79,5 @@ pub enum OverlayRefresh {
     Mcps { servers: Vec<McpsServerSnapshot> },
     Skills { items: Vec<SkillsOverlayItem> },
     Resume { entries: Vec<SessionPickerEntry> },
+    Settings { snapshot: SettingsSnapshot },
 }

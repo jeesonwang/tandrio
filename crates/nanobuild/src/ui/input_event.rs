@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::settings_menu::SettingId;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueEditThen {
     None,
@@ -44,6 +46,7 @@ pub enum InputEvent {
     QueueSteer(String),
     SteerSubmit,
     CyclePermission,
+    CycleSetting(SettingId),
     CtrlC {
         queue_edit_aborted: bool,
         editing_prompt_id: Option<String>,

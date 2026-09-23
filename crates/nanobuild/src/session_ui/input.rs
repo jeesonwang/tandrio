@@ -8,6 +8,7 @@ use crate::ui::{
 };
 use shell::SessionCommand;
 
+use super::commands::apply_setting_cycle;
 use super::overlay_build::{
     ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
 };
@@ -333,6 +334,10 @@ impl SessionRuntime {
                     permission_cycle_notice(bypass, accept_edits),
                     permission_cycle_kind(bypass, accept_edits),
                 );
+                None
+            }
+            InputEvent::CycleSetting(id) => {
+                apply_setting_cycle(self, id, view);
                 None
             }
             InputEvent::CtrlC {

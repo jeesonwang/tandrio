@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use agent::AgentDefinition;
@@ -423,6 +424,7 @@ pub(crate) fn install_prepared_session(
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn host_session_factory(
     cwd: PathBuf,
     definition: AgentDefinition,
@@ -430,6 +432,7 @@ pub(crate) fn host_session_factory(
     permission: Arc<InteractivePermission>,
     max_turns: Option<u32>,
     wiring: SessionWiring,
+    live: Arc<AtomicU8>,
 ) -> SessionFactory {
     Arc::new(move |resume_path| {
         let cwd = cwd.clone();
@@ -437,7 +440,10 @@ pub(crate) fn host_session_factory(
         let sampler = sampler.clone();
         let permission = permission.clone();
         let wiring = wiring.clone();
+        let live = live.clone();
         Box::pin(async move {
+            let mut sampler = sampler;
+            sampler.auto_compact_threshold_percent = live.load(Ordering::SeqCst);
             let handle = AgentHost::new_session_with_max_turns(
                 cwd,
                 definition,

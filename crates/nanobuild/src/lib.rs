@@ -189,6 +189,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 wiring: wiring.clone(),
                 config_path: home.as_deref().map(config_path),
                 follow_up_behavior: cfg.follow_up_behavior,
+                theme: cfg.theme,
+                run_edit_cards: cfg.run_edit_cards,
             },
         )
         .await;

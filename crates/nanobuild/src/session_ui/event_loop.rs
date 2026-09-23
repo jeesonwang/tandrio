@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,7 +10,9 @@ use sampler::SamplerConfig;
 use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
 
-use crate::config::{load_model_catalog, FollowUpBehavior};
+use crate::config::{
+    load_model_catalog, read_startup_model, FollowUpBehavior, RunEditCards, ThemePreference,
+};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
@@ -49,6 +52,8 @@ pub async fn run_session_loop(
     sampler: SamplerConfig,
     wiring: SessionWiring,
 ) -> i32 {
+    let live_auto_compact_threshold =
+        Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = host_session_factory(
         handle.cwd(),
         definition.clone(),
@@ -56,20 +61,28 @@ pub async fn run_session_loop(
         permission.clone(),
         None,
         wiring.clone(),
+        live_auto_compact_threshold.clone(),
     );
     let mut view = NullView::default();
-    run_session_loop_with_factory(
+    let branch = git_branch(&handle.cwd());
+    run_session_loop_with_max_turns(
         handle,
         events,
         permission,
         asks_rx,
-        input_rx,
+        Some(input_rx),
         None,
         first_prompt,
-        definition,
         sampler,
-        wiring,
+        branch,
         factory,
+        None,
+        FollowUpBehavior::Queue,
+        wiring.skill_user_dir,
+        wiring.skill_home,
+        live_auto_compact_threshold,
+        ThemePreference::Oscura,
+        RunEditCards::Expanded,
         &mut view,
     )
     .await
@@ -91,6 +104,8 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     view: &mut V,
 ) -> i32 {
     let branch = git_branch(&handle.cwd());
+    let live_auto_compact_threshold =
+        Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -106,6 +121,9 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         FollowUpBehavior::Queue,
         wiring.skill_user_dir,
         wiring.skill_home,
+        live_auto_compact_threshold,
+        ThemePreference::Oscura,
+        RunEditCards::Expanded,
         view,
     )
     .await
@@ -145,6 +163,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     follow_up: FollowUpBehavior,
     skill_user_dir: Option<PathBuf>,
     skill_home: Option<PathBuf>,
+    live_auto_compact_threshold: Arc<AtomicU8>,
+    theme: ThemePreference,
+    run_edit: RunEditCards,
     view: &mut V,
 ) -> i32 {
     let mcp_cache = handle.mcp_status();
@@ -153,6 +174,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         Some(path) => load_model_catalog(path, &sampler.model)
             .unwrap_or_else(|_| current_only_catalog(&sampler.model)),
         None => current_only_catalog(&sampler.model),
+    };
+    let startup_model = match config_path.as_deref() {
+        Some(path) => read_startup_model(path).unwrap_or_else(|_| "grok-4".into()),
+        None => "grok-4".into(),
     };
     let mut rt = SessionRuntime {
         handle,
@@ -188,6 +213,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         follow_up,
         running_key: None,
         echoed: HashSet::new(),
+        startup_choices: vec![startup_model.clone()],
+        startup_model,
+        theme,
+        run_edit,
+        live_auto_compact_threshold,
     };
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
@@ -199,6 +229,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
     view.set_permission_mode(rt.permission.bypass(), rt.permission.accept_edits());
     view.set_follow_up_behavior(rt.follow_up);
+    view.set_theme(rt.theme);
+    view.set_run_edit_cards(rt.run_edit);
     view.set_queue(&rt.queue);
     view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
 

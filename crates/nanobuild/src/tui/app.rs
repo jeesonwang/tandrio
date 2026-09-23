@@ -66,7 +66,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
-use crate::config::FollowUpBehavior;
+use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
     InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
@@ -188,6 +188,8 @@ pub struct TuiView {
     bypass: bool,
     accept_edits: bool,
     steer: bool,
+    theme: ThemePreference,
+    run_edit: RunEditCards,
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
@@ -304,6 +306,8 @@ impl TuiView {
             bypass: false,
             accept_edits: false,
             steer: false,
+            theme: ThemePreference::Oscura,
+            run_edit: RunEditCards::Expanded,
             queued: Vec::new(),
             editing_queue: None,
             permission: None,
@@ -1121,6 +1125,7 @@ impl TuiView {
         self.overlays.status = None;
         self.overlays.model = None;
         self.overlays.rename = None;
+        self.overlays.settings = None;
         self.overlays.yield_queue();
     }
 
@@ -3656,6 +3661,15 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_theme(&mut self, theme: ThemePreference) {
+        self.theme = theme;
+        self.dirty = true;
+    }
+
+    fn set_run_edit_cards(&mut self, cards: RunEditCards) {
+        self.run_edit = cards;
+    }
+
     fn set_cancelling(&mut self) {
         self.turn_status.set_cancelling(Instant::now());
         self.dirty = true;
@@ -3970,12 +3984,21 @@ impl SessionView for TuiView {
                     self.dirty = true;
                     ack
                 }
+                OverlayOpen::Settings { snapshot } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Settings { snapshot });
+                    self.dismiss_peer_modals(OverlayKind::Settings);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
             },
             OverlayCommand::Refresh(refresh) => {
                 let hosted = match &refresh {
                     OverlayRefresh::Mcps { .. } => self.overlays.mcps.is_some(),
                     OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
                     OverlayRefresh::Resume { .. } => self.overlays.resume.is_some(),
+                    OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
                 };
                 if !hosted {
                     return OverlayAck::Hosted;
@@ -4058,6 +4081,12 @@ impl SessionView for TuiView {
                     OverlayKind::Delete => {
                         self.cancel_esc_arm();
                         self.overlays.close(OverlayKind::Delete);
+                        self.dirty = true;
+                    }
+                    OverlayKind::Settings => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Settings);
+                        self.focus = Focus::Input;
                         self.dirty = true;
                     }
                 }
