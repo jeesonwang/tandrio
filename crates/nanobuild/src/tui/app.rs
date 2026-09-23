@@ -47,8 +47,9 @@ use super::overlays::{
     copy as copy_overlay, delete as delete_overlay, help as help_overlay, mcps as mcps_overlay,
     model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
     queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
-    rewind as rewind_overlay, skills as skills_overlay, status as status_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, QueueState, RewindState, QUEUE_FOOTER_COMPACT, QUEUE_FOOTER_HINT,
+    rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
+    status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout, QueueState, RewindState,
+    QUEUE_FOOTER_COMPACT, QUEUE_FOOTER_HINT,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -460,6 +461,7 @@ impl TuiView {
             Event::Paste(text)
                 if self.overlays.resume.is_some()
                     || self.overlays.help.is_some()
+                    || self.overlays.settings.is_some()
                     || self.overlays.skills.is_some()
                     || self.overlays.mcps.is_some() =>
             {
@@ -518,6 +520,7 @@ impl TuiView {
             && self.overlays.resume.is_none()
             && self.overlays.rewind.is_none()
             && self.overlays.help.is_none()
+            && self.overlays.settings.is_none()
             && self.overlays.mcps.is_none()
             && self.overlays.skills.is_none()
             && self.overlays.copy.is_none()
@@ -620,6 +623,7 @@ impl TuiView {
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
@@ -635,6 +639,7 @@ impl TuiView {
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
@@ -654,6 +659,7 @@ impl TuiView {
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
@@ -717,6 +723,7 @@ impl TuiView {
             Some("y rewind · n/Esc cancel")
         } else if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
         {
@@ -746,6 +753,7 @@ impl TuiView {
 
     fn modal_is_open(&self) -> bool {
         self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.resume.is_some()
@@ -753,6 +761,7 @@ impl TuiView {
 
     fn close_modal(&mut self) {
         self.overlays.close(OverlayKind::Help);
+        self.overlays.close(OverlayKind::Settings);
         self.overlays.close(OverlayKind::Mcps);
         self.overlays.close(OverlayKind::Skills);
         self.overlays.close(OverlayKind::Resume);
@@ -885,7 +894,7 @@ impl TuiView {
                     self.overlays.push_query_chars(std::iter::once(ch), ctx);
                     return None;
                 }
-                KeyCode::Enter => key.code = KeyCode::Down,
+                KeyCode::Enter if self.overlays.settings.is_none() => key.code = KeyCode::Down,
                 KeyCode::Left | KeyCode::Right => return None,
                 _ => {}
             }
@@ -893,6 +902,7 @@ impl TuiView {
         let queue_was_focused = self.overlays.queue_focused();
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
@@ -1323,6 +1333,7 @@ impl TuiView {
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
@@ -1467,6 +1478,7 @@ impl TuiView {
         self.overlays.modal_list.detail_scroll = 0;
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
@@ -1707,6 +1719,7 @@ impl TuiView {
             && self.overlays.resume.is_none()
             && self.overlays.rewind.is_none()
             && self.overlays.help.is_none()
+            && self.overlays.settings.is_none()
             && self.overlays.mcps.is_none()
             && self.overlays.skills.is_none()
             && self.overlays.copy.is_none()
@@ -2089,6 +2102,7 @@ impl TuiView {
             && self.overlays.rewind.is_none()
             && self.overlays.resume.is_none()
             && self.overlays.help.is_none()
+            && self.overlays.settings.is_none()
             && self.overlays.mcps.is_none()
             && self.overlays.skills.is_none()
             && self.overlays.copy.is_none()
@@ -2131,6 +2145,8 @@ impl TuiView {
             .as_ref()
             .map(|state| state.session_id.clone());
         let draw_help = help_session.is_some() && self.permission.is_none();
+        let settings_snapshot = self.overlays.settings.clone();
+        let draw_settings = settings_snapshot.is_some() && self.permission.is_none();
         let skills_state = self.overlays.skills.clone();
         let draw_skills = skills_state.is_some() && self.permission.is_none();
         let skills_cwd = self.cwd.clone();
@@ -2294,6 +2310,11 @@ impl TuiView {
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {
                         help_overlay::render(f, chrome, modal_list, modal_row_hits, session_id);
+                    }
+                }
+                if draw_settings {
+                    if let Some(snapshot) = settings_snapshot.as_ref() {
+                        settings_overlay::render(f, chrome, modal_list, modal_row_hits, snapshot);
                     }
                 }
                 if draw_skills {
@@ -3583,6 +3604,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         if ask.is_some() {
             self.overlays.help = None;
+            self.overlays.settings = None;
             self.overlays.copy = None;
             self.overlays.status = None;
             self.overlays.model = None;
@@ -3611,6 +3633,7 @@ impl SessionView for TuiView {
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.cancel_esc_arm();
         self.overlays.help = None;
+        self.overlays.settings = None;
         self.overlays.copy = None;
         self.overlays.status = None;
         self.overlays.model = None;
@@ -5049,6 +5072,8 @@ mod tests {
     use crate::config::ModelCatalogEntry;
     use crate::extensions_ui::SkillModalGroup;
     use crate::input::{parse_input, ParsedInput, SlashCommand};
+    use crate::settings_menu::SettingId;
+    use crate::tui::overlays::settings::sample_snapshot;
     use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
     use crate::ui::{
         McpsOverlayRow, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
@@ -8313,6 +8338,46 @@ mod tests {
             v.test_backend()
         );
         assert_ne!(cell.fg, rgb(INPUT_FOCUS));
+    }
+
+    #[test]
+    fn settings_tui_enter_cycles_and_does_not_submit() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_input("draft");
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        let event = v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(event, Some(InputEvent::CycleSetting(SettingId::Permission)));
+        assert_eq!(v.input_text(), "draft");
+    }
+
+    #[test]
+    fn settings_tui_search_space_paste_and_wheel_stay_in_the_modal() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_input("draft");
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+        )));
+        let event = v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(event, None);
+        assert_eq!(v.overlays.modal_list.query, " ");
+        v.handle_crossterm(Event::Paste("theme".into()));
+        assert_eq!(v.overlays.modal_list.query, " theme");
+        assert_eq!(v.input_text(), "draft");
+        let before = v.overlays.modal_list.selected;
+        v.handle_wheel(1);
+        assert_ne!(v.overlays.modal_list.selected, before);
     }
 
     fn seed_clickable_bash(v: &mut TuiView) {

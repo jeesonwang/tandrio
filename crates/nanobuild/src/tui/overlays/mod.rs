@@ -8,6 +8,7 @@ pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;
 pub(crate) mod rewind;
+pub(crate) mod settings;
 pub(crate) mod skills;
 pub(crate) mod status;
 
@@ -263,7 +264,11 @@ impl OverlayHost {
         }
         if matches!(
             kind,
-            OverlayKind::Help | OverlayKind::Resume | OverlayKind::Mcps | OverlayKind::Skills
+            OverlayKind::Help
+                | OverlayKind::Resume
+                | OverlayKind::Mcps
+                | OverlayKind::Skills
+                | OverlayKind::Settings
         ) {
             self.modal_list = ModalListState::new();
             self.modal_chrome = ModalWindowState::new();
@@ -406,6 +411,23 @@ impl OverlayHost {
             }
             return event;
         }
+        if let Some(snapshot) = self.settings.clone() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = settings::handle_key_at(
+                &snapshot,
+                key,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+                ctx.width,
+                ctx.height,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Settings);
+            }
+            return event;
+        }
         if self.mcps.is_some() {
             let esc_closes = matches!(key.code, KeyCode::Esc)
                 && !self.modal_list.search_active
@@ -528,6 +550,8 @@ impl OverlayHost {
             resume::push_query_chars(state, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.help.as_mut() {
             help::push_help_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::push_query_chars(&snapshot, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.skills.as_mut() {
             skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_mut() {
@@ -540,6 +564,8 @@ impl OverlayHost {
             resume::move_selection_by(state, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.help.as_mut() {
             help::move_help_selection(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::move_selection(&snapshot, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_ref() {
             mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.skills.as_ref() {

@@ -9,7 +9,7 @@ pub enum QueueEditThen {
     Steer,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Line(String),
     ResumeSession(PathBuf),
