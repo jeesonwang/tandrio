@@ -408,6 +408,9 @@ impl SessionRuntime {
                     ToastKind::Info,
                 );
             }
+            ParsedInput::Slash(SlashCommand::Settings) => {
+                view.system("settings require a TUI", SystemKind::Info);
+            }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
                 view.system(
                     &format!("invalid usage for {command}; usage: {usage}"),

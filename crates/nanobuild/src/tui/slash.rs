@@ -166,6 +166,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/settings",
+        help: "Change session preferences",
+        tab: "/settings ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit ",
@@ -413,7 +419,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 17);
+        assert_eq!(slash_matches("/").len(), 18);
     }
 
     #[test]
@@ -443,6 +449,10 @@ mod tests {
         let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
         let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
         let steer = names.iter().position(|c| *c == "/steer").expect("/steer");
+        let settings = names
+            .iter()
+            .position(|c| *c == "/settings")
+            .expect("/settings");
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
             skills < copy
@@ -451,10 +461,11 @@ mod tests {
                 && model < rename
                 && rename < queue
                 && queue < steer
-                && steer < exit,
+                && steer < settings
+                && settings < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
     }
 
     #[test]
@@ -643,6 +654,7 @@ mod tests {
                 ),
                 ("/queue", "Review queued prompts", "/queue ", ""),
                 ("/steer", "Toggle mid-turn queue vs steer", "/steer ", ""),
+                ("/settings", "Change session preferences", "/settings ", ""),
                 ("/exit", "Quit the application", "/exit ", ""),
             ]
         );
@@ -879,5 +891,16 @@ mod tests {
         assert_eq!(rows[0].tab, "/review ");
         assert_eq!(rows[0].help, "Review the diff.");
         assert_eq!(rows[1].tab, "/zeta ");
+    }
+
+    #[test]
+    fn settings_slash_entry_help_and_tab() {
+        let entry = slash_commands()
+            .iter()
+            .find(|entry| entry.command == "/settings")
+            .unwrap();
+        assert_eq!(entry.help, "Change session preferences");
+        assert_eq!(entry.tab, "/settings ");
+        assert_eq!(entry.ghost, "");
     }
 }
