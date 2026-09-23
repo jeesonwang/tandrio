@@ -1211,6 +1211,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "bash" => "Run",
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
+        "todo_write" => "Todos",
         _ => name,
     }
 }
@@ -5404,5 +5405,10 @@ diff --git a/script.sql b/script.sql
         assert_eq!(tool_label("bash"), "Run");
         assert_eq!(tool_label("search_replace"), "Edit");
         assert_eq!(tool_label("read_file"), "Read");
+    }
+
+    #[test]
+    fn tool_label_todo_write_is_todos() {
+        assert_eq!(tool_label("todo_write"), "Todos");
     }
 }
