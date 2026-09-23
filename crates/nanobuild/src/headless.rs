@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 
 use shell::{
     FollowUpRoute, RestoredQueueItem, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
@@ -53,24 +53,12 @@ pub async fn run_headless(
                 }));
             }
             event = events.recv(), if !saw_turn_end => match event {
-                Some(SessionEvent::ToolStarted { name, summary, .. }) => {
-                    let _ = writeln!(stderr, "{name}: {summary}");
+                Some(event) => {
+                    if write_headless_event(stderr, &event).unwrap_or(false) {
+                        saw_turn_end = true;
+                    }
                 }
-                Some(SessionEvent::ToolFinished { name, ok, .. }) => {
-                    let _ = writeln!(stderr, "{name} {}", if ok { "ok" } else { "failed" });
-                }
-                Some(SessionEvent::ToolOutputDelta { text, .. }) => {
-                    let _ = write!(stderr, "{text}");
-                    let _ = stderr.flush();
-                }
-                Some(SessionEvent::Error { message }) => {
-                    let _ = writeln!(stderr, "{message}");
-                }
-                Some(SessionEvent::Notice { text }) => {
-                    let _ = writeln!(stderr, "{text}");
-                }
-                Some(SessionEvent::TurnEnded { .. }) | None => saw_turn_end = true,
-                _ => {}
+                None => saw_turn_end = true,
             }
         }
     }
@@ -108,6 +96,46 @@ pub async fn run_headless(
     }
 }
 
+fn write_headless_event(stderr: &mut impl Write, event: &SessionEvent) -> io::Result<bool> {
+    match event {
+        SessionEvent::ToolStarted { name, summary, .. } => {
+            writeln!(stderr, "{name}: {summary}")?;
+        }
+        SessionEvent::ToolFinished {
+            name, ok, preview, ..
+        } => {
+            writeln!(stderr, "{name} {}", if *ok { "ok" } else { "failed" })?;
+            if name == "todo_write" && !*ok {
+                write_line(stderr, preview)?;
+            }
+        }
+        SessionEvent::TodosUpdated { prompt_text, .. } => {
+            write_line(stderr, prompt_text)?;
+        }
+        SessionEvent::ToolOutputDelta { text, .. } => {
+            write!(stderr, "{text}")?;
+            stderr.flush()?;
+        }
+        SessionEvent::Error { message } => {
+            writeln!(stderr, "{message}")?;
+        }
+        SessionEvent::Notice { text } => {
+            writeln!(stderr, "{text}")?;
+        }
+        SessionEvent::TurnEnded { .. } => return Ok(true),
+        _ => {}
+    }
+    Ok(false)
+}
+
+fn write_line(out: &mut impl Write, text: &str) -> io::Result<()> {
+    write!(out, "{text}")?;
+    if !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 pub fn merge_stdin_prompt(
     cli_prompt: Option<String>,
     stdin_is_tty: bool,
@@ -126,5 +154,72 @@ pub fn merge_stdin_prompt(
         Ok(stdin.to_string())
     } else {
         Ok(format!("{cli}\n{stdin}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn todo_write_headless_prints_prompt_and_failure_body() {
+        let mut out = Vec::new();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                summary: "todos".into(),
+                display: None,
+            },
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::TodosUpdated {
+                items: Vec::new(),
+                prompt_text: "No tasks currently tracked.".into(),
+            },
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                ok: true,
+                outcome: protocol::InvocationOutcome::Succeeded,
+                summary: "todos".into(),
+                preview: "No tasks currently tracked.".into(),
+                preview_truncated: false,
+                display: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "todo_write: todos\nNo tasks currently tracked.\ntodo_write ok\n"
+        );
+
+        let mut failed = Vec::new();
+        write_headless_event(
+            &mut failed,
+            &SessionEvent::ToolFinished {
+                call_id: "c2".into(),
+                name: "todo_write".into(),
+                ok: false,
+                outcome: protocol::InvocationOutcome::Failed,
+                summary: "bad".into(),
+                preview:
+                    "Duplicate todo ID in request: \"b\". Each todo item must have a unique ID."
+                        .into(),
+                preview_truncated: false,
+                display: None,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(failed).unwrap();
+        assert!(text.starts_with("todo_write failed\nDuplicate todo ID"));
+        assert!(text.ends_with('\n'));
     }
 }
