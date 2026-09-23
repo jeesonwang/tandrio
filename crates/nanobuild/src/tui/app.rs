@@ -12588,6 +12588,222 @@ mod tests {
     }
 
     #[test]
+    fn expanded_read_header_stays_bright_and_uses_dim_rail() {
+        let mut read = TuiView::headless_for_test(100, 24);
+        start_view_read(
+            &mut read,
+            "r1",
+            "crates/nanobuild/src/tui/render.rs",
+            "fn attach() {}",
+        );
+        finish_view_read(
+            &mut read,
+            "r1",
+            "crates/nanobuild/src/tui/render.rs",
+            "fn attach() {}",
+        );
+        read.draw().expect("draw collapsed read");
+        let y = find_row(&read, "render.rs").expect("collapsed path");
+        assert_eq!(fg_of_text(&read, y, "Read"), rgb(DIM));
+        assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(DIM));
+        assert!(
+            !buffer_row(&read, y).contains('│'),
+            "collapsed read has no rail\n{}",
+            read.test_backend()
+        );
+
+        let id = read.transcript.interactive_ids()[0];
+        read.transcript.set_collapsed(id, false);
+        read.draw().expect("draw expanded read");
+        let y = find_row(&read, "render.rs").expect("expanded path");
+        assert_eq!(fg_of_text(&read, y, "Read"), rgb(FG));
+        assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(TOOL_PATH));
+        assert_eq!(fg_of_text(&read, y, "│"), rgb(DIM));
+        let body = find_row(&read, "fn attach").expect("read body");
+        let body_row = buffer_row(&read, body);
+        let rail = body_row.find('│').expect("rail");
+        let code = body_row.find("fn attach").expect("code");
+        assert_eq!(
+            rail,
+            content_x(&read) as usize,
+            "rail sits on the content column: {body_row:?}"
+        );
+        assert!(
+            code > rail + 1,
+            "code sits to the right of the rail: {body_row:?}"
+        );
+        assert_eq!(fg_of_text(&read, body, "│"), rgb(DIM));
+    }
+
+    #[test]
+    fn expanded_list_search_and_write_headers_stay_bright_until_collapsed() {
+        let mut list = TuiView::headless_for_test(100, 24);
+        list.apply_event(&SessionEvent::ToolFinished {
+            call_id: "l1".into(),
+            name: "list_dir".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "src (3 entries)".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: None,
+        });
+        list.draw().expect("draw collapsed list");
+        let y = find_row(&list, "src").expect("collapsed list");
+        assert_eq!(fg_of_text(&list, y, "List"), rgb(DIM));
+        assert_eq!(fg_of_text(&list, y, "src"), rgb(DIM));
+        let id = list.transcript.interactive_ids()[0];
+        list.transcript.set_collapsed(id, false);
+        list.draw().expect("draw expanded list");
+        let y = find_row(&list, "src").expect("expanded list");
+        assert_eq!(fg_of_text(&list, y, "List"), rgb(FG));
+        assert_eq!(fg_of_text(&list, y, "src"), rgb(TOOL_PATH));
+
+        let mut search = TuiView::headless_for_test(100, 24);
+        search.apply_event(&SessionEvent::ToolFinished {
+            call_id: "s1".into(),
+            name: "grep".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: r#""needle" in crates/src (2 matches)"#.into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: None,
+        });
+        search.draw().expect("draw collapsed search");
+        let y = find_row(&search, "needle").expect("collapsed search");
+        assert_eq!(fg_of_text(&search, y, "Search"), rgb(DIM));
+        assert_eq!(fg_of_text(&search, y, "needle"), rgb(DIM));
+        let id = search.transcript.interactive_ids()[0];
+        search.transcript.set_collapsed(id, false);
+        search.draw().expect("draw expanded search");
+        let y = find_row(&search, "needle").expect("expanded search");
+        assert_eq!(fg_of_text(&search, y, "Search"), rgb(FG));
+        assert_eq!(fg_of_text(&search, y, "needle"), rgb(WRITING));
+        assert_eq!(fg_of_text(&search, y, "crates/src"), rgb(TOOL_PATH));
+
+        let mut write = TuiView::headless_for_test(100, 24);
+        write.apply_event(&SessionEvent::ToolFinished {
+            call_id: "w1".into(),
+            name: "write_file".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "src/a.rs (2 lines)".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: None,
+        });
+        write.draw().expect("draw expanded write");
+        let y = find_row(&write, "a.rs").expect("expanded write");
+        assert_eq!(fg_of_text(&write, y, "Write"), rgb(FG));
+        assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(TOOL_PATH));
+        let id = write.transcript.interactive_ids()[0];
+        write.transcript.set_collapsed(id, true);
+        write.draw().expect("draw collapsed write");
+        let y = find_row(&write, "a.rs").expect("collapsed write");
+        assert_eq!(fg_of_text(&write, y, "Write"), rgb(DIM));
+        assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(DIM));
+    }
+
+    #[test]
+    fn expanded_grouped_tools_stay_bright_and_use_dim_rail() {
+        let mut grouped = TuiView::headless_for_test(100, 24);
+        let list_display = tools::ToolDisplayData::List(tools::ListDisplay {
+            root: "src/tools".into(),
+            rows: vec![tools::ListRow::File {
+                path: "zeta.rs".into(),
+                depth: 1,
+            }],
+            entry_count: 2,
+            truncated: false,
+        });
+        grouped.apply_event(&SessionEvent::ToolStarted {
+            call_id: "l1".into(),
+            name: "list_dir".into(),
+            summary: "src/tools (2 entries)".into(),
+            display: Some(list_display.clone()),
+        });
+        grouped.apply_event(&SessionEvent::ToolFinished {
+            call_id: "l1".into(),
+            name: "list_dir".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: "src/tools (2 entries)".into(),
+            preview: String::new(),
+            preview_truncated: false,
+            display: Some(list_display),
+        });
+        start_view_read(&mut grouped, "r1", "src/one.rs", "fn grouped_attach() {}");
+        finish_view_read(&mut grouped, "r1", "src/one.rs", "fn grouped_attach() {}");
+        let list_id = grouped.transcript.entries()[0].id();
+        let read_id = grouped.transcript.entries()[1].id();
+        grouped.sync_scrollback();
+        grouped.activity_state.set_expanded(list_id, true);
+        grouped.draw().expect("draw collapsed members");
+        let collapsed_list = find_row(&grouped, "src/tools").expect("collapsed list");
+        assert_eq!(fg_of_text(&grouped, collapsed_list, "List"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, collapsed_list, "src/tools"), rgb(DIM));
+        assert!(
+            !buffer_row(&grouped, collapsed_list).contains('│'),
+            "collapsed member has no rail\n{}",
+            grouped.test_backend()
+        );
+
+        grouped.transcript.set_collapsed(list_id, false);
+        grouped.transcript.set_collapsed(read_id, false);
+        grouped.draw().expect("draw expanded members");
+        let list_header = find_row(&grouped, "src/tools").expect("list header");
+        assert_eq!(fg_of_text(&grouped, list_header, "List"), rgb(FG));
+        assert_eq!(
+            fg_of_text(&grouped, list_header, "src/tools"),
+            rgb(TOOL_PATH)
+        );
+        assert_eq!(fg_of_text(&grouped, list_header, "(2 entries)"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, list_header, "│"), rgb(DIM));
+        let list_root = find_row(&grouped, "- src/tools/").expect("list root");
+        assert_eq!(list_root, list_header + 2, "blank row before list root");
+        assert_eq!(
+            fg_of_text(&grouped, list_root, "src/tools"),
+            rgb(TOOL_OUTPUT)
+        );
+        let list_body = find_row(&grouped, "zeta.rs").expect("list body");
+        assert_eq!(fg_of_text(&grouped, list_body, "zeta.rs"), rgb(TOOL_OUTPUT));
+        let list_row = buffer_row(&grouped, list_body);
+        let list_rail = list_row.find('│').expect("list rail");
+        let file = list_row.find("zeta.rs").expect("file");
+        assert_eq!(list_rail, content_x(&grouped) as usize, "{list_row:?}");
+        assert!(file > list_rail + 1, "{list_row:?}");
+
+        let read_header = find_row(&grouped, "one.rs").expect("read header");
+        assert_eq!(fg_of_text(&grouped, read_header, "Read"), rgb(FG));
+        assert_eq!(fg_of_text(&grouped, read_header, "one.rs"), rgb(TOOL_PATH));
+        assert_eq!(fg_of_text(&grouped, read_header, "│"), rgb(DIM));
+        let read_body = find_row(&grouped, "fn grouped_attach").expect("read body");
+        let read_row = buffer_row(&grouped, read_body);
+        let read_rail = read_row.find('│').expect("read rail");
+        let code = read_row.find("fn grouped_attach").expect("code");
+        assert_eq!(read_rail, content_x(&grouped) as usize, "{read_row:?}");
+        assert!(code > read_rail + 1, "{read_row:?}");
+        let group_header = find_row(&grouped, "Listed 1 dir").expect("group header");
+        assert!(
+            !buffer_row(&grouped, group_header).contains('│'),
+            "group header stays rail-less\n{}",
+            grouped.test_backend()
+        );
+
+        grouped.transcript.set_collapsed(read_id, true);
+        grouped.draw().expect("draw collapsed read member");
+        let collapsed_read = find_row(&grouped, "one.rs").expect("collapsed read");
+        assert_eq!(fg_of_text(&grouped, collapsed_read, "Read"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, collapsed_read, "one.rs"), rgb(DIM));
+        assert!(
+            !buffer_row(&grouped, collapsed_read).contains('│'),
+            "collapsed member drops the rail\n{}",
+            grouped.test_backend()
+        );
+    }
+
+    #[test]
     fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
         let mut edit = TuiView::headless_for_test(80, 24);
         edit.apply_event(&SessionEvent::ToolStarted {

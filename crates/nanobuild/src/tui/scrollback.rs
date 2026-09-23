@@ -404,6 +404,9 @@ impl ScrollbackCache {
 
     pub(crate) fn line_hit(&self, offset: usize) -> Option<LineHit> {
         let (entry, line) = self.line_at(offset)?;
+        if line.painted.anchor == AnchorPoint::After && line.painted.spans.is_empty() {
+            return None;
+        }
         let target = line
             .painted
             .target
@@ -682,6 +685,13 @@ impl ScrollbackCache {
     }
 
     fn after_line(&self, target: InteractionTarget) -> Option<usize> {
+        // A spacer between expanded members is an After row inside the group.
+        // The entry-tail gap is only the fallback when that row is gone.
+        if let Some(offset) =
+            self.find_target_line(target, |line| line.painted.anchor == AnchorPoint::After)
+        {
+            return Some(offset);
+        }
         let cached = self.cached_for_target(target)?;
         Some(
             cached.start_line
@@ -1426,9 +1436,55 @@ mod tests {
             "in-group truncated marker must remain: {group_lines:?}"
         );
         assert!(
-            group_lines.iter().all(|line| !line.contains('│')),
-            "in-group search must not use the tool rail: {group_lines:?}"
+            group_lines
+                .iter()
+                .filter(|line| line.contains("hit-") || line.contains("… truncated"))
+                .all(|line| line.starts_with('│')),
+            "expanded in-group search uses the tool rail: {group_lines:?}"
         );
+        assert!(
+            group_lines
+                .iter()
+                .filter(|line| line.contains("Read") || line.contains("b.rs"))
+                .all(|line| !line.contains('│')),
+            "group header and collapsed members stay rail-less: {group_lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_grouped_searches_have_body_and_member_gaps() {
+        let mut model = TranscriptModel::default();
+        finish_search_with_hits(&mut model, "s1", false, 1);
+        finish_search_with_hits(&mut model, "s2", false, 1);
+        let ids = model
+            .entries()
+            .iter()
+            .map(TranscriptEntry::id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            model.set_collapsed(id, false);
+        }
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        let headers = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.contains("Search  needle").then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(headers.len(), 2, "{lines:?}");
+        assert_eq!(lines[headers[0] + 1], "│", "blank before hits: {lines:?}");
+        let first_hit = lines
+            .iter()
+            .position(|line| line.contains("hit-1"))
+            .unwrap();
+        assert_eq!(headers[1], first_hit + 2, "blank after hits: {lines:?}");
+        assert!(lines[first_hit + 1].is_empty());
+        assert!(cache.line_hit(first_hit + 1).is_none());
     }
 
     #[test]
@@ -1569,10 +1625,13 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["◆ Read  src/tui/render.rs (1-1000 of 1422)", ""]);
+        assert_eq!(lines, ["│ ◆ Read  src/tui/render.rs (1-1000 of 1422)", ""]);
         assert!(
-            lines.iter().all(|line| !line.starts_with('│')),
-            "single-file read must not use the tool rail: {lines:?}"
+            lines
+                .iter()
+                .filter(|line| !line.is_empty())
+                .all(|line| line.starts_with('│')),
+            "single-file read uses the tool rail: {lines:?}"
         );
     }
 
@@ -1650,16 +1709,20 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "◆ Read  src/tui/input_box.rs (1-3 of 3)",
-                "1  use std::collections::VecDeque;",
-                "2  ",
-                "3  use unicode_width::UnicodeWidthChar;",
+                "│ ◆ Read  src/tui/input_box.rs (1-3 of 3)",
+                "│",
+                "│   1  use std::collections::VecDeque;",
+                "│   2  ",
+                "│   3  use unicode_width::UnicodeWidthChar;",
                 "",
             ]
         );
         assert!(
-            lines.iter().all(|line| !line.starts_with('│')),
-            "single-file read must not use the tool rail: {lines:?}"
+            lines
+                .iter()
+                .filter(|line| !line.is_empty())
+                .all(|line| line.starts_with('│')),
+            "single-file read uses the tool rail: {lines:?}"
         );
         assert!(
             !lines
@@ -1726,9 +1789,32 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("b.rs")));
         assert!(lines.iter().any(|line| line.contains("fn a")));
         assert!(lines.iter().any(|line| line.contains("fn b")));
+        let first_header = lines
+            .iter()
+            .position(|line| line.contains("Read  a.rs"))
+            .unwrap();
+        let first_body = lines.iter().position(|line| line.contains("fn a")).unwrap();
+        let second_header = lines
+            .iter()
+            .position(|line| line.contains("Read  b.rs"))
+            .unwrap();
+        assert_eq!(first_body, first_header + 2, "blank before body: {lines:?}");
+        assert_eq!(lines[first_header + 1], "│");
+        assert_eq!(second_header, first_body + 2, "blank after body: {lines:?}");
+        assert!(lines[first_body + 1].is_empty());
+        assert!(cache.line_hit(first_body + 1).is_none());
         assert!(
-            lines.iter().all(|line| !line.contains('│')),
-            "grouped reads must not use the tool rail: {lines:?}"
+            lines
+                .iter()
+                .filter(|line| line.contains("fn a") || line.contains("fn b") || line.contains('◆'))
+                .all(|line| line.starts_with('│')),
+            "expanded grouped reads use the tool rail: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Read 2 files") && !line.contains('│')),
+            "group header stays rail-less: {lines:?}"
         );
     }
 
@@ -1771,14 +1857,113 @@ mod tests {
             cache.total_lines() > collapsed_height,
             "expanded grouped lists must grow with member content: {lines:?}"
         );
-        assert!(lines.iter().any(|line| line.contains("src")));
-        assert!(lines.iter().any(|line| line.contains("tests")));
+        assert!(lines.iter().any(|line| line.contains("- src/")));
+        assert!(lines.iter().any(|line| line.contains("- tests/")));
         assert!(lines.iter().any(|line| line.contains("a.rs")));
         assert!(lines.iter().any(|line| line.contains("b.rs")));
-        assert!(
-            lines.iter().all(|line| !line.contains('│')),
-            "grouped lists must not use the tool rail: {lines:?}"
+        let first_file = lines.iter().position(|line| line.contains("a.rs")).unwrap();
+        let next_header = lines
+            .iter()
+            .position(|line| line.contains("List  tests"))
+            .unwrap();
+        assert_eq!(
+            next_header,
+            first_file + 2,
+            "one blank row between expanded members: {lines:?}"
         );
+        assert!(lines[first_file + 1].is_empty(), "{lines:?}");
+        assert!(cache.line_hit(first_file + 1).is_none());
+        assert_eq!(cache.text_point(first_file + 1, 0, true), None);
+        assert_eq!(
+            cache.anchor_at(first_file + 1).map(|anchor| anchor.target),
+            Some(InteractionTarget::Member(first))
+        );
+        let last_file = lines.iter().position(|line| line.contains("b.rs")).unwrap();
+        assert_eq!(
+            lines.len(),
+            last_file + 2,
+            "one trailing gap after the group: {lines:?}"
+        );
+        assert!(lines[last_file + 1].is_empty(), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.contains("a.rs") || line.contains("b.rs") || line.contains('◆'))
+                .all(|line| line.starts_with('│')),
+            "expanded grouped lists use the tool rail: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Listed") && !line.contains('│')),
+            "group header stays rail-less: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_grouped_list_keeps_one_gap_before_thought() {
+        let mut model = TranscriptModel::default();
+        finish_list_with_display(
+            &mut model,
+            "l1",
+            "src",
+            vec![ListRow::File {
+                path: "a.rs".into(),
+                depth: 1,
+            }],
+        );
+        finish_list_with_display(
+            &mut model,
+            "l2",
+            "tests",
+            vec![ListRow::Notice {
+                text: "Note: listing truncated".into(),
+            }],
+        );
+        model.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "considering the list".into(),
+            },
+            now(),
+            tick(),
+        );
+        model.apply_event(
+            &SessionEvent::TextDelta {
+                text: "answer".into(),
+            },
+            now(),
+            tick(),
+        );
+        let list_ids = model
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool { name, .. } if name == "list_dir" => Some(entry.id()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for id in list_ids {
+            model.set_collapsed(id, false);
+        }
+
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+        let lines = cache
+            .visible_painted(0, cache.total_lines())
+            .into_iter()
+            .map(flatten)
+            .collect::<Vec<_>>();
+        let notice = lines
+            .iter()
+            .position(|line| line.contains("Note: listing truncated"))
+            .expect("list notice");
+        let thought = lines
+            .iter()
+            .position(|line| line.contains("Thought"))
+            .expect("following thought");
+        assert_eq!(thought, notice + 2, "one blank row after List: {lines:?}");
+        assert!(lines[notice + 1].is_empty(), "{lines:?}");
+        assert!(cache.line_hit(notice + 1).is_none());
     }
 
     #[test]
@@ -2208,6 +2393,10 @@ mod tests {
             "copy must omit indicators: {copied:?}"
         );
         assert!(
+            !copied.contains('│'),
+            "copy must omit the member rail: {copied:?}"
+        );
+        assert!(
             !copied.chars().next().is_some_and(|ch| ch.is_ascii_digit()),
             "read copy must not start at the gutter: {copied:?}"
         );
@@ -2334,6 +2523,13 @@ mod tests {
         assert!(
             !header.contains('›') && !header.contains('⌄') && !header.contains('◆'),
             "{header:?}"
+        );
+
+        let member_header = copy_line_containing(&cache, "src/copy.rs");
+        assert!(member_header.contains("Read"), "{member_header:?}");
+        assert!(
+            !member_header.contains('│') && !member_header.contains('◆'),
+            "member header copy skips the rail and diamond: {member_header:?}"
         );
 
         let body = copy_line_containing(&cache, "unique_copy_body");
@@ -2593,6 +2789,104 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, tool_id);
         assert!(cache.entries_in_view(tool_start, 0).is_empty());
+    }
+
+    #[test]
+    fn expanded_member_gap_anchor_survives_relayout() {
+        let mut model = TranscriptModel::default();
+        finish_read_with_display(&mut model, "a", "src/a.rs", "fn a() {}");
+        finish_read_with_display(&mut model, "b", "src/b.rs", "fn b() {}");
+        let first = model.entries()[0].id();
+        let second = model.entries()[1].id();
+        model.set_collapsed(first, false);
+        model.set_collapsed(second, false);
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+
+        let gap = (0..cache.total_lines())
+            .find(|&offset| {
+                cache.anchor_at(offset).is_some_and(|anchor| {
+                    anchor.point == AnchorPoint::After
+                        && anchor.target == InteractionTarget::Member(first)
+                })
+            })
+            .expect("blank between expanded members");
+        assert!(
+            cache.visible_painted(gap, 1)[0].spans.is_empty(),
+            "member spacer is a blank row"
+        );
+        let next_member = (gap + 1..cache.total_lines())
+            .find(|&offset| {
+                cache
+                    .visible_painted(offset, 1)
+                    .first()
+                    .is_some_and(|line| flatten(line).contains("src/b.rs"))
+            })
+            .expect("second member header");
+        assert_eq!(
+            cache.anchor_at(next_member).unwrap().target,
+            InteractionTarget::Member(second)
+        );
+        let anchor = cache.anchor_at(gap).expect("gap anchor");
+        let tail = (0..cache.total_lines())
+            .rev()
+            .find(|&offset| {
+                cache.anchor_at(offset).is_some_and(|anchor| {
+                    anchor.point == AnchorPoint::After
+                        && matches!(anchor.target, InteractionTarget::GroupHeader(_))
+                })
+            })
+            .expect("group tail gap");
+        assert_ne!(gap, tail);
+        let tail_anchor = cache.anchor_at(tail).expect("tail anchor");
+        let generation = cache.generation();
+
+        sync_groups(&mut cache, &model, 36, true);
+        assert!(
+            cache.generation() > generation,
+            "width change rebuilds layout"
+        );
+        let resolved = cache.resolve(&model, &anchor);
+        let resolved_anchor = cache.anchor_at(resolved).expect("resolved gap");
+        assert_eq!(resolved_anchor.point, AnchorPoint::After);
+        assert_eq!(resolved_anchor.target, InteractionTarget::Member(first));
+        assert!(cache.visible_painted(resolved, 1)[0].spans.is_empty());
+        let resolved_next = (resolved + 1..cache.total_lines())
+            .find(|&offset| {
+                cache
+                    .visible_painted(offset, 1)
+                    .first()
+                    .is_some_and(|line| flatten(line).contains("src/b.rs"))
+            })
+            .expect("second member still follows the spacer");
+        assert!(resolved < resolved_next);
+        let resolved_tail = cache.resolve(&model, &tail_anchor);
+        assert_ne!(resolved, resolved_tail);
+        assert!(matches!(
+            cache.anchor_at(resolved_tail).map(|anchor| anchor.target),
+            Some(InteractionTarget::GroupHeader(_))
+        ));
+
+        model.echo_user("after the group", now());
+        sync_groups(&mut cache, &model, 36, true);
+        let after_append = cache.resolve(&model, &anchor);
+        assert_eq!(
+            cache
+                .anchor_at(after_append)
+                .expect("gap after append")
+                .target,
+            InteractionTarget::Member(first)
+        );
+        assert!(
+            cache.visible_painted(after_append, 1)[0].spans.is_empty(),
+            "appended transcript must not pull the spacer to the group tail"
+        );
+        assert!((after_append + 1..cache.total_lines()).any(|offset| {
+            cache
+                .visible_painted(offset, 1)
+                .first()
+                .is_some_and(|line| flatten(line).contains("fn b()"))
+        }));
     }
 
     #[test]

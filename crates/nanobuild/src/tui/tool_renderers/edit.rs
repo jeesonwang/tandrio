@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData};
+use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, ToolDisplayData};
 
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
@@ -62,7 +62,6 @@ fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
     if display.hunks.is_empty() {
         if let Some(preview) = display.preview.as_deref() {
-            lines.push(details_line(display));
             lines.extend(preview_lines(preview));
         }
         return lines;
@@ -134,23 +133,6 @@ fn gap_line(gap: Option<usize>) -> ToolLogicalLine {
         None => "…".to_string(),
     };
     marker_line(&text)
-}
-
-fn details_line(display: &EditDisplay) -> ToolLogicalLine {
-    let mut spans = vec![
-        styled(kind_label(display.kind), SpanRole::ToolAuxiliary),
-        plain("  "),
-        styled(&display.path, SpanRole::ToolPath),
-    ];
-    if let Some(n) = display.line_count {
-        spans.push(plain(&format!("  ({n} lines)")));
-    }
-    ToolLogicalLine {
-        spans,
-        joiner: SelectionJoiner::Boundary,
-        auxiliary: false,
-        hanging_indent: 0,
-    }
 }
 
 fn preview_lines(preview: &str) -> Vec<ToolLogicalLine> {
@@ -258,14 +240,6 @@ fn diff_style(kind: DiffLineKind) -> Option<(SpanRole, TerminalColor)> {
         DiffLineKind::Insert => Some((SpanRole::ToolDiffInsert, rgb(DIFF_INSERT_BG))),
         DiffLineKind::Delete => Some((SpanRole::ToolDiffDelete, rgb(DIFF_DELETE_BG))),
         DiffLineKind::Context | DiffLineKind::Hunk => None,
-    }
-}
-
-fn kind_label(kind: EditKind) -> &'static str {
-    match kind {
-        EditKind::Create => "Create",
-        EditKind::Update => "Update",
-        EditKind::Delete => "Delete",
     }
 }
 

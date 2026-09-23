@@ -4836,7 +4836,7 @@ mod tests {
         let live_skill = render_entry(&first.entries()[1], 80).join("\n");
         assert!(live_user.contains("/review src"), "{live_user}");
         assert!(!live_user.contains("Skill review"), "{live_user}");
-        assert!(live_skill.contains("Skill review"), "{live_skill}");
+        assert!(live_skill.contains("Skill  review"), "{live_skill}");
         assert!(!live_skill.contains("已加载"), "{live_skill}");
         assert!(
             !live_skill.contains(&body),
@@ -4853,7 +4853,7 @@ mod tests {
         let restored_user = render_entry(&replay.entries()[0], 80).join("\n");
         let restored_skill = render_entry(&replay.entries()[1], 80).join("\n");
         assert!(restored_user.contains("/review src"), "{restored_user}");
-        assert!(restored_skill.contains("Skill review"), "{restored_skill}");
+        assert!(restored_skill.contains("Skill  review"), "{restored_skill}");
         assert!(
             !restored_skill.contains(&body),
             "200 KiB body leaked after replace_items"

@@ -359,8 +359,21 @@ pub(crate) fn render_activity_member(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    let mut lines = render_member_header(entry, width, cwd);
-    if !member_collapsed(entry) {
+    let collapsed = member_collapsed(entry);
+    let title_frame = match entry {
+        TranscriptEntry::Tool { status, .. } if !collapsed => {
+            Some(tool_frame(*status, TOOL_TITLE_INDENT))
+        }
+        _ => None,
+    };
+    let header_width = title_frame
+        .map(|frame| width.saturating_sub(frame.cols()).max(1))
+        .unwrap_or(width);
+    let mut lines = render_member_header(entry, header_width, cwd);
+    if let Some(frame) = title_frame {
+        apply_frame_to_lines(&mut lines, frame);
+    }
+    if !collapsed {
         lines.extend(render_member_body(entry, width, cwd));
     }
     normalize_entry_selection_joiners(&mut lines);
@@ -391,8 +404,14 @@ pub(crate) fn render_activity_group(
     if !expanded {
         return lines;
     }
-    for member in members {
+    for (index, member) in members.iter().enumerate() {
         lines.extend(render_activity_member(member, width, cwd));
+        if index + 1 < members.len() && !member_collapsed(member) {
+            let mut gap = painted_line(Vec::new(), LineStyle::ToolOutput);
+            gap.anchor = AnchorPoint::After;
+            gap.anchor_entry_id = Some(member.id());
+            lines.push(gap);
+        }
     }
     lines
 }
@@ -466,7 +485,7 @@ fn render_member_header(
             status,
             display,
             ..
-        } => painted_one_line_tool_header(
+        } => painted_member_tool_header(
             name,
             summary,
             *status,
@@ -511,7 +530,7 @@ fn render_member_body(
             &[],
             RenderContext { width, cwd },
             ToolOutputOptions {
-                frame: ToolFrame::None,
+                frame: tool_frame(*status, TOOL_BODY_INDENT),
                 clip: false,
             },
         ),
@@ -541,13 +560,13 @@ fn painted_collapsed_tool_header(
         return painted_tool_status_header(name, &header, status, true, width);
     }
     painted_single_header(
-        tool_header_spans(name, &header, status, width),
+        tool_header_spans(name, &header, status, width, true),
         status,
         width,
     )
 }
 
-fn painted_one_line_tool_header(
+fn painted_member_tool_header(
     name: &str,
     summary: &str,
     status: ToolStatus,
@@ -557,7 +576,7 @@ fn painted_one_line_tool_header(
     collapsed: bool,
 ) -> Vec<PaintedLine> {
     if let Some(edit) = edit_header_display(name, display) {
-        return painted_edit_header(name, edit, status, true, width, cwd);
+        return painted_edit_header(name, edit, status, collapsed, width, cwd);
     }
     if let Some(header) = mcp_header_text(summary, display) {
         return painted_mcp_header(&header, status, width);
@@ -567,13 +586,15 @@ fn painted_one_line_tool_header(
     }
     let header = tool_header_text(name, summary, display, collapsed, cwd);
     if name == "bash" {
-        return painted_tool_status_header(name, &header, status, true, width);
+        return painted_tool_status_header(name, &header, status, collapsed, width);
     }
-    painted_single_header(
-        tool_header_spans(name, &header, status, width),
-        status,
-        width,
-    )
+    let spans = tool_header_spans(name, &header, status, width, collapsed);
+    if collapsed {
+        painted_single_header(spans, status, width)
+    } else {
+        let (leading, trailing) = split_trailing_status(spans);
+        wrap_header_keeping_trailing(leading, trailing, width, status)
+    }
 }
 
 fn tool_header_text(
@@ -605,7 +626,9 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             expanded: !*collapsed,
             group: false,
             status_diamond: name == "bash",
-            keep_expanded_bright: name == "load_skill" || name == "search_replace",
+            // Expanded tool cards stay bright, including activity-group
+            // members. Collapsed unselected titles stay muted.
+            keep_expanded_bright: true,
         }),
         TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
             expanded: !*collapsed,
@@ -835,14 +858,20 @@ fn header_line_from_spans(
     vec![line]
 }
 
-fn tool_header_spans(name: &str, header: &str, status: ToolStatus, width: usize) -> Vec<MdSpan> {
+fn tool_header_spans(
+    name: &str,
+    header: &str,
+    status: ToolStatus,
+    width: usize,
+    collapsed: bool,
+) -> Vec<MdSpan> {
     let suffix = status_suffix_span(status);
     let suffix_cols = suffix
         .as_ref()
         .map(|span| display_cols(&span.text))
         .unwrap_or(0);
     let mut header = header.to_string();
-    if name == "grep" && !header.is_empty() {
+    if name == "grep" && collapsed && !header.is_empty() {
         let prefix = format!("◆ {}", tool_label(name));
         let summary_budget = width.saturating_sub(
             display_cols(&prefix)
@@ -864,7 +893,7 @@ fn tool_header_spans(name: &str, header: &str, status: ToolStatus, width: usize)
 
 fn header_detail_spans(name: &str, header: &str) -> Vec<MdSpan> {
     match name {
-        "read_file" | "list_dir" => split_path_and_detail(header),
+        "read_file" | "list_dir" | "write_file" => split_path_and_detail(header),
         "grep" => split_search_summary(header),
         _ => vec![md_plain(header)],
     }
@@ -1231,11 +1260,12 @@ fn painted_edit_header(
         && status == ToolStatus::Ok;
     let added = format!("+{}", edit.additions);
     let deleted = format!("-{}", edit.deletions);
-    let prefix_cols = display_cols(&format!("◆ {} ", tool_label(name)));
+    let prefix_cols = display_cols(&format!("◆ {}  ", tool_label(name)));
     let reserved = prefix_cols
         + display_cols(suffix)
         + if counts {
-            2 + added.len() + deleted.len()
+            // Two spaces, the slash between +N and -M.
+            3 + added.len() + deleted.len()
         } else {
             0
         };
@@ -1248,12 +1278,12 @@ fn painted_edit_header(
         indicator_span(),
         md_plain(" "),
         verb_span(name),
-        md_plain(" "),
+        md_plain("  "),
         md_role(path, SpanRole::ToolPath),
     ];
     let mut trailing = Vec::new();
     if counts {
-        trailing.push(md_plain(" "));
+        trailing.push(md_plain("  "));
         trailing.push(MdSpan {
             text: added,
             style: SpanStyle {
@@ -1506,8 +1536,8 @@ fn painted_tool(
     } else {
         header.to_string()
     };
-    let title_frame = tool_frame(name, status, TOOL_TITLE_INDENT);
-    let body_frame = tool_frame(name, status, TOOL_BODY_INDENT);
+    let title_frame = tool_frame(status, TOOL_TITLE_INDENT);
+    let body_frame = tool_frame(status, TOOL_BODY_INDENT);
     let title_width = width.saturating_sub(title_frame.cols()).max(1);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
         painted_edit_header(name, edit, status, false, title_width, cwd)
@@ -1518,7 +1548,7 @@ fn painted_tool(
     } else if name == "bash" {
         painted_tool_status_header(name, &header, status, false, title_width)
     } else {
-        let spans = tool_header_spans(name, &header, status, title_width);
+        let spans = tool_header_spans(name, &header, status, title_width, false);
         let (leading, trailing) = split_trailing_status(spans);
         wrap_header_keeping_trailing(leading, trailing, title_width, status)
     };
@@ -1600,7 +1630,7 @@ fn painted_skill_header(
         indicator_span(),
         md_plain(" "),
         MdSpan {
-            text: "Skill ".into(),
+            text: "Skill  ".into(),
             style: SpanStyle {
                 bold: true,
                 ..SpanStyle::default()
@@ -1729,21 +1759,29 @@ fn paint_tool_output(
     }
 
     let mut prelude = Vec::new();
-    let mut aux_rows = Vec::new();
     let mut body_rows = Vec::new();
     let mut in_prelude = true;
     for line in logical {
         if line.auxiliary {
-            aux_rows.extend(wrap_logical_line(line, output_width));
+            body_rows.extend(
+                wrap_logical_line(line, output_width)
+                    .into_iter()
+                    .map(|row| (row, true)),
+            );
         } else if in_prelude
             && (logical_line_has_command_prompt(line) || logical_line_is_framed_blank(line))
         {
             prelude.push(line);
         } else {
             in_prelude = false;
-            body_rows.extend(wrap_logical_line(line, output_width));
+            body_rows.extend(
+                wrap_logical_line(line, output_width)
+                    .into_iter()
+                    .map(|row| (row, false)),
+            );
         }
     }
+    let content_count = body_rows.iter().filter(|(_, auxiliary)| !auxiliary).count();
     let prelude_has_blank = prelude
         .iter()
         .any(|line| logical_line_is_framed_blank(line));
@@ -1752,18 +1790,15 @@ fn paint_tool_output(
     } else {
         ToolFrame::rail(status, 0)
     };
-    if command.is_some() && !owns_command && !prelude_has_blank && !body_rows.is_empty() {
-        let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
-        spacer.anchor = AnchorPoint::BeforeOutput;
-        spacer.frame = spacer_frame;
-        lines.push(spacer);
+    if matches!(name, "read_file" | "grep" | "search_replace" | "write_file") {
+        lines.push(tool_output_spacer(spacer_frame));
+    }
+    if command.is_some() && !owns_command && !prelude_has_blank && content_count > 0 {
+        lines.push(tool_output_spacer(spacer_frame));
     }
     for line in prelude {
         if logical_line_is_framed_blank(line) {
-            let mut spacer = painted_line(Vec::new(), LineStyle::ToolOutput);
-            spacer.anchor = AnchorPoint::BeforeOutput;
-            spacer.frame = spacer_frame;
-            lines.push(spacer);
+            lines.push(tool_output_spacer(spacer_frame));
         } else {
             let mut command = ToolLogicalLine {
                 spans: line.spans.clone(),
@@ -1779,49 +1814,49 @@ fn paint_tool_output(
             );
         }
     }
-    let mut hidden_marker_offset = None;
-    let hidden = if !opts.clip {
-        0
+    let hidden = if opts.clip {
+        content_count.saturating_sub(TOOL_OUTPUT_VISIBLE_LINES)
     } else {
-        let hidden = body_rows.len().saturating_sub(TOOL_OUTPUT_VISIBLE_LINES);
-        if hidden > 0 {
-            let first = TOOL_OUTPUT_VISIBLE_LINES / 2;
-            let last = TOOL_OUTPUT_VISIBLE_LINES.saturating_sub(first);
-            let tail = body_rows.split_off(body_rows.len().saturating_sub(last));
-            body_rows.truncate(first);
-            body_rows.extend(tail);
-            hidden_marker_offset = body_rows.get(first).and_then(|row| {
+        0
+    };
+    let head_count = TOOL_OUTPUT_VISIBLE_LINES / 2;
+    let tail_start = content_count.saturating_sub(TOOL_OUTPUT_VISIBLE_LINES - head_count);
+    let marker_offset = if hidden > 0 {
+        body_rows
+            .iter()
+            .filter(|(_, auxiliary)| !auxiliary)
+            .nth(tail_start)
+            .and_then(|(row, _)| {
                 row.spans
                     .iter()
                     .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
                     .min()
-            });
-        }
-        hidden
+            })
+            .unwrap_or(output_base_offset)
+    } else {
+        output_base_offset
     };
-    let mut painted_rows = body_rows
-        .into_iter()
-        .map(|row| framed_tool_body_line(row.spans, row.joiner, status, true, body_frame))
-        .collect::<Vec<_>>();
-    if hidden > 0 {
-        let marker_index = TOOL_OUTPUT_VISIBLE_LINES / 2;
-        let marker_offset = hidden_marker_offset.unwrap_or(output_base_offset);
-        painted_rows.insert(
-            marker_index.min(painted_rows.len()),
-            framed_tool_marker(
+    let mut content_index = 0;
+    for (row, auxiliary) in body_rows {
+        if auxiliary {
+            lines.push(framed_auxiliary_line(row.spans, status, body_frame));
+            continue;
+        }
+        if hidden > 0 && content_index == head_count {
+            lines.push(framed_tool_marker(
                 format!("… +{hidden} lines"),
                 status,
                 Some(marker_offset..marker_offset),
                 body_frame,
-            ),
-        );
+            ));
+        }
+        if hidden == 0 || content_index < head_count || content_index >= tail_start {
+            lines.push(framed_tool_body_line(
+                row.spans, row.joiner, status, true, body_frame,
+            ));
+        }
+        content_index += 1;
     }
-    let mut aux_painted = aux_rows
-        .into_iter()
-        .map(|row| framed_auxiliary_line(row.spans, status, body_frame))
-        .collect::<Vec<_>>();
-    aux_painted.append(&mut painted_rows);
-    lines.extend(aux_painted);
     if body.structured {
         for line in &mut lines {
             let AnchorPoint::Content {
@@ -1857,12 +1892,15 @@ fn paint_tool_output(
     lines
 }
 
-fn tool_frame(name: &str, status: ToolStatus, indent: u8) -> ToolFrame {
-    if name == "read_file" {
-        ToolFrame::None
-    } else {
-        ToolFrame::rail(status, indent)
-    }
+fn tool_frame(status: ToolStatus, indent: u8) -> ToolFrame {
+    ToolFrame::rail(status, indent)
+}
+
+fn tool_output_spacer(frame: ToolFrame) -> PaintedLine {
+    let mut line = painted_line(Vec::new(), LineStyle::ToolOutput);
+    line.anchor = AnchorPoint::BeforeOutput;
+    line.frame = frame;
+    line
 }
 
 fn apply_frame_to_lines(lines: &mut [PaintedLine], frame: ToolFrame) {
@@ -2416,7 +2454,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 1, "{lines:?}");
         let text = painted_text(&lines[0]);
-        assert_eq!(text, "◆ Edit CHANGELOG.md failed");
+        assert_eq!(text, "◆ Edit  CHANGELOG.md failed");
         assert!(
             !text.contains("+4") && !text.contains("-2"),
             "cancelled collapsed header must not show diffstat: {text}"
@@ -2598,7 +2636,7 @@ mod tests {
         }
         let lines = render_entry_painted(&entry, 80);
         assert_eq!(lines.len(), 1);
-        assert_eq!(painted_text(&lines[0]), "◆ Edit progress.md +6/-1");
+        assert_eq!(painted_text(&lines[0]), "◆ Edit  progress.md  +6/-1");
         for (text, color) in [
             ("+6", super::super::DIFF_INSERT),
             ("-1", super::super::DIFF_DELETE),
@@ -2649,13 +2687,13 @@ mod tests {
         }
 
         let expanded = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
-        assert_eq!(painted_text(&expanded[0]), "◆ Edit docs/guide/progress.md");
+        assert_eq!(painted_text(&expanded[0]), "◆ Edit  docs/guide/progress.md");
 
         if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
             *collapsed = true;
         }
         let collapsed = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
-        assert_eq!(painted_text(&collapsed[0]), "◆ Edit progress.md +6/-0");
+        assert_eq!(painted_text(&collapsed[0]), "◆ Edit  progress.md  +6/-0");
     }
 
     #[test]
@@ -3761,7 +3799,7 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
-    fn expanded_search_title_compacts_within_the_rail_width() {
+    fn expanded_search_title_wraps_full_pattern_and_scope() {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolStarted {
@@ -3791,33 +3829,38 @@ diff --git a/script.sql b/script.sql
         t.set_collapsed(id, false);
 
         let lines = render_entry(&t.entries()[0], 80);
-        let header = lines
+        assert!(lines.len() > 1, "expanded title should wrap: {lines:?}");
+        assert!(lines.iter().all(|line| line.starts_with('│')));
+        assert!(lines.iter().all(|line| display_cols(line) <= 80));
+        let title = lines.join("");
+        assert!(
+            title.contains(r#""fn span_style|fn code_style|fn link_style|SpanRole::""#),
+            "full pattern should remain visible: {lines:?}"
+        );
+        assert!(title.contains("crates/nanobuild/src/tui/markdown.rs"));
+        assert!(title.contains("(19 matches)"));
+        assert!(
+            !title.contains('…'),
+            "expanded title must not compact: {lines:?}"
+        );
+
+        let member = render_activity_member(&t.entries()[0], 46, None);
+        let member_title = member
             .iter()
-            .find(|line| line.contains("Search"))
-            .expect("search header");
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("Search") || line.contains("matches)"))
-                .count(),
-            1,
-            "expanded search title wrapped: {lines:?}"
-        );
+            .take_while(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .collect::<Vec<_>>();
+        assert!(member_title.len() > 1, "{member_title:?}");
+        let pattern = member_title
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.role == SpanRole::ToolString)
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        let full_pattern = r#""fn span_style|fn code_style|fn link_style|SpanRole::""#;
+        assert_eq!(pattern.replace(' ', ""), full_pattern.replace(' ', ""));
         assert!(
-            header.contains('…'),
-            "pattern was not compacted: {header:?}"
-        );
-        assert!(
-            header.contains("crates/nanobuild/src/tui/markdown.rs"),
-            "location disappeared: {header:?}"
-        );
-        assert!(
-            header.ends_with("(19 matches)"),
-            "count disappeared: {header:?}"
-        );
-        assert!(
-            display_cols(header) <= 80,
-            "title exceeded width: {header:?}"
+            copy_painted(&member, 0, member_title.len() - 1).contains(full_pattern),
+            "copying a wrapped title should restore its spaces"
         );
     }
 
@@ -4453,6 +4496,138 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
+    fn expanded_read_search_edit_and_write_separate_title_from_body() {
+        use tools::{
+            EditDisplay, EditKind, SearchDisplay, SearchGroup, SearchLine, SearchLineKind,
+        };
+
+        let read = task_entry(
+            "read_file",
+            ToolDisplayData::Read(ReadDisplay {
+                path: "src/read.rs".into(),
+                start_line: 1,
+                total_lines: 1,
+                content: "fn read() {}".into(),
+                truncated: false,
+            }),
+        )
+        .entries()[0]
+            .clone();
+        let search = task_entry(
+            "grep",
+            ToolDisplayData::Search(SearchDisplay {
+                pattern: "needle".into(),
+                scope: "src".into(),
+                groups: vec![SearchGroup {
+                    path: "src/search.rs".into(),
+                    lines: vec![SearchLine {
+                        line_number: 1,
+                        kind: SearchLineKind::Match,
+                        text: "needle".into(),
+                        matched_ranges: vec![0..6],
+                    }],
+                }],
+                truncated: false,
+            }),
+        )
+        .entries()[0]
+            .clone();
+        let edit = edit_fixture(false, 1);
+        let write = task_entry(
+            "write_file",
+            ToolDisplayData::Edit(EditDisplay {
+                path: "src/write.rs".into(),
+                kind: EditKind::Create,
+                hunks: Vec::new(),
+                additions: 0,
+                deletions: 0,
+                line_count: Some(1),
+                preview: Some("fn write() {}".into()),
+            }),
+        )
+        .entries()[0]
+            .clone();
+
+        for (name, mut entry) in [
+            ("Read", read),
+            ("Search", search),
+            ("Edit", edit),
+            ("Write", write),
+        ] {
+            if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
+                *collapsed = false;
+            }
+            let lines = render_entry_painted(&entry, 80);
+            let first_body = lines
+                .iter()
+                .position(|line| {
+                    line.style == LineStyle::ToolOutput
+                        && line.spans.iter().any(|span| !span.text.is_empty())
+                })
+                .unwrap();
+            assert!(first_body >= 2, "{name}: {lines:?}");
+            assert!(
+                lines[first_body - 1].spans.is_empty(),
+                "{name} needs a blank row before body: {lines:?}"
+            );
+            assert_eq!(lines[first_body - 1].anchor, AnchorPoint::BeforeOutput);
+            assert_eq!(lines[first_body - 1].visual_text(), "│");
+
+            if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
+                *collapsed = true;
+            }
+            assert_eq!(render_entry_painted(&entry, 80).len(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn expanded_run_keeps_task_id_and_truncation_notice_after_output() {
+        let mut entry = task_entry(
+            "bash",
+            ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "printf output".into(),
+                task_id: Some("b-123".into()),
+            }),
+        )
+        .entries()[0]
+            .clone();
+        if let TranscriptEntry::Tool {
+            output,
+            output_truncated,
+            collapsed,
+            ..
+        } = &mut entry
+        {
+            *output = "stdout-line\n".into();
+            *output_truncated = true;
+            *collapsed = false;
+        }
+        let lines = render_entry(&entry, 80);
+        let row = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
+        assert!(row("$ printf output") < row("stdout-line"), "{lines:?}");
+        assert!(row("stdout-line") < row("b-123"), "{lines:?}");
+        assert!(row("b-123") < row("… output truncated"), "{lines:?}");
+
+        if let TranscriptEntry::Tool { output, .. } = &mut entry {
+            *output = (0..20)
+                .map(|index| format!("stdout-{index}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let clipped = render_entry(&entry, 80);
+        let row = |needle: &str| {
+            clipped
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap()
+        };
+        assert!(row("stdout-0") < row("… +12 lines"), "{clipped:?}");
+        assert!(row("… +12 lines") < row("stdout-19"), "{clipped:?}");
+        assert!(row("stdout-19") < row("b-123"), "{clipped:?}");
+        assert!(row("b-123") < row("… output truncated"), "{clipped:?}");
+    }
+
+    #[test]
     fn task_display_vte_keeps_final_progress_and_status_text() {
         let t = task_entry(
             "get_task_output",
@@ -4582,8 +4757,10 @@ diff --git a/script.sql b/script.sql
         let texts: Vec<String> = painted.iter().map(painted_text).collect();
         let root = texts
             .iter()
-            .position(|text| text.contains("src"))
-            .expect("root path");
+            .position(|text| text.contains("- src/"))
+            .expect("root directory");
+        assert_eq!(root, 2, "one blank row separates title and tree: {texts:?}");
+        assert!(texts[1].is_empty(), "spacer contains no text: {texts:?}");
         let directory = texts
             .iter()
             .position(|text| text.contains("tui/"))
@@ -4598,7 +4775,14 @@ diff --git a/script.sql b/script.sql
             .expect("notice");
         assert!(
             root < directory && directory < summary && summary < notice,
-            "summary/notice must stay in the tree after the path, got {texts:?}"
+            "root, summary and notice must stay in tree order, got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .filter(|text| !text.contains('◆'))
+                .all(|text| !text.contains("entries")),
+            "list body must not repeat the header count: {texts:?}"
         );
         for (label, index) in [("summary", summary), ("notice", notice)] {
             let line = &painted[index];
@@ -4784,6 +4968,16 @@ diff --git a/script.sql b/script.sql
             !collapsed_header.contains("src/one/mod.rs"),
             "collapsed member must not show the workspace path: {collapsed_header}"
         );
+        assert!(
+            collapsed
+                .iter()
+                .all(|line| !line.visual_text().contains('│')),
+            "collapsed member has no rail: {:?}",
+            collapsed
+                .iter()
+                .map(PaintedLine::visual_text)
+                .collect::<Vec<_>>()
+        );
 
         t.set_collapsed(id, false);
         let expanded = render_activity_member(&t.entries()[0], 80, None);
@@ -4798,6 +4992,37 @@ diff --git a/script.sql b/script.sql
                 .any(|line| painted_text(line).contains("fn one()")),
             "expanded member still shows the body"
         );
+        assert!(
+            expanded
+                .iter()
+                .filter(|line| !line.visual_text().is_empty())
+                .all(|line| line.visual_text().starts_with('│')),
+            "expanded member uses the tool rail: {:?}",
+            expanded
+                .iter()
+                .map(PaintedLine::visual_text)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            expanded[0]
+                .header
+                .is_some_and(|header| header.keep_expanded_bright),
+            "expanded member title stays bright when unselected"
+        );
+
+        let narrow = render_activity_member(&t.entries()[0], 20, None);
+        let title = narrow
+            .iter()
+            .take_while(|line| matches!(line.style, LineStyle::ToolHeader(_)))
+            .collect::<Vec<_>>();
+        assert!(title.len() > 1, "long group member title wraps: {title:?}");
+        let path = title
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.role == SpanRole::ToolPath)
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert_eq!(path, "src/one/mod.rs", "expanded path stays complete");
     }
 
     #[test]

@@ -447,7 +447,7 @@ async fn model_load_skill_then_mcp_allow_matches_replay() {
             .iter()
             .any(|line| line.contains("assistant:allowed-answer")));
         let text = rendered(&guard, 80);
-        assert!(text.contains("Skill review"), "{text}");
+        assert!(text.contains("Skill  review"), "{text}");
         assert!(!text.contains("已加载"), "{text}");
         assert!(text.contains("MCP · docs"), "{text}");
         identities(&guard)
@@ -468,7 +468,7 @@ async fn model_load_skill_then_mcp_allow_matches_replay() {
     replay.replace_items(&items);
     assert_eq!(live, identities(&replay));
     let replay_text = rendered(&replay, 80);
-    assert!(replay_text.contains("Skill review"), "{replay_text}");
+    assert!(replay_text.contains("Skill  review"), "{replay_text}");
     assert!(replay_text.contains("MCP · docs"), "{replay_text}");
     assert!(serde_json::to_string(&items)
         .unwrap()

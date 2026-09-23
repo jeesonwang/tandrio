@@ -5,7 +5,7 @@
 
 范围：nanobuild TUI 中连续只读工具调用（Read / List / Search）的分组、折叠组头、两级展开与选择。  
 参考：Grok Build `xai-grok-pager` 的 `verb_group.rs`、`VerbGroupKind`、展开组截图（组头 `⌄` + muted 成员一行）。  
-扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、无左轨、行号 gutter 为数字 + 两空格）保持不变。  
+扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态 `DIM` 左轨，标题保持亮，折叠才变暗。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。
 取代：`scrollback.rs` 里「仅连续同名 `read_file` / `list_dir` 且 `ToolStatus::Ok` 才合成 `*_group`」的分组规则。
 
 ## 背景
@@ -19,7 +19,7 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 1. 连续只读活动（`read_file`、`list_dir`、`grep`）合成**混合种类**的一组，折叠标签按种类分桶：`Listed 1 dir, Searched 7 patterns, Read 14 files`。
 2. **两级展开**：新建且未被用户操作的成员默认折叠；展开组后按各成员已有的 `collapsed` 显示标题或正文，不重置用户操作。
 3. 折叠组头用 `›`（U+203A），展开组头用 `⌄`（U+2304）。未选中的只读行用 `◆`；选中后换成开合符。
-4. 单条 Read / List / Search 不成组，继续各自现有单卡（Read 走已落地的 3a）。未选中仍是 `◆`；选中折叠换成 `›`，选中展开换成 `⌄`。无左轨。
+4. 单条 Read / List / Search 不成组，继续各自现有单卡（Read 走已落地的 3a，并在展开时带左轨）。未选中仍是 `◆`；选中折叠换成 `›`，选中展开换成 `⌄`。单卡与组内展开的工具都有左轨；活动组头和折叠成员无左轨。
 5. 工具标题普通文案默认 muted；选中后恢复路径 / pattern 等语义色。运行和失败提示不受 muted 限制，窄屏优先保留。
 6. 所有已完成的 Thought 均可吸入活动组，不论是否展开；不进组头计数，按 transcript 原顺序排列，保留其正文展开状态。
 
@@ -27,7 +27,7 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 
 - 不把 `bash`、`write_file`、`search_replace`、`get_task_output`、`kill_task`、未知工具收进活动组。
 - 不把单条 Read 折成 `Read 1 file`。
-- 不给活动组或组内 Read 画 `ToolFrame` 左轨；不在行号 gutter 里画 `│`。
+- 不给活动组头、折叠成员和 Thought 画 `ToolFrame` 左轨；不在行号 gutter 里画 `│`。组内展开的工具与单卡共用同一条左轨。
 - 不实现 Grok 的 Hook 后缀（`[hooks: N]`）、Web/MCP/Memory/Subagent 桶、truncation “N more”、`group_tool_verbs` 开关。
 - 不把运行中的 Thought（`Thinking…`）吞进折叠组。
 - 不改工具给模型的 `prompt_text`，不改 session 事件协议。
@@ -115,14 +115,16 @@ Bash 默认展开不等于无限展示输出：保留现有输出预算、显示
 ```text
 ⌄ Searched 5 patterns, Read 7 files
 ◆ Search  "chevron|caret" in **/*.rs in crates/nanobuild/src/tui
-⌄ Read  scrollback_pane.rs  (1271-1320 of 1419)
-  1271  fn paint_expandable_indicator(
-  1272
-  1273      let ch = if point_down {
+│ ⌄ Read  scrollback_pane.rs  (1271-1320 of 1419)
+│
+│   1271  fn paint_expandable_indicator(
+│   1272
+│   1273      let ch = if point_down {
+
 ◆ Read  app.rs  (2889-2918 of 8146)
 ```
 
-Read 正文规则与单卡 3a 相同：路径只在成员头上；body 只有行号 gutter（右对齐数字 + 两个空格，没有 `│`）；空行也保留行号。List 画目录树，Search 画按文件分组的命中，Thought 画思考正文。成员正文相对成员头悬挂缩进，与现有 renderer 的 hanging indent 一致，不引入组级左轨。
+Read 正文规则与单卡 3a 相同：路径只在成员头上；body 的行号 gutter 是右对齐数字 + 两个空格，空行也保留行号。展开的 Read、Search、Edit / Write 与 List 在标题和已有正文之间留一行空白；折叠时不添加正文或空行。展开的 Read 成员标题保留完整路径，单卡与成员 Search 标题保留完整 pattern / scope；标题过长时换行，折叠标题仍保持单行紧凑。List 正文先画完整根目录（`- path/`），再画缩进的子项；标题仍显示路径和条目数，正文不重复条目数。List 正文的根目录、目录、文件、摘要和提示都用统一的普通输出色，不使用路径语义色或加亮。展开成员的正文末尾与下一成员之间留一行空白；单卡和组末使用条目间距，组内插入一行，不叠加成两行。全部成员折叠时仍紧凑排列。Search 正文从文件分组开始，Write 预览只画文件内容；两者不把标题里的 pattern 或行数再画一行。Thought 画思考正文。展开的工具成员使用与单卡相同的静态 `DIM` 左轨：标题是 `│` 加一格缩进，正文是 `│` 加三格缩进。折叠成员、组头和 Thought 不画这条轨。未选中的展开工具标题与单卡一样保持亮。
 
 ### 与单卡、破坏性工具的关系
 
@@ -131,7 +133,7 @@ Read 正文规则与单卡 3a 相同：路径只在成员头上；body 只有行
 ```text
 ◆ Read  input_box.rs (1-3 of 3)          ← 单条，未选中
 › Read  input_box.rs (1-3 of 3)          ← 同一条，选中且折叠
-⌄ Read  src/tui/input_box.rs (1-3 of 3)  ← 同一条，选中且展开（无左轨）
+⌄ Read  src/tui/input_box.rs (1-3 of 3)  ← 同一条，选中且展开（正文有左轨）
 
 › Listed 1 dir, Searched 1 pattern, Read 2 files
 
@@ -201,7 +203,7 @@ run 的 `group_id` 取第一个**工具**成员的 `EntryId`，但组头与该�
 1. 宽度足够时绘制 `开合符 + 空格 + 桶标签 + 状态区`。先预留状态区，再将剩余桶标签从右侧截断并加 `…`；桶顺序不变。
 2. 连完整状态区也放不下时，去掉桶文案，将状态区改为紧凑形式 `!F ~R`（失败在前；零计数的项省略）。若计数仍放不下，退化为 `!~`、`!` 或 `~`。`!` 表示存在失败，`~` 表示仍在运行。
 3. `W >= 5` 至少容纳 `› !~`，同时有失败和运行时不得丢掉任一状态。`W = 2..4` 且有状态时优先绘制状态，省略开合符和空格；无状态时保留开合符并按剩余列宽截断普通标签；`W = 1` 时优先 `!`，其次 `~`，无状态则仅画开合符。`W = 0` 不绘制。极窄宽度下组开关仍可用键盘和可见标题行点击操作；零宽时仅保留键盘目标。
-4. 未选中时 `!` / `failed` 仍用 `FAILED`，`~` / `running` 仍用 `RUNNING`。单卡与成员标题也先保留状态再截断路径 / pattern / range，使用同样的紧凑状态退化规则。
+4. 未选中时 `!` / `failed` 仍用 `FAILED`，`~` / `running` 仍用 `RUNNING`。折叠的单卡与成员标题也先保留状态再截断路径 / pattern / range，使用同样的紧凑状态退化规则。
 
 例如存在失败且仍运行的组，在宽度 5 时显示 `› !~`；宽度 2 时显示 `!~`；宽度 1 时显示 `!`。复制得到实际可见标签 / 状态文本，不含开合符，不扩写被截断的内容。
 
@@ -328,12 +330,12 @@ display_entries：扫描混合活动 run
 
 ### 渲染与框架
 
-- `activity_group` 的 `ToolFrame` 为 `None`。组头、成员行、成员正文都不画左轨。
+- 活动组头的 `ToolFrame` 为 `None`。折叠成员和 Thought 也不画左轨。组内展开的工具成员使用与单卡相同的标题轨和正文轨。
 - 组头由 scrollback/render 画，不经单个 tool renderer。
 - 成员行带 `Member(entry_id)` 目标和正文来源锚点；组头带 `GroupHeader(group_id)`。行命中、选择高亮和锚点恢复使用同一套目标身份。
 - 成员正文调用现有 `tool_renderers::{read,list,search}` 或 Thought 渲染；Read 成员在组内仍走 `render_display`（代码行），路径只出现在成员头，不在 body 里重复 `path_line`。
 - 单条和组内 `grep` 使用同一展开策略：均取消 TUI 的 Search head/tail 裁剪（当前 `SEARCH_OUTPUT_VISIBLE_LINES = 16`），完整展示当前已有的结构化 body。保留 `SearchDisplay.truncated` 对应的 `… truncated` 标记；“完整”不承诺工具未返回的结果，不重新执行工具，也不扩大工具输出预算。无结构化 display 时，同样不做 Search 专属行数裁剪，展示已有 Generic 输出并保留原有截断标记。
-- 复制：组头可选范围为标签文本，不含 `›`/`⌄`；成员头和单条 Read/List/Search 头也不含行首符号。左轨本来就不存在。
+- 复制：组头可选范围为标签文本，不含 `›`/`⌄`；成员头和单条 Read/List/Search 头也不含行首符号。单条和组内展开工具的可见左轨都不进入复制。组头、折叠成员和 Thought 没有左轨。
 
 ### 符号
 
@@ -349,7 +351,7 @@ display_entries：扫描混合活动 run
 
 ## 色与亮度
 
-工具调用的**标题行**（活动组头、组内成员头、单条 Read / List / Search / Bash / Edit）的普通文案默认 muted；当前选中行恢复语义色。未选中时路径、pattern、+/- 不上色，运行和失败状态始终保留状态色。展开组头保持亮是另一项明确例外。
+工具调用的**标题行**（活动组头、组内成员头、单条 Read / List / Search / Bash / Edit）的普通文案默认 muted；当前选中行恢复语义色。未选中时路径、pattern、+/- 不上色，运行和失败状态始终保留状态色。展开组头保持亮是一项明确例外。2026-09-22：展开的工具卡（单卡和活动组里的 Read、List、Search、Write，以及其余工具卡）未选中也保持亮：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围、条目数和匹配数 `DIM`。折叠后恢复 muted。Thought 标题保持 `DIM`。
 
 范围：标题行。User / Assistant 不变。Thought 单卡继续现有 DIM 文案。展开后的代码、diff、Search 命中、Bash 输出仍走各自 renderer 的语义色，不随标题 muted。
 
@@ -357,11 +359,14 @@ display_entries：扫描混合活动 run
 | --- | --- | --- |
 | 折叠活动组头 | 普通文案 `DIM`；状态区保留状态色 | 普通标签 `FG` + bold；状态区保留状态色 |
 | 展开活动组头 | 普通标签 `FG` + bold；状态区保留状态色 | 相同颜色，另加选择高亮 |
-| 只读工具成员 / 单条 Read·List·Search | 普通文案 `DIM`；状态提示保留状态色 | 开合符与动词 `FG` + bold；其他片段见下表 |
-| Bash / Edit 标题 | 普通文案 `DIM`；状态提示保留状态色 | 动词 `FG` + bold；其他片段见下表 |
-| 运行中标题 | `running` 为 `RUNNING`，其余普通文案 `DIM`；展开组头除外 | 现有波纹仅作用于该标题行，失败片段始终保留 `FAILED` |
+| 展开的单条或组内 Read / List / Search / Write | 动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围 / 条目数 / 匹配数 `DIM` | 相同颜色，另加选择高亮 |
+| 折叠的组内只读成员 / 折叠的单条 Read·List·Search | 普通文案 `DIM`；状态提示保留状态色 | 开合符与动词 `FG` + bold；其他片段见下表 |
+| 展开的单条或组内 Bash / Edit | 动词 `FG`，路径 `TOOL_PATH`，Edit `+N` / `-M` 为 `DIFF_INSERT` / `DIFF_DELETE`，辅助片段 `DIM`；`failed` 保留 `FAILED` | 相同颜色，另加选择高亮 |
+| 折叠的 Bash / Edit | 普通文案 `DIM`；状态提示保留状态色 | 动词 `FG` + bold；其他片段见下表 |
+| 展开的运行中标题 | `running` 为 `RUNNING`；其余按展开亮度（展开组头与展开工具卡保持语义色，不整行 `DIM`；Thought 仍为 `DIM`） | 现有波纹仅作用于该标题行，失败片段始终保留 `FAILED` |
+| 折叠的运行中标题 | `running` 为 `RUNNING`，其余普通文案 `DIM` | 现有波纹仅作用于该标题行，失败片段始终保留 `FAILED` |
 
-标题语义色使用现有 theme token；未选中时普通片段为 `DIM`，运行 / 失败片段保留下表状态色：
+标题语义色使用现有 theme token。展开且未选中的工具卡与展开组头保持下表语义色；折叠且未选中时普通片段为 `DIM`。运行 / 失败片段始终保留状态色：
 
 | 片段 | token |
 | --- | --- |
@@ -373,7 +378,7 @@ display_entries：扫描混合活动 run
 | `running` / ` · N running` / 窄屏 `~` | `RUNNING`（不依赖选中） |
 | Edit `+N` / `-M` | `DIFF_INSERT` / `DIFF_DELETE` |
 
-绘制时必须能区分标题的交互目标、是否选中、是否为展开组头以及状态片段。`compose_style` 的输入或调用层需提供这些信息：先保留运行 / 失败 role，再处理展开组头常亮和选中语义色，最后将未选中普通标题片段设为 `DIM`。选中样式在绘制阶段应用，不依赖工具输出变化，也不改变正文语义色。Thought 成员与单卡保持 `◆`，选中时高亮标题；Left / Right 行为与其他成员一致。
+绘制时必须能区分标题的交互目标、是否选中、是否为展开组头或展开工具卡以及状态片段。`compose_style` 的输入或调用层需提供这些信息：先保留运行 / 失败 role，再处理展开组头、展开工具卡常亮和选中语义色，最后将仍未点亮的普通标题片段设为 `DIM`。选中样式在绘制阶段应用，不依赖工具输出变化，也不改变正文语义色。Thought 成员与单卡保持 `◆`，选中时高亮标题；Left / Right 行为与其他成员一致。
 
 ## 与单文件 Read 3a 的边界
 
@@ -382,7 +387,7 @@ display_entries：扫描混合活动 run
 | 折叠未选中 | `◆ Read  basename (range)` | 组折叠时不可见；组展开未选中时 `◆ Read  basename  (range)` |
 | 折叠选中 | `› Read  basename (range)` | `› Read  basename  (range)` |
 | 展开选中 | `⌄ Read  {workspace path} (range)`，body 只有代码 | 成员头 `⌄ Read  …`，body 只有代码 |
-| 左轨 | 无 | 无 |
+| 左轨 | 展开有，折叠无 | 展开有，折叠无 |
 | gutter | `{:>w$}  `（数字 + 两空格） | 相同 |
 | 不成组 | 始终 | 仅当 run 工具数 ≥ 2 |
 
@@ -391,7 +396,7 @@ display_entries：扫描混合活动 run
 实现时至少覆盖以下场景；动态场景必须按事件顺序构建，不能只断言最终静态截图。
 
 1. Read→Grep→List 折叠为 `› Read 1 file, Searched 1 pattern, Listed 1 dir`；List→Grep→Read 则按该首次顺序分桶；同类累加调用次数，不对路径 / pattern 去重。
-2. 单条 Read / List / Search 不成组；只读符号依选中和折叠状态变化，单 Read 无左轨，Read gutter 不含 `│`。
+2. 单条 Read / List / Search 不成组；只读符号依选中和折叠状态变化。单条和组内展开的 Read 都有左轨，折叠无轨；活动组头无左轨。Read 行号 gutter 不含 `│`。
 3. `Read, Read, Bash, Read` 得到一组 + Bash + 单 Read；Edit、Worked、System 同样打断，System 错误消息不被组隐藏。
 4. 两 Read 之间、之前和之后的已完成 Thought 按原顺序归组，不计工具门槛或组头桶；Thought-only 和 Read+Thought 不成组。展开 Thought 的符号仍为 `◆`。
 5. live Thought 打断 run；用户展开 live Thought 后使其完成并归组，正文与焦点保持可见，不改写 `collapsed`。
@@ -409,20 +414,20 @@ display_entries：扫描混合活动 run
 17. 工具只变 status / collapsed，Thought 只变 duration / live / text / collapsed，均刷新对应布局或标题；布局变化后的旧文字选择不可用于复制。
 18. 纯焦点切换恢复路径 `TOOL_PATH`、Search pattern `WRITING`、Edit +/- 语义色；未选中普通标题为 `DIM`，失败 / 运行片段始终有状态色，正文不随标题变灰。
 19. 运行桶使用现在时并有 ` · R running`，失败计数使用 ` · F failed`；两状态共存时均可见，未选中和展开组头都保留状态色。
-20. 宽度 80、20、5、4、2、1、0 以及中文 / emoji 路径时标题不超显示列宽、不折行、不切坏字符；最后一个桶运行且存在失败时，窄屏优先保留状态。宽度 5 为 `› !~`，2 为 `!~`，1 为 `!`。
+20. 宽度 80、20、5、4、2、1、0 以及中文 / emoji 路径时组头标题不超显示列宽、不折行、不切坏字符；最后一个桶运行且存在失败时，窄屏优先保留状态。宽度 5 为 `› !~`，2 为 `!~`，1 为 `!`。展开的 Search 和成员 Read 标题可换行，复制时保留完整 pattern / 路径。
 21. 同一份超过当前 16 行限制的 Search 结果在单卡和组内展开显示同样的完整已有结果；结构化 `truncated` 和 Generic 输出截断标记均保留，不重新请求工具。
 22. 复制可见组头 / 成员头不含开合符或 `◆`；Read 代码复制不含 gutter；正文跨成员边界保持正确换行。窄屏复制只包含可见文本。
 23. 首次创建 Edit / Write / Bash 时默认展开；Read / List / Search / Thought 正文及普通活动组默认折叠。历史重建无已有 UI 状态时同样遵循默认表。
 24. 手动收起 Bash / Edit 后收到输出、完成或失败事件仍保持折叠；Edit 展开时失败 / 取消 / 权限拒绝也不得自动收起，保留失败提示和未执行的预览；手动展开 Read 后更新结果仍保持展开。组状态迁移保留正在查看的成员，不重新套用默认值。
-25. Bash 默认展开的大输出仍受现有显示长度和输出预算限制，并保留截断提示；无输出时不生成占位正文。
+25. Bash 默认展开的大输出仍受现有显示长度和输出预算限制，并保留截断提示；无输出时不生成占位正文。Run 的任务 ID 与截断提示保持在已有输出之后，裁剪中段时也不提前到输出前。
 
 ## 验收标准
 
 1. 无状态异常且宽度足够时，折叠混合组使用首次出现顺序的分桶标签，例如 `› Listed 1 dir, Searched 7 patterns, Read 14 files`。
-2. 默认折叠成员展开后的视觉为亮组头 + 同列成员标题，无左轨，Thought 顺序不变；已有展开正文恢复，多个成员可同时打开。
+2. 组展开且成员仍折叠时，视觉为亮组头 + 同列成员标题，无左轨，Thought 顺序不变。成员再展开后，该工具使用与单卡相同的亮标题和左轨。已有展开正文恢复，多个成员可同时打开。
 3. 键盘和鼠标都能独立操作组头 / 成员，数字 id 重合不串动作；导航、命中、焦点高亮和滚动锚点使用一致目标身份。
 4. 单卡升格、追加、合组、拆组和会话替换满足迁移表，不覆盖用户成员状态；缓存能感知纯组状态变化。
-5. 单文件 Read 3a 的路径头、正文 gutter、无左轨规则保留；单条和组内 Search 的展开内容一致，工具截断提示保留。
+5. 单文件 Read 3a 的路径头和正文 gutter 保留。单条和组内展开的工具都有左轨，标题保持亮，折叠未选中为 `DIM` 且无轨。组头和 Thought 无左轨，Thought 标题保持 `DIM`。Search 命中行号后空两格，与 Read / Edit 一致。单条和组内 Search 的展开内容一致，工具截断提示保留。
 6. 未选中普通标题弱化，但运行 / 失败仍可辨认；窄屏按预算保留状态，展开正文保留语义色。
 7. 现有 Bash / Edit 内容渲染、文字复制和非组工具行为保持；被本 spec 明确调整的标题色、选择目标与导航测试按新契约更新，其余相关测试仍通过。
 8. 默认开合符合默认表：Edit / Write / Bash 展开，其余列出的只读条目、Thought 正文和普通组折叠；后续更新不覆盖用户操作，动态成组保留正在查看的内容，Bash 输出限制保持。

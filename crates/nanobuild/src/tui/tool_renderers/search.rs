@@ -13,9 +13,9 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
 }
 
 fn render_display(display: &SearchDisplay) -> Vec<ToolLogicalLine> {
-    let mut lines = vec![details_line(display)];
+    let mut lines = Vec::new();
     let width = gutter_width(display);
-    let hanging = width + 1;
+    let hanging = width + CONTENT_GAP.len();
     for (index, group) in display.groups.iter().enumerate() {
         if index > 0 {
             lines.push(group_separator());
@@ -31,19 +31,6 @@ fn render_display(display: &SearchDisplay) -> Vec<ToolLogicalLine> {
     lines
 }
 
-fn details_line(display: &SearchDisplay) -> ToolLogicalLine {
-    ToolLogicalLine {
-        spans: vec![
-            styled(&display.pattern, SpanRole::ToolAuxiliary),
-            plain("  "),
-            styled(&display.scope, SpanRole::ToolPath),
-        ],
-        joiner: SelectionJoiner::Boundary,
-        auxiliary: false,
-        hanging_indent: 0,
-    }
-}
-
 fn path_line(path: &str) -> ToolLogicalLine {
     ToolLogicalLine {
         spans: vec![styled(path, SpanRole::ToolPath)],
@@ -54,7 +41,7 @@ fn path_line(path: &str) -> ToolLogicalLine {
 }
 
 fn hit_line(line: &SearchLine, width: usize, hanging: usize) -> ToolLogicalLine {
-    let mut spans = vec![gutter_span(line.line_number, width), plain(" ")];
+    let mut spans = vec![gutter_span(line.line_number, width), plain(CONTENT_GAP)];
     if line.kind == SearchLineKind::Match {
         spans.extend(emphasize_matches(&line.text, &line.matched_ranges));
     } else {
@@ -112,6 +99,8 @@ fn marker_line(text: &str) -> ToolLogicalLine {
         hanging_indent: 0,
     }
 }
+
+const CONTENT_GAP: &str = "  ";
 
 fn gutter_width(display: &SearchDisplay) -> usize {
     display
@@ -289,6 +278,14 @@ mod tests {
                 .iter()
                 .any(|span| span.text.contains("context") && span.style.role != SpanRole::ToolMatch)
         }));
+        assert!(
+            lines.iter().any(|line| {
+                line.spans
+                    .windows(2)
+                    .any(|pair| pair[0].style.role == SpanRole::ToolNumber && pair[1].text == "  ")
+            }),
+            "search hits keep two spaces after the line number, like Read and Edit"
+        );
     }
 
     #[test]

@@ -343,7 +343,10 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ("→", "insert highlighted @ mention"),
         ("↑/↓", "move overlay or cursor"),
         ("PageUp/PageDown", "page overlay or transcript"),
-        ("Ctrl+C", "cancel turn"),
+        (
+            "Ctrl+C",
+            "stop a running turn; put the queue back in the input",
+        ),
         ("Ctrl+D", "exit when input is empty"),
         ("Ctrl+R", "resume session"),
         ("Ctrl+Z", "undo"),
@@ -718,6 +721,15 @@ mod tests {
             tab.detail.contains('@') || tab.detail.to_ascii_lowercase().contains("mention"),
             "Tab must mention @ complete: {}",
             tab.detail
+        );
+        let ctrl_c = rows
+            .iter()
+            .find(|row| row.label == "Ctrl+C")
+            .expect("Ctrl+C help row");
+        assert_eq!(
+            ctrl_c.detail, "stop a running turn; put the queue back in the input",
+            "Ctrl+C restores the queue instead of only cancelling: {}",
+            ctrl_c.detail
         );
         let shift_tab = rows
             .iter()
