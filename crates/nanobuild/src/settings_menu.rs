@@ -1,0 +1,182 @@
+use crate::tui::cycle_permission_mode;
+use crate::{FollowUpBehavior, RunEditCards, ThemePreference};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingId {
+    Permission,
+    FollowUp,
+    StartupModel,
+    Threshold,
+    RunEdit,
+    Theme,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub permission_bypass: bool,
+    pub permission_accept_edits: bool,
+    pub follow_up: FollowUpBehavior,
+    pub startup_model: String,
+    pub startup_choices: Vec<String>,
+    pub threshold: u8,
+    pub run_edit: RunEditCards,
+    pub theme: ThemePreference,
+}
+
+pub fn rows() -> &'static [(&'static str, SettingId)] {
+    &[
+        ("Permission mode", SettingId::Permission),
+        ("Follow-up behavior", SettingId::FollowUp),
+        ("Startup model", SettingId::StartupModel),
+        ("Auto-compact threshold", SettingId::Threshold),
+        ("Run and Edit cards", SettingId::RunEdit),
+        ("Theme", SettingId::Theme),
+    ]
+}
+
+pub fn group_of(id: SettingId) -> &'static str {
+    match id {
+        SettingId::Permission | SettingId::FollowUp => "Agent",
+        SettingId::StartupModel => "Models",
+        SettingId::Threshold => "Compaction",
+        SettingId::RunEdit | SettingId::Theme => "Appearance",
+    }
+}
+
+pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
+    let mut next = snapshot.clone();
+    match id {
+        SettingId::Permission => {
+            let (bypass, accept_edits) =
+                cycle_permission_mode(snapshot.permission_bypass, snapshot.permission_accept_edits);
+            next.permission_bypass = bypass;
+            next.permission_accept_edits = accept_edits;
+        }
+        SettingId::FollowUp => {
+            next.follow_up = match snapshot.follow_up {
+                FollowUpBehavior::Queue => FollowUpBehavior::Steer,
+                FollowUpBehavior::Steer => FollowUpBehavior::Queue,
+            };
+        }
+        SettingId::StartupModel => {
+            // Absent or empty choices stay put. `startup_choices` inserts; `cycle` does not.
+            if let Some(index) = snapshot
+                .startup_choices
+                .iter()
+                .position(|choice| choice == &snapshot.startup_model)
+            {
+                let next_index = (index + 1) % snapshot.startup_choices.len();
+                next.startup_model = snapshot.startup_choices[next_index].clone();
+            }
+        }
+        SettingId::Threshold => {
+            next.threshold = next_threshold(snapshot.threshold);
+        }
+        SettingId::RunEdit => {
+            next.run_edit = match snapshot.run_edit {
+                RunEditCards::Expanded => RunEditCards::Collapsed,
+                RunEditCards::Collapsed => RunEditCards::Expanded,
+            };
+        }
+        SettingId::Theme => {
+            next.theme = match snapshot.theme {
+                ThemePreference::Oscura => ThemePreference::Terminal,
+                ThemePreference::Terminal => ThemePreference::Oscura,
+            };
+        }
+    }
+    next
+}
+
+pub fn next_threshold(current: u8) -> u8 {
+    const STEPS: [u8; 5] = [70, 80, 85, 90, 95];
+    for step in STEPS {
+        if step > current {
+            return step;
+        }
+    }
+    70
+}
+
+pub fn startup_choices(file_model: &str, catalog_ids: &[String]) -> Vec<String> {
+    if catalog_ids.iter().any(|id| id == file_model) {
+        catalog_ids.to_vec()
+    } else {
+        let mut choices = Vec::with_capacity(catalog_ids.len() + 1);
+        choices.push(file_model.to_string());
+        choices.extend_from_slice(catalog_ids);
+        choices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_modal_lists_six_rows_in_group_order() {
+        let rows = rows();
+        assert_eq!(
+            rows.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            vec![
+                "Permission mode",
+                "Follow-up behavior",
+                "Startup model",
+                "Auto-compact threshold",
+                "Run and Edit cards",
+                "Theme",
+            ]
+        );
+        assert_eq!(group_of(SettingId::Permission), "Agent");
+        assert_eq!(group_of(SettingId::FollowUp), "Agent");
+        assert_eq!(group_of(SettingId::StartupModel), "Models");
+        assert_eq!(group_of(SettingId::Threshold), "Compaction");
+        assert_eq!(group_of(SettingId::RunEdit), "Appearance");
+        assert_eq!(group_of(SettingId::Theme), "Appearance");
+    }
+
+    #[test]
+    fn settings_cycles_each_row() {
+        let mut snap = SettingsSnapshot {
+            permission_bypass: false,
+            permission_accept_edits: false,
+            follow_up: FollowUpBehavior::Queue,
+            startup_model: "grok-4".into(),
+            startup_choices: vec!["grok-4".into(), "grok-3".into()],
+            threshold: 85,
+            run_edit: RunEditCards::Expanded,
+            theme: ThemePreference::Oscura,
+        };
+        snap = cycle(&snap, SettingId::Permission);
+        assert!(snap.permission_accept_edits && !snap.permission_bypass);
+        snap = cycle(&snap, SettingId::Permission);
+        assert!(snap.permission_bypass && !snap.permission_accept_edits);
+        snap = cycle(&snap, SettingId::Permission);
+        assert!(!snap.permission_bypass && !snap.permission_accept_edits);
+
+        snap = cycle(&snap, SettingId::FollowUp);
+        assert_eq!(snap.follow_up, FollowUpBehavior::Steer);
+        snap = cycle(&snap, SettingId::StartupModel);
+        assert_eq!(snap.startup_model, "grok-3");
+        snap = cycle(&snap, SettingId::Threshold);
+        assert_eq!(snap.threshold, 90);
+        snap = cycle(&snap, SettingId::RunEdit);
+        assert_eq!(snap.run_edit, RunEditCards::Collapsed);
+        snap = cycle(&snap, SettingId::Theme);
+        assert_eq!(snap.theme, ThemePreference::Terminal);
+    }
+
+    #[test]
+    fn settings_threshold_outside_steps_jumps_forward() {
+        assert_eq!(next_threshold(73), 80);
+        assert_eq!(next_threshold(95), 70);
+        assert_eq!(next_threshold(96), 70);
+        assert_eq!(next_threshold(85), 90);
+    }
+
+    #[test]
+    fn settings_startup_choices_keep_unknown_file_model_first() {
+        let choices = startup_choices("custom", &["grok-4".into(), "grok-3".into()]);
+        assert_eq!(choices, vec!["custom", "grok-4", "grok-3"]);
+    }
+}

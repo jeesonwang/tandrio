@@ -10,6 +10,7 @@ mod permission_ui;
 mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
+mod settings_menu;
 mod tui;
 mod ui;
 
