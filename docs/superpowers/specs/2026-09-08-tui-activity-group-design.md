@@ -5,7 +5,7 @@
 
 范围：nanobuild TUI 中连续只读工具调用（Read / List / Search）的分组、折叠组头、两级展开与选择。  
 参考：Grok Build `xai-grok-pager` 的 `verb_group.rs`、`VerbGroupKind`、展开组截图（组头 `⌄` + muted 成员一行）。  
-扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态 `DIM` 左轨，标题保持亮，折叠才变暗。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。左轨，以及展开标题里的范围、条目数、匹配数，仍是 `DIM`。Thought 标题保持 `DIM`。
+扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态 `DIM` 左轨，标题保持亮，折叠才变暗。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。左轨，以及展开标题里的范围、条目数、匹配数，仍是 `DIM`。Thought 标题保持 `DIM`。`write_file` 默认折叠，只显示标题；`search_replace` 与 `bash` 仍默认展开。
 取代：`scrollback.rs` 里「仅连续同名 `read_file` / `list_dir` 且 `ToolStatus::Ok` 才合成 `*_group`」的分组规则。
 
 ## 背景
@@ -58,7 +58,8 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 
 | 类型 | 工具名 / 对象 | 默认状态 |
 | --- | --- | --- |
-| Edit / Write | `search_replace` / `write_file` | 展开（`collapsed = false`），直接展示已有修改内容 |
+| Edit | `search_replace` | 展开（`collapsed = false`），直接展示已有 diff |
+| Write | `write_file` | 折叠（`collapsed = true`），仅显示标题 |
 | Bash | `bash` | 展开（`collapsed = false`），展示命令和已有输出 |
 | Read / List / Search | `read_file` / `list_dir` / `grep` | 折叠（`collapsed = true`），仅显示标题 |
 | Activity Group | 连续只读活动组 | 折叠（`group_expanded = false`），仅显示汇总及运行 / 失败状态 |
@@ -68,7 +69,7 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 
 组默认折叠不覆盖动态迁移：用户已展开并正在查看的 Read 被吸入新组时，新组保持展开，保留正文、焦点和锚点。其他需要保持可见的成员及合组场景统一按“动态分组与状态迁移”处理；普通新组仍默认折叠。
 
-Bash 默认展开不等于无限展示输出：保留现有输出预算、显示长度限制和截断提示；尚无输出时显示已有命令 / 状态，不生成占位正文。Edit / Write 展示已有 renderer 提供的内容，不因默认展开而生成或请求额外数据。
+Bash 默认展开不等于无限展示输出：保留现有输出预算、显示长度限制和截断提示；尚无输出时显示已有命令 / 状态，不生成占位正文。Edit 默认展开，Write 默认折叠。两者展示已有 renderer 提供的内容，不因开合而生成或请求额外数据。
 
 ### 折叠
 
@@ -417,7 +418,7 @@ display_entries：扫描混合活动 run
 20. 宽度 80、20、5、4、2、1、0 以及中文 / emoji 路径时组头标题不超显示列宽、不折行、不切坏字符；最后一个桶运行且存在失败时，窄屏优先保留状态。宽度 5 为 `› !~`，2 为 `!~`，1 为 `!`。展开的 Search 和成员 Read 标题可换行，复制时保留完整 pattern / 路径。
 21. 同一份超过当前 16 行限制的 Search 结果在单卡和组内展开显示同样的完整已有结果；结构化 `truncated` 和 Generic 输出截断标记均保留，不重新请求工具。
 22. 复制可见组头 / 成员头不含开合符或 `◆`；Read 代码复制不含 gutter；正文跨成员边界保持正确换行。窄屏复制只包含可见文本。
-23. 首次创建 Edit / Write / Bash 时默认展开；Read / List / Search / Thought 正文及普通活动组默认折叠。历史重建无已有 UI 状态时同样遵循默认表。
+23. 首次创建 Edit / Bash 时默认展开；Write / Read / List / Search / Thought 正文及普通活动组默认折叠。历史重建无已有 UI 状态时同样遵循默认表。
 24. 手动收起 Bash / Edit 后收到输出、完成或失败事件仍保持折叠；Edit 展开时失败 / 取消 / 权限拒绝也不得自动收起，保留失败提示和未执行的预览；手动展开 Read 后更新结果仍保持展开。组状态迁移保留正在查看的成员，不重新套用默认值。
 25. Bash 默认展开的大输出仍受现有显示长度和输出预算限制，并保留截断提示；无输出时不生成占位正文。Run 的任务 ID 与截断提示保持在已有输出之后，裁剪中段时也不提前到输出前。
 
@@ -430,4 +431,4 @@ display_entries：扫描混合活动 run
 5. 单文件 Read 3a 的路径头和正文 gutter 保留。单条和组内展开的工具都有左轨，标题保持亮，折叠未选中为 `MUTED` 且无轨。组头和 Thought 无左轨，Thought 标题保持 `DIM`。Search 命中行号后空两格，与 Read / Edit 一致。单条和组内 Search 的展开内容一致，工具截断提示保留。
 6. 未选中普通标题弱化，但运行 / 失败仍可辨认；窄屏按预算保留状态，展开正文保留语义色。
 7. 现有 Bash / Edit 内容渲染、文字复制和非组工具行为保持；被本 spec 明确调整的标题色、选择目标与导航测试按新契约更新，其余相关测试仍通过。
-8. 默认开合符合默认表：Edit / Write / Bash 展开，其余列出的只读条目、Thought 正文和普通组折叠；后续更新不覆盖用户操作，动态成组保留正在查看的内容，Bash 输出限制保持。
+8. 默认开合符合默认表：Edit / Bash 展开，Write 与其余列出的只读条目、Thought 正文和普通组折叠；后续更新不覆盖用户操作，动态成组保留正在查看的内容，Bash 输出限制保持。

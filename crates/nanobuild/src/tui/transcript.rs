@@ -1318,6 +1318,7 @@ fn readonly_tool(name: &str) -> bool {
 
 fn default_collapsed(name: &str, display: &Option<ToolDisplayData>) -> bool {
     readonly_tool(name)
+        || name == "write_file"
         || matches!(
             display,
             Some(ToolDisplayData::Mcp(_)) | Some(ToolDisplayData::Skill(_))
@@ -3439,7 +3440,7 @@ mod tests {
     fn activity_defaults_cover_live_tools() {
         for (name, expected) in [
             ("bash", false),
-            ("write_file", false),
+            ("write_file", true),
             ("search_replace", false),
             ("read_file", true),
             ("list_dir", true),
@@ -3467,7 +3468,7 @@ mod tests {
     fn activity_defaults_cover_replayed_tools() {
         for (name, expected) in [
             ("bash", false),
-            ("write_file", false),
+            ("write_file", true),
             ("search_replace", false),
             ("read_file", true),
             ("list_dir", true),

@@ -12705,16 +12705,16 @@ mod tests {
             preview_truncated: false,
             display: None,
         });
-        write.draw().expect("draw expanded write");
-        let y = find_row(&write, "a.rs").expect("expanded write");
-        assert_eq!(fg_of_text(&write, y, "Write"), rgb(FG));
-        assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(TOOL_PATH));
-        let id = write.transcript.interactive_ids()[0];
-        write.transcript.set_collapsed(id, true);
         write.draw().expect("draw collapsed write");
         let y = find_row(&write, "a.rs").expect("collapsed write");
         assert_eq!(fg_of_text(&write, y, "Write"), rgb(MUTED));
         assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(MUTED));
+        let id = write.transcript.interactive_ids()[0];
+        write.transcript.set_collapsed(id, false);
+        write.draw().expect("draw expanded write");
+        let y = find_row(&write, "a.rs").expect("expanded write");
+        assert_eq!(fg_of_text(&write, y, "Write"), rgb(FG));
+        assert_eq!(fg_of_text(&write, y, "a.rs"), rgb(TOOL_PATH));
     }
 
     #[test]
