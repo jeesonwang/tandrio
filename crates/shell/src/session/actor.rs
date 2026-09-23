@@ -1546,6 +1546,11 @@ impl SessionActor {
                     | Some(SessionCommand::SetModel { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
+                    Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
+                        self.turn_ctx
+                            .sampler
+                            .set_auto_compact_threshold_percent(percent);
+                    }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
@@ -1834,6 +1839,11 @@ impl SessionActor {
                     respond_to,
                 }) => {
                     self.apply_set_model(model, context_window, max_completion_tokens, respond_to);
+                }
+                Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
+                    self.turn_ctx
+                        .sampler
+                        .set_auto_compact_threshold_percent(percent);
                 }
                 Some(SessionCommand::SkillsReloadCompleted {
                     operation_id,

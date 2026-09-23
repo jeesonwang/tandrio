@@ -202,6 +202,9 @@ pub enum SessionCommand {
         max_completion_tokens: Option<u32>,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SetAutoCompactThreshold {
+        percent: u8,
+    },
     SkillsReloadCompleted {
         operation_id: String,
         epoch: u64,

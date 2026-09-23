@@ -212,6 +212,10 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
+    pub fn set_auto_compact_threshold(&self, percent: u8) {
+        self.send(SessionCommand::SetAutoCompactThreshold { percent });
+    }
+
     pub fn extension_snapshot(&self) -> ExtensionSnapshot {
         self.extensions.snapshot()
     }

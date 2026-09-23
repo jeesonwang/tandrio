@@ -179,6 +179,10 @@ impl SamplerHandle {
     pub fn auto_compact_threshold_percent(&self) -> u8 {
         self.runtime_config().auto_compact_threshold_percent
     }
+
+    pub fn set_auto_compact_threshold_percent(&self, percent: u8) {
+        lock_runtime(&self.runtime).auto_compact_threshold_percent = percent;
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +249,18 @@ mod tests {
             handle.auto_compact_threshold_percent(),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT
         );
+    }
+
+    #[tokio::test]
+    async fn set_auto_compact_threshold_updates_runtime() {
+        let config = sampler_config(ProviderScope::new(
+            ApiBackend::Responses,
+            "provider",
+            "expected-model",
+        ));
+        let handle = SamplerHandle::spawn(config);
+        assert_eq!(handle.auto_compact_threshold_percent(), 85);
+        handle.set_auto_compact_threshold_percent(90);
+        assert_eq!(handle.auto_compact_threshold_percent(), 90);
     }
 }
