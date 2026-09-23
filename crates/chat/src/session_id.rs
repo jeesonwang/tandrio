@@ -48,7 +48,7 @@ pub fn latest_session_path(dir: &Path) -> io::Result<Option<PathBuf>> {
         .find(|path| crate::session_preview::first_user_preview(path).is_some()))
 }
 
-/// Human relative time for session picker rows. Buckets match Grok Build.
+/// Human relative time for session picker rows.
 pub fn format_time_ago(modified: SystemTime, now: SystemTime) -> String {
     let Ok(elapsed) = now.duration_since(modified) else {
         return "just now".into();

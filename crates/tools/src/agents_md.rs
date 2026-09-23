@@ -1,9 +1,4 @@
 //! Runtime discovery of directory-level `AGENTS.md` files.
-//!
-//! Aligns with Grok Build's `AgentsMdTracker`: walk from an accessed path up
-//! to the git root, report newly found `AGENTS.md` paths once, skip gitignored
-//! files, and no-op when there is no git root. First version recognizes only
-//! the filename `AGENTS.md`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

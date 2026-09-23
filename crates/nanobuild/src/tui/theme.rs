@@ -15,7 +15,7 @@ pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);
 pub const DIM: (u8, u8, u8) = (0x6A, 0x6A, 0x6A);
 
 /// Expanded tool rails and message selection borders.
-/// Grok Oscura Midnight `selection_border` `#343048`.
+/// Oscura Midnight `selection_border` `#343048`.
 pub const FRAME: (u8, u8, u8) = (0x34, 0x30, 0x48);
 
 /// Collapsed unselected tool titles. Grok Oscura Midnight `gray` `#81868F`.

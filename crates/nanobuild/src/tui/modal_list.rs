@@ -180,7 +180,7 @@ pub fn move_selection(state: &mut ModalListState, rows: &[VisibleRow], delta: i3
     state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
 }
 
-/// Grok-style edge nav between the search bar and the list.
+/// Edge nav between the search bar and the list.
 ///
 /// - Up from the first row (or an empty list) focuses search.
 /// - Down from search lands on the first leaf (or row 0).
