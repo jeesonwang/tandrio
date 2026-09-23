@@ -1,7 +1,7 @@
 # nanobuild MCP 与 Skill 功能规格
 
 日期：2026-09-08  
-修订：2026-09-09，补齐展示、事件、异步操作与回放契约。同日注明 stdio 为换行分隔 JSON-RPC；锁定会话级 MCP 初始化、以及无模型可调用 Skill 时不注册 `load_skill`。同日再锁定：Initialize mailbox 屏障、dirty refresh 由已登记 turn 启动、origin 指纹脱敏、stdio 8 MiB 包装。2026-09-14，S2 名字改为加载时规范化，见 [2026-09-14-skill-name-normalize-design.md](./2026-09-14-skill-name-normalize-design.md)。  
+修订：2026-09-09，补齐展示、事件、异步操作与回放契约。同日注明 stdio 为换行分隔 JSON-RPC；锁定会话级 MCP 初始化、以及无模型可调用 Skill 时不注册 `load_skill`。同日再锁定：Initialize mailbox 屏障、dirty refresh 由已登记 turn 启动、origin 指纹脱敏、stdio 8 MiB 包装。2026-09-14，S2 名字改为加载时规范化，见 [2026-09-14-skill-name-normalize-design.md](./2026-09-14-skill-name-normalize-design.md)。2026-09-23，内置工具增加 `todo_write` 后，A1 的计数为 9，见 [2026-09-23-todo-write-design.md](./2026-09-23-todo-write-design.md)。  
 状态：首期已实现（2026-09-09 自动化验收）。手动 TUI 与真实 MCP 登录未验证。Skill 名规范化待实现。  
 实施计划：[2026-09-08-mcp-skills.md](../plans/2026-09-08-mcp-skills.md)
 
@@ -296,7 +296,7 @@ reconnect/reload 立即返回 operation_id 加 completion 接收端；用户 Ski
 
 | ID | 验收情境 | 对应任务 |
 | --- | --- | --- |
-| A1 | 无配置启动无额外进程/请求；无模型可调用 Skill 时仍为 8 个内置工具；旧 config/会话兼容 | T1、T6、T8、T10、T11 |
+| A1 | 无配置启动无额外进程/请求；无模型可调用 Skill 时为 9 个内置工具（含 `todo_write`，不含按需的 `load_skill`）；旧 config/会话兼容 | T1、T6、T8、T10、T11 |
 | A2 | 两个 stdio 同名原始工具互不串路由；非法/过长名与内置碰撞不覆盖 | T1、T3 |
 | A3 | HTTP 带显式 token 成功，401 显示 AuthRequired，模型 provider key 不外泄 | T4 |
 | A4 | 多页完整发现、重复游标/重名/超限可诊断，失败刷新不保留过时工具 | T3、T5 |
