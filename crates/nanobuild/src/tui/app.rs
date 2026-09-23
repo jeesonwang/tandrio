@@ -53,6 +53,7 @@ use super::overlays::{
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
+use super::todo_list::{render_todo_list, todo_list_rows};
 use super::turn_status::TurnStatus;
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
@@ -218,12 +219,14 @@ pub struct TuiView {
     animation_tick: u64,
     last_animation_frame: Instant,
     pub(crate) turn_status: TurnStatus,
+    pub(crate) todos: Vec<tools::TodoItem>,
     scrollback: ScrollbackCache,
     header_hits: Vec<(InteractionTarget, Rect)>,
     body_hits: Vec<(InteractionTarget, Rect)>,
     transcript_area: Rect,
     input_area: Rect,
     queue_list_area: Rect,
+    todo_list_area: Rect,
     row_hits: Vec<(usize, Rect)>,
     confirmation_area: Rect,
     cue_area: Rect,
@@ -336,12 +339,14 @@ impl TuiView {
             animation_tick: 0,
             last_animation_frame: Instant::now(),
             turn_status: TurnStatus::default(),
+            todos: Vec::new(),
             scrollback: ScrollbackCache::new(),
             header_hits: Vec::new(),
             body_hits: Vec::new(),
             transcript_area: Rect::new(0, 1, width.max(1), height.saturating_sub(5).max(1)),
             input_area: Rect::default(),
             queue_list_area: Rect::default(),
+            todo_list_area: Rect::default(),
             row_hits: Vec::new(),
             confirmation_area: Rect::default(),
             cue_area: Rect::default(),
@@ -1174,6 +1179,10 @@ impl TuiView {
                 self.modal_pointer_capture = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
+                let pos = Position::new(mouse.column, mouse.row);
+                if self.todo_list_area.height > 0 && self.todo_list_area.contains(pos) {
+                    return None;
+                }
                 if self.permission.is_some()
                     || self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some()
@@ -1184,7 +1193,6 @@ impl TuiView {
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
                 }
-                let pos = Position::new(mouse.column, mouse.row);
                 if self.overlays.queue_focused() && self.input_area.contains(pos) {
                     self.overlays.unfocus_queue();
                     self.focus = Focus::Input;
@@ -1505,6 +1513,11 @@ impl TuiView {
         self.draw_at(Instant::now())
     }
 
+    pub(crate) fn clear_todos(&mut self) {
+        self.todos.clear();
+        self.dirty = true;
+    }
+
     pub(crate) fn draw_if_dirty(&mut self) {
         if self.dirty {
             let _ = self.draw();
@@ -1613,6 +1626,7 @@ impl TuiView {
             cue: cue_active && !self.overlays.queue_painted(),
             toast: self.toast.is_some(),
             status: status_line.is_some(),
+            todo_list_rows: todo_list_rows(self.todos.as_slice()),
             queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
             input_content_rows: estimated.lines.len() as u16,
         });
@@ -1627,6 +1641,7 @@ impl TuiView {
         }
         self.input_area = screen.input;
         self.queue_list_area = screen.queue_list;
+        self.todo_list_area = screen.todo_list;
         let header = render_header(
             self.branch.as_deref(),
             &self.cwd_disp,
@@ -2166,6 +2181,11 @@ impl TuiView {
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
         let theme = self.theme;
+        let todo_lines = if screen.todo_list.height > 0 {
+            render_todo_list(&self.todos, screen.todo_list.width as usize)
+        } else {
+            Vec::new()
+        };
 
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -2219,6 +2239,10 @@ impl TuiView {
                         height: 1,
                     };
                     f.render_widget(Paragraph::new(status_line), status_row);
+                }
+                let todo_a = screen.todo_list;
+                if todo_a.height > 0 {
+                    f.render_widget(Paragraph::new(todo_lines), todo_a);
                 }
                 let queue_a = screen.queue_list;
                 if queue_a.height > 0 && !queue_list_lines.is_empty() {
@@ -3580,6 +3604,9 @@ impl SessionView for TuiView {
             self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;
         }
+        if let SessionEvent::TodosUpdated { items, .. } = event {
+            self.todos = items.clone();
+        }
         let now = Instant::now();
         if matches!(
             event,
@@ -3778,6 +3805,10 @@ impl SessionView for TuiView {
     fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
         self.auto_compact_threshold_percent = percent;
         self.dirty = true;
+    }
+
+    fn clear_todos(&mut self) {
+        TuiView::clear_todos(self);
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
@@ -20356,5 +20387,37 @@ Untracked files:
         v.handle_crossterm(key_code(KeyCode::Down));
         v.handle_crossterm(key_code(KeyCode::Down));
         assert_eq!(v.input.cursor(), 18);
+    }
+
+    #[test]
+    fn todo_list_paints_above_the_composer_and_ignores_clicks() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "a".into(),
+                content: "read registry".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: "- [pending] a: read registry\n".into(),
+        });
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "read registry"));
+        let y = (0..v.height)
+            .find(|y| buffer_row(&v, *y).contains("read registry"))
+            .unwrap();
+        v.handle_crossterm(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(v.focus, Focus::Input));
+        assert!(v.selection.is_none());
+        assert!(v.text_selection.is_none());
+        v.replace_items(&[]);
+        assert_eq!(v.todos.len(), 1);
+        v.clear_todos();
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "read registry"));
     }
 }

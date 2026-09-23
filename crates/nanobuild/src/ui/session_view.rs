@@ -43,6 +43,7 @@ pub trait SessionView: Send {
         let _ = percent;
     }
     fn replace_items(&mut self, items: &[ConversationItem]);
+    fn clear_todos(&mut self) {}
     fn reset_usage(&mut self);
     fn frame_interval(&self) -> Duration {
         Duration::from_millis(100)

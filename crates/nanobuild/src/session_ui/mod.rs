@@ -550,6 +550,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn apply_replaced_session_clears_todos_and_rewind_replace_keeps_them() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "a".into(),
+                content: "read".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: "- [pending] a: read\n".into(),
+        });
+        v.replace_items(&[]);
+        assert_eq!(v.todos.len(), 1);
+        apply_replaced_session_to_view(
+            &mut v,
+            &PromptQueueView::default(),
+            &[
+                ConversationItem::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "c1".into(),
+                        name: "todo_write".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ConversationItem::tool_result("c1", "UNIQUE_TODO_RESULT"),
+            ],
+        );
+        assert!(v.todos.is_empty(), "history must not refill the pane");
+    }
+
     fn overlay_esc() -> crossterm::event::Event {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))

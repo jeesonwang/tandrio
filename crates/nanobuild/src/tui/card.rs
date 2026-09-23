@@ -193,6 +193,7 @@ pub(crate) struct LayoutRequest {
     pub cue: bool,
     pub toast: bool,
     pub status: bool,
+    pub todo_list_rows: u16,
     pub queue_list_rows: u16,
     pub input_content_rows: u16,
 }
@@ -207,6 +208,7 @@ pub(crate) struct ScreenLayout {
     pub cue: Rect,
     pub toast: Rect,
     pub status: Rect,
+    pub todo_list: Rect,
     pub queue_list: Rect,
     pub input: Rect,
     pub footer: Rect,
@@ -222,6 +224,7 @@ impl ScreenLayout {
             .saturating_add(self.cue.height)
             .saturating_add(self.toast.height)
             .saturating_add(self.status.height)
+            .saturating_add(self.todo_list.height)
             .saturating_add(self.queue_list.height)
             .saturating_add(self.input.height)
             .saturating_add(self.footer.height);
@@ -765,7 +768,7 @@ fn useful_card_height(req: &LayoutRequest) -> u16 {
     }
 }
 
-fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 10]) -> ScreenLayout {
+fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11]) -> ScreenLayout {
     let vpad = if mode == LayoutMode::Normal {
         outer_vpad(height)
     } else {
@@ -790,13 +793,13 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 10])
         .iter()
         .fold(0u16, |acc, part| acc.saturating_add(*part));
     if total > pack_h {
-        parts = [0; 10];
+        parts = [0; 11];
     }
     let pad = outer_hpad(width);
     let inner_w = width.saturating_sub(pad.saturating_mul(2));
     let x = if inner_w == 0 { 0 } else { pad };
     let mut y = vpad;
-    let mut rects = [Rect::default(); 10];
+    let mut rects = [Rect::default(); 11];
     for (i, part) in parts.into_iter().enumerate() {
         let h = part.min(height.saturating_sub(y).saturating_sub(vpad));
         rects[i] = Rect::new(x, y, inner_w, h);
@@ -811,9 +814,10 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 10])
         cue: rects[4],
         toast: rects[5],
         status: rects[6],
-        queue_list: rects[7],
-        input: rects[8],
-        footer: rects[9],
+        todo_list: rects[7],
+        queue_list: rects[8],
+        input: rects[9],
+        footer: rects[10],
     }
 }
 
@@ -821,7 +825,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     let h = req.height;
     let w = req.width;
     if h == 0 {
-        return stack_screen(LayoutMode::Normal, w, h, [0; 10]);
+        return stack_screen(LayoutMode::Normal, w, h, [0; 11]);
     }
 
     let has_perm = req.permission;
@@ -840,6 +844,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
     let desired_input = req.input_content_rows.clamp(1, 6).saturating_add(2);
     let mut input = desired_input;
     let mut card = preferred_card;
+    let mut todo_list = req.todo_list_rows;
     let mut queue_list = req.queue_list_rows;
 
     let chrome = |header: u16,
@@ -848,6 +853,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
                   cue: u16,
                   toast: u16,
                   status: u16,
+                  todo_list: u16,
                   queue_list: u16,
                   input: u16,
                   footer: u16| {
@@ -857,6 +863,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             .saturating_add(cue)
             .saturating_add(toast)
             .saturating_add(status)
+            .saturating_add(todo_list)
             .saturating_add(queue_list)
             .saturating_add(input)
             .saturating_add(footer)
@@ -867,6 +874,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
                    cue: u16,
                    toast: u16,
                    status: u16,
+                   todo_list: u16,
                    queue_list: u16,
                    input: u16,
                    footer: u16| {
@@ -877,6 +885,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -891,6 +900,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
         cue,
         toast,
         status,
+        todo_list,
         queue_list,
         input,
         footer,
@@ -905,6 +915,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -919,6 +930,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -933,6 +945,22 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    while !fits_with_trans && todo_list > 0 {
+        todo_list -= 1;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -947,6 +975,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -961,6 +990,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -975,6 +1005,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -989,6 +1020,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -1003,6 +1035,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -1015,7 +1048,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             LayoutMode::PermissionTiny,
             w,
             h,
-            [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, 0],
+            [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, 0, 0],
         );
     }
 
@@ -1034,7 +1067,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             LayoutMode::SlashTiny,
             w,
             h,
-            [0, 0, card_h, confirmation, 0, 0, 0, 0, input, 0],
+            [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, input, 0],
         );
     }
 
@@ -1046,6 +1079,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -1068,6 +1102,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
         cue,
         toast,
         status,
+        todo_list,
         queue_list,
         input,
         footer,
@@ -1101,6 +1136,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
             cue,
             toast,
             status,
+            todo_list,
             queue_list,
             input,
             footer,
@@ -1138,6 +1174,7 @@ fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) 
         stacked.cue.height,
         stacked.toast.height,
         stacked.status.height,
+        stacked.todo_list.height,
         stacked.queue_list.height,
         stacked.input.height,
         stacked.footer.height,
@@ -1425,6 +1462,7 @@ mod tests {
             toast: false,
             status: false,
             queue_list_rows: 0,
+            todo_list_rows: 0,
             input_content_rows: 1,
         }
     }
@@ -1437,6 +1475,7 @@ mod tests {
             ("input", screen.input),
             ("footer", screen.footer),
             ("queue_list", screen.queue_list),
+            ("todo_list", screen.todo_list),
         ] {
             if rect.height == 0 {
                 continue;
@@ -1515,6 +1554,36 @@ mod tests {
             screen.status.bottom(),
             "Thinking/status must sit against ╭, not a spacer row"
         );
+    }
+
+    #[test]
+    fn allocate_screen_places_todo_list_between_status_and_queue() {
+        let mut r = req(80, 24);
+        r.status = true;
+        r.todo_list_rows = 2;
+        r.queue_list_rows = 3;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.todo_list.height, 2);
+        assert_eq!(screen.todo_list.y, screen.status.bottom());
+        assert_eq!(screen.queue_list.y, screen.todo_list.bottom());
+        assert_eq!(screen.input.y, screen.queue_list.bottom());
+    }
+
+    #[test]
+    fn allocate_screen_shrinks_todo_list_before_queue() {
+        // Height 10 has no vertical pad, so pack_h is 10. Header, status,
+        // footer, a 3-row composer, and 3 queue rows already use 9, plus the
+        // reserved transcript row. A 4-row todo band cannot fit, so it drops
+        // to 0 while the queue stays at 3. Height 12 still leaves room for
+        // 2 todo rows and does not prove the band yields first.
+        let mut r = req(80, 10);
+        r.status = true;
+        r.todo_list_rows = 4;
+        r.queue_list_rows = 3;
+        r.input_content_rows = 1;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.todo_list.height, 0);
+        assert_eq!(screen.queue_list.height, 3);
     }
 
     #[test]
