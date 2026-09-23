@@ -275,6 +275,9 @@ impl TranscriptModel {
             } => {
                 self.finish_thought(tick);
                 self.finish_assistant();
+                if name == "todo_write" {
+                    return;
+                }
                 self.tool_started(call_id, name, summary, display.clone());
             }
             SessionEvent::ToolFinished {
@@ -287,6 +290,9 @@ impl TranscriptModel {
                 display,
                 ..
             } => {
+                if name == "todo_write" {
+                    return;
+                }
                 self.finish_running(
                     call_id,
                     name,
@@ -321,6 +327,9 @@ impl TranscriptModel {
                 name,
                 text,
             } => {
+                if name == "todo_write" {
+                    return;
+                }
                 self.append_tool_output(call_id, name, text);
             }
             SessionEvent::PromptQueueState {
@@ -548,6 +557,9 @@ impl TranscriptModel {
                         });
                     }
                     for call in &assistant.tool_calls {
+                        if call.name == "todo_write" {
+                            continue;
+                        }
                         let status = match results.get(call.id.as_str()) {
                             None => ToolStatus::Failed,
                             Some(result) => tool_status_from_result(result),
@@ -5430,5 +5442,153 @@ mod tests {
             !none_header[0].contains(&clock),
             "None created_at must match today's layout with no extra clock token: {none_header:?}"
         );
+    }
+
+    #[test]
+    fn todo_write_does_not_insert_a_card_and_closes_live_assistant() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta { text: "hmm".into() },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                summary: "todos".into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        assert!(t
+            .entries()
+            .iter()
+            .all(|entry| !matches!(entry, TranscriptEntry::Tool { .. })));
+        assert!(matches!(
+            t.entries().last(),
+            Some(TranscriptEntry::Thought { live: false, .. })
+        ));
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "working".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                summary: "todos".into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        assert!(t
+            .entries()
+            .iter()
+            .all(|entry| !matches!(entry, TranscriptEntry::Tool { .. })));
+        assert!(matches!(
+            t.entries().last(),
+            Some(TranscriptEntry::Assistant { live: false, .. })
+        ));
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: "todos".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        assert!(t
+            .entries()
+            .iter()
+            .all(|entry| !matches!(entry, TranscriptEntry::Tool { .. })));
+    }
+
+    #[test]
+    fn todo_write_between_reads_leaves_them_adjacent() {
+        let mut t = TranscriptModel::default();
+        for (id, name) in [
+            ("r1", "read_file"),
+            ("c1", "todo_write"),
+            ("r2", "read_file"),
+        ] {
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: id.into(),
+                    name: name.into(),
+                    summary: name.into(),
+                    display: None,
+                },
+                now(),
+                tick(),
+            );
+            t.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: id.into(),
+                    name: name.into(),
+                    ok: true,
+                    outcome: InvocationOutcome::Succeeded,
+                    summary: name.into(),
+                    preview: String::new(),
+                    preview_truncated: false,
+                    display: None,
+                },
+                now(),
+                tick(),
+            );
+        }
+        let names: Vec<_> = t
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["read_file", "read_file"]);
+    }
+
+    #[test]
+    fn todo_write_replay_skips_the_card() {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "todo_write".into(),
+                    arguments: r#"{"todos":[]}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "No tasks currently tracked."),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"target_file":"a.rs"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c2", "fn main() {}"),
+        ]);
+        assert!(t.entries().iter().all(|entry| !matches!(
+            entry,
+            TranscriptEntry::Tool { name, .. } if name == "todo_write"
+        )));
+        assert!(t.entries().iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Tool { name, .. } if name == "read_file"
+        )));
     }
 }
