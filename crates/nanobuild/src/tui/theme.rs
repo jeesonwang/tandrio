@@ -11,14 +11,18 @@ pub const PERMISSION_BG: (u8, u8, u8) = (0x1B, 0x1F, 0x27);
 /// Near-white body text.
 pub const FG: (u8, u8, u8) = (0xE6, 0xE6, 0xE6);
 
-/// Rails, timestamps, system text, and expanded title details `#6A6A6A`.
+/// Timestamps, system text, and expanded title details `#6A6A6A`.
 pub const DIM: (u8, u8, u8) = (0x6A, 0x6A, 0x6A);
+
+/// Expanded tool rails and message selection borders.
+/// Grok Oscura Midnight `selection_border` `#343048`.
+pub const FRAME: (u8, u8, u8) = (0x34, 0x30, 0x48);
 
 /// Collapsed unselected tool titles. Grok Oscura Midnight `gray` `#81868F`.
 pub const MUTED: (u8, u8, u8) = (0x81, 0x86, 0x8F);
 
 /// Secondary body text for expanded tool output. Darker than FG so stdout
-/// recedes like Codex `Modifier::DIM`, but brighter than DIM so rails stay distinct.
+/// recedes like Codex `Modifier::DIM`.
 pub const TOOL_OUTPUT: (u8, u8, u8) = (0x8A, 0x8A, 0x8A);
 
 /// Paths inside expanded tool commands and output.

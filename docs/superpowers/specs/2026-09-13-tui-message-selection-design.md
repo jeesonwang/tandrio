@@ -36,7 +36,7 @@
 | 角 | 正文上一屏幕行 `┌┐`、下一屏幕行 `└┘`（Grok `SelectionBox`） | 角标不能画在正文行，否则和 `›` / USER_BG 错位 |
 | 闭合 | 左右都画；不画 `─` | 用户确认两边都画；Grok 也不画横边 |
 | 滚出 | 被裁那一侧不画角，竖边仍用 `│` | `┆` 在终端里看起来像一列点，用户当成坏线 |
-| 颜色 | `theme::DIM`（`#6A6A6A`），不加粗 | 中性灰，不跟 `›`（DIM+BOLD）和正文抢 |
+| 颜色 | `theme::FRAME`（`#343048`），不加粗 | Grok Oscura `selection_border`。比 `DIM` `#6A6A6A` 淡，不跟 `›` 和正文抢 |
 | 工具选中 | 保持标题 `SELECT_BG` | 本次只补 message |
 | skill User | User 框只包 `›` 命令行；Skill 卡按 Tool 选中（`SELECT_BG`，无 message box） | 对齐 Grok：query 和 Skill 是两条 |
 | 跳回合 | `[`/`]` 按 **scroll 偏移** 找下一条 User，滚完后写 `selection`；`follow == false` 时再 `reveal`。不调用完整 `select_target` | `select_target` 总会 `leave_follow`，会把最后一条 User 的 `return_to_bottom` 撤掉 |
@@ -84,7 +84,7 @@ session replace 仍清 selection；条目消失走现有 `resolved_selection`。
 | 顶 | 正文上一行画 `┌┐`（与 Grok 一样，可以落在 header / vpad 的左右 gutter） | 不画 `┌┐` |
 | 底 | 正文下一行画 `└┘`（可以落在 cue / 输入框的左右 gutter） | 不画 `└┘` |
 
-画在 transcript `Paragraph` **之后**，写 `buffer[(x, y)]`，`fg = theme::DIM`，`modifier` 空（不加粗、不用 `Modifier::DIM`）。`y` 用**本帧** `screen.transcript.y + row`（`self.transcript_area` 在 `draw` 返回后才写回，不能用来算本帧坐标）。`x` 为 `0` 和 `self.width - 1`。
+画在 transcript `Paragraph` **之后**，写 `buffer[(x, y)]`，`fg = theme::FRAME`（`#343048`），`modifier` 空（不加粗、不用 `Modifier::DIM`）。`y` 用**本帧** `screen.transcript.y + row`（`self.transcript_area` 在 `draw` 返回后才写回，不能用来算本帧坐标）。`x` 为 `0` 和 `self.width - 1`。
 
 **哪些行算「这条消息」：** viewport 里 `line_hit.target == selection` 的每一行。User 的 `›` 正文、Assistant 的 markdown / 空行进框。Skill 卡是独立 Tool，不进 User 框。空隙行 `line_hit` 为 `None`，画角用，不画 `│`；点击这些角行仍选中该 User / Assistant。
 

@@ -19,7 +19,7 @@ Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`
 1. 展示动词：`bash` → `Run`。内部工具名、协议、权限规则仍是 `bash`。
 2. 只有 bash 单卡的 `◆` 按 `ToolStatus` 上色，且不依赖选中。
 3. bash 标题去掉 ` running` / ` failed`。
-4. 所有展开工具左轨改为静态 `DIM`；折叠无轨。2026-09-22 起单条展开的 Read，以及活动组里展开的工具，也使用这条左轨。活动组头、折叠成员和 Thought 仍然无轨。
+4. 所有展开工具左轨改为静态 `FRAME` `#343048`；折叠无轨。2026-09-22 起单条展开的 Read，以及活动组里展开的工具，也使用这条左轨。活动组头、折叠成员和 Thought 仍然无轨。2026-09-23：左轨从 `DIM` `#6A6A6A` 改成 Grok Oscura `selection_border`，与 User / Assistant 选中框同一颜色。
 5. 权限卡、复制等所有走 `tool_label` 的表面一起变成 `Run`。
 
 ## 非目标
@@ -42,7 +42,7 @@ Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`
 | 状态载体 | 仅 bash 菱形 | 扫读成败；成功仍不加 `ok` |
 | 运行动画 | 现有蓝色亮度波纹，未选中也作用在菱形上 | 不是终端闪烁，也不是 Grok 品红 |
 | 文字后缀 | bash 去掉；其它工具保留 | 菱形已表达 bash 状态，避免重复 |
-| 左轨 | 全部展开轨静态 `DIM` | 轨只做分组边框，对齐 Recap 中性轨 |
+| 左轨 | 全部展开轨静态 `FRAME` `#343048` | 轨只做分组边框；比 `DIM` 淡，对齐 Grok 选中框 |
 | 选中 | 菱形保持状态色 | 行背景承担选中；状态不被 `FG` 盖掉 |
 | 实现 | 绘制层最小改动 | 不新增 span role，不搬 Grok execute 整块 |
 
@@ -80,10 +80,10 @@ bash 单卡保持 `◆`，选中也不换成 `›` / `⌄`。
 | 情况 | 轨 |
 | --- | --- |
 | 折叠任意工具 | 无 |
-| 单条 Read | 展开有 `│` 静态 `DIM`；折叠无。展开的单卡（含 List / Search / Write）未选中时标题保持亮；折叠且未选中整行 `MUTED` |
+| 单条 Read | 展开有 `│` 静态 `FRAME` `#343048`；折叠无。展开的单卡（含 List / Search / Write）未选中时标题保持亮；折叠且未选中整行 `MUTED` |
 | 活动组头 / 折叠成员 / Thought | 无 |
-| 组内展开的 Read / List / Search | `│` 静态 `DIM`；标题与单卡展开相同。折叠后整行 `MUTED`、无轨 |
-| 其余展开工具（含 bash / Edit，以及单卡展开的 Search / List；Thought 本来无轨） | `│` 静态 `DIM`（`#6A6A6A`），不随状态变色、不波动 |
+| 组内展开的 Read / List / Search | `│` 静态 `FRAME` `#343048`；标题与单卡展开相同。折叠后整行 `MUTED`、无轨 |
+| 其余展开工具（含 bash / Edit，以及单卡展开的 Search / List；Thought 本来无轨） | `│` 静态 `FRAME` `#343048`，不随状态变色、不波动 |
 
 2026-09-22：单条 Read 并入「其余展开工具」的左轨，并与展开的 Edit 一样在未选中时保持亮标题。组内展开的 Read / List / Search 同样保持亮标题并使用这条左轨。组头、折叠成员和 Thought 不在此列。
 
@@ -126,7 +126,7 @@ bash 标题组装（`painted_tool_status_header` / `status_suffix_span` 的 bash
 
 ### 左轨
 
-`apply_tool_frame` 给 `│` 固定 `DIM`，忽略 `ToolFrame::Rail.status` 和 `animation_tick`。`Rail.status` 字段可暂留，避免无关重构；不得再用于着色。
+`apply_tool_frame` 给 `│` 固定 `FRAME` `#343048`，忽略 `ToolFrame::Rail.status` 和 `animation_tick`。`Rail.status` 字段可暂留，避免无关重构；不得再用于着色。
 
 ### 绘制顺序
 
@@ -151,8 +151,8 @@ bash 标题组装（`painted_tool_status_header` / `status_suffix_span` 的 bash
 1. 运行 / 成功 / 失败 bash 标题含 `Run`，不含 `Bash`，不含 `running` / `failed` / `ok`。
 2. **展开**未选中成功菱形为满色 `#50B48C`、失败菱形为满色 `#DC5A64`；**折叠**未选中成功菱形为 `#2A5C48`、失败菱形为 `#702F34`，都不是 `DIM`。未选中运行菱形随 tick 在波纹范围内变化（与现有 `running_wave_color` 一致），不固定 `DIM`，也不减半。展开未选中标题为 `FG`，折叠未选中标题为 `MUTED`。命令输出 Plain 为 `TOOL_OUTPUT`。
 3. 选中成功菱形为满色 `#50B48C`；选中失败为满色 `#DC5A64`；选中运行仍是状态色，不是 `FG`。
-4. 展开 bash / Edit 等带轨卡片的 `│` 为 `DIM`；运行和失败也不把轨画成蓝波纹或红。折叠 bash 无轨。
-5. 单条展开 Read 和组内展开的工具有静态 `DIM` 左轨，折叠无轨，展开未选中标题为亮、折叠未选中标题为 `MUTED`；活动组头、折叠成员和 Thought 无轨。
+4. 展开 bash / Edit 等带轨卡片的 `│` 为 `FRAME` `#343048`；运行和失败也不把轨画成蓝波纹或红。折叠 bash 无轨。
+5. 单条展开 Read 和组内展开的工具有静态 `FRAME` 左轨，折叠无轨，展开未选中标题为亮、折叠未选中标题为 `MUTED`；活动组头、折叠成员和 Thought 无轨。
 6. Edit / Search 成功无状态词、失败仍以 `failed` 结尾、运行仍以 `running` 结尾；折叠且未选中的菱形为 `MUTED`，展开未选中的菱形为 `FG`。
 7. 权限卡可见 `Run`；复制文本含 `Run`、不含 `◆`、不含 `│`、不含 `Bash`。
 8. 现有 bash 命令 / 输出 / 截断 / 默认展开 / 手动折叠保持的测试更新文案后仍通过。
@@ -162,6 +162,6 @@ bash 标题组装（`painted_tool_status_header` / `status_suffix_span` 的 bash
 1. 屏幕上的 bash 工具卡标题为 `◆ Run  …`，权限卡和复制一致。
 2. 仅 bash 菱形表达成功绿、运行蓝波纹、失败红；未选中和选中都成立。
 3. bash 标题没有 `running` / `failed` / `ok`。
-4. 所有展开左轨为静态暗色 `DIM`，含单条展开的 Read 和组内展开的工具；活动组头、折叠成员和 Thought 仍然无轨。
+4. 所有展开左轨为静态 `FRAME` `#343048`，含单条展开的 Read 和组内展开的工具；活动组头、折叠成员和 Thought 仍然无轨。
 5. Edit / Search / List / Thought / 活动组的符号、后缀和开合行为保持 `2026-09-08-tui-activity-group-design.md` 的既有约定。
 6. 不改工具协议与执行路径。

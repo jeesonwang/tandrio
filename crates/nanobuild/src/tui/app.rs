@@ -60,8 +60,9 @@ use super::{
     SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
     ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
     ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, INPUT_BORDER, INPUT_FOCUS,
-    MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER,
+    INPUT_FOCUS, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
+    WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -2174,7 +2175,7 @@ impl TuiView {
                         if buf.area().contains(Position::new(*x, *y)) {
                             let cell = &mut buf[(*x, *y)];
                             cell.set_symbol(*ch);
-                            cell.set_fg(rgb(DIM));
+                            cell.set_fg(rgb(FRAME));
                             cell.modifier = Modifier::empty();
                         }
                     }
@@ -4695,7 +4696,10 @@ fn apply_tool_frame(
         return spans;
     };
     let mut out = Vec::with_capacity(spans.len() + 2);
-    out.push(Span::styled("│".to_string(), Style::default().fg(rgb(DIM))));
+    out.push(Span::styled(
+        "│".to_string(),
+        Style::default().fg(rgb(FRAME)),
+    ));
     if indent > 0 {
         out.push(Span::raw(" ".repeat(indent as usize)));
     }
@@ -12500,8 +12504,8 @@ mod tests {
             failed.test_backend()
         );
         assert!(
-            failed_rails.iter().all(|(_, color)| *color == rgb(DIM)),
-            "failed rails must stay dim: {failed_rails:?}"
+            failed_rails.iter().all(|(_, color)| *color == rgb(FRAME)),
+            "failed rails must stay faint: {failed_rails:?}"
         );
 
         let mut ok = TuiView::headless_for_test(80, 24);
@@ -12530,8 +12534,8 @@ mod tests {
         );
         let ok_rails = tool_rail_colors(&ok);
         assert!(
-            ok_rails.iter().all(|(_, color)| *color == rgb(DIM)),
-            "completed rails must stay dim: {ok_rails:?}"
+            ok_rails.iter().all(|(_, color)| *color == rgb(FRAME)),
+            "completed rails must stay faint: {ok_rails:?}"
         );
 
         let mut running = TuiView::headless_for_test(80, 24);
@@ -12554,8 +12558,8 @@ mod tests {
             running.test_backend()
         );
         assert!(
-            running_rails.iter().all(|(_, color)| *color == rgb(DIM)),
-            "running rails must stay dim, not wave: {running_rails:?}"
+            running_rails.iter().all(|(_, color)| *color == rgb(FRAME)),
+            "running rails must stay faint, not wave: {running_rails:?}"
         );
     }
 
@@ -12630,7 +12634,7 @@ mod tests {
         let y = find_row(&read, "render.rs").expect("expanded path");
         assert_eq!(fg_of_text(&read, y, "Read"), rgb(FG));
         assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(TOOL_PATH));
-        assert_eq!(fg_of_text(&read, y, "│"), rgb(DIM));
+        assert_eq!(fg_of_text(&read, y, "│"), rgb(FRAME));
         let body = find_row(&read, "fn attach").expect("read body");
         let body_row = buffer_row(&read, body);
         let rail = body_row.find('│').expect("rail");
@@ -12644,7 +12648,7 @@ mod tests {
             code > rail + 1,
             "code sits to the right of the rail: {body_row:?}"
         );
-        assert_eq!(fg_of_text(&read, body, "│"), rgb(DIM));
+        assert_eq!(fg_of_text(&read, body, "│"), rgb(FRAME));
     }
 
     #[test]
@@ -12774,7 +12778,7 @@ mod tests {
             rgb(TOOL_PATH)
         );
         assert_eq!(fg_of_text(&grouped, list_header, "(2 entries)"), rgb(DIM));
-        assert_eq!(fg_of_text(&grouped, list_header, "│"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, list_header, "│"), rgb(FRAME));
         let list_root = find_row(&grouped, "- src/tools/").expect("list root");
         assert_eq!(list_root, list_header + 2, "blank row before list root");
         assert_eq!(
@@ -12792,7 +12796,7 @@ mod tests {
         let read_header = find_row(&grouped, "one.rs").expect("read header");
         assert_eq!(fg_of_text(&grouped, read_header, "Read"), rgb(FG));
         assert_eq!(fg_of_text(&grouped, read_header, "one.rs"), rgb(TOOL_PATH));
-        assert_eq!(fg_of_text(&grouped, read_header, "│"), rgb(DIM));
+        assert_eq!(fg_of_text(&grouped, read_header, "│"), rgb(FRAME));
         let read_body = find_row(&grouped, "fn grouped_attach").expect("read body");
         let read_row = buffer_row(&grouped, read_body);
         let read_rail = read_row.find('│').expect("read rail");
@@ -12845,7 +12849,7 @@ mod tests {
             "expanded edit keeps a rail\n{}",
             edit.test_backend()
         );
-        assert_eq!(fg_of_text(&edit, y, "│"), rgb(DIM));
+        assert_eq!(fg_of_text(&edit, y, "│"), rgb(FRAME));
 
         let mut bash = TuiView::headless_for_test(80, 24);
         bash.apply_event(&SessionEvent::ToolStarted {
@@ -16298,7 +16302,8 @@ Untracked files:
         assert_eq!(cell_symbol(&v, 2, user_y), "›");
         assert_eq!(cell_symbol(&v, 4, user_y), "h");
         let buf = v.test_backend().buffer();
-        assert_eq!(buf[(0, user_y)].fg, rgb(DIM));
+        assert_eq!(buf[(0, user_y)].fg, rgb(FRAME));
+        assert_eq!(buf[(right, user_y)].fg, rgb(FRAME));
         assert_eq!(buf[(2, user_y)].bg, rgb(USER_BG));
         assert_ne!(buf[(0, user_y)].bg, rgb(USER_BG));
         assert_ne!(buf[(right, user_y)].bg, rgb(USER_BG));
