@@ -4,7 +4,8 @@
 状态：待审核  
 范围：交互 TUI 的 `/settings` 浮窗，以及下面六项偏好。写盘沿用 `~/.nanobuild/config.toml` 的局部更新。  
 参考：浮窗 chrome 用 `2026-09-14-tui-modal-window-design.md` 的 Help 那一档（居中 `large()`、搜索、可折叠分组）。Grok 的设置目录有大约四十项；本文只收已经有运行时效果的六行，不搬那份目录。  
-姊妹 spec：`2026-08-23-session-tui-design.md`（斜杠集合）、`2026-09-14-tui-modal-window-design.md`（浮窗）、`2026-09-11-tui-copy-status-model-design.md`（`/model` 仍不写文件）、`2026-09-19-follow-up-queue-steer-design.md`（queue / steer）、`2026-09-08-tui-activity-group-design.md`（Run / Edit 内建默认展开）、`2026-09-09-compaction-full-replace-design.md` 与 `2026-09-18-compaction-strategy-design.md`（自动压缩闸门；百分比默认仍是 85）、`2026-09-21-tui-footer-permission-color-design.md`（权限词颜色，两个主题都不变）。
+姊妹 spec：`2026-08-23-session-tui-design.md`（斜杠集合）、`2026-09-14-tui-modal-window-design.md`（浮窗）、`2026-09-11-tui-copy-status-model-design.md`（`/model` 仍不写文件）、`2026-09-19-follow-up-queue-steer-design.md`（queue / steer）、`2026-09-08-tui-activity-group-design.md`（Run / Edit 内建默认展开）、`2026-09-09-compaction-full-replace-design.md` 与 `2026-09-18-compaction-strategy-design.md`（自动压缩闸门；百分比默认仍是 85）、`2026-09-21-tui-footer-permission-color-design.md`（权限词颜色，两个主题都不变）。  
+修订：非字符串 `theme` 也落入默认值。`/new` 与 `/resume` 继承本进程当前压缩百分比。`StreamingTail` 前景在两个主题里保持现有混色。
 
 ## 1. 目标与非目标
 
@@ -41,7 +42,7 @@
 | 运行中的 Run | 选 `collapsed` 时创建即为折叠，结束后不自动打开 | 完成时再折叠会改视口，也盖过「手动开合保持」 |
 | 主题 | `oscura` / `terminal`，写 `theme`，下一帧重绘 | 今天只有一套界面色；第二项只把底色和正文交给终端 |
 | 加载优先级 | 启动时仍是 CLI > `NANOBUILD_*` > 文件 > 内建默认 | 浮窗写入文件，并把本进程里该项的生效值改成刚选的值。下次启动时命令行仍优先于文件 |
-| 坏值 | 未知 `theme` / `run_edit_cards` 落入内建默认，不让整份配置加载失败 | 与 `follow_up_behavior` 的非字符串回落同一档 |
+| 坏值 | 未知或非字符串的 `theme` / `run_edit_cards` 落入内建默认，不让整份配置加载失败 | 与 `follow_up_behavior` 的非字符串回落同一档。`theme = true` 不能在 TOML 反序列化阶段报错 |
 
 ## 3. 命令
 
@@ -113,6 +114,8 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 
 启动优先级不变：`--auto-compact-threshold` > `NANOBUILD_AUTO_COMPACT_THRESHOLD` > 文件 > `85`。闸门、每轮次数、Hard 和 suppress 仍以压缩策略 spec 为准，只是 Auto 比较的百分比改为本会话当前值，默认仍是 85。
 
+同一进程里的 `/new` 和 `/resume` 换上新会话时，新采样器沿用本进程当前百分比，不回到启动时那份 `SamplerConfig`。顶栏和自动压缩用的是同一个数。
+
 ### 5.5 Run and Edit cards
 
 循环 `expanded → collapsed → expanded`。写入 `run_edit_cards`。
@@ -142,7 +145,9 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 
 以下保持 `oscura` 的色值：用户条底、边框、选中条、`DIM`、`MUTED`、工具路径和输出、diff、分支紫、失败红、写入金、运行蓝、权限词、权限卡、代码高亮（Tokyo Night）。
 
-今天有三处把颜色混进 `#030304`：状态行扫带的暗部、流式光标的底、折叠且未选中的 Run 菱形。`terminal` 下不再做这三次混合。暗部和菱形改为把该状态色自身变暗；光标格子的背景用 `Color::Reset`，前景呼吸规则不变。
+今天有三处把颜色混进 `#030304`：状态行扫带的暗部、流式光标格子的底、折叠且未选中的 Run 菱形。`terminal` 下不再做这三次混合。暗部和菱形改为把该状态色自身变暗；光标格子的背景用 `Color::Reset`。
+
+`StreamingTail` 的前景呼吸保持两个主题共用的现有公式，包括它现在与 `#030304` 的混合。`terminal` 不改这段前景。
 
 ## 6. 写入与加载
 

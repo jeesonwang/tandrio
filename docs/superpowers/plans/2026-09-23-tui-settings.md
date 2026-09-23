@@ -10,6 +10,8 @@
 
 **Spec:** [2026-09-23-tui-settings-design.md](../specs/2026-09-23-tui-settings-design.md). Read it before coding. Its §5 is the behavior source of truth and §7 names the tests.
 
+修订：TUI 按键、粘贴和滚轮要在 `TuiView` 里把 Settings 接到和 Help 相同的路径。`/new` 与 `/resume` 的新采样器继承本进程当前压缩阈值。`theme` 用 `toml::Value` 接收，非字符串落入 `oscura`。打开设置时重复模型 id 走 `/model` 的 warning toast。`StreamingTail` 前景混色两个主题都保持现状。
+
 ## Global Constraints
 
 - Labels and values are English: `Permission mode`, `Follow-up behavior`, `Startup model`, `Auto-compact threshold`, `Run and Edit cards`, `Theme`.
@@ -22,7 +24,7 @@
 - `theme` is `oscura` (default) or `terminal`. Unknown strings load as the default and do not fail config load.
 - Write failure toast is Danger: `config.toml: {error}`. The in-memory value stays put. Permission and follow-up keep their existing success toasts. The other four rows have no success toast.
 - Startup load order stays CLI > `NANOBUILD_*` > file > built-in default. A cycle updates the file and this process. The next process still lets the CLI win.
-- `terminal` sets the frame background to `Color::Reset` and assistant `LineStyle::Plain` / `LineStyle::Heading` foreground to `Color::Reset`. User-bar text stays `FG` `#E6E6E6` on `USER_BG` `#2A2F38`. Failed / writing / running / permission / syntax colors stay on the Oscura constants.
+- `terminal` sets the frame background to `Color::Reset` and assistant `LineStyle::Plain` / `LineStyle::Heading` foreground to `Color::Reset`. User-bar text stays `FG` `#E6E6E6` on `USER_BG` `#2A2F38`. Failed / writing / running / permission / syntax colors stay on the Oscura constants. `StreamingTail` foreground keeps today's blend, including the mix with `BACKGROUND` `#030304`, in both themes.
 - One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
 - If cargo reports a stale `shell` rlib, touch the shell or nanobuild file you are already editing and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
@@ -42,7 +44,8 @@
 | `crates/shell/src/session/handle.rs` | `SessionHandle::set_auto_compact_threshold` |
 | `crates/nanobuild/src/ui/input_event.rs` | `InputEvent::CycleSetting` |
 | `crates/nanobuild/src/ui/overlay.rs` | `OverlayKind::Settings`, open and refresh payloads |
-| `crates/nanobuild/src/session_ui/runtime.rs` | Hold startup model, theme, and run/edit for this process |
+| `crates/nanobuild/src/session_ui/runtime.rs` | Hold startup model, theme, run/edit, and the live compact percent |
+| `crates/nanobuild/src/session_ui/session_ops.rs` | Factory copies the live compact percent into each new session |
 | `crates/nanobuild/src/session_ui/commands.rs` | Open the modal, apply a cycle, refresh |
 | `crates/nanobuild/src/tui/overlays/settings.rs` | Modal keys and paint |
 | `crates/nanobuild/src/tui/overlays/mod.rs` | Host the modal next to Help |
@@ -78,20 +81,40 @@ Do not add a permission key, a syntax-theme switch, or a second palette.
 Add these next to the existing `follow_up_behavior` tests:
 
 ```rust
+fn settings_cli() -> crate::cli::Cli {
+    crate::cli::Cli::try_parse_from(["nanobuild"]).unwrap()
+}
+
+fn settings_env() -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn settings_unknown_theme_and_run_edit_fall_back() {
     let cfg = load_config(
-        &empty_cli(),
-        &empty_env(),
-        Some("theme = \"nope\"\nrun_edit_cards = true\n"),
+        &settings_cli(),
+        &settings_env(),
+        Some("theme = true\nrun_edit_cards = true\n"),
     )
-    .expect("bad theme values must not fail load");
+    .expect("non-string theme and run_edit_cards must not fail load");
     assert_eq!(cfg.theme, ThemePreference::Oscura);
     assert_eq!(cfg.run_edit_cards, RunEditCards::Expanded);
 
     let cfg = load_config(
-        &empty_cli(),
-        &empty_env(),
+        &settings_cli(),
+        &settings_env(),
+        Some("theme = 1\nrun_edit_cards = \"collapsed\"\n"),
+    )
+    .expect("integer theme must not fail load");
+    assert_eq!(cfg.theme, ThemePreference::Oscura);
+    assert_eq!(cfg.run_edit_cards, RunEditCards::Collapsed);
+
+    let cfg = load_config(
+        &settings_cli(),
+        &settings_env(),
         Some("theme = \"terminal\"\nrun_edit_cards = \"collapsed\"\n"),
     )
     .unwrap();
@@ -132,7 +155,7 @@ fn settings_read_startup_model_defaults_and_rejects_bad_toml() {
 }
 ```
 
-`empty_cli` / `empty_env` already exist in this module. Import `std::os::unix::fs::PermissionsExt` inside the write test, matching `write_config_atomic`.
+`settings_cli` and `settings_env` match `follow_up_behavior_non_string_toml_falls_back_to_queue`: a parsed `Cli` and an `EnvSnapshot` whose `api_key` is `Some("test-key")`. There is no `empty_cli` or `empty_env` helper. Import `std::os::unix::fs::PermissionsExt` inside the write test, matching `write_config_atomic`.
 
 - [ ] **Step 2: Run the tests and confirm they fail to compile**
 
@@ -142,11 +165,14 @@ Expected: FAIL to compile because `ThemePreference`, `write_top_level_string`, a
 
 - [ ] **Step 3: Implement load and write**
 
-Add the enums and put both fields on `AppConfig` and `FileConfig` (`theme: Option<String>`, `run_edit_cards: Option<toml::Value>`). In `load_config_with_dir`, parse them the same way `parse_follow_up_behavior` ignores non-strings:
+Add the enums and put both fields on `AppConfig`. On `FileConfig`, both `theme` and `run_edit_cards` are `Option<toml::Value>`, not `Option<String>`. A boolean or integer must deserialize and then fall back. In `load_config_with_dir`, parse them the same way `parse_follow_up_behavior` ignores non-strings:
 
 ```rust
-fn parse_theme(value: Option<&str>) -> ThemePreference {
-    value.map(ThemePreference::parse).unwrap_or_default()
+fn parse_theme(value: Option<&toml::Value>) -> ThemePreference {
+    match value.and_then(|value| value.as_str()) {
+        Some(raw) => ThemePreference::parse(raw),
+        None => ThemePreference::Oscura,
+    }
 }
 
 fn parse_run_edit_cards(value: Option<&toml::Value>) -> RunEditCards {
@@ -471,7 +497,9 @@ git commit -m "feat(sampler): update the auto-compact threshold in process"
 - Modify: `crates/nanobuild/src/session_ui/mod.rs` (`SessionUiOptions`)
 - Modify: `crates/nanobuild/src/session_ui/runtime.rs` (`SessionRuntime` fields)
 - Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs` (initial `view.set_theme` / `view.set_run_edit_cards`)
+- Modify: `crates/nanobuild/src/session_ui/event_loop.rs` (initial `view.set_theme` / `view.set_run_edit_cards`, factory `Arc`)
+- Modify: `crates/nanobuild/src/session_ui/session_ops.rs` (`host_session_factory` reads the live percent inside the closure)
+- Modify: `crates/shell/src/session/commands.rs`, `handle.rs`, `actor.rs` (`ReadAutoCompactThreshold`)
 - Modify: `crates/nanobuild/src/ui/session_view.rs` (two new setters with no-op defaults)
 - Modify: `crates/nanobuild/src/lib.rs` (fill the new `SessionUiOptions` fields from `AppConfig`)
 - Modify: `crates/nanobuild/src/tui/app.rs` and `crates/nanobuild/src/tui/mod.rs` (`NullView`) only enough to store the prefs and compile `OverlayOpen::Settings`. Full paint is Task 6 and Task 8.
@@ -504,11 +532,12 @@ fn runtime_at(path: &Path) -> SessionRuntime {
     rt.startup_choices = vec!["grok-4".into()];
     rt.theme = ThemePreference::Oscura;
     rt.run_edit = RunEditCards::Expanded;
+    rt.live_auto_compact_threshold = Arc::new(AtomicU8::new(85));
     rt
 }
 ```
 
-`test_runtime()` itself must grow the same four fields (`startup_model: "grok-4"`, `startup_choices: vec!["grok-4".into()]`, `theme: Oscura`, `run_edit: Expanded`) or it will not compile. `runtime_with_mailbox` stays as it is and is used by the threshold test so the command is visible on `cmd_rx`.
+`test_runtime()` itself must grow those fields (`startup_model: "grok-4"`, `startup_choices: vec!["grok-4".into()]`, `theme: Oscura`, `run_edit: Expanded`, `live_auto_compact_threshold: Arc::new(AtomicU8::new(85))`) or it will not compile. `runtime_with_mailbox` stays as it is and is used by the threshold test so the command is visible on `cmd_rx`.
 
 ```rust
 #[test]
@@ -581,6 +610,26 @@ fn settings_startup_model_writes_file_and_leaves_session_model() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("model = \"grok-3\""));
 }
 
+#[test]
+fn settings_startup_model_toasts_duplicate_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "model = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    show_settings(&mut rt, &mut view);
+    let texts = view.toasts.lock().expect("toasts");
+    assert!(
+        texts.iter().any(|text| text == "duplicate model id: grok-4"),
+        "{texts:?}"
+    );
+}
+
 #[tokio::test]
 async fn settings_threshold_updates_header_and_next_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -635,12 +684,17 @@ match rt.config_path.as_deref() {
         Ok(model) => {
             rt.startup_model = model;
             rt.startup_choices = match load_model_catalog(path, &rt.startup_model) {
-                Ok(load) => startup_choices(
-                    &rt.startup_model,
-                    &load.entries.into_iter().map(|entry| entry.id).collect::<Vec<_>>(),
-                ),
+                Ok(load) => {
+                    for warning in &load.warnings {
+                        model_notice(view, warning);
+                    }
+                    startup_choices(
+                        &rt.startup_model,
+                        &load.entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(),
+                    )
+                }
                 Err(err) => {
-                    view.toast(&format!("config.toml: {err}"), Duration::from_secs(2), ToastKind::Danger);
+                    model_notice(view, &format!("config.toml: {err}"));
                     rt.startup_choices.clone()
                 }
             };
@@ -662,11 +716,52 @@ Then `view.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }))`. O
 | Permission | none | `set_bypass` / `set_accept_edits` from `next`, `view.set_permission_mode`, permission-cycle toast |
 | FollowUp | `write_follow_up_behavior` | `rt.follow_up`, `view.set_follow_up_behavior`, the existing steer on/off toast |
 | StartupModel | `write_top_level_string(path, "model", &next.startup_model)` | `rt.startup_model` only |
-| Threshold | `write_top_level_u8(path, "auto_compact_threshold_percent", next.threshold)` | `rt.status.auto_compact_threshold_percent`, `view.set_auto_compact_threshold_percent`, `handle.set_auto_compact_threshold` |
+| Threshold | `write_top_level_u8(path, "auto_compact_threshold_percent", next.threshold)` | `rt.status.auto_compact_threshold_percent`, `rt.live_auto_compact_threshold.store`, `view.set_auto_compact_threshold_percent`, `handle.set_auto_compact_threshold` |
 | RunEdit | `write_top_level_string(path, "run_edit_cards", next.run_edit.as_str())` | `rt.run_edit`, `view.set_run_edit_cards` |
 | Theme | `write_top_level_string(path, "theme", next.theme.as_str())` | `rt.theme`, `view.set_theme` |
 
 When `config_path` is `None`, skip the disk write and still apply the live update. Startup model with no path toasts `config.toml: missing config path` and does not change `startup_model`. When the write returns `Err`, toast `config.toml: {err}` as Danger and do not apply the live update.
+
+Duplicate catalog ids use `model_notice`, the same helper `/model` uses (`overlay_build.rs`). That is a Danger toast when the view hosts overlays. Do not drop `load.warnings`.
+
+`/new` and `/resume` build the next session from `host_session_factory`, which today clones the startup `SamplerConfig`. Carry an `Arc<AtomicU8>` named `live_auto_compact_threshold`, created from `sampler.auto_compact_threshold_percent` at both production `host_session_factory` call sites (`session_ui/mod.rs` and `session_ui/event_loop.rs`). Update every other call, including `replace_session_keeps_empty_config_policy`, so the new `Arc<AtomicU8>` argument is present. Pass that `Arc` into the factory and store it on `SessionRuntime`. Inside the factory closure, after `sampler.clone()` and before `AgentHost::new_session_with_max_turns`:
+
+```rust
+let mut sampler = sampler.clone();
+sampler.auto_compact_threshold_percent = live.load(Ordering::SeqCst);
+```
+
+A successful threshold cycle stores the new percent into that `Arc` and still sends `SetAutoCompactThreshold` to the current handle. The next `/new` or `/resume` is born with the stored percent. `apply_replaced_session_to_view` does not clear the header percent; do not reset the view there.
+
+Add `SessionCommand::ReadAutoCompactThreshold { respond_to: oneshot::Sender<u8> }` and `SessionHandle::auto_compact_threshold_percent(&self) -> impl Future<Output = Result<u8, String>>`. The actor replies with `self.turn_ctx.sampler.auto_compact_threshold_percent()` and does not start a compact. The cancel-episode match may keep deferring it through `other`.
+
+Add this test next to `replace_session_keeps_empty_config_policy` in `session_ui/mod.rs`. `model_discovery` on `unused_sampler_config` is already `false`.
+
+```rust
+#[tokio::test]
+async fn settings_replaced_session_inherits_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let resume = dir.path().join("session.jsonl");
+    write_resume_jsonl(&resume);
+    let live = Arc::new(AtomicU8::new(85));
+    let factory = host_session_factory(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        unused_sampler_config(),
+        InteractivePermission::pair().0,
+        None,
+        empty_config_wiring(dir.path()),
+        live.clone(),
+    );
+    live.store(90, Ordering::SeqCst);
+    let prepared = factory(Some(resume)).await.expect("prepare replacement");
+    let handle = prepared.guard.handle.as_ref().expect("handle");
+    let percent = handle.auto_compact_threshold_percent().await.unwrap();
+    assert_eq!(percent, 90);
+}
+```
+
+`PreparedSession.guard.handle` is private. If the test cannot see it, call `install_prepared_session` the same way `replace_session_keeps_empty_config_policy` does, then read the percent from the installed `handle`. Do not leave the session running; send `SessionCommand::Shutdown` before the test returns. The assertion is the spawned sampler's percent, not only the `AtomicU8`.
 
 After a successful apply, if the settings overlay is open, `OverlayCommand::Refresh(OverlayRefresh::Settings { snapshot })`.
 
@@ -685,7 +780,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/ui/overlay.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/session_ui/mod.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/session_ui/event_loop.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/lib.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/overlays/mod.rs
+git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/ui/overlay.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/session_ui/mod.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/session_ui/event_loop.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/lib.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/overlays/mod.rs crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs
 git commit -m "feat(session): apply /settings cycles to the live session"
 ```
 
@@ -809,6 +904,68 @@ Host changes:
 - `TuiView::overlay` `Open(Settings)` dismisses peer modals, stores the snapshot, resets the modal list, returns `Hosted`
 - `Refresh(Settings)` replaces the snapshot and does not reset search or selection
 
+`TuiView` does not reach `OverlayHost::handle_key` unless Settings is listed next to Help. Add `self.overlays.settings.is_some()` everywhere `self.overlays.help.is_some()` already gates input. The current sites are:
+
+| Site | What breaks if Settings is missing |
+| --- | --- |
+| `dispatch_key` overlay list (`app.rs` around the `resume` / `help` / `mcps` check) | Enter falls through to the composer and submits the draft. Space never cycles |
+| `dispatch_key` search branch that calls `push_query_chars` | Covered once `modal_is_open` includes Settings, but `push_query_chars` still drops the character |
+| `Event::Paste` arm that calls `push_query_chars` | Paste goes into the composer |
+| `handle_wheel` list that calls `move_selection` | Wheel scrolls the transcript behind the modal |
+| `move_selection` in `overlays/mod.rs` | Wheel arrives and does nothing |
+| `push_query_chars` in `overlays/mod.rs` | Search text is discarded |
+| `modal_overlay_open` | `?` and Ctrl+D still see the composer |
+| `begin_text_selection` | A drag starts a transcript selection under the modal |
+| `card_slot_occupied` and `dropdown_needs_queue_slot` | The queue list draws over the modal |
+| `footer_context_hint` | The composer footer replaces the modal's own hint |
+
+`push_query_chars` and `move_selection` get a Settings arm that calls the same helpers the key handler uses (`push_query_char` / `move_selection` on `ModalListState` with the settings groups). Paste of several characters must append all of them.
+
+Search-focused Enter is rewritten to Down for every open modal before `handle_key`. Settings must not use that rewrite, or the "first visible leaf, do not cycle" rule never runs. In that match, when `self.overlays.settings.is_some()` and the key is Enter, leave `key.code` as Enter and fall through to `handle_key`. Space while search is active still takes the existing `KeyCode::Char` path into `push_query_chars` and returns `None`.
+
+Add these `TuiView` tests in `app.rs`. Open the overlay with `OverlayCommand::Open(OverlayOpen::Settings { snapshot })`, put `draft` in the composer with `set_input`, then `handle_crossterm`.
+
+```rust
+#[test]
+fn settings_tui_enter_cycles_and_does_not_submit() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("draft");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    let event = v.handle_crossterm(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(event, Some(InputEvent::CycleSetting(SettingId::Permission)));
+    assert_eq!(v.input_text(), "draft");
+}
+
+#[test]
+fn settings_tui_search_space_paste_and_wheel_stay_in_the_modal() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("draft");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    v.handle_crossterm(Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+    let event = v.handle_crossterm(Event::Key(KeyEvent::new(
+        KeyCode::Char(' '),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(event, None);
+    assert_eq!(v.overlays.modal_list.query, " ");
+    v.handle_crossterm(Event::Paste("theme".into()));
+    assert_eq!(v.overlays.modal_list.query, " theme");
+    assert_eq!(v.input_text(), "draft");
+    let before = v.overlays.modal_list.selected;
+    v.handle_wheel(1);
+    assert_ne!(v.overlays.modal_list.selected, before);
+}
+```
+
+`sample_snapshot()` is the Task 2 default snapshot. `modal_list` is `pub` on `OverlayHost`. Wheel moves the selection only when more than one row is visible; the six-row snapshot satisfies that. If `/` is handled inside `settings::handle_key` the same way Help starts search, the query assertions follow that path. If the test's `/` does not set `search_active`, fix the key handler so `/` does, matching Help, and keep the assertions. `handle_wheel` is private to the `app` module; the test lives in that module.
+
 - [ ] **Step 4: Re-run the modal tests**
 
 Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_enter_and_space_cycle_without_closing`
@@ -816,6 +973,10 @@ Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanob
 Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_search_space_does_not_cycle`
 
 Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_render_shows_group_and_value`
+
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_tui_enter_cycles_and_does_not_submit`
+
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_tui_search_space_paste_and_wheel_stay_in_the_modal`
 
 Expected: PASS. Each command is its own invocation.
 
@@ -912,7 +1073,7 @@ git commit -m "feat(tui): fold new Run and Edit cards from settings"
 ### Task 8: `terminal` theme paint
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs` (`reset_bg` call in `draw`, `compose_body_style`, `cursor_pulse_bg`, `dim_accent`, streaming tail peak)
+- Modify: `crates/nanobuild/src/tui/app.rs` (`reset_bg` call in `draw`, `compose_body_style`, `cursor_pulse_bg`, `dim_accent`)
 - Modify: `crates/nanobuild/src/tui/turn_status.rs` (`sweep_spans`)
 - Test: `crates/nanobuild/src/tui/app.rs` `mod tests`
 
@@ -931,9 +1092,9 @@ Paint rules:
 | `sweep_spans` trough | `blend(accent, BACKGROUND, 1, 2)` | `blend(accent, (0, 0, 0), 1, 2)` |
 | `dim_accent` | mix with `ACCENT_BLEND_BG` | mix the accent with `(0, 0, 0)` by the same 50% `dim_channel` weights |
 | `StreamingCursor` background | `cursor_pulse_bg` as today | `Color::Reset` |
-| `StreamingTail` peak | mix `BACKGROUND` toward `RUNNING` at 55/100, then toward `FG` | mix `(0, 0, 0)` toward `RUNNING` at 55/100, then toward `FG` |
+| `StreamingTail` foreground | today's blend of `FG` toward a peak that mixes `BACKGROUND` and `RUNNING` | the same formula. Do not branch on theme |
 
-Pass `theme` into `sweep_spans` from the status draw call. Do not change `FG`, `BACKGROUND`, or `BG_RESET` constants. Do not retint syntax highlighting.
+Pass `theme` into `sweep_spans` from the status draw call. Do not pass `theme` into the `StreamingTail` block. Do not change `FG`, `BACKGROUND`, or `BG_RESET` constants. Do not retint syntax highlighting. The cursor cell's foreground breath stays on the tail span; only that cell's background becomes `Color::Reset`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1031,13 +1192,13 @@ No cargo run. The sentence is the verification.
 | Spec section | Task |
 | --- | --- |
 | §3 command, invalid usage, help row, NullView line | Task 3 and Task 5 |
-| §4 modal order, search Space, list Enter/Space | Task 2 and Task 6 |
+| §4 modal order, search Space, list Enter/Space, TUI key/paste/wheel | Task 2 and Task 6 |
 | §5.1 permission | Task 2 and Task 5 |
 | §5.2 follow-up | Task 5 |
-| §5.3 startup model | Task 1 and Task 5 |
-| §5.4 threshold, 73 → 80, no in-flight compact | Task 2, Task 4, Task 5 |
+| §5.3 startup model, duplicate-id toast | Task 1 and Task 5 |
+| §5.4 threshold, 73 → 80, no in-flight compact, `/new` and `/resume` inherit it | Task 2, Task 4, Task 5 |
 | §5.5 Run/Edit | Task 7 |
-| §5.6 theme | Task 8 |
+| §5.6 theme, `StreamingTail` unchanged | Task 8 |
 | §6 keys, fallback, write failure, README | Task 1, Task 5, Task 9 |
 | §7 tests | Named across Tasks 1–8 |
 
@@ -1045,5 +1206,6 @@ No cargo run. The sentence is the verification.
 
 - Permission success uses the existing cycle toast. Follow-up success uses the existing steer toast. The other rows do not toast on success.
 - `terminal` does not change `FG` itself, so tool titles and the user bar stay `#E6E6E6`.
-- The sampler setter does not enqueue `Compact`. The next turn decision reads the mutex.
+- The sampler setter does not enqueue `Compact`. The next turn decision reads the mutex. `/new` and `/resume` copy `live_auto_compact_threshold` into the new `SamplerConfig` before spawn.
+- `StreamingTail` foreground is not theme-dependent.
 - Existing `bash_running_and_replay_tools_default_expanded` stays valid because the transcript default is `Expanded`.
