@@ -1,7 +1,10 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -148,9 +151,52 @@ fn new_item(update: &TodoUpdate) -> TodoItem {
     }
 }
 
+fn default_merge() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TodoWriteArgs {
+    #[serde(default = "default_merge")]
+    #[schemars(
+        description = "Optional. When true (default), merges the provided todos into the existing list by id — send only the items you are changing, and to flip status without changing content send just id + status. When false, the provided todos replace the existing list."
+    )]
+    pub merge: bool,
+    #[schemars(description = "Array of todo items to write to the workspace")]
+    pub todos: Vec<TodoUpdate>,
+}
+
+pub struct TodoWriteTool {
+    pub todos: Arc<Mutex<TodoState>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for TodoWriteTool {
+    type Args = TodoWriteArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "todo_write"
+    }
+
+    fn description(&self) -> &'static str {
+        "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress.\n\nUse for any task with 3+ steps. Skip for trivial single-step work."
+    }
+
+    async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        let mut state = self.todos.lock().expect("todos");
+        match apply_todos(&mut state, args.merge, &args.todos) {
+            Ok(()) => ToolRunResult::new(true, format_prompt(state.items()), "todos"),
+            Err(message) => ToolRunResult::new(false, message.clone(), message),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{is_auto_allow, ToolBridge, ToolContext};
+    use tokio_util::sync::CancellationToken;
 
     fn item(id: &str, content: &str, status: TodoStatus) -> TodoItem {
         TodoItem {
@@ -327,5 +373,92 @@ mod tests {
             text,
             "- [pending] a: read\n- [in_progress] b: paint\n- [cancelled] c: drop\n- [completed] d: done\n"
         );
+    }
+
+    #[tokio::test]
+    async fn todo_write_tool_shares_bridge_state_and_rejects_bad_args() {
+        let bridge = ToolBridge::mvp();
+        let cwd = std::path::PathBuf::from("/tmp");
+        let ok = bridge
+            .call(
+                ToolContext::new(cwd.clone(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"todos":[{"id":"a","content":"read"}]}),
+                "c1",
+            )
+            .await;
+        assert!(ok.ok);
+        assert_eq!(ok.summary, "todos");
+        assert_eq!(ok.prompt_text, "- [pending] a: read\n");
+        assert!(ok.display.is_none());
+
+        let extra = bridge
+            .call(
+                ToolContext::new(cwd.clone(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"todos":[{"id":"a","content":null}],"note":true}),
+                "c1b",
+            )
+            .await;
+        assert!(extra.ok, "unknown fields and null content stay valid");
+        assert_eq!(extra.prompt_text, "- [pending] a: read\n");
+
+        let merged = bridge
+            .call(
+                ToolContext::new(cwd.clone(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"todos":[{"id":"a","status":"completed"}]}),
+                "c2",
+            )
+            .await;
+        assert_eq!(merged.prompt_text, "- [completed] a: read\n");
+        assert_eq!(
+            bridge.todo_items(),
+            vec![item("a", "read", TodoStatus::Completed)]
+        );
+
+        let bad = bridge
+            .call(
+                ToolContext::new(cwd.clone(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"merge": null, "todos": []}),
+                "c3",
+            )
+            .await;
+        assert!(!bad.ok);
+        assert_eq!(bad.prompt_text, "invalid arguments");
+        assert_eq!(bad.summary, "invalid arguments");
+        assert_eq!(bridge.todo_items().len(), 1);
+
+        let missing = bridge
+            .call(
+                ToolContext::new(cwd.clone(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"merge": true}),
+                "c4",
+            )
+            .await;
+        assert_eq!(missing.prompt_text, "invalid arguments");
+        let bad_status = bridge
+            .call(
+                ToolContext::new(cwd, CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"todos":[{"id":"a","status":"done"}]}),
+                "c5",
+            )
+            .await;
+        assert_eq!(bad_status.prompt_text, "invalid arguments");
+        assert_eq!(bridge.todo_items().len(), 1);
+
+        let defs = bridge.tool_definitions();
+        let spec = defs.iter().find(|spec| spec.name == "todo_write").unwrap();
+        assert_eq!(
+            spec.description,
+            "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress.\n\nUse for any task with 3+ steps. Skip for trivial single-step work."
+        );
+        let parameters = spec.parameters.to_string();
+        assert!(parameters.contains("in_progress"));
+        assert!(parameters.contains("cancelled"));
+        assert!(is_auto_allow("todo_write"));
     }
 }

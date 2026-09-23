@@ -38,6 +38,7 @@ impl AgentDefinition {
                 "bash".into(),
                 "get_task_output".into(),
                 "kill_task".into(),
+                "todo_write".into(),
             ],
             agents_md: true,
             model: None,
