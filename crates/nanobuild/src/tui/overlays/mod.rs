@@ -8,6 +8,7 @@ pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;
 pub(crate) mod rewind;
+pub(crate) mod settings;
 pub(crate) mod skills;
 pub(crate) mod status;
 
@@ -23,6 +24,7 @@ use super::modal_window::{
     modal_list_row_line, modal_list_row_line_with, ModalListBadge, ModalListRightAlign,
     ModalListRowKind, ModalWindowState,
 };
+use crate::settings_menu::SettingsSnapshot;
 use crate::tui::clipboard::CopyKind;
 use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
 use shell::QueuedPromptView;
@@ -76,6 +78,7 @@ pub(crate) struct OverlayHost {
     pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
     pub delete: Option<DeleteState>,
+    pub settings: Option<SettingsSnapshot>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
     clipboard_copy: Option<(CopyKind, String)>,
@@ -97,6 +100,7 @@ impl Default for OverlayHost {
             queue_prev_len: 0,
             rewind: None,
             delete: None,
+            settings: None,
             modal_list: ModalListState::new(),
             modal_chrome: ModalWindowState::new(),
             clipboard_copy: None,
@@ -192,6 +196,12 @@ impl OverlayHost {
                 self.delete = Some(DeleteState::confirm());
                 OverlayAck::Hosted
             }
+            OverlayOpen::Settings { snapshot } => {
+                self.settings = Some(snapshot);
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -230,6 +240,10 @@ impl OverlayHost {
                 }
                 OverlayAck::Hosted
             }
+            OverlayRefresh::Settings { snapshot } => {
+                self.settings = Some(snapshot);
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -246,10 +260,15 @@ impl OverlayHost {
             OverlayKind::Queue => self.hide_queue(),
             OverlayKind::Rewind => self.rewind = None,
             OverlayKind::Delete => self.delete = None,
+            OverlayKind::Settings => self.settings = None,
         }
         if matches!(
             kind,
-            OverlayKind::Help | OverlayKind::Resume | OverlayKind::Mcps | OverlayKind::Skills
+            OverlayKind::Help
+                | OverlayKind::Resume
+                | OverlayKind::Mcps
+                | OverlayKind::Skills
+                | OverlayKind::Settings
         ) {
             self.modal_list = ModalListState::new();
             self.modal_chrome = ModalWindowState::new();
@@ -268,6 +287,7 @@ impl OverlayHost {
         self.hide_queue();
         self.rewind = None;
         self.delete = None;
+        self.settings = None;
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();
     }
@@ -330,6 +350,7 @@ impl OverlayHost {
             OverlayKind::Queue => self.queue.is_some(),
             OverlayKind::Rewind => self.rewind.is_some(),
             OverlayKind::Delete => self.delete.is_some(),
+            OverlayKind::Settings => self.settings.is_some(),
         }
     }
 
@@ -387,6 +408,23 @@ impl OverlayHost {
             );
             if esc_closes {
                 self.close(OverlayKind::Help);
+            }
+            return event;
+        }
+        if let Some(snapshot) = self.settings.clone() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = settings::handle_key_at(
+                &snapshot,
+                key,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+                ctx.width,
+                ctx.height,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Settings);
             }
             return event;
         }
@@ -512,6 +550,8 @@ impl OverlayHost {
             resume::push_query_chars(state, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.help.as_mut() {
             help::push_help_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::push_query_chars(&snapshot, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.skills.as_mut() {
             skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_mut() {
@@ -524,6 +564,8 @@ impl OverlayHost {
             resume::move_selection_by(state, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.help.as_mut() {
             help::move_help_selection(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::move_selection(&snapshot, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_ref() {
             mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.skills.as_ref() {
@@ -608,6 +650,9 @@ impl OverlayHost {
         }
         if keep != OverlayKind::Resume {
             self.resume = None;
+        }
+        if keep != OverlayKind::Settings {
+            self.settings = None;
         }
         self.copy = None;
         self.status = None;

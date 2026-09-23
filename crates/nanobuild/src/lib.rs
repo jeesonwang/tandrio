@@ -10,6 +10,7 @@ mod permission_ui;
 mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
+mod settings_menu;
 mod tui;
 mod ui;
 
@@ -30,9 +31,10 @@ pub use cli::{
 };
 pub use config::{
     config_path, load_config, load_config_with_dir, load_model_catalog, print_config_error,
-    session_policy_from_app_config, write_config_atomic, write_follow_up_behavior,
-    write_skills_disabled, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
-    FollowUpBehavior, ModelCatalogEntry, ModelCatalogLoad, SkillsDisabledError,
+    read_startup_model, session_policy_from_app_config, write_config_atomic,
+    write_follow_up_behavior, write_skills_disabled, write_top_level_string, write_top_level_u8,
+    AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot, FollowUpBehavior,
+    ModelCatalogEntry, ModelCatalogLoad, RunEditCards, SkillsDisabledError, ThemePreference,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
@@ -187,6 +189,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 wiring: wiring.clone(),
                 config_path: home.as_deref().map(config_path),
                 follow_up_behavior: cfg.follow_up_behavior,
+                theme: cfg.theme,
+                run_edit_cards: cfg.run_edit_cards,
             },
         )
         .await;

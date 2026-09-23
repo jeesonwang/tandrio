@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
 use mcp::McpServerInfo;
@@ -7,7 +8,7 @@ use shell::{RestoredQueueItem, RewindReport, SessionHandle, TurnKey};
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
-use crate::config::{FollowUpBehavior, ModelCatalogLoad};
+use crate::config::{FollowUpBehavior, ModelCatalogLoad, RunEditCards, ThemePreference};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::ui::PromptQueueView;
 
@@ -66,4 +67,9 @@ pub(crate) struct SessionRuntime {
     pub follow_up: FollowUpBehavior,
     pub running_key: Option<TurnKey>,
     pub echoed: HashSet<String>,
+    pub startup_model: String,
+    pub startup_choices: Vec<String>,
+    pub theme: ThemePreference,
+    pub run_edit: RunEditCards,
+    pub live_auto_compact_threshold: Arc<AtomicU8>,
 }

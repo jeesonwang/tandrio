@@ -33,6 +33,7 @@ pub enum SlashCommand {
     },
     Queue,
     Steer,
+    Settings,
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -127,6 +128,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/steer",
                 usage: "/steer",
             },
+            "/settings" if parts.next().is_none() => SlashCommand::Settings,
+            "/settings" => SlashCommand::InvalidUsage {
+                command: "/settings",
+                usage: "/settings",
+            },
             "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
@@ -160,6 +166,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "rename",
     "queue",
     "steer",
+    "settings",
     "quit",
 ];
 
@@ -330,6 +337,7 @@ mod tests {
                 "rename",
                 "queue",
                 "steer",
+                "settings",
                 "quit",
             ]
         );
@@ -564,5 +572,20 @@ mod tests {
             parse_input("/steered"),
             ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/steered"
         ));
+    }
+
+    #[test]
+    fn settings_parses_bare_command_and_rejects_args() {
+        assert!(matches!(
+            parse_input("/settings"),
+            ParsedInput::Slash(SlashCommand::Settings)
+        ));
+        match parse_input("/settings theme") {
+            ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+                assert_eq!(command, "/settings");
+                assert_eq!(usage, "/settings");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

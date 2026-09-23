@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
 use agent::AgentDefinition;
@@ -6,7 +7,7 @@ use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
 use tokio::sync::mpsc;
 
-use crate::config::FollowUpBehavior;
+use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, NullView, SessionView, TuiView};
 
@@ -48,11 +49,13 @@ pub use crate::ui::{
 };
 pub use shell::{QueuedKind, QueuedPromptView};
 
+#[cfg(test)]
+pub(crate) use commands::{apply_setting_cycle, show_settings};
 pub use event_loop::run_session_loop;
+#[cfg(test)]
+pub(crate) use event_loop::run_session_loop_with_factory;
 #[allow(unused_imports)]
-pub(crate) use event_loop::{
-    run_session_loop_with_factory, run_session_loop_with_max_turns, spawn_crossterm_events,
-};
+pub(crate) use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
 #[allow(unused_imports)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
@@ -98,6 +101,8 @@ pub struct SessionUiOptions {
     pub wiring: SessionWiring,
     pub config_path: Option<PathBuf>,
     pub follow_up_behavior: FollowUpBehavior,
+    pub theme: ThemePreference,
+    pub run_edit_cards: RunEditCards,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -124,6 +129,8 @@ pub async fn run_session_ui(
             wiring,
             config_path: None,
             follow_up_behavior: FollowUpBehavior::Queue,
+            theme: ThemePreference::Oscura,
+            run_edit_cards: RunEditCards::Expanded,
         },
     )
     .await
@@ -166,6 +173,8 @@ pub async fn run_session_ui_with_input(
             wiring,
             config_path: None,
             follow_up_behavior: FollowUpBehavior::Queue,
+            theme: ThemePreference::Oscura,
+            run_edit_cards: RunEditCards::Expanded,
         },
         input_rx,
     )
@@ -188,6 +197,8 @@ pub async fn run_session_ui_with_input_options(
         wiring,
         config_path,
         follow_up_behavior,
+        theme,
+        run_edit_cards,
     } = options;
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
@@ -216,6 +227,8 @@ pub async fn run_session_ui_with_input_options(
     let items = handle.items().await.unwrap_or_default();
     // spec §9: GetItems → git branch (500ms) → then alt-screen.
     let branch = git_branch(&handle.cwd());
+    let live_auto_compact_threshold =
+        Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = host_session_factory(
         handle.cwd(),
         definition.clone(),
@@ -223,9 +236,12 @@ pub async fn run_session_ui_with_input_options(
         permission.clone(),
         max_turns,
         wiring.clone(),
+        live_auto_compact_threshold.clone(),
     );
     if let Some(input_rx) = input_rx {
         let mut view = NullView::default();
+        view.set_theme(theme);
+        view.set_run_edit_cards(run_edit_cards);
         view.replace_items(&items);
         view.reset_usage();
         run_session_loop_with_max_turns(
@@ -243,6 +259,9 @@ pub async fn run_session_ui_with_input_options(
             follow_up_behavior,
             wiring.skill_user_dir,
             wiring.skill_home,
+            live_auto_compact_threshold,
+            theme,
+            run_edit_cards,
             &mut view,
         )
         .await
@@ -256,6 +275,8 @@ pub async fn run_session_ui_with_input_options(
             }
         };
         view.set_header(branch.as_deref(), &cwd);
+        view.set_theme(theme);
+        view.set_run_edit_cards(run_edit_cards);
         view.replace_items(&items);
         view.reset_usage();
         let term_rx = spawn_crossterm_events();
@@ -274,6 +295,9 @@ pub async fn run_session_ui_with_input_options(
             follow_up_behavior,
             wiring.skill_user_dir,
             wiring.skill_home,
+            live_auto_compact_threshold,
+            theme,
+            run_edit_cards,
             &mut view,
         )
         .await
@@ -290,7 +314,7 @@ mod tests {
     use protocol::ProviderScope;
     use sampler::derive_provider_scope;
     use shell::session_event_channel;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use tokio::time::timeout;
     use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
 
@@ -1738,6 +1762,7 @@ id = "grok-3"
             permission.clone(),
             None,
             wiring.clone(),
+            Arc::new(AtomicU8::new(85)),
         );
         let prepared = factory(Some(next_resume))
             .await
@@ -1780,6 +1805,78 @@ id = "grok-3"
             None,
         );
         assert_empty_config_policy(&handle);
+        handle.send(SessionCommand::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn settings_replaced_session_inherits_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let live = Arc::new(AtomicU8::new(85));
+        let (permission, mut asks_rx) = InteractivePermission::pair();
+        let factory = host_session_factory(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            permission,
+            None,
+            empty_config_wiring(dir.path()),
+            live.clone(),
+        );
+        live.store(90, Ordering::SeqCst);
+        let prepared = factory(Some(resume)).await.expect("prepare replacement");
+        // Guard handle is private; install, then read the spawned sampler.
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (_event_tx, mut events) = session_event_channel();
+        let (_dummy_tx, dummy_rx) = session_event_channel();
+        let mut handle = SessionHandle::from_parts(
+            cmd_tx,
+            dummy_rx,
+            "inherit".into(),
+            dir.path().to_path_buf(),
+            dir.path().join("dummy.jsonl"),
+            Arc::new(AtomicPermission::deny_by_default()),
+        );
+        let mut queue = PromptQueueView::default();
+        let mut active_ask = None;
+        let mut cancel_ack = None;
+        let mut compact_rx = None;
+        let mut rewind_rx = None;
+        let mut mcp_rx = None;
+        let mut mcp_cache = Vec::new();
+        let mut skills_rx = None;
+        let mut skill_toggle_rx = None;
+        let mut skills_cache = Vec::new();
+        let mut delete_rx = None;
+        let mut pending_line = None;
+        let mut pending_rewind = None;
+        let mut after_cancel = AfterCancel::None;
+        let mut view = NullView::default();
+        install_prepared_session(
+            &mut handle,
+            &mut events,
+            &mut asks_rx,
+            &mut queue,
+            &mut active_ask,
+            &mut cancel_ack,
+            &mut compact_rx,
+            &mut rewind_rx,
+            &mut mcp_rx,
+            &mut mcp_cache,
+            &mut skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills_cache,
+            &mut delete_rx,
+            &mut pending_line,
+            &mut pending_rewind,
+            &mut after_cancel,
+            &mut view,
+            prepared,
+            None,
+        );
+        let percent = handle.auto_compact_threshold_percent().await.unwrap();
+        assert_eq!(percent, 90);
         handle.send(SessionCommand::Shutdown);
     }
 

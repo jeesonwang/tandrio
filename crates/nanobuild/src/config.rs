@@ -49,6 +49,8 @@ pub struct AppConfig {
     pub mcp_diagnostics: Vec<ConfigDiagnostic>,
     pub skills: SkillsConfig,
     pub follow_up_behavior: FollowUpBehavior,
+    pub theme: ThemePreference,
+    pub run_edit_cards: RunEditCards,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,6 +73,54 @@ impl FollowUpBehavior {
             Self::Steer
         } else {
             Self::Queue
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    #[default]
+    Oscura,
+    Terminal,
+}
+
+impl ThemePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oscura => "oscura",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("terminal") {
+            Self::Terminal
+        } else {
+            Self::Oscura
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunEditCards {
+    #[default]
+    Expanded,
+    Collapsed,
+}
+
+impl RunEditCards {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Collapsed => "collapsed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("collapsed") {
+            Self::Collapsed
+        } else {
+            Self::Expanded
         }
     }
 }
@@ -175,6 +225,10 @@ struct FileConfig {
     skills: SkillsConfig,
     #[serde(default)]
     follow_up_behavior: Option<toml::Value>,
+    #[serde(default)]
+    theme: Option<toml::Value>,
+    #[serde(default)]
+    run_edit_cards: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +462,54 @@ pub fn write_follow_up_behavior(
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
 
+pub fn write_top_level_string(path: &Path, key: &str, value: &str) -> Result<(), ConfigWriteError> {
+    write_top_level_item(path, key, toml_edit::value(value))
+}
+
+pub fn write_top_level_u8(path: &Path, key: &str, value: u8) -> Result<(), ConfigWriteError> {
+    write_top_level_item(path, key, toml_edit::value(i64::from(value)))
+}
+
+fn write_top_level_item(
+    path: &Path,
+    key: &str,
+    value: toml_edit::Item,
+) -> Result<(), ConfigWriteError> {
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let mut doc = match original.as_deref() {
+        None => toml_edit::DocumentMut::new(),
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| ConfigWriteError::InvalidToml)?,
+    };
+    doc[key] = value;
+    let has_key =
+        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    write_config_atomic(path, &doc.to_string(), has_key)
+        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+}
+
+pub fn read_startup_model(path: &Path) -> Result<String, ConfigWriteError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DEFAULT_MODEL.to_string());
+        }
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigWriteError::InvalidToml)?;
+    Ok(match doc.get("model").and_then(toml_edit::Item::as_str) {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+        _ => DEFAULT_MODEL.to_string(),
+    })
+}
+
 /// Priority: CLI flags > `NANOBUILD_*` env > toml > built-in defaults.
 pub fn load_config(
     cli: &Cli,
@@ -522,6 +624,8 @@ pub fn load_config_with_dir(
         mcp_diagnostics,
         skills: file.skills,
         follow_up_behavior: parse_follow_up_behavior(file.follow_up_behavior.as_ref()),
+        theme: parse_theme(file.theme.as_ref()),
+        run_edit_cards: parse_run_edit_cards(file.run_edit_cards.as_ref()),
     })
 }
 
@@ -892,6 +996,20 @@ fn parse_follow_up_behavior(value: Option<&toml::Value>) -> FollowUpBehavior {
     }
 }
 
+fn parse_theme(value: Option<&toml::Value>) -> ThemePreference {
+    match value.and_then(|value| value.as_str()) {
+        Some(raw) => ThemePreference::parse(raw),
+        None => ThemePreference::Oscura,
+    }
+}
+
+fn parse_run_edit_cards(value: Option<&toml::Value>) -> RunEditCards {
+    match value.and_then(|value| value.as_str()) {
+        Some(raw) => RunEditCards::parse(raw),
+        None => RunEditCards::Expanded,
+    }
+}
+
 fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
     match file {
         None => Ok(FileConfig::default()),
@@ -980,5 +1098,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
+    }
+
+    fn settings_cli() -> crate::cli::Cli {
+        crate::cli::Cli::try_parse_from(["nanobuild"]).unwrap()
+    }
+
+    fn settings_env() -> EnvSnapshot {
+        EnvSnapshot {
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn settings_unknown_theme_and_run_edit_fall_back() {
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("theme = true\nrun_edit_cards = true\n"),
+        )
+        .expect("non-string theme and run_edit_cards must not fail load");
+        assert_eq!(cfg.theme, ThemePreference::Oscura);
+        assert_eq!(cfg.run_edit_cards, RunEditCards::Expanded);
+
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("theme = 1\nrun_edit_cards = \"collapsed\"\n"),
+        )
+        .expect("integer theme must not fail load");
+        assert_eq!(cfg.theme, ThemePreference::Oscura);
+        assert_eq!(cfg.run_edit_cards, RunEditCards::Collapsed);
+
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("theme = \"terminal\"\nrun_edit_cards = \"collapsed\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.theme, ThemePreference::Terminal);
+        assert_eq!(cfg.run_edit_cards, RunEditCards::Collapsed);
+    }
+
+    #[test]
+    fn settings_write_theme_preserves_other_keys() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"grok-4\"\napi_key = \"secret\"\n").unwrap();
+        write_top_level_string(&path, "theme", "terminal").unwrap();
+        write_top_level_string(&path, "run_edit_cards", "collapsed").unwrap();
+        write_top_level_u8(&path, "auto_compact_threshold_percent", 90).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("model = \"grok-4\""));
+        assert!(text.contains("api_key = \"secret\""));
+        assert!(text.contains("theme = \"terminal\""));
+        assert!(text.contains("run_edit_cards = \"collapsed\""));
+        assert!(text.contains("auto_compact_threshold_percent = 90"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn settings_read_startup_model_defaults_and_rejects_bad_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(read_startup_model(&missing).unwrap(), "grok-4");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "api_key = \"x\"\n").unwrap();
+        assert_eq!(read_startup_model(&path).unwrap(), "grok-4");
+        std::fs::write(&path, "model = \"grok-3\"\n").unwrap();
+        assert_eq!(read_startup_model(&path).unwrap(), "grok-3");
+        std::fs::write(&path, "model = [\n").unwrap();
+        assert_eq!(
+            read_startup_model(&path),
+            Err(ConfigWriteError::InvalidToml)
+        );
     }
 }

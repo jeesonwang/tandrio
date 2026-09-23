@@ -1,19 +1,21 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::resolve_resume_path;
-use crate::config::{FollowUpBehavior, ModelCatalogLoad};
+use crate::config::{FollowUpBehavior, ModelCatalogLoad, RunEditCards, ThemePreference};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    apply_restore_rows, handle_clear, handle_exit, open_session_picker, resume_picker_entries,
-    run_session_loop, run_session_loop_with_factory, run_session_ui_with_input, AfterCancel,
-    CancelWait, InputEvent, PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry,
-    SessionRuntime, SessionUiOptions, StatusSnapshot, TerminalEvents, UiOperation,
+    apply_restore_rows, apply_setting_cycle, handle_clear, handle_exit, open_session_picker,
+    resume_picker_entries, run_session_loop, run_session_loop_with_factory,
+    run_session_ui_with_input, show_settings, AfterCancel, CancelWait, InputEvent, PreparedSession,
+    PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime, SessionUiOptions,
+    StatusSnapshot, TerminalEvents, UiOperation,
 };
+use crate::settings_menu::SettingId;
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind};
 use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
 use agent::AgentDefinition;
@@ -112,6 +114,7 @@ struct RecordingView {
     skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
     hosted: bool,
     cancelling: Arc<AtomicUsize>,
+    toast_kinds: Arc<Mutex<Vec<ToastKind>>>,
 }
 
 impl RecordingView {
@@ -135,6 +138,7 @@ impl RecordingView {
             skill_echoes: Arc::new(Mutex::new(Vec::new())),
             hosted: false,
             cancelling: Arc::new(AtomicUsize::new(0)),
+            toast_kinds: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -251,6 +255,7 @@ impl SessionView for RecordingView {
     }
     fn toast(&mut self, text: &str, _duration: Duration, kind: ToastKind) {
         self.toasts.lock().expect("toasts").push(text.to_string());
+        self.toast_kinds.lock().expect("kinds").push(kind);
         self.inner.toast(text, _duration, kind);
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
@@ -401,7 +406,23 @@ fn test_runtime() -> SessionRuntime {
         follow_up: FollowUpBehavior::Queue,
         running_key: None,
         echoed: HashSet::new(),
+        startup_model: "grok-4".into(),
+        startup_choices: vec!["grok-4".into()],
+        theme: ThemePreference::Oscura,
+        run_edit: RunEditCards::Expanded,
+        live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
     }
+}
+
+fn runtime_at(path: &std::path::Path) -> SessionRuntime {
+    let mut rt = test_runtime();
+    rt.config_path = Some(path.to_path_buf());
+    rt.startup_model = "grok-4".into();
+    rt.startup_choices = vec!["grok-4".into()];
+    rt.theme = ThemePreference::Oscura;
+    rt.run_edit = RunEditCards::Expanded;
+    rt.live_auto_compact_threshold = Arc::new(AtomicU8::new(85));
+    rt
 }
 
 fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver<SessionCommand>) {
@@ -503,6 +524,8 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -606,6 +629,8 @@ fn spawn_latched_handle_at(
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -2409,6 +2434,8 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         wiring: test_wiring(),
         config_path: None,
         follow_up_behavior: FollowUpBehavior::Steer,
+        theme: ThemePreference::Oscura,
+        run_edit_cards: RunEditCards::Expanded,
     };
     assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
 
@@ -3908,6 +3935,8 @@ fn spawn_latched_compact_handle(
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -4201,6 +4230,8 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -4903,6 +4934,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -4987,6 +5020,8 @@ fn spawn_latched_counted_handle(
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -5068,6 +5103,8 @@ fn spawn_gated_delete_handle(
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -5137,6 +5174,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -5210,6 +5249,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -5591,6 +5632,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -5758,6 +5801,8 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -6130,6 +6175,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::QueueTake { respond_to, .. } => {
                     let _ = respond_to.send(None);
                 }
+                SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
             }
@@ -6574,4 +6621,187 @@ async fn skill_command_prints_migration_hint() {
         .expect("ui should finish")
         .expect("ui task");
     assert_eq!(code, 0);
+}
+
+#[test]
+fn settings_null_view_does_not_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "model = \"grok-4\"\n"
+    );
+    let systems = view.systems.lock().expect("systems");
+    assert!(systems.iter().any(|line| line == "settings require a TUI"));
+}
+
+#[test]
+fn settings_permission_cycle_is_exclusive_and_session_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
+    assert!(rt.permission.accept_edits() && !rt.permission.bypass());
+    apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
+    assert!(rt.permission.bypass() && !rt.permission.accept_edits());
+    apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
+    assert!(!rt.permission.bypass() && !rt.permission.accept_edits());
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("permission"));
+}
+
+#[test]
+fn settings_follow_up_persists_and_updates_live_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.running_key = Some(TurnKey {
+        prompt_id: "prior".into(),
+        generation: 1,
+    });
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
+    assert!(matches!(
+        rt.route_for_submit(false),
+        FollowUpRoute::SteerCurrent { .. }
+    ));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("follow_up_behavior = \"steer\""));
+}
+
+#[test]
+fn settings_startup_model_writes_file_and_leaves_session_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "model = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n",
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.status.model = "session-model".into();
+    rt.startup_choices = vec!["grok-4".into(), "grok-3".into()];
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.startup_model, "grok-3");
+    assert_eq!(rt.status.model, "session-model");
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("model = \"grok-3\""));
+}
+
+#[test]
+fn settings_startup_model_toasts_duplicate_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "model = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    show_settings(&mut rt, &mut view);
+    let texts = view.toasts.lock().expect("toasts");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "duplicate model id: grok-4"),
+        "{texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn settings_threshold_updates_header_and_next_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "auto_compact_threshold_percent = 73\n").unwrap();
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.config_path = Some(path.clone());
+    rt.status.auto_compact_threshold_percent = 73;
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::Threshold, &mut view);
+    assert_eq!(rt.status.auto_compact_threshold_percent, 80);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("auto_compact_threshold_percent = 80"));
+    assert!(matches!(
+        cmd_rx.recv().await,
+        Some(SessionCommand::SetAutoCompactThreshold { percent: 80 })
+    ));
+}
+
+#[test]
+fn settings_write_failure_keeps_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "follow_up_behavior = [\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    let kinds = view.toast_kinds.lock().expect("kinds");
+    let texts = view.toasts.lock().expect("toasts");
+    assert!(texts.iter().any(|text| text.starts_with("config.toml:")));
+    assert!(kinds.iter().any(|kind| *kind == ToastKind::Danger));
+}
+
+#[test]
+fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"custom\"\n\n[[models]]\nid = 1\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.startup_choices = vec!["grok-4".into(), "grok-3".into()];
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(rt.startup_model, "custom");
+    assert_eq!(
+        rt.startup_choices,
+        vec!["custom".to_string(), "grok-4".into(), "grok-3".into()]
+    );
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.startup_model, "grok-4");
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("model = \"grok-4\""));
+}
+
+#[test]
+fn settings_missing_config_path_keeps_persisted_rows() {
+    let mut rt = test_runtime();
+    assert!(rt.config_path.is_none());
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
+    assert!(rt.permission.accept_edits() && !rt.permission.bypass());
+    apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::Threshold, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::RunEdit, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::Theme, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(rt.status.auto_compact_threshold_percent, 85);
+    assert_eq!(rt.live_auto_compact_threshold.load(Ordering::SeqCst), 85);
+    assert_eq!(rt.run_edit, RunEditCards::Expanded);
+    assert_eq!(rt.theme, ThemePreference::Oscura);
+    assert_eq!(rt.startup_model, "grok-4");
+    let texts = view.toasts.lock().expect("toasts");
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "config.toml: missing config path")
+            .count(),
+        5
+    );
 }

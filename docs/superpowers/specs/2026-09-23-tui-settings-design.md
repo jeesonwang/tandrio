@@ -78,7 +78,7 @@ NullView 不托管这张窗。命令不改配置、不送给模型，留下一�
 
 搜索栏聚焦时，Space 进入查询，Enter 把焦点交回第一条可见叶子，两者都不改当前值。只有列表里选中叶子时，Enter 和 Space 才循环该行。
 
-打开浮窗时，权限、follow-up、阈值、Run / Edit、主题显示本进程正在用的值。Startup model 显示文件顶层 `model`（没有该键则是 `grok-4`），即使这次进程是用命令行模型启动的。重读失败时 toast `config.toml: {简短错误}`，Startup model 沿用上次成功读到的文件值，窗仍打开。
+打开浮窗时，权限、follow-up、阈值、Run / Edit、主题显示本进程正在用的值。Startup model 显示文件顶层 `model`（没有该键则是 `grok-4`），即使这次进程是用命令行模型启动的。整份重读失败时 toast `config.toml: {简短错误}`，Startup model 沿用上次成功读到的文件值，窗仍打开。顶层 `model` 能读到、但 `[[models]]` 解析失败时，新 id 插到上次名单前面，循环可以离开这一项。
 
 ## 5. 六行行为
 
@@ -161,7 +161,7 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 | `run_edit_cards` | `expanded` / `collapsed` | `expanded` |
 | `theme` | `oscura` / `terminal` | `oscura` |
 
-写盘失败（IO 或 TOML 无法解析）时，该行内存值不动，Danger toast `config.toml: {简短错误}`。成功写盘后，权限和 follow-up 用第 5 节已有 toast；另外四行不再加成功 toast，右侧新值就是反馈。
+写盘失败（IO 或 TOML 无法解析）时，该行内存值不动，Danger toast `config.toml: {简短错误}`。没有配置路径时同样：Danger toast `config.toml: missing config path`，内存不动。权限模式不写盘，仍然切换。成功写盘后，权限和 follow-up 用第 5 节已有 toast；另外四行不再加成功 toast，右侧新值就是反馈。
 
 手写的 `auto_compact_threshold_percent = 73` 仍然能加载。浮窗只在用户循环之后才把它收成五档之一。
 
