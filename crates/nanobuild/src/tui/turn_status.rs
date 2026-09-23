@@ -7,6 +7,7 @@ use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{fmt_tokens, BACKGROUND, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
+use crate::config::ThemePreference;
 use crate::ui::UiOperation;
 
 pub(crate) const STATUS_ANIMATION_INTERVAL: Duration = Duration::from_millis(133);
@@ -294,6 +295,16 @@ impl TurnStatus {
         width: usize,
         used_tokens: Option<u64>,
     ) -> Option<Line<'static>> {
+        self.line_for_theme(now, width, used_tokens, ThemePreference::Oscura)
+    }
+
+    pub(crate) fn line_for_theme(
+        &self,
+        now: Instant,
+        width: usize,
+        used_tokens: Option<u64>,
+        theme: ThemePreference,
+    ) -> Option<Line<'static>> {
         let visible = self.visible_line()?;
         let elapsed_at = if visible.operation {
             visible.started_at
@@ -333,7 +344,12 @@ impl TurnStatus {
                 .fg(visible.color)
                 .add_modifier(Modifier::BOLD),
         )];
-        spans.extend(sweep_spans(&label, visible.accent, self.animation_tick));
+        spans.extend(sweep_spans(
+            &label,
+            visible.accent,
+            self.animation_tick,
+            theme,
+        ));
         if pad > 0 || !right.is_empty() {
             spans.push(Span::styled(
                 format!("{}{right}", " ".repeat(pad)),
@@ -560,7 +576,12 @@ fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
 
 const SWEEP_TICKS: u64 = 15;
 
-fn sweep_spans(text: &str, accent: (u8, u8, u8), tick: u64) -> Vec<Span<'static>> {
+fn sweep_spans(
+    text: &str,
+    accent: (u8, u8, u8),
+    tick: u64,
+    theme: ThemePreference,
+) -> Vec<Span<'static>> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -569,10 +590,14 @@ fn sweep_spans(text: &str, accent: (u8, u8, u8), tick: u64) -> Vec<Span<'static>
     let period = label_width + 2.0 * half;
     let t = (tick % SWEEP_TICKS) as f64 / SWEEP_TICKS as f64;
     let pos = t * period;
+    let trough_rgb = match theme {
+        ThemePreference::Oscura => BACKGROUND,
+        ThemePreference::Terminal => (0, 0, 0),
+    };
     let trough = (
-        blend_channel(accent.0, BACKGROUND.0, 1, 2),
-        blend_channel(accent.1, BACKGROUND.1, 1, 2),
-        blend_channel(accent.2, BACKGROUND.2, 1, 2),
+        blend_channel(accent.0, trough_rgb.0, 1, 2),
+        blend_channel(accent.1, trough_rgb.1, 1, 2),
+        blend_channel(accent.2, trough_rgb.2, 1, 2),
     );
     let mut col = 0.0;
     let mut spans = Vec::new();
@@ -1061,7 +1086,7 @@ mod tests {
 
     #[test]
     fn sweep_spans_tick_zero_peaks_on_the_left() {
-        let spans = sweep_spans("Thinking…", BRANCH, 0);
+        let spans = sweep_spans("Thinking…", BRANCH, 0, ThemePreference::Oscura);
         assert!(!spans.is_empty());
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, "Thinking…");
@@ -1083,8 +1108,8 @@ mod tests {
 
     #[test]
     fn sweep_spans_band_moves_right() {
-        let zero = sweep_spans("Thinking…", BRANCH, 0);
-        let half = sweep_spans("Thinking…", BRANCH, 7);
+        let zero = sweep_spans("Thinking…", BRANCH, 0, ThemePreference::Oscura);
+        let half = sweep_spans("Thinking…", BRANCH, 7, ThemePreference::Oscura);
         let c0 = brightest_col(&zero, BRANCH);
         let c7 = brightest_col(&half, BRANCH);
         assert!(c7 > c0, "band must travel right: tick0={c0} tick7={c7}");
@@ -1092,12 +1117,12 @@ mod tests {
 
     #[test]
     fn sweep_spans_empty_is_empty() {
-        assert!(sweep_spans("", BRANCH, 0).is_empty());
+        assert!(sweep_spans("", BRANCH, 0, ThemePreference::Oscura).is_empty());
     }
 
     #[test]
     fn sweep_spans_fullwidth_uses_column_centers() {
-        let spans = sweep_spans("中文", BRANCH, 0);
+        let spans = sweep_spans("中文", BRANCH, 0, ThemePreference::Oscura);
         assert_eq!(spans.len(), 2);
         let left = span_rgb(&spans[0]);
         let right = span_rgb(&spans[1]);

@@ -1588,7 +1588,9 @@ impl TuiView {
             &self.input.file_ref_ranges(),
             self.input.slash_paint_range(),
         );
-        let status_line = self.turn_status.line(now, width, self.used_tokens);
+        let status_line = self
+            .turn_status
+            .line_for_theme(now, width, self.used_tokens, self.theme);
         let cue_page = self.page.max(1) as usize;
         let visible_end = self.scroll.saturating_add(cue_page);
         let cue_active = !self.follow && self.scrollback.last_content_end() > visible_end;
@@ -2163,6 +2165,7 @@ impl TuiView {
         let resume_cwd = self.cwd.clone();
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
+        let theme = self.theme;
 
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -2170,10 +2173,11 @@ impl TuiView {
             let modal_row_hits = &mut modal_row_hits;
             move |f| {
                 let area = f.area();
-                f.render_widget(
-                    Block::default().style(Style::default().bg(reset_bg()).fg(rgb(FG))),
-                    area,
-                );
+                let clear_style = match theme {
+                    ThemePreference::Terminal => Style::default().bg(Color::Reset).fg(Color::Reset),
+                    ThemePreference::Oscura => Style::default().bg(reset_bg()).fg(rgb(FG)),
+                };
+                f.render_widget(Block::default().style(clear_style), area);
                 let header_a = screen.header;
                 let trans_a = screen.transcript;
                 let overlay_a = screen.confirmation;
@@ -2479,6 +2483,7 @@ impl TuiView {
                     self.turn_status.animation_tick(),
                     self.turn_status.streaming_reply_active(),
                     selected,
+                    self.theme,
                 );
                 if selected && !highlighted {
                     highlighted = true;
@@ -4467,13 +4472,24 @@ pub(crate) fn compose_style(
     header: Option<HeaderPresentation>,
     selected: bool,
 ) -> Style {
+    compose_style_with_theme(ThemePreference::Oscura, line, span, header, selected)
+}
+
+fn compose_style_with_theme(
+    theme: ThemePreference,
+    line: LineStyle,
+    span: &SpanStyle,
+    header: Option<HeaderPresentation>,
+    selected: bool,
+) -> Style {
     match header {
-        Some(header) => compose_header_style(line, span, header, selected),
-        None => compose_body_style(line, span),
+        Some(header) => compose_header_style(theme, line, span, header, selected),
+        None => compose_body_style(theme, line, span),
     }
 }
 
 fn compose_header_style(
+    theme: ThemePreference,
     line: LineStyle,
     span: &SpanStyle,
     header: HeaderPresentation,
@@ -4489,16 +4505,16 @@ fn compose_header_style(
         if let LineStyle::ToolHeader(status) = line {
             let color = match status {
                 ToolStatus::Ok if selected || header.expanded => rgb(ACCENT_SUCCESS),
-                ToolStatus::Ok => dim_accent(ACCENT_SUCCESS),
+                ToolStatus::Ok => dim_accent(theme, ACCENT_SUCCESS),
                 ToolStatus::Failed if selected || header.expanded => rgb(ACCENT_ERROR),
-                ToolStatus::Failed => dim_accent(ACCENT_ERROR),
+                ToolStatus::Failed => dim_accent(theme, ACCENT_ERROR),
                 ToolStatus::Running => rgb(RUNNING),
             };
             return compose_status_style(color, span);
         }
     }
     if !matches!(line, LineStyle::ToolHeader(_)) {
-        let mut style = compose_body_style(line, span);
+        let mut style = compose_body_style(theme, line, span);
         if span.role == SpanRole::ToolIndicator {
             style = style.fg(rgb(DIM));
         }
@@ -4514,7 +4530,7 @@ fn compose_header_style(
         }
         return style;
     }
-    let mut style = compose_body_style(line, span);
+    let mut style = compose_body_style(theme, line, span);
     if span.role == SpanRole::ToolIndicator || (header.group && span.role == SpanRole::Plain) {
         style = style.fg(rgb(FG)).add_modifier(Modifier::BOLD);
     } else if span.role == SpanRole::Plain {
@@ -4546,15 +4562,23 @@ fn compose_status_style(color: Color, span: &SpanStyle) -> Style {
     style.remove_modifier(Modifier::DIM)
 }
 
-fn compose_body_style(line: LineStyle, span: &SpanStyle) -> Style {
+fn body_text_fg(theme: ThemePreference) -> Color {
+    match theme {
+        ThemePreference::Terminal => Color::Reset,
+        ThemePreference::Oscura => rgb(FG),
+    }
+}
+
+fn compose_body_style(theme: ThemePreference, line: LineStyle, span: &SpanStyle) -> Style {
+    let text_fg = body_text_fg(theme);
     let mut style = match line {
         LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
-        LineStyle::Heading => Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+        LineStyle::Heading => Style::default().fg(text_fg).add_modifier(Modifier::BOLD),
         LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
         LineStyle::ToolOutput => Style::default().fg(rgb(TOOL_OUTPUT)),
         LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(DIM)),
         LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
-        LineStyle::Plain => Style::default().fg(rgb(FG)),
+        LineStyle::Plain => Style::default().fg(text_fg),
     };
     match span.role {
         SpanRole::InlineCode | SpanRole::CodeBlock => {
@@ -4642,6 +4666,7 @@ fn paint_entry_line(
     status_tick: u64,
     streaming_reply: bool,
     selected: bool,
+    theme: ThemePreference,
 ) -> Line<'static> {
     let frame = line.frame;
     let background = line.background;
@@ -4661,9 +4686,10 @@ fn paint_entry_line(
             } else {
                 span.text
             };
-            let mut style = compose_style(line_style, &span.style, header, selected);
+            let mut style =
+                compose_style_with_theme(theme, line_style, &span.style, header, selected);
             if streaming_reply && span.style.role == SpanRole::StreamingCursor {
-                style = style.fg(rgb(FG)).bg(cursor_pulse_bg(status_tick));
+                style = style.fg(rgb(FG)).bg(cursor_pulse_bg(theme, status_tick));
             } else if streaming_reply && span.style.role == SpanRole::StreamingTail {
                 let num = cursor_pulse_intensity(status_tick);
                 let peak = (
@@ -4841,11 +4867,15 @@ fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
     Line::from(spans)
 }
 
-fn dim_accent(accent: (u8, u8, u8)) -> Color {
+fn dim_accent(theme: ThemePreference, accent: (u8, u8, u8)) -> Color {
+    let base = match theme {
+        ThemePreference::Oscura => ACCENT_BLEND_BG,
+        ThemePreference::Terminal => (0, 0, 0),
+    };
     Color::Rgb(
-        dim_channel(ACCENT_BLEND_BG.0, accent.0),
-        dim_channel(ACCENT_BLEND_BG.1, accent.1),
-        dim_channel(ACCENT_BLEND_BG.2, accent.2),
+        dim_channel(base.0, accent.0),
+        dim_channel(base.1, accent.1),
+        dim_channel(base.2, accent.2),
     )
 }
 
@@ -4884,7 +4914,10 @@ fn cursor_pulse_intensity(status_tick: u64) -> u64 {
     (intensity * 256.0).round().min(256.0) as u64
 }
 
-fn cursor_pulse_bg(status_tick: u64) -> Color {
+fn cursor_pulse_bg(theme: ThemePreference, status_tick: u64) -> Color {
+    if theme == ThemePreference::Terminal {
+        return Color::Reset;
+    }
     let num = cursor_pulse_intensity(status_tick);
     let trough = (
         blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
@@ -5152,7 +5185,15 @@ mod tests {
         };
         let rows = crate::tui::render::render_entry_painted(&entry, 80);
         assert_eq!(rows.len(), 1);
-        let line = paint_entry_line(rows.into_iter().next().unwrap(), 80, 0, 0, false, true);
+        let line = paint_entry_line(
+            rows.into_iter().next().unwrap(),
+            80,
+            0,
+            0,
+            false,
+            true,
+            ThemePreference::Oscura,
+        );
         for (text, color) in [("+6", DIFF_INSERT), ("-1", DIFF_DELETE)] {
             let span = line
                 .spans
@@ -12321,7 +12362,7 @@ mod tests {
             target: None,
             header: Some(bash_status_header(expanded)),
         };
-        let painted = paint_entry_line(line, 8, tick, 0, false, selected);
+        let painted = paint_entry_line(line, 8, tick, 0, false, selected, ThemePreference::Oscura);
         painted.spans[0].style.fg.expect("diamond fg")
     }
 
@@ -12993,7 +13034,7 @@ mod tests {
             target: None,
             header: None,
         };
-        let painted = paint_entry_line(line, 80, 0, 0, false, false);
+        let painted = paint_entry_line(line, 80, 0, 0, false, false, ThemePreference::Oscura);
         assert_eq!(
             painted.width(),
             80,
@@ -19619,17 +19660,47 @@ Untracked files:
         }
     }
 
-    fn footer_row(v: &TuiView) -> String {
-        buffer_row(
-            v,
-            v.height
-                .saturating_sub(1)
-                .saturating_sub(outer_vpad(v.height)),
-        )
+    fn footer_row(v: &TuiView) -> u16 {
+        v.height
+            .saturating_sub(1)
+            .saturating_sub(outer_vpad(v.height))
+    }
+
+    fn user_row(v: &TuiView, needle: &str) -> u16 {
+        find_row(v, needle).unwrap_or_else(|| {
+            panic!("missing user row {needle:?}\n{}", v.test_backend());
+        })
+    }
+
+    fn assistant_row(v: &TuiView, needle: &str) -> u16 {
+        find_row(v, needle).unwrap_or_else(|| {
+            panic!("missing assistant row {needle:?}\n{}", v.test_backend());
+        })
+    }
+
+    fn first_blank_cell(v: &TuiView) -> (u16, u16) {
+        let skip = [
+            header_y(v),
+            user_row(v, "user-body"),
+            assistant_row(v, "assistant-body"),
+            footer_row(v),
+        ];
+        let buf = v.test_backend().buffer();
+        for y in 0..buf.area().height {
+            if skip.contains(&y) {
+                continue;
+            }
+            for x in 0..buf.area().width {
+                if buf[(x, y)].symbol() == " " {
+                    return (x, y);
+                }
+            }
+        }
+        panic!("no blank cell\n{}", v.test_backend());
     }
 
     fn assert_narrow_yn_footer(v: &TuiView, label: &str) {
-        let footer = footer_row(v);
+        let footer = buffer_row(v, footer_row(v));
         assert!(
             footer.contains('y') && footer.contains("Esc"),
             "{label} width-20 footer must keep y/Esc, got {footer:?}\n{}",
@@ -20001,13 +20072,13 @@ Untracked files:
             blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
             blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
         );
-        assert_eq!(cursor_pulse_bg(0), rgb(trough));
+        assert_eq!(cursor_pulse_bg(ThemePreference::Oscura, 0), rgb(trough));
         let peak = (
             blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
             blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
             blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
         );
-        let at_eight = cursor_pulse_bg(8);
+        let at_eight = cursor_pulse_bg(ThemePreference::Oscura, 8);
         let dist_peak = {
             let Color::Rgb(r, g, b) = at_eight else {
                 panic!("{at_eight:?}")
@@ -20080,6 +20151,41 @@ Untracked files:
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_terminal_theme_resets_bg_and_body_fg() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("user-body");
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "assistant-body".into(),
+        });
+        v.set_permission_mode(true, false);
+        v.set_theme(ThemePreference::Terminal);
+        v.tick(Instant::now());
+
+        assert_eq!(
+            fg_of_text(&v, user_row(&v, "user-body"), "user-body"),
+            rgb(FG)
+        );
+        assert_eq!(
+            fg_of_text(&v, assistant_row(&v, "assistant-body"), "assistant-body"),
+            Color::Reset
+        );
+        assert_eq!(
+            fg_of_text(&v, footer_row(&v), "always-approve"),
+            rgb(FAILED)
+        );
+        let blank = first_blank_cell(&v);
+        assert_eq!(v.test_backend().buffer()[blank].bg, Color::Reset);
+
+        v.set_theme(ThemePreference::Oscura);
+        v.tick(Instant::now());
+        assert_eq!(v.test_backend().buffer()[blank].bg, rgb(BACKGROUND));
+        assert_eq!(
+            fg_of_text(&v, assistant_row(&v, "assistant-body"), "assistant-body"),
+            rgb(FG)
+        );
     }
 
     #[test]
