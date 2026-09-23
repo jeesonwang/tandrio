@@ -4,7 +4,8 @@
 状态：待审核  
 范围：三条斜杠命令与对应 8 行卡片；`config.toml` 的 `[[models]]` 名单；会话内换模型。  
 参考：Grok / Codex `/copy` 选历史条、`/status` 只读摘要、`/model` 会话内切换；PI / Codex 的本地 catalog（不打 `{base_url}/v1/models` 填 picker）。  
-姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`、`2026-09-11-tui-queue-pane-design.md`。
+姊妹 spec：`2026-09-11-tui-transcript-chrome-design.md`（滚动条）、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`、`2026-09-11-tui-queue-pane-design.md`。  
+修订：顶层 `model` 改由 `/settings` 的 Startup model 写入。`/model` 仍只改当前会话、不写文件。见 `2026-09-23-tui-settings-design.md`。
 
 ## 1. 目标与非目标
 

@@ -1,7 +1,8 @@
 # nanobuild 压缩改为 full-replace
 
 日期：2026-09-09
-状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；Layer 2 结构化 verbatim / fitted / lossy 阶梯已落地（见本文「输入降级」与 2026-09-18 §2 / §5 / §8）。本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。
+状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；Layer 2 结构化 verbatim / fitted / lossy 阶梯已落地（见本文「输入降级」与 2026-09-18 §2 / §5 / §8）。本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。  
+修订：自动压缩百分比可在 `/settings` 修改，内建默认仍是 85。见 `2026-09-23-tui-settings-design.md`。闸门仍以 `2026-09-18-compaction-strategy-design.md` 为准。
 范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。
 取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。
 参考：grok-build `xai-grok-compaction::code_compaction`；Codex `codex-rs/core/src/compact.rs`。

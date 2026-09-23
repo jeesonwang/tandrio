@@ -5,7 +5,7 @@
 
 范围：nanobuild TUI 中连续只读工具调用（Read / List / Search）的分组、折叠组头、两级展开与选择。  
 参考：Grok Build `xai-grok-pager` 的 `verb_group.rs`、`VerbGroupKind`、展开组截图（组头 `⌄` + muted 成员一行）。  
-扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态 `DIM` 左轨，标题保持亮，折叠才变暗。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。左轨，以及展开标题里的范围、条目数、匹配数，仍是 `DIM`。Thought 标题保持 `DIM`。`write_file` 默认折叠，只显示标题；`search_replace` 与 `bash` 仍默认展开。
+扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态 `DIM` 左轨，标题保持亮，折叠才变暗。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。左轨，以及展开标题里的范围、条目数、匹配数，仍是 `DIM`。Thought 标题保持 `DIM`。`write_file` 默认折叠，只显示标题；`search_replace` 与 `bash` 的内建默认仍是展开。该默认可在 `/settings` 改为折叠，见 `2026-09-23-tui-settings-design.md`。
 取代：`scrollback.rs` 里「仅连续同名 `read_file` / `list_dir` 且 `ToolStatus::Ok` 才合成 `*_group`」的分组规则。
 
 ## 背景
