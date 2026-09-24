@@ -240,6 +240,7 @@ async fn cancel_during_http() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let (ctx, crx) = oneshot::channel();
@@ -273,6 +274,7 @@ async fn cancel_immediately_after_prompt_cannot_miss_sampler_submit() {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: ptx,
+            image_spans: Vec::new(),
         });
         let (ctx, crx) = oneshot::channel();
         h.send(SessionCommand::Cancel {
@@ -303,6 +305,7 @@ async fn cancel_during_retry_backoff_completes_promptly() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     let started = Instant::now();
@@ -341,6 +344,7 @@ async fn cancel_during_permission() {
         text: "write".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), async {
         loop {
@@ -386,6 +390,7 @@ async fn cancel_during_bash() {
         text: "sleep".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), async {
         loop {
@@ -435,6 +440,7 @@ async fn remaining_calls_get_cancelled_results() {
         text: "write two".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     assert_eq!(
         timeout(Duration::from_secs(2), prx).await.unwrap().unwrap(),
@@ -485,6 +491,7 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
         text: "write".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), async {
         loop {
@@ -552,6 +559,7 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
         text: "bg".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
 
     timeout(Duration::from_secs(2), async {
@@ -617,6 +625,7 @@ async fn cancel_drops_queued_prompt() {
         text: "first".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -628,6 +637,7 @@ async fn cancel_drops_queued_prompt() {
         text: "second".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
 

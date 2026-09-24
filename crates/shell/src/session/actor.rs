@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use agent::Agent;
-use protocol::InvocationOutcome;
+use protocol::{ImageSpan, InvocationOutcome};
 use skills::SkillCatalog;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -211,12 +211,13 @@ impl SessionActor {
         &mut self,
         prompt_id: String,
         text: String,
+        image_spans: Vec<ImageSpan>,
         route: FollowUpRoute,
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
         if self.cancel_episode.is_some() {
-            self.capture_submit_during_episode(prompt_id, text, respond_to);
+            self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
             return;
         }
         let inject_target = match route {
@@ -225,7 +226,7 @@ impl SessionActor {
                 .admit_steer_target(&expected_target)
                 .then_some(expected_target),
         };
-        let request = TurnRequest::Prompt { text };
+        let request = TurnRequest::Prompt { text, image_spans };
         if self.running.is_some() || !start_if_idle {
             self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
@@ -274,6 +275,7 @@ impl SessionActor {
                 items.push(SteerPayload {
                     prompt_id: row.prompt_id.clone(),
                     text: queued_text(row),
+                    image_spans: queued_image_spans(row),
                 });
             }
         }
@@ -448,6 +450,7 @@ impl SessionActor {
             restored.push(RestoredQueueItem {
                 prompt_id: queued.prompt_id.clone(),
                 text: queued_text(&queued),
+                image_spans: queued_image_spans(&queued),
             });
             let _ = queued.respond_to.send(TurnOutcome::Cancelled);
         }
@@ -491,18 +494,25 @@ impl SessionActor {
                 SessionCommand::Prompt {
                     prompt_id,
                     text,
+                    image_spans,
                     respond_to,
                     ..
                 } => {
-                    self.capture_submit_during_episode(prompt_id, text, respond_to);
+                    self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
                 }
                 SessionCommand::SkillPrompt {
                     prompt_id,
                     original_input,
+                    image_spans,
                     respond_to,
                     ..
                 } => {
-                    self.capture_submit_during_episode(prompt_id, original_input, respond_to);
+                    self.capture_submit_during_episode(
+                        prompt_id,
+                        original_input,
+                        image_spans,
+                        respond_to,
+                    );
                 }
                 other => self.deferred.push_back(other),
             }
@@ -524,13 +534,18 @@ impl SessionActor {
         &mut self,
         prompt_id: String,
         text: String,
+        image_spans: Vec<ImageSpan>,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
         let Some(episode) = self.cancel_episode.as_mut() else {
             return false;
         };
         if episode.quiet && episode.restore.iter().all(|row| row.prompt_id != prompt_id) {
-            episode.restore.push(RestoredQueueItem { prompt_id, text });
+            episode.restore.push(RestoredQueueItem {
+                prompt_id,
+                text,
+                image_spans,
+            });
         }
         let _ = respond_to.send(TurnOutcome::Cancelled);
         true
@@ -543,7 +558,7 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
         let (text, skill_name) = match &request {
-            TurnRequest::Prompt { text } => (text.clone(), None),
+            TurnRequest::Prompt { text, .. } => (text.clone(), None),
             TurnRequest::Skill {
                 name,
                 original_input,
@@ -619,8 +634,14 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         inject_target: Option<TurnKey>,
     ) {
+        if !turn_request_spans_ok(&request) {
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "image attachment state invalid".into(),
+            });
+            return;
+        }
         let preview = match &request {
-            TurnRequest::Prompt { text } => first_line_truncated(text, 80),
+            TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
             TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
         };
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
@@ -809,11 +830,12 @@ impl SessionActor {
             return;
         };
         match &mut row.request {
-            TurnRequest::Prompt { text: existing } => *existing = text,
+            TurnRequest::Prompt { text: existing, .. } => *existing = text,
             TurnRequest::Skill {
                 name,
                 args,
                 original_input,
+                ..
             } => {
                 *args = edited_skill_args(name, &text);
                 *original_input = text;
@@ -1501,14 +1523,21 @@ impl SessionActor {
                             cancel.cancel();
                         }
                     }
-                    Some(SessionCommand::Prompt { prompt_id, text, route, respond_to }) => {
-                        self.handle_prompt(prompt_id, text, route, respond_to, false);
+                    Some(SessionCommand::Prompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        respond_to,
+                    }) => {
+                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
                         name,
                         args,
                         original_input,
+                        image_spans,
                         respond_to,
                     }) => {
                         self.enqueue_prompt(
@@ -1517,6 +1546,7 @@ impl SessionActor {
                                 name,
                                 args,
                                 original_input,
+                                image_spans,
                             },
                             respond_to,
                             None,
@@ -1660,26 +1690,34 @@ impl SessionActor {
                 Some(SessionCommand::Prompt {
                     prompt_id,
                     text,
+                    image_spans,
                     route,
                     respond_to,
                 }) => {
-                    self.handle_prompt(prompt_id, text, route, respond_to, true);
+                    self.handle_prompt(prompt_id, text, image_spans, route, respond_to, true);
                 }
                 Some(SessionCommand::SkillPrompt {
                     prompt_id,
                     name,
                     args,
                     original_input,
+                    image_spans,
                     respond_to,
                 }) => {
                     if self.cancel_episode.is_some() {
-                        self.capture_submit_during_episode(prompt_id, original_input, respond_to);
+                        self.capture_submit_during_episode(
+                            prompt_id,
+                            original_input,
+                            image_spans,
+                            respond_to,
+                        );
                         continue;
                     }
                     let request = TurnRequest::Skill {
                         name,
                         args,
                         original_input,
+                        image_spans,
                     };
                     if self.running.is_some() {
                         self.enqueue_prompt(prompt_id, request, respond_to, None);
@@ -1890,8 +1928,28 @@ impl SessionActor {
 
 fn queued_text(prompt: &QueuedPrompt) -> String {
     match &prompt.request {
-        TurnRequest::Prompt { text } => text.clone(),
+        TurnRequest::Prompt { text, .. } => text.clone(),
         TurnRequest::Skill { original_input, .. } => original_input.clone(),
+    }
+}
+
+fn queued_image_spans(prompt: &QueuedPrompt) -> Vec<ImageSpan> {
+    match &prompt.request {
+        TurnRequest::Prompt { image_spans, .. } => image_spans.clone(),
+        TurnRequest::Skill { image_spans, .. } => image_spans.clone(),
+    }
+}
+
+fn turn_request_spans_ok(request: &TurnRequest) -> bool {
+    match request {
+        TurnRequest::Prompt { text, image_spans } => {
+            protocol::validate_image_spans(text, image_spans).is_ok()
+        }
+        TurnRequest::Skill {
+            original_input,
+            image_spans,
+            ..
+        } => protocol::validate_image_spans(original_input, image_spans).is_ok(),
     }
 }
 
@@ -1926,6 +1984,7 @@ fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
         prompt_id: prompt.prompt_id.clone(),
         preview: first_line_truncated(&text, 80),
         text,
+        image_spans: queued_image_spans(prompt),
         kind,
         inject: prompt.inject_target.is_some(),
         leased: prompt.lease_id.is_some(),
@@ -1966,7 +2025,10 @@ mod tests {
         let queued = VecDeque::from([
             QueuedPrompt {
                 prompt_id: "B".into(),
-                request: TurnRequest::Prompt { text: long.clone() },
+                request: TurnRequest::Prompt {
+                    text: long.clone(),
+                    image_spans: Vec::new(),
+                },
                 respond_to: b_tx,
                 inject_target: None,
                 lease_id: None,
@@ -1977,6 +2039,7 @@ mod tests {
                     name: "review".into(),
                     args: "src".into(),
                     original_input: "/skill review src".into(),
+                    image_spans: Vec::new(),
                 },
                 respond_to: c_tx,
                 inject_target: None,
@@ -1991,6 +2054,7 @@ mod tests {
                     prompt_id: "B".into(),
                     preview: "x".repeat(80),
                     text: long,
+                    image_spans: Vec::new(),
                     kind: QueuedKind::Prompt,
                     inject: false,
                     leased: false,
@@ -1999,6 +2063,7 @@ mod tests {
                     prompt_id: "C".into(),
                     preview: "/skill review src".into(),
                     text: "/skill review src".into(),
+                    image_spans: Vec::new(),
                     kind: QueuedKind::Skill,
                     inject: false,
                     leased: false,

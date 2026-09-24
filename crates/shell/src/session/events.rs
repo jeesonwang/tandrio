@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use protocol::{InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
+use protocol::{ImageSpan, InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
 use tools::ToolDisplayData;
 
@@ -20,6 +20,7 @@ pub struct QueuedPromptView {
     pub prompt_id: String,
     pub preview: String,
     pub text: String,
+    pub image_spans: Vec<ImageSpan>,
     pub kind: QueuedKind,
     pub inject: bool,
     pub leased: bool,

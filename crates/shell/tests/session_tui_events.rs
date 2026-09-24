@@ -84,6 +84,7 @@ async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     rx.await.unwrap()
 }
@@ -143,6 +144,7 @@ async fn get_items_answers_while_turn_hangs() {
         text: "wait".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -438,6 +440,7 @@ async fn operation_rewind_busy_emits_no_operation_events() {
         text: "wait".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await

@@ -9624,6 +9624,7 @@ mod tests {
             kind: QueuedKind::Prompt,
             inject: false,
             leased: false,
+            image_spans: Vec::new(),
         };
         v.set_queue(&PromptQueueView {
             unconfirmed: Vec::new(),
@@ -9638,6 +9639,7 @@ mod tests {
             prompt_id: id.into(),
             preview: text.into(),
             text: text.into(),
+            image_spans: Vec::new(),
             kind: QueuedKind::Prompt,
             inject: false,
             leased: false,

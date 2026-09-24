@@ -375,6 +375,7 @@ async fn prompt(handle: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutc
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     match timeout(Duration::from_secs(12), rx).await {
         Ok(outcome) => outcome.expect("prompt dropped"),
@@ -945,6 +946,7 @@ async fn tool_cancel_does_not_retry_rpc() {
         text: "call".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(
         &mut spawned.events,
@@ -1029,6 +1031,7 @@ async fn stale_refresh_generation_stays_until_next_turn() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(

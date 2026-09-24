@@ -60,6 +60,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     rx.await.unwrap()
 }
@@ -140,6 +141,7 @@ async fn shutdown_aborts_running_worker_and_resolves_prompt() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
     h.send(SessionCommand::Shutdown);
@@ -177,6 +179,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
         text: "first".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -187,6 +190,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
         text: "second".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     h.send(SessionCommand::Shutdown);

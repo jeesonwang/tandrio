@@ -156,6 +156,7 @@ async fn prompt_and_wait(h: &SessionHandle, text: &str) -> TurnOutcome {
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(5), rx)
         .await
@@ -433,6 +434,7 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
         text: "read then write".into(),
         route: FollowUpRoute::Queue,
         respond_to: ptx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), async {
         while let Some(event) = ev.recv().await {

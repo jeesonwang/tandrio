@@ -1189,6 +1189,7 @@ mod tests {
             text: "go".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),

@@ -19,6 +19,7 @@ pub async fn run_headless(
     handle.send(SessionCommand::Prompt {
         prompt_id: Uuid::now_v7().to_string(),
         text: prompt,
+        image_spans: Vec::new(),
         route: FollowUpRoute::Queue,
         respond_to: reply_tx,
     });

@@ -1,9 +1,18 @@
 use std::path::PathBuf;
 
 use chat::rewind::{CheckpointTaint, Conflict};
+use protocol::{ImageRef, ImageSpan};
 use tokio::sync::oneshot;
 
 use super::ExtensionServerStatus;
+
+pub(crate) fn image_refs_in_span_order(spans: &[ImageSpan]) -> Vec<ImageRef> {
+    let mut images = Vec::with_capacity(spans.len());
+    for span in spans {
+        images.push(span.image.clone());
+    }
+    images
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtensionOperationKind {
@@ -22,11 +31,13 @@ pub enum TurnPreparation {
 pub enum TurnRequest {
     Prompt {
         text: String,
+        image_spans: Vec<ImageSpan>,
     },
     Skill {
         name: String,
         args: String,
         original_input: String,
+        image_spans: Vec<ImageSpan>,
     },
 }
 
@@ -46,6 +57,7 @@ pub enum FollowUpRoute {
 pub struct SteerPayload {
     pub prompt_id: String,
     pub text: String,
+    pub image_spans: Vec<ImageSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +79,7 @@ pub enum SteerResolveReason {
 pub struct RestoredQueueItem {
     pub prompt_id: String,
     pub text: String,
+    pub image_spans: Vec<ImageSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +124,7 @@ pub enum SessionCommand {
     Prompt {
         prompt_id: String,
         text: String,
+        image_spans: Vec<ImageSpan>,
         route: FollowUpRoute,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
@@ -119,6 +133,7 @@ pub enum SessionCommand {
         name: String,
         args: String,
         original_input: String,
+        image_spans: Vec<ImageSpan>,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
     Cancel {

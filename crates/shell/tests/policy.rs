@@ -54,6 +54,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(8), rx)
         .await

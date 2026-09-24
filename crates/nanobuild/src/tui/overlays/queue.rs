@@ -196,6 +196,7 @@ mod tests {
             prompt_id: id.into(),
             preview: preview.into(),
             text: preview.into(),
+            image_spans: Vec::new(),
             kind: QueuedKind::Prompt,
             inject: false,
             leased: false,

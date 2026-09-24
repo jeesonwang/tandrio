@@ -267,6 +267,16 @@ impl SessionHandle {
         args: String,
         original_input: String,
     ) -> SubmittedSkill {
+        self.submit_skill_with_images(name, args, original_input, Vec::new())
+    }
+
+    pub fn submit_skill_with_images(
+        &self,
+        name: String,
+        args: String,
+        original_input: String,
+        image_spans: Vec<protocol::ImageSpan>,
+    ) -> SubmittedSkill {
         let prompt_id = uuid::Uuid::now_v7().to_string();
         let (tx, rx) = oneshot::channel();
         let cmd = SessionCommand::SkillPrompt {
@@ -274,6 +284,7 @@ impl SessionHandle {
             name,
             args,
             original_input,
+            image_spans,
             respond_to: tx,
         };
         if self.cmd_tx.send(cmd).is_err() {

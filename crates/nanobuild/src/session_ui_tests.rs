@@ -445,6 +445,7 @@ fn wait_item(id: &str, text: &str) -> QueuedPromptView {
         prompt_id: id.into(),
         preview: text.into(),
         text: text.into(),
+        image_spans: Vec::new(),
         kind: QueuedKind::Prompt,
         inject: false,
         leased: false,
@@ -594,6 +595,7 @@ fn spawn_latched_handle_at(
                                 kind: QueuedKind::Prompt,
                                 inject: false,
                                 leased: false,
+                                image_spans: Vec::new(),
                             }],
                         });
                     }
@@ -1400,6 +1402,7 @@ fn queued_turn_clock_starts_on_prompt_started_not_turn_ended() {
         kind: QueuedKind::Prompt,
         inject: false,
         leased: false,
+        image_spans: Vec::new(),
     });
     rt.apply_prompt_lifecycle(
         &SessionEvent::TurnEnded {
@@ -1503,10 +1506,12 @@ async fn ctrl_c_restores_queue_text_without_submit() {
             shell::RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "a".into(),
+                image_spans: Vec::new(),
             },
             shell::RestoredQueueItem {
                 prompt_id: "B".into(),
                 text: "b".into(),
+                image_spans: Vec::new(),
             },
         ],
     );
@@ -1539,10 +1544,12 @@ async fn ctrl_c_restore_keeps_unsaved_edit_then_stash() {
             shell::RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "saved-a".into(),
+                image_spans: Vec::new(),
             },
             shell::RestoredQueueItem {
                 prompt_id: "B".into(),
                 text: "b".into(),
+                image_spans: Vec::new(),
             },
         ],
     );
@@ -1585,6 +1592,7 @@ async fn idle_ctrl_c_restores_queue_without_ack() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "a".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "a\nD");
@@ -1673,6 +1681,7 @@ async fn ctrl_c_restore_includes_row_not_yet_in_ui() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "hidden-full".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "hidden-full\nD");
@@ -1693,6 +1702,7 @@ async fn ctrl_c_restore_omits_row_steered_before_drop() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "a".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "a\nD");
@@ -1716,10 +1726,12 @@ async fn ctrl_c_restore_typing_while_waiting_does_not_overwrite() {
             shell::RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "saved-a".into(),
+                image_spans: Vec::new(),
             },
             shell::RestoredQueueItem {
                 prompt_id: "B".into(),
                 text: "B".into(),
+                image_spans: Vec::new(),
             },
         ],
     );
@@ -1750,10 +1762,12 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                             shell::RestoredQueueItem {
                                 prompt_id: "A".into(),
                                 text: "a".into(),
+                                image_spans: Vec::new(),
                             },
                             shell::RestoredQueueItem {
                                 prompt_id: "B".into(),
                                 text: "b".into(),
+                                image_spans: Vec::new(),
                             },
                         ]);
                     });
@@ -1888,6 +1902,7 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                         let _ = respond_to.send(vec![shell::RestoredQueueItem {
                             prompt_id: "A".into(),
                             text: "a".into(),
+                            image_spans: Vec::new(),
                         }]);
                     });
                 }
@@ -2033,8 +2048,13 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                                 shell::RestoredQueueItem {
                                     prompt_id: "A".into(),
                                     text: "a".into(),
+                                    image_spans: Vec::new(),
                                 },
-                                shell::RestoredQueueItem { prompt_id, text },
+                                shell::RestoredQueueItem {
+                                    prompt_id,
+                                    text,
+                                    image_spans: Vec::new(),
+                                },
                             ]);
                         });
                     } else {
@@ -2232,6 +2252,7 @@ async fn second_ctrl_c_before_ack_exits() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "a".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "D");
@@ -2329,6 +2350,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
                 kind: QueuedKind::Prompt,
                 inject: false,
                 leased: false,
+                image_spans: Vec::new(),
             },
             QueuedPromptView {
                 prompt_id: "C".into(),
@@ -2337,6 +2359,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
                 kind: QueuedKind::Prompt,
                 inject: false,
                 leased: false,
+                image_spans: Vec::new(),
             },
         ],
     });
@@ -3024,6 +3047,7 @@ async fn clear_creation_failure_keeps_old_session_alive() {
         text: "hello".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     let outcome = timeout(Duration::from_secs(2), rx)
         .await

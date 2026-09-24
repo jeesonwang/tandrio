@@ -119,6 +119,7 @@ mod tests {
         RestoredQueueItem {
             prompt_id: id.into(),
             text: text.into(),
+            image_spans: Vec::new(),
         }
     }
 

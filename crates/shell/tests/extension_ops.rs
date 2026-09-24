@@ -218,6 +218,7 @@ async fn immediate_prompt_waits_for_in_flight_initialize_instead_of_sampling() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     let mut saw_running = false;
     recv_until(&mut spawned.events, |event| {
@@ -272,6 +273,7 @@ async fn cancel_during_turn_preparation_does_not_sample() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -325,6 +327,7 @@ async fn dirty_catalog_with_no_in_flight_refresh_is_started_by_next_turn() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
 
     recv_until(&mut spawned.events, |event| {
@@ -425,6 +428,7 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -464,6 +468,7 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx2,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -496,6 +501,7 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -523,6 +529,7 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx2,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -866,6 +873,7 @@ async fn skills_reload_completion_during_running_turn_does_not_publish_until_idl
         text: "hello".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -937,6 +945,7 @@ async fn cancel_during_turn_does_not_publish_held_skills_reload() {
         text: "hello".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await

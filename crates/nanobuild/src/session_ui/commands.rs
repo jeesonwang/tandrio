@@ -36,11 +36,21 @@ use super::session_ops::{
 use super::UiOperation;
 
 pub(crate) fn send_prompt(handle: &SessionHandle, text: String, route: FollowUpRoute) -> String {
+    send_prompt_with_images(handle, text, Vec::new(), route)
+}
+
+pub(crate) fn send_prompt_with_images(
+    handle: &SessionHandle,
+    text: String,
+    image_spans: Vec<protocol::ImageSpan>,
+    route: FollowUpRoute,
+) -> String {
     let prompt_id = uuid::Uuid::now_v7().to_string();
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.clone(),
         text,
+        image_spans,
         route,
         respond_to: tx,
     });

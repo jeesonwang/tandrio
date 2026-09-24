@@ -266,6 +266,7 @@ async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> Turn
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(5), rx)
         .await
@@ -1659,6 +1660,7 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         text: "go".into(),
         route: FollowUpRoute::Queue,
         respond_to: prompt_tx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
@@ -2141,6 +2143,7 @@ async fn delete_during_compact_cancels_queued_prompt() {
         text: "go".into(),
         route: FollowUpRoute::Queue,
         respond_to: prompt_tx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
@@ -2205,6 +2208,7 @@ async fn cancel_during_overflow_compact_keeps_history() {
         text: "go".into(),
         route: FollowUpRoute::Queue,
         respond_to: prompt_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -2290,6 +2294,7 @@ async fn second_prompt_queues_and_runs_after_first() {
         text: "first".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -2301,6 +2306,7 @@ async fn second_prompt_queues_and_runs_after_first() {
         text: "second".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -2411,6 +2417,7 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
         text: "first".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -2422,6 +2429,7 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
         text: "second".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     let (c_tx, c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -2429,6 +2437,7 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
         text: "third".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
 
     let mut found = None;
@@ -2483,6 +2492,7 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -2494,6 +2504,7 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -2501,6 +2512,7 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C")
@@ -2552,6 +2564,7 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -2563,6 +2576,7 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -2570,6 +2584,7 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3037,6 +3052,7 @@ async fn queue_take_returns_text_and_decrements_count() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3048,6 +3064,7 @@ async fn queue_take_returns_text_and_decrements_count() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3055,6 +3072,7 @@ async fn queue_take_returns_text_and_decrements_count() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3121,6 +3139,7 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3131,6 +3150,7 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3138,6 +3158,7 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3288,6 +3309,7 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3298,6 +3320,7 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3305,6 +3328,7 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3359,6 +3383,7 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3369,6 +3394,7 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3376,6 +3402,7 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3425,6 +3452,7 @@ async fn queue_edit_non_head_starts_original_head() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3435,6 +3463,7 @@ async fn queue_edit_non_head_starts_original_head() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3442,6 +3471,7 @@ async fn queue_edit_non_head_starts_original_head() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3484,6 +3514,7 @@ async fn queue_edit_skill_keeps_name() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3495,6 +3526,7 @@ async fn queue_edit_skill_keeps_name() {
         args: "src".into(),
         original_input: "/skill review src".into(),
         respond_to: s_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 1 && queued[0].kind == QueuedKind::Skill
@@ -3541,6 +3573,7 @@ async fn queue_edit_empty_text_keeps_hold() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3551,6 +3584,7 @@ async fn queue_edit_empty_text_keeps_hold() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 1
@@ -3593,6 +3627,7 @@ async fn queue_edit_hold_defers_steer_lease_until_saved() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3604,6 +3639,7 @@ async fn queue_edit_hold_defers_steer_lease_until_saved() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 1
@@ -3674,6 +3710,7 @@ async fn queue_edit_with_stale_steer_target_drains_when_idle() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3685,6 +3722,7 @@ async fn queue_edit_with_stale_steer_target_drains_when_idle() {
         text: "old".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 1
@@ -3737,6 +3775,7 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3747,6 +3786,7 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3754,6 +3794,7 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3800,6 +3841,7 @@ async fn queue_take_non_held_row_does_not_start_head() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3810,6 +3852,7 @@ async fn queue_take_non_held_row_does_not_start_head() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3817,6 +3860,7 @@ async fn queue_take_non_held_row_does_not_start_head() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3892,6 +3936,7 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3902,6 +3947,7 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3909,6 +3955,7 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -3965,6 +4012,7 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -3975,6 +4023,7 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -3982,6 +4031,7 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: b_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C") && queued.len() == 2
@@ -4016,6 +4066,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
         text: "running".into(),
         route: FollowUpRoute::Queue,
         respond_to: c_tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started_c.notified())
         .await
@@ -4028,6 +4079,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
         args: "src".into(),
         original_input: "/skill review src".into(),
         respond_to: s_tx,
+        image_spans: Vec::new(),
     });
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -4035,6 +4087,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
         text: "plain".into(),
         route: FollowUpRoute::Queue,
         respond_to: a_tx,
+        image_spans: Vec::new(),
     });
     let (_, queued) = wait_queue_state(&mut ev, |running, queued| {
         running.as_deref() == Some("C")
@@ -4117,6 +4170,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
         args: "src".into(),
         original_input: "/skill review src".into(),
         respond_to: s2_tx,
+        image_spans: Vec::new(),
     });
     let (a2_tx, mut a2_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
@@ -4124,6 +4178,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
         text: "after-skill".into(),
         route: FollowUpRoute::Queue,
         respond_to: a2_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_state(&mut ev, |_, queued| {
         queued.len() == 2
@@ -4335,6 +4390,7 @@ async fn set_model_returns_busy_while_turn_is_running() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -4374,6 +4430,7 @@ fn send_prompt(
         text: text.into(),
         route,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     rx
 }
@@ -4838,6 +4895,7 @@ async fn steer_insert_skill_prompt_stays_tail_without_inject() {
         args: "src".into(),
         original_input: "/skill review src".into(),
         respond_to: s_tx,
+        image_spans: Vec::new(),
     });
     let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
         running.as_ref() == Some(&key) && queued.len() == 3
@@ -6996,6 +7054,7 @@ async fn skill_row_inject_does_not_emit_skill_failed() {
         args: "src".into(),
         original_input: "/skill review src".into(),
         respond_to: s_tx,
+        image_spans: Vec::new(),
     });
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 1 && queued[0].prompt_id == "S" && queued[0].kind == QueuedKind::Skill
@@ -7091,6 +7150,7 @@ async fn quiet_drop_returns_mailbox_prompt_not_yet_observed() {
         vec![RestoredQueueItem {
             prompt_id: "A".into(),
             text: "alpha\nbeta-tail".into(),
+            image_spans: Vec::new(),
         }]
     );
     assert_eq!(
@@ -7128,6 +7188,7 @@ async fn quiet_drop_skill_omits_invocation_event() {
         args: "src".into(),
         original_input: "/skill review src\nmore".into(),
         respond_to: skill_tx,
+        image_spans: Vec::new(),
     });
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
@@ -7144,6 +7205,7 @@ async fn quiet_drop_skill_omits_invocation_event() {
         vec![RestoredQueueItem {
             prompt_id: "S".into(),
             text: "/skill review src\nmore".into(),
+            image_spans: Vec::new(),
         }]
     );
     assert_eq!(
@@ -7183,6 +7245,7 @@ async fn quiet_drop_loud_still_emits_skill_cancelled_and_empty_ack() {
         args: "src".into(),
         original_input: "/skill review".into(),
         respond_to: skill_tx,
+        image_spans: Vec::new(),
     });
     let (cancel_tx, cancel_rx) = oneshot::channel();
     h.send(SessionCommand::Cancel {
@@ -7269,6 +7332,7 @@ async fn quiet_drop_omits_steered_row_and_prompt_sent_after_cancel() {
         text: "late".into(),
         route: FollowUpRoute::Queue,
         respond_to: late_tx,
+        image_spans: Vec::new(),
     });
     assert_eq!(
         timeout(Duration::from_secs(2), late_rx)
@@ -7295,10 +7359,12 @@ async fn quiet_drop_omits_steered_row_and_prompt_sent_after_cancel() {
             RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "wait-a".into(),
+                image_spans: Vec::new(),
             },
             RestoredQueueItem {
                 prompt_id: "L".into(),
                 text: "late".into(),
+                image_spans: Vec::new(),
             },
         ]
     );
@@ -7369,6 +7435,7 @@ async fn quiet_drop_submit_while_worker_still_running_restores_text() {
         text: "late-text".into(),
         route: FollowUpRoute::Queue,
         respond_to: late_tx,
+        image_spans: Vec::new(),
     });
     assert_eq!(
         timeout(Duration::from_secs(2), late_rx)
@@ -7389,10 +7456,12 @@ async fn quiet_drop_submit_while_worker_still_running_restores_text() {
             RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "wait-a".into(),
+                image_spans: Vec::new(),
             },
             RestoredQueueItem {
                 prompt_id: "L".into(),
                 text: "late-text".into(),
+                image_spans: Vec::new(),
             },
         ]
     );
@@ -7469,6 +7538,7 @@ async fn quiet_drop_second_cancel_clears_cutoff_with_the_episode() {
     let want = vec![RestoredQueueItem {
         prompt_id: "A".into(),
         text: "wait-a".into(),
+        image_spans: Vec::new(),
     }];
     assert_eq!(
         timeout(Duration::from_secs(2), first_rx)
@@ -7559,10 +7629,12 @@ async fn quiet_drop_submit_during_completion_joins_batch() {
             RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "A".into(),
+                image_spans: Vec::new(),
             },
             RestoredQueueItem {
                 prompt_id: "L".into(),
                 text: "late".into(),
+                image_spans: Vec::new(),
             },
         ]
     );
