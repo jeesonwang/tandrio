@@ -32,7 +32,7 @@ Use for any task with 3+ steps. Skip for trivial single-step work.
 - Success emits `SessionEvent::TodosUpdated { items, prompt_text }` before that call's `ToolFinished`. Failure, permission denial, and cancel-before-write do not emit it. `items` is the full list after the call. `prompt_text` is what the model receives.
 - The list is not written to a file and is not restored from jsonl. `replace_items` does not clear the pane. `apply_replaced_session_to_view` does. Rewind keeps the latest pane.
 - The pane has no title, border, or focus. It does not change the footer or the queue keys. Empty input `↑` still focuses the queue.
-- Icons and colors: pending `□` with `FG` icon and text; in progress `▶` with `WRITING` icon and bold `FG` text; completed `✓` with `TOOL_PATH` icon and `DIM` text; cancelled `✗` with `FAILED` icon and `DIM` struck-through text. Prefix is two spaces, the icon, and one space. Newlines and tabs in content become spaces. Clip by display columns and end a clipped body with `…`.
+- Icons and colors: pending `□` with `DIM` icon and text; in progress `▶` with `#63A8F8` bold icon and text; completed `✔` with `DIM` struck-through icon and text; cancelled `✗` with `DIM` struck-through icon and text. Prefix is two spaces, the icon, and one space. Newlines and tabs in content become spaces. Clip by display columns and end a clipped body with `…`.
 - Desired rows are `min(len, 6)`. More than 6 items: first 5 rows, then a `DIM` row `  … {len - 5} more`. On a short terminal, shrink this band to 0 before shrinking `queue_list`. If the allocated height is shorter than the desired rows, paint the prefix of those desired rows.
 - Do not insert a transcript entry for `todo_write`. `ToolCallPrepared` and `ToolStarted` still finish the live assistant and the live thought. Replay of a `todo_write` tool result does not create a card and does not fill the pane.
 - `-p` still prints `todo_write: todos` and `todo_write ok` / `todo_write failed`. On `TodosUpdated`, write `prompt_text` to stderr and add a newline when it does not already end with one. On a failed `todo_write`, write the error preview the same way.
@@ -1224,7 +1224,7 @@ git commit -m "feat: label todo_write while it is streaming"
 - Test: `todo_list.rs`, `card.rs`, `app.rs`, `session_ui/mod.rs`
 
 **Interfaces:**
-- Consumes: `tools::TodoItem`, `tools::TodoStatus`, `SessionEvent::TodosUpdated`, `FG`, `WRITING`, `TOOL_PATH`, `DIM`, `FAILED`
+- Consumes: `tools::TodoItem`, `tools::TodoStatus`, `SessionEvent::TodosUpdated`, `DIM`, in-progress `#63A8F8`
 - Produces:
   - `todo_list_rows(items: &[TodoItem]) -> u16`
   - `render_todo_list(items: &[TodoItem], width: usize) -> Vec<Line<'static>>`
@@ -1242,8 +1242,8 @@ git commit -m "feat: label todo_write while it is streaming"
 ```rust
 #[cfg(test)]
 mod tests {
-    use super::{render_todo_list, todo_list_rows};
-    use crate::tui::{DIM, FAILED, FG, TOOL_PATH, WRITING};
+    use super::{render_todo_list, todo_list_rows, IN_PROGRESS};
+    use crate::tui::DIM;
     use ratatui::style::{Color, Modifier};
     use tools::{TodoItem, TodoStatus};
     use unicode_width::UnicodeWidthStr;
@@ -1274,14 +1274,17 @@ mod tests {
         assert_eq!(todo_list_rows(&[]), 0);
         assert_eq!(lines.len(), 4);
         assert_eq!(text_of(&lines[0]), "  □ wait");
-        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(FG.0, FG.1, FG.2)));
-        assert_eq!(lines[1].spans[1].style.fg, Some(Color::Rgb(FG.0, FG.1, FG.2)));
+        assert_eq!(text_of(&lines[1]), "  ▶ now");
+        assert_eq!(text_of(&lines[2]), "  ✔ done");
+        assert_eq!(text_of(&lines[3]), "  ✗ drop");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
+        assert_eq!(lines[1].spans[0].style.fg, Some(Color::Rgb(IN_PROGRESS.0, IN_PROGRESS.1, IN_PROGRESS.2)));
+        assert_eq!(lines[1].spans[0].style.fg, lines[1].spans[1].style.fg);
         assert!(lines[1].spans[1].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(lines[1].spans[0].style.fg, Some(Color::Rgb(WRITING.0, WRITING.1, WRITING.2)));
-        assert_eq!(lines[2].spans[1].style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
-        assert_eq!(lines[2].spans[0].style.fg, Some(Color::Rgb(TOOL_PATH.0, TOOL_PATH.1, TOOL_PATH.2)));
+        assert!(lines[2].spans[1].style.add_modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(lines[2].spans[0].style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
         assert!(lines[3].spans[1].style.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(lines[3].spans[0].style.fg, Some(Color::Rgb(FAILED.0, FAILED.1, FAILED.2)));
+        assert_eq!(lines[3].spans[0].style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
     }
 
     #[test]

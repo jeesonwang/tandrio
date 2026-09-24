@@ -4,7 +4,10 @@ use tools::{TodoItem, TodoStatus};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{DIM, FAILED, FG, TOOL_PATH, WRITING};
+use super::DIM;
+
+/// Codex plan-row accent `#63A8F8`. Only `in_progress` uses it.
+const IN_PROGRESS: (u8, u8, u8) = (0x63, 0xA8, 0xF8);
 
 pub(crate) fn todo_list_rows(items: &[TodoItem]) -> u16 {
     if items.is_empty() {
@@ -34,35 +37,37 @@ pub(crate) fn render_todo_list(items: &[TodoItem], width: usize) -> Vec<Line<'st
 }
 
 fn render_item(item: &TodoItem, width: usize) -> Line<'static> {
-    let (icon, icon_color, body_style) = row_style(item.status);
+    let (icon, style) = row_style(item.status);
     let prefix = format!("  {icon} ");
     let prefix_cols = UnicodeWidthStr::width(prefix.as_str());
     if prefix_cols > width {
-        return Line::from(Span::styled(
-            clip_columns(&prefix, width),
-            Style::default().fg(rgb(icon_color)),
-        ));
+        return Line::from(Span::styled(clip_columns(&prefix, width), style));
     }
     let body = flatten_content(&item.content);
     let budget = width - prefix_cols;
     Line::from(vec![
-        Span::styled(prefix, Style::default().fg(rgb(icon_color))),
-        Span::styled(clip_body(&body, budget), body_style),
+        Span::styled(prefix, style),
+        Span::styled(clip_body(&body, budget), style),
     ])
 }
 
-fn row_style(status: TodoStatus) -> (&'static str, (u8, u8, u8), Style) {
+fn row_style(status: TodoStatus) -> (&'static str, Style) {
     match status {
-        TodoStatus::Pending => ("□", FG, Style::default().fg(rgb(FG))),
+        TodoStatus::Pending => ("□", Style::default().fg(rgb(DIM))),
         TodoStatus::InProgress => (
             "▶",
-            WRITING,
-            Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(rgb(IN_PROGRESS))
+                .add_modifier(Modifier::BOLD),
         ),
-        TodoStatus::Completed => ("✓", TOOL_PATH, Style::default().fg(rgb(DIM))),
+        TodoStatus::Completed => (
+            "✔",
+            Style::default()
+                .fg(rgb(DIM))
+                .add_modifier(Modifier::CROSSED_OUT),
+        ),
         TodoStatus::Cancelled => (
             "✗",
-            FAILED,
             Style::default()
                 .fg(rgb(DIM))
                 .add_modifier(Modifier::CROSSED_OUT),
@@ -117,8 +122,8 @@ fn rgb(color: (u8, u8, u8)) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_todo_list, todo_list_rows};
-    use crate::tui::{DIM, FAILED, FG, TOOL_PATH, WRITING};
+    use super::{render_todo_list, todo_list_rows, IN_PROGRESS};
+    use crate::tui::DIM;
     use ratatui::style::{Color, Modifier};
     use tools::{TodoItem, TodoStatus};
     use unicode_width::UnicodeWidthStr;
@@ -152,38 +157,40 @@ mod tests {
         assert_eq!(todo_list_rows(&[]), 0);
         assert_eq!(lines.len(), 4);
         assert_eq!(text_of(&lines[0]), "  □ wait");
+        assert_eq!(text_of(&lines[1]), "  ▶ now");
+        assert_eq!(text_of(&lines[2]), "  ✔ done");
+        assert_eq!(text_of(&lines[3]), "  ✗ drop");
+        assert_dim(&lines[0]);
         assert_eq!(
-            lines[0].spans[0].style.fg,
-            Some(Color::Rgb(FG.0, FG.1, FG.2))
+            lines[1].spans[0].style.fg,
+            Some(Color::Rgb(IN_PROGRESS.0, IN_PROGRESS.1, IN_PROGRESS.2))
         );
-        assert_eq!(
-            lines[1].spans[1].style.fg,
-            Some(Color::Rgb(FG.0, FG.1, FG.2))
-        );
+        assert_eq!(lines[1].spans[0].style.fg, lines[1].spans[1].style.fg);
+        assert!(lines[1].spans[0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
         assert!(lines[1].spans[1]
             .style
             .add_modifier
             .contains(Modifier::BOLD));
-        assert_eq!(
-            lines[1].spans[0].style.fg,
-            Some(Color::Rgb(WRITING.0, WRITING.1, WRITING.2))
-        );
-        assert_eq!(
-            lines[2].spans[1].style.fg,
-            Some(Color::Rgb(DIM.0, DIM.1, DIM.2))
-        );
-        assert_eq!(
-            lines[2].spans[0].style.fg,
-            Some(Color::Rgb(TOOL_PATH.0, TOOL_PATH.1, TOOL_PATH.2))
-        );
-        assert!(lines[3].spans[1]
-            .style
-            .add_modifier
-            .contains(Modifier::CROSSED_OUT));
-        assert_eq!(
-            lines[3].spans[0].style.fg,
-            Some(Color::Rgb(FAILED.0, FAILED.1, FAILED.2))
-        );
+        assert_dim_struck(&lines[2]);
+        assert_dim_struck(&lines[3]);
+    }
+
+    fn assert_dim(line: &ratatui::text::Line<'_>) {
+        for span in &line.spans {
+            assert_eq!(span.style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
+            assert!(!span.style.add_modifier.contains(Modifier::BOLD));
+            assert!(!span.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        }
+    }
+
+    fn assert_dim_struck(line: &ratatui::text::Line<'_>) {
+        for span in &line.spans {
+            assert_eq!(span.style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
+            assert!(span.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        }
     }
 
     #[test]
