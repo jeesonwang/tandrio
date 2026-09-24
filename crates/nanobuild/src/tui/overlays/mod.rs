@@ -75,6 +75,7 @@ pub(crate) struct OverlayHost {
     pub rename: Option<RenameState>,
     pub queue: Option<QueueState>,
     pub(crate) queue_scroll: usize,
+    pub(crate) queue_visible: usize,
     pub(crate) queue_yielded: bool,
     pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
@@ -98,6 +99,7 @@ impl Default for OverlayHost {
             rename: None,
             queue: None,
             queue_scroll: 0,
+            queue_visible: 0,
             queue_yielded: false,
             queue_prev_len: 0,
             rewind: None,
@@ -313,6 +315,27 @@ impl OverlayHost {
         self.queue = None;
         self.queue_yielded = false;
         self.queue_prev_len = 0;
+        self.queue_scroll = 0;
+        self.queue_visible = 0;
+    }
+
+    pub(crate) fn queue_page_step(&self) -> i32 {
+        if self.queue_visible == 0 {
+            1
+        } else {
+            self.queue_visible.min(queue::QUEUE_WINDOW) as i32
+        }
+    }
+
+    pub(crate) fn reveal_queue(&mut self) {
+        if self.queue_visible == 0 {
+            return;
+        }
+        let Some(selected) = self.queue.as_ref().map(|pane| pane.selected) else {
+            return;
+        };
+        self.queue_scroll =
+            queue::reveal_queue_scroll(self.queue_scroll, selected, self.queue_visible);
     }
 
     pub fn unfocus_queue(&mut self) {
@@ -519,6 +542,7 @@ impl OverlayHost {
                     .as_ref()
                     .is_some_and(|pane| pane.selected == ctx.queued.len().saturating_sub(1))
             {
+                self.reveal_queue();
                 if let Some(pane) = self.queue.as_mut() {
                     pane.focused = false;
                 }

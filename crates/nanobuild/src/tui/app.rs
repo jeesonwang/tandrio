@@ -930,7 +930,11 @@ impl TuiView {
         {
             self.cancel_esc_arm();
             let replace_pending = self.replace_pending;
-            let page_step = self.overlay_page_step();
+            let page_step = if queue_was_focused {
+                self.overlays.queue_page_step()
+            } else {
+                self.overlay_page_step()
+            };
             let ctx = OverlayCtx {
                 width: self.width,
                 height: self.height,
@@ -939,6 +943,18 @@ impl TuiView {
                 cwd: &self.cwd,
             };
             let event = self.overlays.handle_key(key, ctx);
+            if queue_was_focused
+                && matches!(
+                    key.code,
+                    KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Char('j' | 'J' | 'k' | 'K')
+                )
+            {
+                self.overlays.reveal_queue();
+            }
             if let Some((kind, text)) = self.overlays.take_clipboard_copy() {
                 self.spawn_copy(kind, text);
             }
@@ -1174,13 +1190,17 @@ impl TuiView {
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                if !self.scroll_todos_at(mouse.column, mouse.row, -1) {
+                if !self.scroll_queue_at(mouse.column, mouse.row, -1)
+                    && !self.scroll_todos_at(mouse.column, mouse.row, -1)
+                {
                     self.handle_wheel(-1);
                 }
                 None
             }
             MouseEventKind::ScrollDown => {
-                if !self.scroll_todos_at(mouse.column, mouse.row, 1) {
+                if !self.scroll_queue_at(mouse.column, mouse.row, 1)
+                    && !self.scroll_todos_at(mouse.column, mouse.row, 1)
+                {
                     self.handle_wheel(1);
                 }
                 None
@@ -1220,6 +1240,11 @@ impl TuiView {
                     && !self.input_area.contains(pos)
                 {
                     self.overlays.unfocus_queue();
+                }
+                if self.queue_list_area.contains(pos)
+                    && !self.row_hits.iter().any(|(_, rect)| rect.contains(pos))
+                {
+                    return None;
                 }
                 self.begin_text_selection(mouse.column, mouse.row);
                 self.handle_click(mouse.column, mouse.row)
@@ -1511,7 +1536,11 @@ impl TuiView {
             || self.overlays.rename.is_some()
             || self.overlays.queue_focused()
         {
-            let page_step = self.overlay_page_step();
+            let page_step = if self.overlays.queue_focused() {
+                self.overlays.queue_page_step()
+            } else {
+                self.overlay_page_step()
+            };
             let ctx = OverlayCtx {
                 width: self.width,
                 height: self.height,
@@ -1520,6 +1549,9 @@ impl TuiView {
                 cwd: &self.cwd,
             };
             self.overlays.move_selection(dir, ctx);
+            if self.overlays.queue_focused() {
+                self.overlays.reveal_queue();
+            }
             return;
         }
         self.scroll_by(dir.saturating_mul(3));
@@ -1542,6 +1574,28 @@ impl TuiView {
         } else {
             todo_list_rows(self.todos.as_slice())
         }
+    }
+
+    fn scroll_queue_at(&mut self, column: u16, row: u16, dir: i32) -> bool {
+        if self.modal_is_open() || self.permission.is_some() {
+            return false;
+        }
+        let pos = Position::new(column, row);
+        if self.queue_list_area.height == 0 || !self.queue_list_area.contains(pos) {
+            return false;
+        }
+        let next = queue_overlay::clamp_queue_scroll(
+            self.queued.len(),
+            self.overlays.queue_visible,
+            self.overlays
+                .queue_scroll
+                .saturating_add_signed(dir as isize),
+        );
+        if next != self.overlays.queue_scroll {
+            self.overlays.queue_scroll = next;
+            self.dirty = true;
+        }
+        true
     }
 
     fn scroll_todos_at(&mut self, column: u16, row: u16, dir: i32) -> bool {
@@ -2095,6 +2149,27 @@ impl TuiView {
 
         let mut queue_list_lines = Vec::new();
         let mut queue_row_hits = Vec::new();
+        if self.overlays.queue_painted() {
+            let planned = self.queued.len().min(queue_overlay::QUEUE_WINDOW);
+            let visible = queue_overlay::visible_item_count(planned, screen.queue_list.height);
+            let prev = self.overlays.queue_visible;
+            if screen.queue_list.height == 0 {
+                self.overlays.queue_scroll = 0;
+                self.overlays.queue_visible = 0;
+            } else {
+                let grew_from_zero = prev == 0 && visible > 0;
+                let shrank = visible < prev;
+                self.overlays.queue_visible = visible;
+                if grew_from_zero || shrank {
+                    self.overlays.reveal_queue();
+                }
+                self.overlays.queue_scroll = queue_overlay::clamp_queue_scroll(
+                    self.queued.len(),
+                    visible,
+                    self.overlays.queue_scroll,
+                );
+            }
+        }
         if self.overlays.queue_painted() && screen.queue_list.height > 0 {
             if let Some(overlay) = self.overlays.queue.as_ref() {
                 let n = self.queued.len();
@@ -2776,6 +2851,7 @@ impl TuiView {
                         overlay.selected = idx;
                         overlay.focused = true;
                     }
+                    self.overlays.reveal_queue();
                     self.cancel_esc_arm();
                     self.focus = Focus::Input;
                     self.dirty = true;
@@ -3784,6 +3860,8 @@ impl SessionView for TuiView {
             .iter()
             .map(|row| row.prompt_id.clone())
             .collect();
+        let prev_selected = self.overlays.queue.as_ref().map(|pane| pane.selected);
+        let prev_len = self.overlays.queue_prev_len;
         self.queued = queue.queued.clone();
         let new_len = self.queued.len();
         if new_len == 0 {
@@ -3826,6 +3904,10 @@ impl SessionView for TuiView {
                     ToastKind::Info,
                 );
             }
+        }
+        let selected_now = self.overlays.queue.as_ref().map(|pane| pane.selected);
+        if new_len > 0 && (new_len > prev_len || selected_now != prev_selected) {
+            self.overlays.reveal_queue();
         }
         self.dirty = true;
     }
@@ -9641,6 +9723,21 @@ mod tests {
         });
     }
 
+    fn seed_queued_n(v: &mut TuiView, n: usize) {
+        let queued = (0..n)
+            .map(|i| queued_view(&format!("id-{i}"), &format!("queued-item-{i:02}")))
+            .collect();
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued,
+        });
+    }
+
+    fn focus_queue(v: &mut TuiView) {
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    }
+
     #[test]
     fn set_queue_auto_shows_unfocused() {
         let mut v = TuiView::headless_for_test(80, 24);
@@ -10766,7 +10863,7 @@ mod tests {
     }
 
     #[test]
-    fn short_terminal_queue_window_stays_at_scroll_zero() {
+    fn short_terminal_queue_window_reveals_the_tail() {
         let mut v = TuiView::headless_for_test(80, 12);
         let queued: Vec<_> = (0..9)
             .map(|i| queued_view(&format!("id-{i}"), &format!("queued-item-{i:02}")))
@@ -10779,13 +10876,222 @@ mod tests {
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         let _ = v.draw();
         assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(8));
-        assert!(buffer_has(&v, "queued-item-00"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "queued-item-04"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "queued-item-08"), "{}", v.test_backend());
         assert!(
-            !buffer_has(&v, "queued-item-08"),
-            "scroll stays at zero until a later reveal\n{}",
+            !buffer_has(&v, "queued-item-00"),
+            "first paint reveals the selected tail\n{}",
             v.test_backend()
         );
+    }
+
+    #[test]
+    fn queue_card_wheel_scrolls_without_changing_selection() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.draw();
+        let selected = v.overlays.queue.as_ref().expect("pane").selected;
+        let transcript = v.scroll;
+        let col = v.queue_list_area.x;
+        let row = v.queue_list_area.y + 1;
+        assert!(v.queue_list_area.contains(Position::new(col, row)));
+        assert!(v
+            .handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, col, row))
+            .is_none());
+        assert_eq!(v.overlays.queue_scroll, 1);
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, selected);
+        assert_eq!(v.scroll, transcript);
+
+        let max = v.queued.len().saturating_sub(v.overlays.queue_visible);
+        assert!(
+            max > 1,
+            "fixture must be able to sit at a max scroll above 1"
+        );
+        v.overlays.queue_scroll = max;
+        let transcript = v.scroll;
+        assert!(v
+            .handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, col, row))
+            .is_none());
+        assert_eq!(v.overlays.queue_scroll, max);
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, selected);
+        assert_eq!(v.scroll, transcript);
+    }
+
+    #[test]
+    fn queue_card_modal_wheel_does_not_scroll_the_queue() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let _ = v.draw();
+        let col = v.queue_list_area.x;
+        let row = v.queue_list_area.y + 1;
+        assert_eq!(v.overlays.queue_scroll, 0);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+            session_id: "s".into(),
+        }));
+        assert!(v
+            .handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, col, row))
+            .is_none());
+        assert_eq!(v.overlays.queue_scroll, 0);
+    }
+
+    #[test]
+    fn queue_card_outside_wheel_moves_selection_into_view() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        v.overlays.queue_scroll = 0;
+        v.overlays.queue.as_mut().expect("pane").selected = 4;
+        let above = v.queue_list_area.y.saturating_sub(1);
+        assert!(above < v.queue_list_area.y);
+        assert!(v
+            .handle_crossterm(mouse_scroll(
+                MouseEventKind::ScrollDown,
+                v.queue_list_area.x,
+                above,
+            ))
+            .is_none());
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
+        assert_eq!(v.overlays.queue_scroll, 1);
+        let row = v.queue_list_area.y + 1;
+        assert!(v
+            .handle_crossterm(mouse_scroll(
+                MouseEventKind::ScrollUp,
+                v.queue_list_area.x,
+                row
+            ))
+            .is_none());
+        assert_eq!(v.overlays.queue_scroll, 0);
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue_scroll, 0);
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
+        assert!(buffer_has(&v, "queued-item-00"), "{}", v.test_backend());
+        assert!(
+            !buffer_has(&v, "queued-item-05"),
+            "draw must not pull the selected row back into the window\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn queue_card_page_down_uses_the_visible_window() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 10);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        v.overlays.queue_scroll = 0;
+        v.overlays.queue.as_mut().expect("pane").selected = 4;
+        assert_eq!(v.overlays.queue_page_step(), 5);
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 9);
+        assert_eq!(v.overlays.queue_scroll, 5);
+        let _ = v.draw();
+        for i in 5..=8 {
+            assert!(
+                buffer_has(&v, &format!("queued-item-{i:02}")),
+                "item {i} stays inside the window\n{}",
+                v.test_backend()
+            );
+        }
+        assert!(
+            !buffer_has(&v, "queued-item-04"),
+            "page step must not leave the previous row in the window\n{}",
+            v.test_backend()
+        );
+
+        let mut v = TuiView::headless_for_test(80, 9);
+        seed_queued_n(&mut v, 10);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        assert_eq!(v.queue_list_area.height, 3);
+        v.overlays.queue_scroll = 0;
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 2);
+    }
+
+    #[test]
+    fn queue_card_down_reveals_without_unfocus_until_the_end() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        v.overlays.queue_scroll = 1;
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        let pane = v.overlays.queue.as_ref().expect("pane");
+        assert!(pane.focused);
+        assert_eq!(pane.selected, 1);
+        assert!(v.overlays.queue_scroll <= 1);
+        assert!(1 < v.overlays.queue_scroll + v.overlays.queue_visible);
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        v.overlays.queue_scroll = 0;
+        v.overlays.queue.as_mut().expect("pane").selected = 6;
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+        assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(6));
+        let _ = v.draw();
+        let y = find_row(&v, "queued-item-06").expect("revealed tail");
+        let buf = v.test_backend().buffer();
+        let sel = rgb(super::super::SLASH_SEL);
+        assert!(
+            (0..buf.area().width).all(|x| buf[(x, y)].bg != sel),
+            "unfocused revealed row must not paint selected_bg\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn queue_card_first_paint_and_resize_reveal_the_tail() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 9);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        assert!(buffer_has(&v, "queued-item-08"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "queued-item-00"), "{}", v.test_backend());
+        for height in (1..24).rev() {
+            v.test_backend_mut().resize(80, height);
+            assert!(v.handle_crossterm(Event::Resize(80, height)).is_none());
+            let _ = v.draw();
+            if v.queue_list_area.height == 0 {
+                break;
+            }
+        }
+        assert_eq!(v.queue_list_area.height, 0);
+        assert_eq!(v.overlays.queue_scroll, 0);
+        v.test_backend_mut().resize(80, 24);
+        assert!(v.handle_crossterm(Event::Resize(80, 24)).is_none());
+        let _ = v.draw();
+        assert!(buffer_has(&v, "queued-item-08"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn queue_card_border_click_does_not_select() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        let _ = v.draw();
+        let area = v.queue_list_area;
+        assert!(v.handle_crossterm(mouse_down(area.x, area.y)).is_none());
+        let pane = v.overlays.queue.as_ref().expect("pane");
+        assert!(pane.focused);
+        assert_eq!(pane.selected, 1);
+        assert!(v.text_selection.is_none());
+        let (idx, hit) = v.row_hits.first().copied().expect("first item row");
+        assert_eq!(hit.y, area.y + 1);
+        assert!(v.handle_crossterm(mouse_down(hit.x, hit.y)).is_none());
+        let pane = v.overlays.queue.as_ref().expect("pane");
+        assert!(pane.focused);
+        assert_eq!(pane.selected, idx);
     }
 
     #[test]
@@ -13742,6 +14048,15 @@ Untracked files:
     fn mouse_down(column: u16, row: u16) -> Event {
         Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn mouse_scroll(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
             column,
             row,
             modifiers: KeyModifiers::NONE,

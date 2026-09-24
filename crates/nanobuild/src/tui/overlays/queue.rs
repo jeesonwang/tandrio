@@ -118,6 +118,38 @@ fn reorder(state: &mut QueueState, delta: i32, ctx: OverlayCtx<'_>) -> Option<In
     Some(InputEvent::QueueReorder { prompt_id, delta })
 }
 
+pub(crate) fn visible_item_count(planned: usize, height: u16) -> usize {
+    if planned == 0 || height == 0 {
+        return 0;
+    }
+    if height as usize >= planned + 2 {
+        planned
+    } else {
+        planned.min(height as usize - 1)
+    }
+}
+
+pub(crate) fn clamp_queue_scroll(len: usize, visible: usize, scroll: usize) -> usize {
+    if visible == 0 {
+        0
+    } else {
+        scroll.min(len.saturating_sub(visible))
+    }
+}
+
+pub(crate) fn reveal_queue_scroll(scroll: usize, selected: usize, visible: usize) -> usize {
+    if visible == 0 {
+        return scroll;
+    }
+    if selected < scroll {
+        selected
+    } else if selected >= scroll + visible {
+        selected + 1 - visible
+    } else {
+        scroll
+    }
+}
+
 pub(crate) fn list_height(queued_len: usize, _focused: bool) -> u16 {
     if queued_len == 0 {
         return 0;
@@ -137,7 +169,7 @@ pub(crate) fn render_list(
     if queued.is_empty() {
         return Vec::new();
     }
-    let scroll = scroll.min(queued.len().saturating_sub(QUEUE_WINDOW));
+    let scroll = scroll.min(queued.len().saturating_sub(1));
     let visible: Vec<(usize, &QueuedPromptView)> = queued
         .iter()
         .enumerate()
@@ -403,7 +435,10 @@ fn clip_columns(text: &str, max_cols: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_key, list_height, render_list, QueueState};
+    use super::{
+        clamp_queue_scroll, handle_key, list_height, render_list, reveal_queue_scroll,
+        visible_item_count, QueueState,
+    };
     use crate::config::ThemePreference;
     use crate::tui::overlays::OverlayCtx;
     use crate::tui::{queue_palette, QueuePalette};
@@ -964,5 +999,25 @@ mod tests {
             ),
             "unleased inject can still Send now"
         );
+    }
+
+    #[test]
+    fn queue_card_visible_item_count_drops_the_bottom_before_items() {
+        assert_eq!(visible_item_count(5, 0), 0);
+        assert_eq!(visible_item_count(5, 1), 0);
+        assert_eq!(visible_item_count(5, 2), 1);
+        assert_eq!(visible_item_count(5, 6), 5);
+        assert_eq!(visible_item_count(5, 7), 5);
+        assert_eq!(visible_item_count(1, 3), 1);
+    }
+
+    #[test]
+    fn queue_card_clamp_and_reveal_follow_the_spec() {
+        assert_eq!(clamp_queue_scroll(9, 0, 4), 0);
+        assert_eq!(clamp_queue_scroll(9, 5, 8), 4);
+        assert_eq!(reveal_queue_scroll(4, 2, 0), 4);
+        assert_eq!(reveal_queue_scroll(4, 2, 5), 2);
+        assert_eq!(reveal_queue_scroll(0, 8, 5), 4);
+        assert_eq!(reveal_queue_scroll(2, 3, 5), 2);
     }
 }
