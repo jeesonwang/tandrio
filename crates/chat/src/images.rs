@@ -59,6 +59,12 @@ impl SessionImageStore {
     }
 }
 
+impl tools::ImageStore for SessionImageStore {
+    fn store_fitted(&self, fitted: &FittedImage) -> Result<PathBuf, String> {
+        self.store(fitted).map_err(String::from)
+    }
+}
+
 fn quota_allows(used: u64, incoming: u64) -> bool {
     match used.checked_add(incoming) {
         Some(total) => total <= QUOTA_BYTES,

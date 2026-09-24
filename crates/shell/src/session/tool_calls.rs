@@ -1,4 +1,6 @@
-use protocol::{ConversationItem, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem};
+use protocol::{
+    ConversationItem, ImageRef, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -67,6 +69,7 @@ struct ExecutedCall {
     display: Option<ToolDisplayData>,
     discovered: Vec<std::path::PathBuf>,
     todo_list: Option<tools::TodoListSnapshot>,
+    images: Vec<ImageRef>,
 }
 
 impl ExecutedCall {
@@ -84,6 +87,7 @@ impl ExecutedCall {
             display: None,
             discovered: Vec::new(),
             todo_list: None,
+            images: Vec::new(),
         }
     }
 
@@ -137,6 +141,7 @@ impl ExecutedCall {
             display: result.display,
             discovered: Vec::new(),
             todo_list: result.todo_list,
+            images: result.images,
         };
         if executed.display.is_none() {
             executed = executed.with_mcp_identity(origin, args, false);
@@ -857,8 +862,20 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
         let outcome = executed
             .map(|executed| executed.outcome)
             .unwrap_or(InvocationOutcome::Cancelled);
-        if let Err(error) =
-            push_tool_result(ctx, &slot.id, content.to_string(), display, ok, outcome).await
+        let images = match executed {
+            Some(executed) => executed.images.clone(),
+            None => Vec::new(),
+        };
+        if let Err(error) = push_tool_result(
+            ctx,
+            &slot.id,
+            content.to_string(),
+            images,
+            display,
+            ok,
+            outcome,
+        )
+        .await
         {
             if cancelled {
                 let message = format!("failed to persist cancellation: {error}");
@@ -993,6 +1010,7 @@ async fn push_tool_result(
     ctx: &TurnCtx,
     tool_call_id: &str,
     content: String,
+    images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
     ok: bool,
     outcome: InvocationOutcome,
@@ -1004,7 +1022,7 @@ async fn push_tool_result(
             ok: Some(ok),
             tool_call_id: tool_call_id.to_string(),
             content,
-            images: Vec::new(),
+            images,
             display,
             outcome: Some(outcome),
         })

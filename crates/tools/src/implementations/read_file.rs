@@ -203,6 +203,7 @@ mod tests {
                 dir.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let read = ReadFileTool
             .run(
@@ -266,6 +267,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -359,6 +361,7 @@ mod tests {
             )),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -386,6 +389,7 @@ mod tests {
             )),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -448,6 +452,7 @@ mod tests {
             read_phase: ReadGuardPhase::Execute(set),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let result = GrepTool
             .run(
@@ -502,6 +507,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let result = ReadFileTool
             .run(
@@ -543,6 +549,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -589,6 +596,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let result = ReadFileTool
             .run(
