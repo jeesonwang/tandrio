@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use protocol::{InvocationOutcome, ToolSpec};
+use base64::Engine as _;
+use protocol::{InvocationOutcome, ToolSpec, MAX_RAW_IMAGE_BYTES};
+use rmcp::model::{ContentBlock, ImageContent};
 use tools::{
-    mcp_display, mcp_header_summary, mcp_status_label, ErasedTool, McpResultPreview, ToolContext,
-    ToolRunResult,
+    mcp_display, mcp_header_summary, mcp_status_label, ErasedTool, ImageStore, McpResultPreview,
+    ToolContext, ToolRunResult,
 };
 
 use crate::client::McpClient;
 use crate::config::McpError;
-use crate::output::render_result;
+use crate::output::{render_result_with_images, PreparedImageBlock};
 
 pub struct McpToolAdapter {
     qualified: String,
@@ -38,6 +40,95 @@ impl McpToolAdapter {
             client,
         }
     }
+}
+
+pub fn prepare_image_blocks(
+    content: &[ContentBlock],
+    image_store: Option<&dyn ImageStore>,
+) -> Vec<PreparedImageBlock> {
+    let mut blocks = Vec::new();
+    for (index, block) in content.iter().enumerate() {
+        if let ContentBlock::Image(image) = block {
+            blocks.push(prepare_image_block(index, image, image_store));
+        }
+    }
+    blocks
+}
+
+fn prepare_image_block(
+    index: usize,
+    image: &ImageContent,
+    image_store: Option<&dyn ImageStore>,
+) -> PreparedImageBlock {
+    let Some(image_store) = image_store else {
+        return omitted_image(index, &image.mime_type);
+    };
+    let bytes = match decode_mcp_image_data(&image.data) {
+        Some(bytes) => bytes,
+        None => return omitted_image(index, &image.mime_type),
+    };
+    let fitted = match protocol::fit_image(&bytes) {
+        Ok(fitted) => fitted,
+        Err(_) => return omitted_image(index, &image.mime_type),
+    };
+    match image_store.store_fitted(&fitted) {
+        Ok(path) => PreparedImageBlock::Stored {
+            index,
+            image: protocol::ImageRef::path(path.to_string_lossy().into_owned()),
+            mime: fitted.mime,
+        },
+        Err(_) => omitted_image(index, &image.mime_type),
+    }
+}
+
+fn omitted_image(index: usize, declared_mime: &str) -> PreparedImageBlock {
+    PreparedImageBlock::Omitted {
+        index,
+        declared_mime: declared_mime.to_string(),
+    }
+}
+
+fn decode_mcp_image_data(data: &str) -> Option<Vec<u8>> {
+    if data.starts_with("data:") {
+        return protocol::decode_data_url(data).ok();
+    }
+    decode_raw_base64(data)
+}
+
+fn decode_raw_base64(payload: &str) -> Option<Vec<u8>> {
+    let decoded_len = standard_decoded_len(payload)?;
+    if decoded_len > MAX_RAW_IMAGE_BYTES {
+        return None;
+    }
+    let estimate = base64::decoded_len_estimate(payload.len());
+    let mut output = vec![0u8; estimate];
+    let written = base64::engine::general_purpose::STANDARD
+        .decode_slice(payload, &mut output)
+        .ok()?;
+    output.truncate(written);
+    if output.len() > MAX_RAW_IMAGE_BYTES {
+        return None;
+    }
+    Some(output)
+}
+
+#[allow(clippy::manual_is_multiple_of)] // rustc 1.85 has no `is_multiple_of`
+fn standard_decoded_len(payload: &str) -> Option<usize> {
+    let bytes = payload.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    if padding == 2 && bytes.len() >= 3 && bytes[bytes.len() - 3] == b'=' {
+        return None;
+    }
+    Some(bytes.len() / 4 * 3 - padding)
 }
 
 fn mcp_run(
@@ -81,13 +172,16 @@ impl ErasedTool for McpToolAdapter {
             .call(&self.raw_name, args.clone(), ctx.cancel)
             .await
         {
-            Ok(result) => mcp_run(
-                &self.server,
-                &self.raw_name,
-                &args,
-                render_result(result),
-                false,
-            ),
+            Ok(result) => {
+                let blocks = prepare_image_blocks(&result.content, ctx.image_store.as_deref());
+                mcp_run(
+                    &self.server,
+                    &self.raw_name,
+                    &args,
+                    render_result_with_images(result, blocks),
+                    false,
+                )
+            }
             Err(McpError::Cancelled) => mcp_run(
                 &self.server,
                 &self.raw_name,
