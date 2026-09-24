@@ -8,7 +8,8 @@
 修订：列表不再画行尾 `skill` 旁注；正文与 `steer` / `steering` / `editing` 着色见 `2026-09-21-tui-queue-list-color-design.md`。Skill 排队项的 `d` / 重排 / Send now / `e` 仍保留 Skill 请求。  
 修订：Ctrl+C 只取消当前 turn、等待队列留下且不立刻开下一句，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。Send now、`/new` `/exit` 丢队仍以本文为准。  
 修订：普通 Ctrl+C 改为拼回 composer 并静默丢队，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。  
-修订：聚焦 footer 去掉 `Ctrl+Enter steer`；运行中空 composer 的 Enter 改为 Send now 队头。按键与插入位置见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。
+修订：聚焦 footer 去掉 `Ctrl+Enter steer`；运行中空 composer 的 Enter 改为 Send now 队头。按键与插入位置见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。  
+修订：列表外观改为圆角卡片，未聚焦提示改到下边框。见 `2026-09-24-tui-queue-card-design.md`。`e` / `d` / `j` / `k` / Send now 与 footer 仍以本文为准。
 
 ## 1. 目标与非目标
 

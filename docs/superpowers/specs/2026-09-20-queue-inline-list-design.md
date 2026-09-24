@@ -10,7 +10,8 @@
 修订：Ctrl+C 不再 Hidden / 丢队；列表留在 Unfocused，见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。  
 修订：普通 Ctrl+C 改为拼回 composer，列表随空队列消失，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。  
 修订：聚焦 footer 去掉 `Ctrl+Enter steer`。Unfocused 且 turn 正在跑时，空 Enter / 空 Ctrl+Enter 是 Send now 队头。列表聚焦时 Ctrl+Enter / Ctrl+O 为 noop。见 `2026-09-19-follow-up-queue-steer-design.md`（2026-09-22 修订）。编辑中的空 Enter 仍不发送。  
-修订：状态行与 queue list 之间增加 todo 带。矮终端先把 todo 带压到 0，再压缩 `queue_list`。见 `2026-09-23-todo-write-design.md`。
+修订：状态行与 queue list 之间增加 todo 带。矮终端先把 todo 带压到 0，再压缩 `queue_list`。见 `2026-09-23-todo-write-design.md`。  
+修订：绘制改为圆角卡片，标题嵌在上边框，未聚焦提示嵌在下边框，最多 5 条，滚轮滚动卡片，颜色来自 `queue_palette`。见 `2026-09-24-tui-queue-card-design.md`。本文 §2 的高度、滚动条和 §3 的无框标题被该文覆盖。抢键、FIFO、Esc 与底卡槽仍以本文为准。
 
 ## 1. 目标
 

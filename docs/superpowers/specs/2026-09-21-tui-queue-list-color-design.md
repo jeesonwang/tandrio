@@ -8,6 +8,8 @@
 
 不抄：正文整行 `BRANCH` 紫、给 `↳` / 标题 / hint 换色、新 theme 色值、队列行扫光、给 `QueuedKind` 改语义。
 
+修订：正文、旁注和选中底改由 `queue_palette(theme)` 提供。标题改为上边框上的 `≡ Queue {n} queued`，不再用白色的 `Queued follow-up inputs` 和圆点。见 `2026-09-24-tui-queue-card-design.md`。旁注集合、斜体正文、不画 `skill` 仍以本文为准。
+
 ## 1. 目标
 
 Unfocused 列表里的排队正文要和标题一样能读。行尾只标 **这条现在怎样**（注入、正在改），用现成金色。Skill 是请求类型，正文已是 `original_input`（多为 `/skill …` 或技能 slash），列表不再画 `skill`。
