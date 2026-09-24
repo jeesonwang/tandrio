@@ -328,7 +328,7 @@ fn title_from_user(user: &UserItem) -> Option<String> {
 mod tests {
     use std::io::Write;
 
-    use protocol::{ConversationItem, SessionMetaItem, UserItem};
+    use protocol::{ConversationItem, ImageRef, SessionMetaItem, UserItem};
 
     use super::{
         conversation_has_user_turn, conversation_is_unused, first_user_preview, session_file_id,
@@ -338,7 +338,7 @@ mod tests {
     fn image_user() -> ConversationItem {
         ConversationItem::User(UserItem {
             content: "  \n".into(),
-            images: vec!["img".into()],
+            images: vec![ImageRef::path("img")],
             prompt_index: None,
             skill_invocation: None,
             created_at: None,

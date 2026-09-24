@@ -1004,6 +1004,7 @@ async fn push_tool_result(
             ok: Some(ok),
             tool_call_id: tool_call_id.to_string(),
             content,
+            images: Vec::new(),
             display,
             outcome: Some(outcome),
         })

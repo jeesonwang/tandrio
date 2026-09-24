@@ -361,7 +361,7 @@ fn user_images_encode_as_content_parts() {
     let req = ConversationRequest {
         items: vec![ConversationItem::User(UserItem {
             content: "look".into(),
-            images: vec!["https://x/i.png".into()],
+            images: vec![ImageRef::remote("https://x/i.png").unwrap()],
             prompt_index: None,
             skill_invocation: None,
             created_at: None,

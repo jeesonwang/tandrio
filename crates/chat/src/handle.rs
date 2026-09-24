@@ -703,6 +703,7 @@ mod tests {
             ok: None,
             tool_call_id: "c".into(),
             content: "x".repeat(400),
+            images: Vec::new(),
             display: None,
             outcome: None,
         })
@@ -791,6 +792,7 @@ mod tests {
             ok: None,
             tool_call_id: "c".into(),
             content: "x".repeat(400),
+            images: Vec::new(),
             display: None,
             outcome: None,
         })

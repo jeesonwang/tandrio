@@ -389,6 +389,7 @@ async fn build_request_order_is_system_then_history() {
         ok: None,
         tool_call_id: "c1".into(),
         content: "data".into(),
+        images: Vec::new(),
         display: None,
         outcome: None,
     })

@@ -2,6 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::image::ImageRef;
 use crate::ApiBackend;
 
 pub mod chat_completions;
@@ -71,7 +72,7 @@ fn is_false(value: &bool) -> bool {
 pub struct UserItem {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<String>,
+    pub images: Vec<ImageRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_index: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +96,8 @@ pub struct AssistantItem {
 pub struct ToolResultItem {
     pub tool_call_id: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
     /// None denotes a legacy result whose execution status was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
@@ -571,6 +574,7 @@ impl ConversationItem {
             ok: None,
             tool_call_id: tool_call_id.into(),
             content: content.into(),
+            images: Vec::new(),
             display: None,
             outcome: None,
         })
@@ -734,6 +738,7 @@ mod tests {
                 ok: None,
                 tool_call_id: "c1".into(),
                 content: "fn main() {}".into(),
+                images: Vec::new(),
                 display: None,
                 outcome: None,
             }),
@@ -968,7 +973,10 @@ mod tests {
         match with_image {
             ConversationItem::User(u) => {
                 assert_eq!(u.content, "look");
-                assert_eq!(u.images, vec!["https://x/i.png".to_string()]);
+                assert_eq!(
+                    u.images,
+                    vec![crate::image::ImageRef::remote("https://x/i.png").unwrap()]
+                );
             }
             other => panic!("{other:?}"),
         }

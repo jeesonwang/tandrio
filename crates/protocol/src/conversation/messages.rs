@@ -51,7 +51,11 @@ pub fn encode_messages_with_options(
                     json!(u.content)
                 } else {
                     let mut parts = vec![json!({"type": "text", "text": u.content})];
-                    for url in &u.images {
+                    for image in &u.images {
+                        // Local paths are encoded later; only remote URLs use a URL source.
+                        let crate::ImageRef::Url { url } = image else {
+                            continue;
+                        };
                         parts.push(json!({
                             "type": "image",
                             "source": {"type": "url", "url": url},
