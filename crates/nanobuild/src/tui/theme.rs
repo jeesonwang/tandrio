@@ -86,3 +86,62 @@ pub const INPUT_BORDER: (u8, u8, u8) = (0x3A, 0x3A, 0x3A);
 
 /// Focused input box border `#5B4D82`.
 pub const INPUT_FOCUS: (u8, u8, u8) = (0x5B, 0x4D, 0x82);
+
+/// In-progress checklist row `#63A8F8`.
+pub const TODO_IN_PROGRESS: (u8, u8, u8) = (0x63, 0xA8, 0xF8);
+
+/// Colors for the checklist card. A new theme adds a `todo_palette` arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TodoPalette {
+    pub border: (u8, u8, u8),
+    pub header_accent: (u8, u8, u8),
+    pub header_title: (u8, u8, u8),
+    pub pending: (u8, u8, u8),
+    pub in_progress: (u8, u8, u8),
+    pub dim: (u8, u8, u8),
+}
+
+/// Checklist colors for the active theme.
+///
+/// `terminal` keeps this palette. It only resets the screen background and
+/// assistant text; chrome colors stay on the Oscura values.
+pub fn todo_palette(theme: crate::config::ThemePreference) -> TodoPalette {
+    match theme {
+        crate::config::ThemePreference::Oscura => oscura_todo_palette(),
+        crate::config::ThemePreference::Terminal => oscura_todo_palette(),
+    }
+}
+
+fn oscura_todo_palette() -> TodoPalette {
+    TodoPalette {
+        border: INPUT_FOCUS,
+        header_accent: BRANCH,
+        header_title: BRANCH,
+        pending: FG,
+        in_progress: TODO_IN_PROGRESS,
+        dim: DIM,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{todo_palette, TodoPalette, BRANCH, DIM, FG, INPUT_FOCUS, TODO_IN_PROGRESS};
+    use crate::config::ThemePreference;
+
+    #[test]
+    fn current_themes_share_the_oscura_todo_palette() {
+        let oscura = todo_palette(ThemePreference::Oscura);
+        assert_eq!(todo_palette(ThemePreference::Terminal), oscura);
+        assert_eq!(
+            oscura,
+            TodoPalette {
+                border: INPUT_FOCUS,
+                header_accent: BRANCH,
+                header_title: BRANCH,
+                pending: FG,
+                in_progress: TODO_IN_PROGRESS,
+                dim: DIM,
+            }
+        );
+    }
+}

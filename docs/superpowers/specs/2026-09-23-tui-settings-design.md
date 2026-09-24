@@ -145,6 +145,8 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 
 以下保持 `oscura` 的色值：用户条底、边框、选中条、`DIM`、`MUTED`、工具路径和输出、diff、分支紫、失败红、写入金、运行蓝、权限词、权限卡、代码高亮（Tokyo Night）。
 
+清单卡片不直接引用这些常量。绘制读取 `todo_palette(theme)` 返回的 `TodoPalette`。`oscura` 和 `terminal` 现在返回同一套。新主题在 `todo_palette` 里加一支，设置切换后下一帧使用新配色。
+
 今天有三处把颜色混进 `#030304`：状态行扫带的暗部、流式光标格子的底、折叠且未选中的 Run 菱形。`terminal` 下不再做这三次混合。暗部和菱形改为把该状态色自身变暗；光标格子的背景用 `Color::Reset`。
 
 `StreamingTail` 的前景呼吸保持两个主题共用的现有公式，包括它现在与 `#030304` 的混合。`terminal` 不改这段前景。

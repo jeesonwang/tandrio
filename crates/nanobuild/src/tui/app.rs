@@ -53,7 +53,8 @@ use super::overlays::{
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
-use super::todo_list::{render_todo_list, todo_list_rows};
+use super::todo_list::{clamp_todo_scroll, render_todo_list, todo_list_rows};
+use super::todo_palette;
 use super::turn_status::TurnStatus;
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
@@ -220,7 +221,9 @@ pub struct TuiView {
     last_animation_frame: Instant,
     pub(crate) turn_status: TurnStatus,
     pub(crate) todos: Vec<tools::TodoItem>,
+    todo_scroll: usize,
     todo_generation: u64,
+    todo_hidden: bool,
     scrollback: ScrollbackCache,
     header_hits: Vec<(InteractionTarget, Rect)>,
     body_hits: Vec<(InteractionTarget, Rect)>,
@@ -341,7 +344,9 @@ impl TuiView {
             last_animation_frame: Instant::now(),
             turn_status: TurnStatus::default(),
             todos: Vec::new(),
+            todo_scroll: 0,
             todo_generation: 0,
+            todo_hidden: false,
             scrollback: ScrollbackCache::new(),
             header_hits: Vec::new(),
             body_hits: Vec::new(),
@@ -437,6 +442,11 @@ impl TuiView {
                 }
                 self.cancel_esc_arm();
                 Some(InputEvent::Line("/resume".into()))
+            }
+            Event::Key(key) if ctrl_char(&key, 't') => {
+                self.cancel_esc_arm();
+                self.todo_hidden = !self.todo_hidden;
+                None
             }
             Event::Key(key) if ctrl_char(&key, '.') => {
                 if self.permission.is_some()
@@ -1164,11 +1174,15 @@ impl TuiView {
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                self.handle_wheel(-1);
+                if !self.scroll_todos_at(mouse.column, mouse.row, -1) {
+                    self.handle_wheel(-1);
+                }
                 None
             }
             MouseEventKind::ScrollDown => {
-                self.handle_wheel(1);
+                if !self.scroll_todos_at(mouse.column, mouse.row, 1) {
+                    self.handle_wheel(1);
+                }
                 None
             }
             MouseEventKind::Moved => {
@@ -1517,8 +1531,36 @@ impl TuiView {
 
     pub(crate) fn clear_todos(&mut self) {
         self.todos.clear();
+        self.todo_scroll = 0;
         self.todo_generation = 0;
         self.dirty = true;
+    }
+
+    fn todo_list_row_budget(&self) -> u16 {
+        if self.todo_hidden {
+            0
+        } else {
+            todo_list_rows(self.todos.as_slice())
+        }
+    }
+
+    fn scroll_todos_at(&mut self, column: u16, row: u16, dir: i32) -> bool {
+        if self.modal_is_open() || self.permission.is_some() {
+            return false;
+        }
+        let pos = Position::new(column, row);
+        if self.todo_list_area.height == 0 || !self.todo_list_area.contains(pos) {
+            return false;
+        }
+        let next = clamp_todo_scroll(
+            self.todos.len(),
+            self.todo_scroll.saturating_add_signed(dir as isize),
+        );
+        if next != self.todo_scroll {
+            self.todo_scroll = next;
+            self.dirty = true;
+        }
+        true
     }
 
     pub(crate) fn draw_if_dirty(&mut self) {
@@ -1629,7 +1671,7 @@ impl TuiView {
             cue: cue_active && !self.overlays.queue_painted(),
             toast: self.toast.is_some(),
             status: status_line.is_some(),
-            todo_list_rows: todo_list_rows(self.todos.as_slice()),
+            todo_list_rows: self.todo_list_row_budget(),
             queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
             input_content_rows: estimated.lines.len() as u16,
         });
@@ -2185,7 +2227,12 @@ impl TuiView {
         let resume_now = SystemTime::now();
         let theme = self.theme;
         let todo_lines = if screen.todo_list.height > 0 {
-            render_todo_list(&self.todos, screen.todo_list.width as usize)
+            render_todo_list(
+                &self.todos,
+                screen.todo_list.width as usize,
+                todo_palette(theme),
+                self.todo_scroll,
+            )
         } else {
             Vec::new()
         };
@@ -3614,6 +3661,7 @@ impl SessionView for TuiView {
             if *generation > self.todo_generation {
                 self.todo_generation = *generation;
                 self.todos = items.clone();
+                self.todo_scroll = clamp_todo_scroll(self.todos.len(), self.todo_scroll);
             }
         }
         let now = Instant::now();
@@ -20581,6 +20629,133 @@ Untracked files:
         v.clear_todos();
         v.draw().unwrap();
         assert!(!buffer_has(&v, "read registry"));
+    }
+
+    #[test]
+    fn todo_list_wheel_scrolls_past_the_fifth_task() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: (0..7)
+                .map(|idx| tools::TodoItem {
+                    id: idx.to_string(),
+                    content: format!("task {idx}"),
+                    status: tools::TodoStatus::Pending,
+                })
+                .collect(),
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "task 0"));
+        assert!(!buffer_has(&v, "task 5"));
+        let y = (0..v.height)
+            .find(|y| buffer_row(&v, *y).contains("task 0"))
+            .unwrap();
+        v.handle_crossterm(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 4,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "task 0"));
+        assert!(buffer_has(&v, "task 5"));
+        assert!(!buffer_has(&v, "task 6"));
+    }
+
+    #[test]
+    fn todo_list_ctrl_t_hides_and_shows_the_card() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_input("draft");
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: (0..7)
+                .map(|idx| tools::TodoItem {
+                    id: idx.to_string(),
+                    content: format!("task {idx}"),
+                    status: tools::TodoStatus::Pending,
+                })
+                .collect(),
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.draw().unwrap();
+        let y = (0..v.height)
+            .find(|y| buffer_row(&v, *y).contains("task 0"))
+            .unwrap();
+        v.handle_crossterm(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 4,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "task 5"));
+
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL))
+            .is_none());
+        assert_eq!(v.input.buffer(), "draft");
+        assert!(matches!(v.focus, Focus::Input));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "task 5"), "{}", v.test_backend());
+        assert_eq!(v.todo_list_area.height, 0);
+        assert_eq!(v.todos.len(), 7);
+        assert!(v.todo_hidden);
+
+        v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "task 5"));
+        assert!(!buffer_has(&v, "task 0"));
+        assert!(!v.todo_hidden);
+        assert_eq!(v.input.buffer(), "draft");
+
+        v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "later".into(),
+                content: "arrived hidden".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: String::new(),
+            generation: 2,
+        });
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "arrived hidden"), "{}", v.test_backend());
+        assert!(v.todo_hidden);
+
+        v.clear_todos();
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "fresh".into(),
+                content: "after clear".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "after clear"), "{}", v.test_backend());
+
+        v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "after clear"));
+
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert!(matches!(v.focus, Focus::Scrollback));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL))
+            .is_none());
+        assert!(matches!(v.focus, Focus::Scrollback));
+        assert_eq!(v.input.buffer(), "draft");
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "after clear"));
+
+        let help = crate::tui::slash::help_overlay_rows("s");
+        let ctrl_t = help
+            .iter()
+            .find(|row| row.label == "Ctrl+T")
+            .expect("Ctrl+T help row");
+        assert_eq!(ctrl_t.detail, "hide or show the todo list");
     }
 
     #[test]

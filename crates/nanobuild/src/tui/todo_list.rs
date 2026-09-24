@@ -4,40 +4,146 @@ use tools::{TodoItem, TodoStatus};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::DIM;
+use super::TodoPalette;
 
-/// Codex plan-row accent `#63A8F8`. Only `in_progress` uses it.
-const IN_PROGRESS: (u8, u8, u8) = (0x63, 0xA8, 0xF8);
+/// How many tasks the card shows before the wheel scrolls the rest into view.
+pub(crate) const TODO_WINDOW: usize = 5;
+/// Top border (with the embedded title) and bottom border.
+const CARD_CHROME: u16 = 2;
 
 pub(crate) fn todo_list_rows(items: &[TodoItem]) -> u16 {
     if items.is_empty() {
         0
     } else {
-        items.len().min(6) as u16
+        content_rows(items) + CARD_CHROME
     }
 }
 
-pub(crate) fn render_todo_list(items: &[TodoItem], width: usize) -> Vec<Line<'static>> {
-    if items.is_empty() {
+pub(crate) fn clamp_todo_scroll(len: usize, scroll: usize) -> usize {
+    scroll.min(len.saturating_sub(TODO_WINDOW))
+}
+
+fn content_rows(items: &[TodoItem]) -> u16 {
+    items.len().min(TODO_WINDOW) as u16
+}
+
+pub(crate) fn render_todo_list(
+    items: &[TodoItem],
+    width: usize,
+    palette: TodoPalette,
+    scroll: usize,
+) -> Vec<Line<'static>> {
+    if items.is_empty() || width == 0 {
         return Vec::new();
     }
-    if items.len() <= 6 {
-        return items.iter().map(|item| render_item(item, width)).collect();
-    }
-    let mut lines: Vec<Line<'static>> = items[..5]
+    let window = visible_items(items, scroll);
+    let inner = window
         .iter()
-        .map(|item| render_item(item, width))
-        .collect();
-    let more = format!("  … {} more", items.len() - 5);
-    lines.push(Line::from(Span::styled(
-        clip_columns(&more, width),
-        Style::default().fg(rgb(DIM)),
-    )));
+        .map(|item| render_item(item, width.saturating_sub(2), palette))
+        .collect::<Vec<_>>();
+    if width < 2 {
+        return inner;
+    }
+    let (completed, total) = progress(items);
+    let mut lines = vec![top_border(width, completed, total, palette)];
+    lines.extend(inner.into_iter().map(|line| enclose(line, width, palette)));
+    lines.push(edge('╰', '╯', width, palette));
     lines
 }
 
-fn render_item(item: &TodoItem, width: usize) -> Line<'static> {
-    let (icon, style) = row_style(item.status);
+fn visible_items(items: &[TodoItem], scroll: usize) -> &[TodoItem] {
+    let start = clamp_todo_scroll(items.len(), scroll);
+    let end = (start + TODO_WINDOW).min(items.len());
+    &items[start..end]
+}
+
+fn progress(items: &[TodoItem]) -> (usize, usize) {
+    let completed = items
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    (completed, items.len())
+}
+
+fn top_border(width: usize, completed: usize, total: usize, palette: TodoPalette) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+    if width == 1 {
+        return Line::from(Span::styled("╭", border_style(palette)));
+    }
+    let inner = width - 2;
+    let label_budget = inner.saturating_sub(1);
+    let label = title_spans(label_budget, completed, total, palette);
+    let label_cols = spans_cols(&label);
+    let mut spans = vec![Span::styled("╭", border_style(palette))];
+    let leading = inner.saturating_sub(label_cols);
+    if leading > 0 {
+        spans.push(Span::styled("─", border_style(palette)));
+    }
+    spans.extend(label);
+    let trailing = inner.saturating_sub(leading.min(1).saturating_add(label_cols));
+    if trailing > 0 {
+        spans.push(Span::styled("─".repeat(trailing), border_style(palette)));
+    }
+    spans.push(Span::styled("╮", border_style(palette)));
+    Line::from(spans)
+}
+
+fn title_spans(
+    max_cols: usize,
+    completed: usize,
+    total: usize,
+    palette: TodoPalette,
+) -> Vec<Span<'static>> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let progress = format!("{completed}/{total} done");
+    let mark = "≡";
+    for keep in (0..=5).rev() {
+        let title: String = "Todos".chars().take(keep).collect();
+        let styled = paint_title(mark, &title, &progress, palette);
+        if spans_cols(&styled) <= max_cols {
+            return styled;
+        }
+    }
+    vec![Span::styled(
+        clip_body(&format!("{mark} {progress}"), max_cols),
+        title_style(palette.header_accent),
+    )]
+}
+
+fn paint_title(
+    mark: &str,
+    title: &str,
+    progress: &str,
+    palette: TodoPalette,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![
+        Span::styled(format!(" {mark} "), title_style(palette.header_accent)),
+    ];
+    if !title.is_empty() {
+        spans.push(Span::styled(
+            title.to_string(),
+            title_style(palette.header_title),
+        ));
+        spans.push(Span::styled(" ", title_style(palette.header_title)));
+    }
+    spans.push(Span::styled(
+        progress.to_string(),
+        title_style(palette.header_accent),
+    ));
+    spans.push(Span::styled(" ", title_style(palette.header_accent)));
+    spans
+}
+
+fn title_style(color: (u8, u8, u8)) -> Style {
+    Style::default().fg(rgb(color)).add_modifier(Modifier::BOLD)
+}
+
+fn render_item(item: &TodoItem, width: usize, palette: TodoPalette) -> Line<'static> {
+    let (icon, style) = row_style(item.status, palette);
     let prefix = format!("  {icon} ");
     let prefix_cols = UnicodeWidthStr::width(prefix.as_str());
     if prefix_cols > width {
@@ -51,25 +157,55 @@ fn render_item(item: &TodoItem, width: usize) -> Line<'static> {
     ])
 }
 
-fn row_style(status: TodoStatus) -> (&'static str, Style) {
+fn edge(left: char, right: char, width: usize, palette: TodoPalette) -> Line<'static> {
+    let fill = width.saturating_sub(2);
+    Line::from(Span::styled(
+        format!("{left}{}{right}", "─".repeat(fill)),
+        border_style(palette),
+    ))
+}
+
+fn enclose(inner: Line<'static>, width: usize, palette: TodoPalette) -> Line<'static> {
+    let inner_width = width.saturating_sub(2);
+    let pad = inner_width.saturating_sub(line_cols(&inner));
+    let mut spans = vec![Span::styled("│", border_style(palette))];
+    spans.extend(inner.spans);
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    spans.push(Span::styled("│", border_style(palette)));
+    Line::from(spans)
+}
+
+fn line_cols(line: &Line<'_>) -> usize {
+    spans_cols(&line.spans)
+}
+
+fn spans_cols(spans: &[Span<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum()
+}
+
+fn border_style(palette: TodoPalette) -> Style {
+    Style::default().fg(rgb(palette.border))
+}
+
+fn row_style(status: TodoStatus, palette: TodoPalette) -> (&'static str, Style) {
     match status {
-        TodoStatus::Pending => ("□", Style::default().fg(rgb(DIM))),
+        TodoStatus::Pending => ("□", Style::default().fg(rgb(palette.pending))),
         TodoStatus::InProgress => (
             "▶",
             Style::default()
-                .fg(rgb(IN_PROGRESS))
+                .fg(rgb(palette.in_progress))
                 .add_modifier(Modifier::BOLD),
         ),
-        TodoStatus::Completed => (
-            "✔",
-            Style::default()
-                .fg(rgb(DIM))
-                .add_modifier(Modifier::CROSSED_OUT),
-        ),
+        TodoStatus::Completed => ("✔", Style::default().fg(rgb(palette.dim))),
         TodoStatus::Cancelled => (
             "✗",
             Style::default()
-                .fg(rgb(DIM))
+                .fg(rgb(palette.dim))
                 .add_modifier(Modifier::CROSSED_OUT),
         ),
     }
@@ -122,8 +258,9 @@ fn rgb(color: (u8, u8, u8)) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_todo_list, todo_list_rows, IN_PROGRESS};
-    use crate::tui::DIM;
+    use super::{render_todo_list, todo_list_rows};
+    use crate::config::ThemePreference;
+    use crate::tui::todo_palette;
     use ratatui::style::{Color, Modifier};
     use tools::{TodoItem, TodoStatus};
     use unicode_width::UnicodeWidthStr;
@@ -145,56 +282,138 @@ mod tests {
 
     #[test]
     fn todo_rows_use_status_icons_and_colors() {
+        let palette = todo_palette(ThemePreference::Oscura);
         let lines = render_todo_list(
             &[
                 item("wait", TodoStatus::Pending),
                 item("now", TodoStatus::InProgress),
-                item("done", TodoStatus::Completed),
+                item("shipped", TodoStatus::Completed),
                 item("drop", TodoStatus::Cancelled),
             ],
             40,
+            palette,
+            0,
         );
         assert_eq!(todo_list_rows(&[]), 0);
-        assert_eq!(lines.len(), 4);
-        assert_eq!(text_of(&lines[0]), "  □ wait");
-        assert_eq!(text_of(&lines[1]), "  ▶ now");
-        assert_eq!(text_of(&lines[2]), "  ✔ done");
-        assert_eq!(text_of(&lines[3]), "  ✗ drop");
-        assert_dim(&lines[0]);
         assert_eq!(
-            lines[1].spans[0].style.fg,
-            Some(Color::Rgb(IN_PROGRESS.0, IN_PROGRESS.1, IN_PROGRESS.2))
+            todo_list_rows(&[
+                item("wait", TodoStatus::Pending),
+                item("now", TodoStatus::InProgress),
+                item("shipped", TodoStatus::Completed),
+                item("drop", TodoStatus::Cancelled),
+            ]),
+            6
         );
-        assert_eq!(lines[1].spans[0].style.fg, lines[1].spans[1].style.fg);
-        assert!(lines[1].spans[0]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
-        assert!(lines[1].spans[1]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
-        assert_dim_struck(&lines[2]);
-        assert_dim_struck(&lines[3]);
+        assert_eq!(lines.len(), 6);
+        assert!(text_of(&lines[0]).starts_with('╭'));
+        assert!(text_of(&lines[0]).ends_with('╮'));
+        assert_eq!(line_width(&lines[0]), 40);
+        assert!(text_of(&lines[0]).contains("Todos"));
+        assert!(text_of(&lines[0]).contains("1/4 done"));
+        let title = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Todos"))
+            .expect("title");
+        assert!(title.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            title.style.fg,
+            Some(Color::Rgb(
+                palette.header_title.0,
+                palette.header_title.1,
+                palette.header_title.2
+            ))
+        );
+        assert!(text_of(&lines[5]).starts_with('╰'));
+        assert!(text_of(row_with(&lines, "wait")).contains("  □ wait"));
+        assert_body(row_with(&lines, "wait"), "□ wait", palette.pending, false);
+        assert_body(row_with(&lines, "now"), "▶ now", palette.in_progress, true);
+        assert_dim_open(row_with(&lines, "shipped"), "✔ shipped", palette.dim);
+        assert_struck(row_with(&lines, "drop"), "✗ drop", palette.dim);
     }
 
-    fn assert_dim(line: &ratatui::text::Line<'_>) {
-        for span in &line.spans {
-            assert_eq!(span.style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
-            assert!(!span.style.add_modifier.contains(Modifier::BOLD));
+    #[test]
+    fn todo_rows_take_colors_from_the_palette() {
+        let mut palette = todo_palette(ThemePreference::Oscura);
+        palette.border = (1, 2, 3);
+        palette.header_title = (4, 5, 6);
+        palette.header_accent = (7, 8, 9);
+        palette.in_progress = (10, 11, 12);
+        let lines = render_todo_list(&[item("now", TodoStatus::InProgress)], 40, palette, 0);
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(1, 2, 3)));
+        let title = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Todos"))
+            .expect("title");
+        assert_eq!(title.style.fg, Some(Color::Rgb(4, 5, 6)));
+        let mark = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains('≡'))
+            .expect("mark");
+        assert_eq!(mark.style.fg, Some(Color::Rgb(7, 8, 9)));
+        assert_body(row_with(&lines, "now"), "▶ now", (10, 11, 12), true);
+    }
+
+    fn row_with<'a>(
+        lines: &'a [ratatui::text::Line<'a>],
+        needle: &str,
+    ) -> &'a ratatui::text::Line<'a> {
+        lines
+            .iter()
+            .find(|line| text_of(line).contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}"))
+    }
+
+    fn body_spans<'a>(line: &'a ratatui::text::Line<'a>) -> Vec<&'a ratatui::text::Span<'a>> {
+        line.spans
+            .iter()
+            .filter(|span| {
+                span.content
+                    .chars()
+                    .any(|ch| !matches!(ch, ' ' | '│' | '╭' | '╮' | '╰' | '╯' | '─'))
+            })
+            .collect()
+    }
+
+    fn assert_body(line: &ratatui::text::Line<'_>, needle: &str, color: (u8, u8, u8), bold: bool) {
+        assert!(text_of(line).contains(needle), "{}", text_of(line));
+        let body = body_spans(line);
+        assert!(!body.is_empty());
+        for span in body {
+            assert_eq!(span.style.fg, Some(Color::Rgb(color.0, color.1, color.2)));
+            assert_eq!(span.style.add_modifier.contains(Modifier::BOLD), bold);
             assert!(!span.style.add_modifier.contains(Modifier::CROSSED_OUT));
         }
     }
 
-    fn assert_dim_struck(line: &ratatui::text::Line<'_>) {
-        for span in &line.spans {
-            assert_eq!(span.style.fg, Some(Color::Rgb(DIM.0, DIM.1, DIM.2)));
+    fn line_width(line: &ratatui::text::Line<'_>) -> usize {
+        UnicodeWidthStr::width(text_of(line).as_str())
+    }
+
+    fn assert_dim_open(line: &ratatui::text::Line<'_>, needle: &str, dim: (u8, u8, u8)) {
+        assert!(text_of(line).contains(needle), "{}", text_of(line));
+        let body = body_spans(line);
+        assert!(!body.is_empty());
+        for span in body {
+            assert_eq!(span.style.fg, Some(Color::Rgb(dim.0, dim.1, dim.2)));
+            assert!(!span.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        }
+    }
+
+    fn assert_struck(line: &ratatui::text::Line<'_>, needle: &str, dim: (u8, u8, u8)) {
+        assert!(text_of(line).contains(needle), "{}", text_of(line));
+        let body = body_spans(line);
+        assert!(!body.is_empty());
+        for span in body {
+            assert_eq!(span.style.fg, Some(Color::Rgb(dim.0, dim.1, dim.2)));
             assert!(span.style.add_modifier.contains(Modifier::CROSSED_OUT));
         }
     }
 
     #[test]
-    fn todo_rows_collapse_newlines_and_cap_at_six() {
+    fn todo_rows_window_is_five_and_scrolls() {
         let mut items = Vec::new();
         for idx in 0..7 {
             items.push(TodoItem {
@@ -204,28 +423,46 @@ mod tests {
             });
         }
         items[0].content = "one\ntwo".into();
-        let lines = render_todo_list(&items, 40);
-        assert_eq!(todo_list_rows(&items), 6);
-        assert_eq!(lines.len(), 6);
-        assert_eq!(text_of(&lines[0]), "  □ one two");
-        assert_eq!(text_of(&lines[5]), "  … 2 more");
-        assert_eq!(
-            lines[5].spans[0].style.fg,
-            Some(Color::Rgb(DIM.0, DIM.1, DIM.2))
-        );
+        let palette = todo_palette(ThemePreference::Oscura);
+        let lines = render_todo_list(&items, 40, palette, 0);
+        assert_eq!(todo_list_rows(&items), 7);
+        assert_eq!(lines.len(), 7);
+        assert!(text_of(&lines[1]).contains("□ one two"));
+        assert!(!lines.iter().any(|line| text_of(line).contains("item 5")));
+        let scrolled = render_todo_list(&items, 40, palette, 2);
+        assert!(text_of(&scrolled[1]).contains("item 2"));
+        assert!(scrolled.iter().any(|line| text_of(line).contains("item 6")));
+        assert!(!scrolled
+            .iter()
+            .any(|line| text_of(line).contains("one two")));
     }
 
     #[test]
     fn todo_rows_keep_a_band_when_the_list_exceeds_u16() {
         let items = vec![item("a", TodoStatus::Pending); 65_536];
-        assert_eq!(todo_list_rows(&items), 6);
+        assert_eq!(todo_list_rows(&items), 7);
     }
 
     #[test]
     fn todo_rows_clip_to_the_width() {
-        let lines = render_todo_list(&[item("abcdefghij", TodoStatus::Pending)], 8);
-        let text = text_of(&lines[0]);
-        assert!(text.ends_with('…'));
+        let lines = render_todo_list(
+            &[item("abcdefghij", TodoStatus::Pending)],
+            8,
+            todo_palette(ThemePreference::Oscura),
+            0,
+        );
+        let text = lines
+            .iter()
+            .map(|line| text_of(line))
+            .find(|text| text.contains('…'))
+            .expect("clipped body");
         assert!(UnicodeWidthStr::width(text.as_str()) <= 8);
+        assert!(lines
+            .iter()
+            .all(|line| UnicodeWidthStr::width(text_of(line).as_str()) <= 8));
+        let top = &lines[0];
+        assert!(text_of(top).starts_with('╭') && text_of(top).ends_with('╮'));
+        assert_eq!(line_width(top), 8);
+        assert!(!text_of(top).contains("Todos"));
     }
 }

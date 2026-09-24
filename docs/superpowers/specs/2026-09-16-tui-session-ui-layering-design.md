@@ -5,7 +5,8 @@
 范围：`crates/nanobuild` 内把会话循环、overlay 协议、TUI 表面拆开。行为不变。  
 参考：Grok pager 的 `views/` 按面板切；Codex 的 `chatwidget` / `bottom_pane` / `resume_picker`。不移植 Grok Action / Effect / dispatch，不抽独立 TUI crate。  
 不取代任何既有 overlay 功能规格（modal window、resume fullscreen、queue pane、copy/status/model 等）。那些文档仍管**画什么、键做什么**；本文件只管**代码住哪、谁拥有状态**。  
-修订：`OverlayKind` / `OverlayAck` 锁定 `Copy + Debug + PartialEq + Eq`；`OverlayCommand` / `Open` / `Refresh` 锁定 `Clone + Debug + PartialEq + Eq`。`NullView` 留在 `tui`，继续持有 `TranscriptModel`（`ui/` 不能依赖 tui）。`OverlayCtx` 不含 `modal_list` / `modal_chrome`；slash/mention 关闭由 `TuiView` 包装。跨 overlay / 鼠标命中 / 整屏像素测试留在 `app.rs`。
+修订：`OverlayKind` / `OverlayAck` 锁定 `Copy + Debug + PartialEq + Eq`；`OverlayCommand` / `Open` / `Refresh` 锁定 `Clone + Debug + PartialEq + Eq`。`NullView` 留在 `tui`，继续持有 `TranscriptModel`（`ui/` 不能依赖 tui）。`OverlayCtx` 不含 `modal_list` / `modal_chrome`；slash/mention 关闭由 `TuiView` 包装。跨 overlay / 鼠标命中 / 整屏像素测试留在 `app.rs`。  
+修订：`/rewind` 不接受编号参数，斜杠路径不再 `Open(RewindConfirm)`。见 `2026-09-24-rewind-picker-only-design.md`。
 
 ## 1. 目标与非目标
 
@@ -206,9 +207,9 @@ rename / model 提交仍是 `Line("/rename …")`、`Line("/model {id}")`。
 
 空 resume 列表、空 queue：runtime **先**判断，不发 `Open`，按今天文案 `system` / toast。
 
-`/rewind` 无参数：设 `pending_rewind = Some(last)`，再 `Open(RewindPicker { points })`。有参数：设 `pending_rewind = Some(target)`，再 `Open(RewindConfirm { target, preview })`。NullView 未托管时 `pending_rewind` 仍在，测试继续 `Line("y")`/`Line("n")`。
+`/rewind` 不接受参数：设 `pending_rewind = Some(last)`，再 `Open(RewindPicker { points })`。带参数是 `InvalidUsage`，不设 `pending_rewind`，不发 overlay。NullView 未托管时 `pending_rewind` 仍在，测试继续 `Line("y")`/`Line("n")`。
 
-Rewind picker 里按 Enter 切到 confirm **只改 TUI 本地状态**，不经过 runtime、不发 `OverlayCommand`。`Open(RewindConfirm)` 只用于 `/rewind N`。确认后 TUI 发已有的 `RewindConfirm { target }`（target 来自 TUI 当前选中，不必等于 `pending_rewind`）；runtime 用事件里的 target，并清掉 `pending_rewind`。
+Rewind picker 里按 Enter 切到 confirm **只改 TUI 本地状态**，不经过 runtime、不发 `OverlayCommand`。斜杠路径不再 `Open(RewindConfirm)`。确认后 TUI 发已有的 `RewindConfirm { target }`（target 来自 TUI 当前选中，不必等于 `pending_rewind`）；runtime 用事件里的 target，并清掉 `pending_rewind`。
 
 `/delete`：设 `pending_delete = true`，再 `Open(Delete)`。
 
@@ -263,7 +264,7 @@ Ctrl+C：TUI 仍发 `InputEvent::CtrlC`（并关掉 help/mcps/skills/resume/copy
 
 ## 7. TUI 内部
 
-`TuiView` 留下：终端、transcript / input / scrollback / turn_status、主布局、`SessionView`、`handle_crossterm` 里与 overlay 无关的全局键（Ctrl+C / Ctrl+D / Ctrl+R / `?` / Ctrl+`.` / resize / paste 分发）。
+`TuiView` 留下：终端、transcript / input / scrollback / turn_status、主布局、`SessionView`、`handle_crossterm` 里与 overlay 无关的全局键（Ctrl+C / Ctrl+D / Ctrl+R / Ctrl+T 切换 todo 卡片 / `?` / Ctrl+`.` / resize / paste 分发）。
 
 ```text
 TuiView
