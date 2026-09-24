@@ -231,8 +231,9 @@ impl SessionActor {
             self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
-        self.start_turn(prompt_id, request, respond_to);
-        self.publish_queue_state();
+        if self.start_turn(prompt_id, request, respond_to) {
+            self.publish_queue_state();
+        }
     }
 
     fn queue_steer(&mut self, prompt_id: String, expected_target: TurnKey) {
@@ -556,7 +557,13 @@ impl SessionActor {
         prompt_id: String,
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
-    ) {
+    ) -> bool {
+        if !turn_request_spans_ok(&request) {
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "image attachment state invalid".into(),
+            });
+            return false;
+        }
         let (text, skill_name) = match &request {
             TurnRequest::Prompt { text, .. } => (text.clone(), None),
             TurnRequest::Skill {
@@ -601,6 +608,7 @@ impl SessionActor {
             finished_outcome: None,
         });
         let _ = start_tx.send(());
+        true
     }
 
     fn start_next_queued(&mut self) {
@@ -1723,8 +1731,9 @@ impl SessionActor {
                         self.enqueue_prompt(prompt_id, request, respond_to, None);
                         continue;
                     }
-                    self.start_turn(prompt_id, request, respond_to);
-                    self.publish_queue_state();
+                    if self.start_turn(prompt_id, request, respond_to) {
+                        self.publish_queue_state();
+                    }
                 }
                 Some(SessionCommand::Compact { focus, respond_to }) => {
                     if self.extension_op.is_some() || self.skills_reload.is_some() {

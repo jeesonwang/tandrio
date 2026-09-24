@@ -364,3 +364,65 @@ async fn prompt_span_becomes_user_image() {
     assert_eq!(steered.images, vec![ImageRef::path("/tmp/a.png")]);
     handle.send(SessionCommand::Shutdown);
 }
+
+fn user_count(items: &[ConversationItem]) -> usize {
+    let mut count = 0;
+    for item in items {
+        if matches!(item, ConversationItem::User(_)) {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn idle_reject_mismatched_prompt_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, chat) = spawn_session(
+        dir.path().to_path_buf(),
+        vec![completed_text("should-not-run")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let before = user_count(&chat.items().await.unwrap());
+    let rejected = send_prompt(
+        &handle,
+        "idle-bad",
+        PROMPT_TEXT,
+        vec![mismatched_span()],
+        FollowUpRoute::Queue,
+    );
+    assert_eq!(
+        outcome_within(rejected, "idle invalid prompt").await,
+        TurnOutcome::Error {
+            message: "image attachment state invalid".into(),
+        }
+    );
+    let after_items = chat.items().await.unwrap();
+    assert_eq!(
+        user_count(&after_items),
+        before,
+        "rejected idle submit must not persist a user item: {after_items:?}"
+    );
+    loop {
+        match timeout(Duration::from_millis(50), events.recv()).await {
+            Ok(Some(SessionEvent::PromptStarted { prompt_id, .. })) => {
+                panic!("rejected idle submit started {prompt_id}");
+            }
+            Ok(Some(SessionEvent::PromptQueueState {
+                running_prompt_id,
+                queued,
+                ..
+            })) => {
+                assert!(
+                    running_prompt_id.is_none() && queued.is_empty(),
+                    "rejected idle submit must not publish a queue change: running={running_prompt_id:?} queued={queued:?}"
+                );
+                panic!("rejected idle submit published a queue state");
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    handle.send(SessionCommand::Shutdown);
+}
