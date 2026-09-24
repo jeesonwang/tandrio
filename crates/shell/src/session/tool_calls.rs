@@ -903,13 +903,17 @@ fn guarded_context(
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
 ) -> ToolContext {
-    ToolContext::new(ctx.cwd.clone(), cancel.clone())
+    let context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
         .with_output(output)
         .with_read_phase(phase)
         .with_guards(
             Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
             Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
-        )
+        );
+    match ctx.chat.image_store() {
+        Some(store) => context.with_image_store(store),
+        None => context,
+    }
 }
 
 async fn persist_agents_md_reminder(

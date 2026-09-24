@@ -169,6 +169,13 @@ impl SessionHandle {
         self.session_path.clone()
     }
 
+    pub fn image_store(&self) -> Option<Arc<chat::SessionImageStore>> {
+        match self.chat.as_ref() {
+            Some(chat) => chat.image_store(),
+            None => None,
+        }
+    }
+
     pub async fn items(&self) -> Result<Vec<ConversationItem>, String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::GetItems { respond_to: tx });
