@@ -10,7 +10,8 @@
 修订（2026-09-22）：运行中、composer 为空时 Enter 与 Ctrl+Enter / Ctrl+O 都是 Send now **队头**（取消当前 turn）。有正文的 Ctrl+Enter / Ctrl+O，以及 Steer 模式下有正文的 Enter，把新消息插在 steer / steering 前缀之后、普通等待行之前。列表聚焦时 Enter 仍 Send now 选中条；列表上的 Ctrl+Enter / Ctrl+O 改为 noop，不再 `QueueSteer`。聚焦 footer 去掉 `Ctrl+Enter steer`。`/skill` 始终追加到队尾且不注入。编辑中的 Enter / Ctrl+Enter 仍以 `2026-09-21-queue-edit-in-place-design.md` 为准。  
 修订：TUI Ctrl+C 改为 `drop_queue: false`（清 inject、留队列、不开下一句），见 `2026-09-21-tui-ctrl-c-keep-queue-design.md`。合并优先级与 `/exit` 的 `drop_queue: true` 仍以本文为准。  
 修订：普通 Ctrl+C 改为 `drop_queue: true` 且 `quiet_drop`，全文拼回 composer，见 `2026-09-22-tui-ctrl-c-restore-queue-design.md`。`/exit` 的丢队与合并优先级仍以本文为准。  
-修订：`/settings` 的 Follow-up behavior 与 `/queue`、`/steer` 同一状态，见 `2026-09-23-tui-settings-design.md`。本文仍不做 Grok 那份完整设置目录。
+修订：`/settings` 的 Follow-up behavior 与 `/queue`、`/steer` 同一状态，见 `2026-09-23-tui-settings-design.md`。本文仍不做 Grok 那份完整设置目录。  
+修订：Prompt、steer 和 skill 调用的载荷带上 `images`。通道、插入位置仍以本文为准，skill 调用仍不注入。见 `2026-09-24-image-input-design.md`。
 
 ## 1. 目标与架构
 

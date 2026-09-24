@@ -2,6 +2,7 @@
 
 日期：2026-09-08  
 修订：2026-09-09，补齐展示、事件、异步操作与回放契约。同日注明 stdio 为换行分隔 JSON-RPC；锁定会话级 MCP 初始化、以及无模型可调用 Skill 时不注册 `load_skill`。同日再锁定：Initialize mailbox 屏障、dirty refresh 由已登记 turn 启动、origin 指纹脱敏、stdio 8 MiB 包装。2026-09-14，S2 名字改为加载时规范化，见 [2026-09-14-skill-name-normalize-design.md](./2026-09-14-skill-name-normalize-design.md)。2026-09-23，内置工具增加 `todo_write` 后，A1 的计数为 9，见 [2026-09-23-todo-write-design.md](./2026-09-23-todo-write-design.md)。  
+修订：2026-09-24，M5 的 image 块改为交给模型，见 [2026-09-24-image-input-design.md](./2026-09-24-image-input-design.md)。音频、非图片 blob 和「不把 base64 塞进 prompt 文本」仍以本文为准。  
 状态：首期已实现（2026-09-09 自动化验收）。手动 TUI 与真实 MCP 登录未验证。Skill 名规范化待实现。  
 实施计划：[2026-09-08-mcp-skills.md](../plans/2026-09-08-mcp-skills.md)
 

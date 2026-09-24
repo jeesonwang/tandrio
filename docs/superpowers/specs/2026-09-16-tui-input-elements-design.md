@@ -4,7 +4,8 @@
 状态：待审核  
 范围：在现有 `InputBox` 上加通用原子 element；第一颗 kind 是 FileRef（`@` 选中的文件）。绘制、光标、删除、undo 都走 element 边界。  
 参考：Grok `KIND_FILE_REF` + `replace_range_with_element`（buffer 仍是 `@path`，光标进不去、Backspace 整颗删、只有选中后才上色）。不移植 `xai-ratatui-textarea`，不移植行选择器。  
-修订：覆盖 `2026-09-16-tui-mention-chip-style-design.md` 的「所有 `@token` 都上色」；覆盖 `2026-09-11-tui-file-mentions-design.md` §3.3 的「单 bool 已完成芯片」。`mention_chip_parts` 色值和拆分算法仍以 09-16 为准。提交附件仍以 09-11 §4 为准。
+修订：覆盖 `2026-09-16-tui-mention-chip-style-design.md` 的「所有 `@token` 都上色」；覆盖 `2026-09-11-tui-file-mentions-design.md` §3.3 的「单 bool 已完成芯片」。`mention_chip_parts` 色值和拆分算法仍以 09-16 为准。提交附件仍以 09-11 §4 为准。  
+修订：Image 芯片、队列 `e` 与 Ctrl+C 拼回时恢复 Image 芯片，见 `2026-09-24-image-input-design.md`。历史 ↑ 与 JSONL 仍不恢复 FileRef。FileRef 的绘制和删除仍以本文为准。
 
 ## 1. 目标与非目标
 
