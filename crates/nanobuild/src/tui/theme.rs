@@ -123,10 +123,69 @@ fn oscura_todo_palette() -> TodoPalette {
     }
 }
 
+/// Colors for the follow-up queue card. A new theme adds a `queue_palette` arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuePalette {
+    pub border: (u8, u8, u8),
+    pub header_accent: (u8, u8, u8),
+    pub header_title: (u8, u8, u8),
+    pub prefix: (u8, u8, u8),
+    pub preview: (u8, u8, u8),
+    pub suffix: (u8, u8, u8),
+    pub hint: (u8, u8, u8),
+    pub selected_bg: (u8, u8, u8),
+}
+
+/// Queue-card colors for the active theme.
+///
+/// `terminal` keeps this palette. It only resets the screen background and
+/// assistant text; chrome colors stay on the Oscura values.
+pub fn queue_palette(theme: crate::config::ThemePreference) -> QueuePalette {
+    match theme {
+        crate::config::ThemePreference::Oscura => oscura_queue_palette(),
+        crate::config::ThemePreference::Terminal => oscura_queue_palette(),
+    }
+}
+
+fn oscura_queue_palette() -> QueuePalette {
+    QueuePalette {
+        border: INPUT_FOCUS,
+        header_accent: BRANCH,
+        header_title: BRANCH,
+        prefix: DIM,
+        preview: FG,
+        suffix: WRITING,
+        hint: DIM,
+        selected_bg: SLASH_SEL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{todo_palette, TodoPalette, BRANCH, DIM, FG, INPUT_FOCUS, TODO_IN_PROGRESS};
+    use super::{
+        queue_palette, todo_palette, QueuePalette, TodoPalette, BRANCH, DIM, FG, INPUT_FOCUS,
+        SLASH_SEL, TODO_IN_PROGRESS, WRITING,
+    };
     use crate::config::ThemePreference;
+
+    #[test]
+    fn current_themes_share_the_oscura_queue_palette() {
+        let oscura = queue_palette(ThemePreference::Oscura);
+        assert_eq!(queue_palette(ThemePreference::Terminal), oscura);
+        assert_eq!(
+            oscura,
+            QueuePalette {
+                border: INPUT_FOCUS,
+                header_accent: BRANCH,
+                header_title: BRANCH,
+                prefix: DIM,
+                preview: FG,
+                suffix: WRITING,
+                hint: DIM,
+                selected_bg: SLASH_SEL,
+            }
+        );
+    }
 
     #[test]
     fn current_themes_share_the_oscura_todo_palette() {
