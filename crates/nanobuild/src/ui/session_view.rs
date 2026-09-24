@@ -80,6 +80,14 @@ pub trait SessionView: Send {
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
+    fn set_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<std::sync::Arc<chat::SessionImageStore>>,
+    ) {
+        let _ = session_id;
+        let _ = store;
+    }
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind);
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;

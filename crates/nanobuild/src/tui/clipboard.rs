@@ -1,3 +1,5 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +16,26 @@ pub(crate) enum ClipboardError {
     Unavailable,
     #[error("clipboard timeout")]
     Timeout,
+    #[error("clipboard has no image")]
+    NoImage,
+    #[error("clipboard image paste is unsupported")]
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardImage {
+    File(std::path::PathBuf),
+    Png(Vec<u8>),
 }
 
 #[async_trait::async_trait]
 pub(crate) trait Clipboard: Send + Sync {
     async fn set_text(&self, text: String) -> Result<(), ClipboardError>;
+
+    fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        let _ = self;
+        Err(ClipboardError::NoImage)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +120,250 @@ impl Clipboard for SystemClipboard {
         }
         Err(last)
     }
+
+    fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        let _ = self;
+        platform_clipboard_image()
+    }
+}
+
+pub(crate) struct ImagePasteResult {
+    pub session_id: String,
+    pub generation: u64,
+    pub outcome: Result<PathBuf, String>,
+}
+
+pub(crate) fn spawn_image_paste(
+    clipboard: Arc<dyn Clipboard>,
+    store: Arc<chat::SessionImageStore>,
+    session_id: String,
+    generation: u64,
+    tx: mpsc::UnboundedSender<ImagePasteResult>,
+) {
+    tokio::spawn(async move {
+        let joined = tokio::time::timeout(
+            COPY_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                store_clipboard_image(clipboard.as_ref(), store.as_ref())
+            }),
+        )
+        .await;
+        let outcome = match joined {
+            Err(_) => Err(ClipboardError::Timeout.to_string()),
+            Ok(Err(_)) => Err(ClipboardError::Unavailable.to_string()),
+            Ok(Ok(result)) => result,
+        };
+        let _ = tx.send(ImagePasteResult {
+            session_id,
+            generation,
+            outcome,
+        });
+    });
+}
+
+pub(crate) fn store_clipboard_image(
+    clipboard: &dyn Clipboard,
+    store: &chat::SessionImageStore,
+) -> Result<PathBuf, String> {
+    let image = clipboard.read_image().map_err(|err| err.to_string())?;
+    let bytes = bytes_from_clipboard_image(image)?;
+    let fitted = protocol::fit_image(&bytes).map_err(str::to_string)?;
+    store.store(&fitted).map_err(str::to_string)
+}
+
+pub(crate) fn bytes_from_clipboard_image(image: ClipboardImage) -> Result<Vec<u8>, String> {
+    match image {
+        ClipboardImage::Png(bytes) => {
+            if bytes.len() > protocol::MAX_RAW_IMAGE_BYTES {
+                return Err("image is too large".to_string());
+            }
+            Ok(bytes)
+        }
+        ClipboardImage::File(path) => read_capped_image_file(&path),
+    }
+}
+
+pub(crate) fn preferred_image_file(paths: &[PathBuf]) -> Option<PathBuf> {
+    for path in paths {
+        if file_sniffs_as_image(path) {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+fn file_sniffs_as_image(path: &Path) -> bool {
+    let mut file = match open_leaf_nofollow(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut magic = [0u8; 12];
+    let read = match read_prefix(&mut file, &mut magic) {
+        Ok(count) => count,
+        Err(_) => return false,
+    };
+    image_magic(&magic[..read])
+}
+
+fn read_capped_image_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return Err(image_file_unavailable(path)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(image_file_unavailable(path));
+    }
+    let mut file = match open_leaf_nofollow(path) {
+        Ok(file) => file,
+        Err(_) => return Err(image_file_unavailable(path)),
+    };
+    if meta.len() > protocol::MAX_RAW_IMAGE_BYTES as u64 {
+        let mut magic = [0u8; 12];
+        let read = match read_prefix(&mut file, &mut magic) {
+            Ok(count) => count,
+            Err(_) => return Err(image_file_unavailable(path)),
+        };
+        if !image_magic(&magic[..read]) {
+            return Err("unsupported image format".to_string());
+        }
+        return Err("image is too large".to_string());
+    }
+    let mut limited = file.take((protocol::MAX_RAW_IMAGE_BYTES as u64).saturating_add(1));
+    let mut bytes = Vec::new();
+    if limited.read_to_end(&mut bytes).is_err() {
+        return Err(image_file_unavailable(path));
+    }
+    if bytes.len() > protocol::MAX_RAW_IMAGE_BYTES {
+        return Err("image is too large".to_string());
+    }
+    if !image_magic(&bytes) {
+        return Err("unsupported image format".to_string());
+    }
+    Ok(bytes)
+}
+
+fn image_file_unavailable(path: &Path) -> String {
+    format!("image file unavailable: {}", path.display())
+}
+
+fn image_magic(input: &[u8]) -> bool {
+    if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    if input.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    if input.starts_with(b"GIF87a") || input.starts_with(b"GIF89a") {
+        return true;
+    }
+    input.len() >= 12 && input.starts_with(b"RIFF") && &input[8..12] == b"WEBP"
+}
+
+fn read_prefix(file: &mut std::fs::File, magic: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < magic.len() {
+        match file.read(&mut magic[filled..]) {
+            Ok(0) => return Ok(filled),
+            Ok(count) => filled += count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn open_leaf_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow_flags())
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "nofollow open is unsupported",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn nofollow_flags() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0x20000 | 0x80000
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x100 | 0x01000000
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn platform_clipboard_image() -> Result<ClipboardImage, ClipboardError> {
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(_) => return Err(ClipboardError::Unavailable),
+    };
+    match clipboard.get().file_list() {
+        Ok(paths) => {
+            if let Some(path) = preferred_image_file(&paths) {
+                return Ok(ClipboardImage::File(path));
+            }
+        }
+        Err(_) => {}
+    }
+    match clipboard.get_image() {
+        Ok(image) => bitmap_to_png(image),
+        Err(arboard::Error::ContentNotAvailable) => Err(ClipboardError::NoImage),
+        Err(_) => Err(ClipboardError::Unavailable),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn bitmap_to_png(image: arboard::ImageData<'_>) -> Result<ClipboardImage, ClipboardError> {
+    let width = match u32::try_from(image.width) {
+        Ok(width) => width,
+        Err(_) => return Err(ClipboardError::Unavailable),
+    };
+    let height = match u32::try_from(image.height) {
+        Ok(height) => height,
+        Err(_) => return Err(ClipboardError::Unavailable),
+    };
+    let pixels = match image.width.checked_mul(image.height) {
+        Some(pixels) => pixels,
+        None => return Err(ClipboardError::Unavailable),
+    };
+    let expected = match pixels.checked_mul(4) {
+        Some(expected) => expected,
+        None => return Err(ClipboardError::Unavailable),
+    };
+    if image.bytes.len() != expected {
+        return Err(ClipboardError::Unavailable);
+    }
+    if image.bytes.len() > protocol::MAX_RAW_IMAGE_BYTES {
+        return Ok(ClipboardImage::Png(image.bytes.into_owned()));
+    }
+    let buffer = match image::RgbaImage::from_raw(width, height, image.bytes.into_owned()) {
+        Some(buffer) => buffer,
+        None => return Err(ClipboardError::Unavailable),
+    };
+    let mut png = Vec::new();
+    let encoded = image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+    if encoded.is_err() {
+        return Err(ClipboardError::Unavailable);
+    }
+    Ok(ClipboardImage::Png(png))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn platform_clipboard_image() -> Result<ClipboardImage, ClipboardError> {
+    Err(ClipboardError::Unsupported)
 }
 
 async fn copy_with_command(command: &ClipboardCommand, text: &str) -> Result<(), ClipboardError> {
@@ -177,6 +438,92 @@ impl Clipboard for MemoryClipboard {
     async fn set_text(&self, text: String) -> Result<(), ClipboardError> {
         self.texts.lock().expect("clipboard mutex").push(text);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FakeImageClipboard {
+    result: std::sync::Mutex<Result<ClipboardImage, ClipboardError>>,
+}
+
+#[cfg(test)]
+impl FakeImageClipboard {
+    pub(crate) fn png(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            result: std::sync::Mutex::new(Ok(ClipboardImage::Png(bytes))),
+        })
+    }
+
+    pub(crate) fn none() -> Arc<Self> {
+        Arc::new(Self {
+            result: std::sync::Mutex::new(Err(ClipboardError::NoImage)),
+        })
+    }
+
+    pub(crate) fn file(path: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            result: std::sync::Mutex::new(Ok(ClipboardImage::File(path))),
+        })
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Clipboard for FakeImageClipboard {
+    async fn set_text(&self, _text: String) -> Result<(), ClipboardError> {
+        Ok(())
+    }
+
+    fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        self.result.lock().expect("clipboard image").clone()
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct GatedImageClipboard {
+    started: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    image: ClipboardImage,
+}
+
+#[cfg(test)]
+impl GatedImageClipboard {
+    pub(crate) fn png(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            image: ClipboardImage::Png(bytes),
+        })
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn release(&self) {
+        let (lock, condvar) = &*self.release;
+        let mut ready = lock.lock().expect("clipboard gate");
+        *ready = true;
+        condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Clipboard for GatedImageClipboard {
+    async fn set_text(&self, _text: String) -> Result<(), ClipboardError> {
+        Ok(())
+    }
+
+    fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+        self.started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (lock, condvar) = &*self.release;
+        let mut ready = lock.lock().expect("clipboard gate");
+        while !*ready {
+            ready = condvar.wait(ready).expect("clipboard gate");
+        }
+        Ok(self.image.clone())
     }
 }
 
@@ -345,5 +692,46 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "timed-out set_text future must be dropped"
         );
+    }
+
+    #[test]
+    fn clipboard_error_display_is_spec_text() {
+        assert_eq!(
+            ClipboardError::NoImage.to_string(),
+            "clipboard has no image"
+        );
+        assert_eq!(
+            ClipboardError::Unavailable.to_string(),
+            "clipboard unavailable"
+        );
+        assert_eq!(ClipboardError::Timeout.to_string(), "clipboard timeout");
+        assert_eq!(
+            ClipboardError::Unsupported.to_string(),
+            "clipboard image paste is unsupported"
+        );
+    }
+
+    #[test]
+    fn preferred_image_file_skips_non_images() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = dir.path().join("notes.txt");
+        let png = dir.path().join("shot.png");
+        let later = dir.path().join("later.png");
+        std::fs::write(&text, b"hello").expect("text");
+        std::fs::write(
+            &png,
+            [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99,
+                224, 81, 178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        )
+        .expect("png");
+        std::fs::write(&later, b"not-first").expect("later");
+
+        let chosen = preferred_image_file(&[text, png.clone(), later]).expect("first image");
+        assert_eq!(chosen, png);
+        assert!(preferred_image_file(&[dir.path().join("missing.txt")]).is_none());
     }
 }

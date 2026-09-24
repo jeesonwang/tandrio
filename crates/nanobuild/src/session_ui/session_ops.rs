@@ -422,6 +422,11 @@ pub(crate) fn install_prepared_session(
     apply_replaced_session_to_view(view, queue, &prepared.items);
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
+    bind_view_session_images(view, handle);
+}
+
+pub(crate) fn bind_view_session_images(view: &mut dyn SessionView, handle: &SessionHandle) {
+    view.set_session_image_store(&handle.session_id(), handle.image_store());
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -234,6 +234,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_run_edit_cards(rt.run_edit);
     view.set_queue(&rt.queue);
     view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
+    super::session_ops::bind_view_session_images(view, &rt.handle);
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {

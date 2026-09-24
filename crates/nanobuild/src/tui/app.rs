@@ -245,6 +245,12 @@ pub struct TuiView {
     copy_tx: tokio::sync::mpsc::UnboundedSender<CopyResult>,
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
+    paste_tx: tokio::sync::mpsc::UnboundedSender<clipboard::ImagePasteResult>,
+    paste_rx: tokio::sync::mpsc::UnboundedReceiver<clipboard::ImagePasteResult>,
+    paste_in_flight: usize,
+    paste_session_id: String,
+    composer_generation: u64,
+    image_store: Option<Arc<chat::SessionImageStore>>,
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
@@ -299,6 +305,7 @@ impl TuiView {
 
     fn new(terminal: TuiTerminal, entered: bool, width: u16, height: u16) -> Self {
         let (copy_tx, copy_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (paste_tx, paste_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             terminal,
             entered,
@@ -368,6 +375,12 @@ impl TuiView {
             copy_tx,
             copy_rx,
             copy_in_flight: 0,
+            paste_tx,
+            paste_rx,
+            paste_in_flight: 0,
+            paste_session_id: String::new(),
+            composer_generation: 0,
+            image_store: None,
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
@@ -381,6 +394,49 @@ impl TuiView {
     #[cfg(test)]
     fn set_clipboard(&mut self, clipboard: Arc<dyn Clipboard>) {
         self.clipboard = clipboard;
+    }
+
+    pub(crate) fn install_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<Arc<chat::SessionImageStore>>,
+    ) {
+        if session_id != self.paste_session_id {
+            self.paste_session_id = session_id.to_string();
+            self.note_composer_replaced();
+        }
+        self.image_store = store;
+    }
+
+    fn note_composer_replaced(&mut self) {
+        self.composer_generation = self.composer_generation.wrapping_add(1);
+    }
+
+    fn begin_clipboard_image_paste(&mut self) {
+        self.cancel_esc_arm();
+        self.input.dismiss_slash();
+        self.input.dismiss_mention();
+        let store = match self.image_store.as_ref() {
+            Some(store) => Arc::clone(store),
+            None => {
+                self.toast(
+                    "image storage unavailable",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+                return;
+            }
+        };
+        let session_id = self.paste_session_id.clone();
+        let generation = self.composer_generation;
+        self.paste_in_flight = self.paste_in_flight.saturating_add(1);
+        clipboard::spawn_image_paste(
+            Arc::clone(&self.clipboard),
+            store,
+            session_id,
+            generation,
+            self.paste_tx.clone(),
+        );
     }
 
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
@@ -842,6 +898,7 @@ impl TuiView {
                 return EscPolicy::Handled(match pending.arm {
                     EscArm::Clear => {
                         self.input.clear();
+                        self.note_composer_replaced();
                         self.toast = None;
                         None
                     }
@@ -2989,6 +3046,10 @@ impl TuiView {
         if self.apply_readline_key(&key) {
             return None;
         }
+        if image_paste_key(&key) {
+            self.begin_clipboard_image_paste();
+            return None;
+        }
         if ctrl_char(&key, 'o') {
             return self.steer_submit_from_composer();
         }
@@ -3316,6 +3377,29 @@ impl TuiView {
         );
     }
 
+    fn drain_paste_results(&mut self) {
+        while let Ok(result) = self.paste_rx.try_recv() {
+            self.paste_in_flight = self.paste_in_flight.saturating_sub(1);
+            if result.session_id != self.paste_session_id
+                || result.generation != self.composer_generation
+            {
+                continue;
+            }
+            match result.outcome {
+                Ok(path) => {
+                    let _ = self.input.insert_image(
+                        "clipboard",
+                        protocol::ImageRef::path(path.display().to_string()),
+                    );
+                    self.dirty = true;
+                }
+                Err(message) => {
+                    self.toast(&message, Duration::from_secs(2), ToastKind::Danger);
+                }
+            }
+        }
+    }
+
     fn drain_copy_results(&mut self) {
         while let Ok(result) = self.copy_rx.try_recv() {
             self.copy_in_flight = self.copy_in_flight.saturating_sub(1);
@@ -3341,6 +3425,7 @@ impl TuiView {
                         ToastKind::Danger,
                     );
                 }
+                Err(ClipboardError::NoImage | ClipboardError::Unsupported) => {}
             }
         }
     }
@@ -3916,10 +4001,12 @@ impl SessionView for TuiView {
             || self.turn_status.animation_active()
             || self.toast.is_some()
             || self.copy_in_flight > 0
+            || self.paste_in_flight > 0
     }
 
     fn tick(&mut self, now: Instant) {
         self.drain_copy_results();
+        self.drain_paste_results();
         if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
             self.toast = None;
             self.dirty = true;
@@ -3947,6 +4034,7 @@ impl SessionView for TuiView {
     fn clear_input(&mut self) {
         self.cancel_esc_arm();
         self.input.clear();
+        self.note_composer_replaced();
         self.sync_mention_list();
         self.dirty = true;
     }
@@ -3954,6 +4042,7 @@ impl SessionView for TuiView {
     fn set_input(&mut self, text: &str) {
         self.cancel_esc_arm();
         self.input.set_text(text);
+        self.note_composer_replaced();
         self.focus = Focus::Input;
         self.sync_mention_list();
         self.dirty = true;
@@ -3965,6 +4054,7 @@ impl SessionView for TuiView {
             return None;
         }
         let text = self.input.submit();
+        self.note_composer_replaced();
         self.sync_mention_list();
         self.dirty = true;
         text
@@ -3980,6 +4070,7 @@ impl SessionView for TuiView {
     fn set_input_draft(&mut self, draft: &ComposerDraft) {
         self.cancel_esc_arm();
         self.input.restore_draft(&draft.text, &draft.image_spans);
+        self.note_composer_replaced();
         self.focus = Focus::Input;
         self.sync_mention_list();
         self.dirty = true;
@@ -3988,6 +4079,7 @@ impl SessionView for TuiView {
     fn take_input_submission(&mut self) -> Option<Submission> {
         self.cancel_esc_arm();
         let submission = self.input.take_submission()?;
+        self.note_composer_replaced();
         self.sync_mention_list();
         self.dirty = true;
         Some(submission)
@@ -3999,6 +4091,14 @@ impl SessionView for TuiView {
         }
         self.turn_status.set_ui_operation(operation, Instant::now());
         self.dirty = true;
+    }
+
+    fn set_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<Arc<chat::SessionImageStore>>,
+    ) {
+        self.install_session_image_store(session_id, store);
     }
 
     fn set_session_replace_pending(&mut self, pending: bool) {
@@ -4474,6 +4574,15 @@ fn push_input_span(
 fn is_new_command(line: &str) -> bool {
     let line = line.trim();
     line == "/new" || line.starts_with("/new ")
+}
+
+fn image_paste_key(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if !ctrl && !alt {
+        return false;
+    }
+    matches!(key.code, KeyCode::Char('v' | 'V'))
 }
 
 fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
@@ -5246,7 +5355,9 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
+    use super::super::clipboard::{
+        Clipboard, FakeImageClipboard, GatedImageClipboard, MemoryClipboard, SlowClipboard,
+    };
     use super::super::modal_window::MODAL_CHEVRON;
     use super::super::text_selection::SelectionJoiner;
     use super::*;
@@ -20909,5 +21020,250 @@ Untracked files:
             v.modal_pointer_capture,
             "a click inside both the todo band and the help popup must reach handle_modal_click"
         );
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ]
+    }
+
+    fn ctrl_v_key() -> Event {
+        Event::Key(KeyEvent::new(
+            KeyCode::Char('V'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ))
+    }
+
+    async fn view_with_image_store() -> (TuiView, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .expect("chat");
+        let store = chat.image_store().expect("shared image store");
+        let mut view = TuiView::headless_for_test(80, 24);
+        view.install_session_image_store("sess-clip", Some(store));
+        (view, dir)
+    }
+
+    async fn tick_until_paste_settled(v: &mut TuiView) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            v.tick(Instant::now());
+            if v.paste_in_flight == 0 {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for clipboard paste\n{}",
+                    v.test_backend()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_until_clipboard_started(clipboard: &GatedImageClipboard) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !clipboard.started() {
+            if Instant::now() >= deadline {
+                panic!("clipboard read did not start");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_inserts_clipboard_image_chip() {
+        let (mut v, _dir) = view_with_image_store().await;
+        let clipboard = FakeImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.input.insert('/');
+        assert!(v.input.overlay_open());
+
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert_eq!(v.input.buffer(), "/[Image: clipboard]");
+        assert_eq!(v.input.image_spans().len(), 1);
+        assert!(!v.input.overlay_open());
+        assert!(v.toast.is_none());
+        match &v.input.image_spans()[0].image {
+            protocol::ImageRef::Path { path } => {
+                let stored = std::fs::read(path).expect("stored clipboard image");
+                assert!(stored.starts_with(&[0x89, b'P', b'N', b'G']));
+            }
+            protocol::ImageRef::Url { url } => panic!("clipboard chip must be a path, got {url}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_no_image_keeps_text_and_toasts() {
+        let (mut v, _dir) = view_with_image_store().await;
+        v.set_input("stay");
+        v.set_clipboard(FakeImageClipboard::none());
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert_eq!(v.input.buffer(), "stay");
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            buffer_has(&v, "clipboard has no image"),
+            "missing toast\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[tokio::test]
+    async fn modal_swallows_clipboard_image_paste() {
+        let (mut v, _dir) = view_with_image_store().await;
+        v.set_clipboard(FakeImageClipboard::png(tiny_png()));
+        v.input.insert_str("keep");
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "s".into(),
+            })),
+            OverlayAck::Hosted
+        );
+
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert_eq!(v.input.buffer(), "keep");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+        assert!(v.overlay_open(OverlayKind::Help));
+        assert_eq!(v.paste_in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn oversize_file_list_fails_without_unbounded_decode() {
+        let (mut v, dir) = view_with_image_store().await;
+        let path = dir.path().join("huge.png");
+        std::fs::write(&path, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .expect("png magic");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopen huge file");
+        file.set_len((protocol::MAX_RAW_IMAGE_BYTES as u64).saturating_add(1))
+            .expect("set oversize length");
+        drop(file);
+        v.set_input("keep");
+        v.set_clipboard(FakeImageClipboard::file(path));
+
+        let started = Instant::now();
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversize file must fail from the raw cap, not a full decode"
+        );
+        assert_eq!(v.input.buffer(), "keep");
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            buffer_has(&v, "image is too large"),
+            "missing cap toast\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "invalid image data"),
+            "oversize file was decoded\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_and_tool_share_session_image_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .expect("chat");
+        let (sampler, _probe) = sampler::scripted_handle(Vec::new());
+        let handle = shell::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(tools::AtomicPermission::deny_by_default()),
+            shell::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            )),
+        );
+        let tool_store = handle.image_store().expect("tool store");
+        let again = handle.image_store().expect("cached store");
+        assert!(Arc::ptr_eq(&tool_store, &again));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        crate::session_ui::bind_view_session_images(&mut v, &handle);
+        let bound = v.image_store.clone().expect("view store");
+        assert!(
+            Arc::ptr_eq(&tool_store, &bound),
+            "clipboard paste must use SessionHandle's shared store"
+        );
+
+        v.set_clipboard(FakeImageClipboard::png(tiny_png()));
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.image_spans().len(), 1);
+
+        let fitted = protocol::fit_image(&tiny_png()).expect("tiny png");
+        let tool_path =
+            tools::ImageStore::store_fitted(tool_store.as_ref(), &fitted).expect("tool write");
+        assert_eq!(
+            tool_path.parent().map(|path| path.to_path_buf()),
+            Some(chat::image_dir_for(&handle.session_path()))
+        );
+
+        let filler = tool_path.parent().expect("image dir").join("filler.bin");
+        let file = std::fs::File::create(&filler).expect("filler");
+        file.set_len(256 * 1024 * 1024).expect("fill quota");
+        drop(file);
+
+        v.set_clipboard(FakeImageClipboard::png(tiny_png()));
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.image_spans().len(), 1);
+        assert!(
+            buffer_has(&v, "image storage full"),
+            "paste must observe the shared quota\n{}",
+            v.test_backend()
+        );
+        let tool_error = tool_store.store(&fitted).expect_err("quota");
+        assert_eq!(tool_error, "image storage full");
+    }
+
+    #[tokio::test]
+    async fn stale_generation_discards_clipboard_paste() {
+        let (mut v, _dir) = view_with_image_store().await;
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        v.set_input("next target");
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "next target");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.set_input("session target");
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        let store = v.image_store.clone();
+        v.install_session_image_store("other-session", store);
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "session target");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
     }
 }

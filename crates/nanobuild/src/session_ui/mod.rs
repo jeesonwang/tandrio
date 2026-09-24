@@ -72,9 +72,10 @@ pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
-    host_session_factory, install_prepared_session, reject_compact_message, session_busy,
-    start_session_replace, PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory,
-    SessionReplacePhase, SessionReplaceRequest, UninstalledHandleGuard,
+    bind_view_session_images, host_session_factory, install_prepared_session,
+    reject_compact_message, session_busy, start_session_replace, PreparedSession, ReplaceBusy,
+    SessionCreateFuture, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
+    UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
 
