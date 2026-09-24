@@ -3,7 +3,8 @@
 > 日期：2026-08-18  
 > 状态：待用户审阅  
 > 仓库：新建独立仓库 `/Users/wjs/work/ossp/nanobuild`（不加入 grok-build workspace）  
-> 后续对齐：bash 会话态 / 后台 / AcceptEdits / SystemReminder / compact / prompt 队列 / 流式输出见 `2026-08-19-session-ux-alignment-design.md`。下文已按落地行为修订过时硬约束，并不假装这些一开始就在 MVP 范围内。
+> 后续对齐：bash 会话态 / 后台 / AcceptEdits / SystemReminder / compact / prompt 队列 / 流式输出见 `2026-08-19-session-ux-alignment-design.md`。下文已按落地行为修订过时硬约束，并不假装这些一开始就在 MVP 范围内。  
+> 修订：斜杠 `/rewind` 不接受 `[N]`。见 `2026-09-24-rewind-picker-only-design.md`。
 
 日常能用的轻量命令行编码助手。产品面跟 Pi 一样薄。实现层按 grok-build 的**对象职责和 turn loop**重写，不依赖 grok-build 的 crate。符号是简化后的 MVP 名（例如 `AgentHost`、`TextDelta`），不是 grok 源码的逐字拷贝。
 
@@ -632,7 +633,7 @@ nanobuild --resume -p "..."    → 无头，在最近 JSONL 上再跑一轮
 - 权限提问由 `PermissionHandle::request` 打到滚动区并收 `y` / `a` / `n`；提问期间输入区只收这些键
 - 多行：行尾 `\` 换行并继续编辑；不专项 `Shift+Enter`
 - `Enter` 发送；**turn 进行中再提交则入队**（footer `queued N`，不再为 `PromptQueued` 打一行），不 interject 当前采样。Ctrl-C 取消当前 turn 并丢队列
-- 斜杠命令：`/help` `/exit` `/always-approve` `/accept-edits` `/resume [id]` `/clear` `/compact` `/rewind [N]`
+- 斜杠命令：`/help` `/exit` `/always-approve` `/accept-edits` `/resume [id]` `/clear` `/compact` `/rewind`
 - `/always-approve`：立刻 `set_bypass(true)`，turn 中也生效（下一个工具起）
 - `/accept-edits`：立刻 `set_accept_edits(true)`
 - `/compact`：仅 idle（无 running turn 且队列为空）时在 actor 内串行摘要；成功 System `compacted`，无事可压 System `nothing to compact`

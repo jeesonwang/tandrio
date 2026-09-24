@@ -3,6 +3,7 @@
 日期：2026-09-07  
 状态：已确认  
 范围：nanobuild TUI 输入框的命令行编辑快捷键、Ctrl-Z undo、Esc 双击清空或打开 rewind。  
+修订：`/rewind` 若带参数，按 `2026-09-24-rewind-picker-only-design.md` 拒绝。Esc 仍发出无参数的 `Line("/rewind")`。  
 参考：Grok Build `xai-ratatui-textarea` 的 `classify_key_event` / undo 分批，以及 `AgentView::try_handle_esc_policy`。  
 取代：`2026-08-26-tui-interaction-and-rendering-design.md` §5.2 中「Input 下无斜杠卡时 Esc 进入 Scrollback」和「Scrollback 下 Esc 一律返回 Input」两条。Tab 进出滚动区、斜杠卡 Esc 关卡留 buffer 的行为不变。
 
@@ -249,7 +250,7 @@ struct PendingEsc {
 
 第一次 Clear 的提示用现有 `toast`，文案固定 `press again to clear`。Rewind 第一次无提示。
 
-`Line("/rewind")` 不经过 `InputBox::submit`，因此不写入输入历史。`session_ui` 对 busy、无 rewind 点、非法参数的既有报错保持不变。对话进行中发出 `/rewind` 若被 busy 拒绝，表现为现有 system 错误，而不是用 Esc 取消 turn。
+`Line("/rewind")` 不经过 `InputBox::submit`，因此不写入输入历史。`session_ui` 对 busy、无 rewind 点的既有报错保持不变。`/rewind` 后面若还有参数，报 `invalid usage for /rewind; usage: /rewind`，不打开 picker。对话进行中发出 `/rewind` 若被 busy 拒绝，表现为现有 system 错误，而不是用 Esc 取消 turn。
 
 ## 错误与边界
 

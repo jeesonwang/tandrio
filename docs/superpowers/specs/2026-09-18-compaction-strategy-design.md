@@ -4,6 +4,7 @@
 状态：第 1 层骨架 / suppress / Hard 整窗预检已落地；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地。**§3 / §11 闸门修订已落地**（同轮 85% 再压、occupancy 口径、上下文超限 Hard、权威用量超窗收轮 resample、tool result 16KiB 首尾顶）。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
 范围：何时压、压完怎么装得下、失败怎么停；第 2 层摘要请求形状与骨架结构化 fit。不改 full-replace 骨架语义、不改 85% 阈值、不做 two-pass / prefire、不把 5 节 prompt 扩到 9 节。  
 修订：85 仍是内建默认。百分比改由 `/settings` 写入，比较时用本会话当前值。见 `2026-09-23-tui-settings-design.md`。次数、Hard 和 suppress 仍以本文为准。  
+修订：用户不再用 `/rewind 2` 这种编号。压缩后的轮次从 picker 选中。见 `2026-09-24-rewind-picker-only-design.md`。actor 的 `target` 仍以本文 §2.2 为准。  
 取代：`2026-09-09-compaction-full-replace-design.md` 里「每条 Prompt 最多成功 compact 一次」与「自动失败只 suppress 本轮 bool」两条；该文摘要阶梯已改为本文 §2 / 该文「输入降级」所述结构化三档。2026-09-21 起再取代本文旧「Auto 每 Prompt 最多一次、第二票只留给整窗 Hard」——见 §3 / §11。  
 参考：本仓 `crates/shell/src/session/compact_policy.rs` / `turn.rs` / `compact.rs`；`crates/chat/src/compact.rs`。Grok：`xai-grok-shell` `compaction.rs` `check_auto_compact_needed` / `check_preflight_overflow`；Codex：`session/turn.rs` MidTurn / PostTurn。不抄 Grok two-pass prefire、Codex token-budget 换窗。
 
@@ -59,7 +60,7 @@ LLM 摘要继续只走 `compact_chat`（当前会话模型；附带会话 ToolSp
 | --- | --- |
 | compact 后 live JSONL | 通常只剩最后一条 User + tail / 摘要 |
 | `/rewind` picker | 列出 sidecar∪live 里的 User（含 u1/u2） |
-| `/rewind 2`（压掉的轮次） | 成功；live 截到 u2 之前 |
+| picker 选中 prompt_index 为 2 的那一轮（含压掉的轮次） | 成功；live 截到 u2 之前 |
 | 工作区文件 | 不恢复 |
 
 ## 3. Layer 1：何时压

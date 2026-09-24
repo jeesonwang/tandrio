@@ -2,7 +2,8 @@
 
 日期：2026-09-09
 状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；Layer 2 结构化 verbatim / fitted / lossy 阶梯已落地（见本文「输入降级」与 2026-09-18 §2 / §5 / §8）。本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。  
-修订：自动压缩百分比可在 `/settings` 修改，内建默认仍是 85。见 `2026-09-23-tui-settings-design.md`。闸门仍以 `2026-09-18-compaction-strategy-design.md` 为准。
+修订：自动压缩百分比可在 `/settings` 修改，内建默认仍是 85。见 `2026-09-23-tui-settings-design.md`。闸门仍以 `2026-09-18-compaction-strategy-design.md` 为准。  
+修订：斜杠不再接受 `/rewind 2`。压缩后回到 u2 仍由 picker 或 `SessionCommand::Rewind { target: Some(2) }` 完成。见 `2026-09-24-rewind-picker-only-design.md`。
 范围：手动 `/compact`、85% 自动压缩、采样超限后 compact-once。对齐 grok-build 的 code_compaction 与 Codex local memento 里「丢掉 tool 原文、整段替换」的产品语义。
 取代：`2026-08-19-session-ux-alignment-design.md` §3.5 Compact，以及该文档关键决策表里「保留末尾 2 个完整 user turn / 采样失败写 stub」两条。其余会话体验规格不变。
 参考：grok-build `xai-grok-compaction::code_compaction`；Codex `codex-rs/core/src/compact.rs`。
@@ -212,7 +213,7 @@ Incorporate this context into the relevant sections.
 ### Rewind 与 AGENTS.md
 
 - compact 成功后 **live JSONL**（模型上下文）里只剩最后一条 User（若有）。压缩前把当时的 live items 合并进 sidecar `*.jsonl.rewind_history`。`/rewind` picker 和 target 查找走这份历史，因此压完仍可回到 u1/u2。
-- 现测试 `parity_matrix::rewind_target_uses_prompt_index_not_user_ordinal`：三轮 `u1/u2/u3` compact 后 live `user_indices == [3]`，rewind 历史仍是 `[1, 2, 3]`。`/rewind 2` 成功，live 截到 u2 之前（只剩 u1）。工作区文件仍不恢复。
+- 现测试 `parity_matrix::rewind_target_uses_prompt_index_not_user_ordinal`：三轮 `u1/u2/u3` compact 后 live `user_indices == [3]`，rewind 历史仍是 `[1, 2, 3]`。`SessionCommand::Rewind { target: Some(2) }` 成功，live 截到 u2 之前（只剩 u1）。用户从 picker 选中这一轮，不使用斜杠编号。工作区文件仍不恢复。
 - `on_agents_md_compaction()` 仍调用，让 tracker 在下一轮重新注入 discovery reminder。
 
 ### UI 与文案

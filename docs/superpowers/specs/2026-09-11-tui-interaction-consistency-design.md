@@ -2,6 +2,7 @@
 
 日期：2026-09-11  
 状态：已实现  
+修订：`/rewind` 的幽灵字改为空。见 `2026-09-24-rewind-picker-only-design.md`。  
 范围：`2026-09-11-tui-ux-backlog.md` 里「交互不一致」整表。不包含第二档能力，不包含工作树上的 `/mcps` `/skills` 叠层。  
 参考：Grok Build / Codex 同位置手势；nanobuild 已有 8 行卡片叠层、Esc 关叠层、权限单键。
 
@@ -77,7 +78,7 @@ Help
 `SlashEntry` 增加 `ghost: &'static str`：
 
 - `/compact` → ` [focus]`
-- `/rewind` → ` [N]`
+- `/rewind` → `""`
 - `/mcp` → ` [reconnect <server>]`
 - `/skill` → ` <name>`
 - 其余 `""`
