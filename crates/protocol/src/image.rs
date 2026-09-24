@@ -1,8 +1,33 @@
+use std::io::Cursor;
+
+use base64::Engine as _;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{
+    DynamicImage, ExtendedColorType, GenericImageView, ImageError, ImageFormat, ImageReader, Rgba,
+    RgbaImage,
+};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 
 const IMAGE_ATTACHMENT_INVALID: &str = "image attachment state invalid";
 const UNSUPPORTED_IMAGE_URL: &str = "unsupported image URL";
+const UNSUPPORTED_IMAGE_FORMAT: &str = "unsupported image format";
+const INVALID_IMAGE_DATA: &str = "invalid image data";
+const IMAGE_TOO_LARGE: &str = "image is too large";
+
+pub const MAX_RAW_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_EDGE: u32 = 2048;
+const MAX_IMAGE_PIXELS: u64 = 48 * 1024 * 1024;
+const MAX_FITTED_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FittedImage {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -136,6 +161,223 @@ fn non_empty(value: Option<String>) -> Result<String, &'static str> {
     }
 }
 
+pub fn fit_image(input: &[u8]) -> Result<FittedImage, &'static str> {
+    if input.len() > MAX_RAW_IMAGE_BYTES {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    let mime = sniff_mime(input).ok_or(UNSUPPORTED_IMAGE_FORMAT)?;
+    let (width, height) = read_dimensions(input)?;
+    // `Limits` has no total-pixel field, and its allocation cap is not strict for every decoder.
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(IMAGE_TOO_LARGE)?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    let image = decode_within_limits(input, width, height)?;
+    let (width, height) = image.dimensions();
+    if mime != "image/gif"
+        && width <= MAX_IMAGE_EDGE
+        && height <= MAX_IMAGE_EDGE
+        && input.len() <= MAX_FITTED_IMAGE_BYTES
+    {
+        return Ok(FittedImage {
+            bytes: input.to_vec(),
+            mime,
+            width,
+            height,
+        });
+    }
+
+    let image = scale_long_side(image);
+    let (width, height) = image.dimensions();
+    let png = encode_png(&image)?;
+    if png.len() <= MAX_FITTED_IMAGE_BYTES {
+        return Ok(FittedImage {
+            bytes: png,
+            mime: "image/png",
+            width,
+            height,
+        });
+    }
+    let jpeg = encode_jpeg(&image)?;
+    if jpeg.len() <= MAX_FITTED_IMAGE_BYTES {
+        return Ok(FittedImage {
+            bytes: jpeg,
+            mime: "image/jpeg",
+            width,
+            height,
+        });
+    }
+    Err(IMAGE_TOO_LARGE)
+}
+
+pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some(".png"),
+        "image/jpeg" => Some(".jpg"),
+        "image/webp" => Some(".webp"),
+        _ => None,
+    }
+}
+
+pub fn decode_data_url(url: &str) -> Result<Vec<u8>, &'static str> {
+    let payload = data_url_payload(url)?;
+    let decoded_len = standard_decoded_len(payload)?;
+    if decoded_len > MAX_RAW_IMAGE_BYTES {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    // `decode_slice` allocates nothing itself, but the output buffer must cover its estimate.
+    let estimate = base64::decoded_len_estimate(payload.len());
+    let mut output = vec![0u8; estimate];
+    let written = base64::engine::general_purpose::STANDARD
+        .decode_slice(payload, &mut output)
+        .map_err(|_| INVALID_IMAGE_DATA)?;
+    output.truncate(written);
+    if output.len() > MAX_RAW_IMAGE_BYTES {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    Ok(output)
+}
+
+fn data_url_payload(url: &str) -> Result<&str, &'static str> {
+    const PREFIXES: [&str; 4] = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+    ];
+    for prefix in PREFIXES {
+        if let Some(payload) = url.strip_prefix(prefix) {
+            return Ok(payload);
+        }
+    }
+    Err(UNSUPPORTED_IMAGE_URL)
+}
+
+fn standard_decoded_len(payload: &str) -> Result<usize, &'static str> {
+    let bytes = payload.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(INVALID_IMAGE_DATA);
+    }
+    let padding = match bytes {
+        [.., b'=', b'='] => 2,
+        [.., b'='] => 1,
+        _ => 0,
+    };
+    if padding == 2 && bytes.len() >= 3 && bytes[bytes.len() - 3] == b'=' {
+        return Err(INVALID_IMAGE_DATA);
+    }
+    Ok(bytes.len() / 4 * 3 - padding)
+}
+
+fn sniff_mime(input: &[u8]) -> Option<&'static str> {
+    if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if input.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if input.starts_with(b"GIF87a") || input.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if input.len() >= 12 && input.starts_with(b"RIFF") && &input[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn read_dimensions(input: &[u8]) -> Result<(u32, u32), &'static str> {
+    let reader = ImageReader::new(Cursor::new(input))
+        .with_guessed_format()
+        .map_err(|_| INVALID_IMAGE_DATA)?;
+    reader.into_dimensions().map_err(image_failure)
+}
+
+fn decode_within_limits(
+    input: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<DynamicImage, &'static str> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(8)
+            .saturating_add(32 * 1024 * 1024),
+    );
+    let mut reader = ImageReader::new(Cursor::new(input))
+        .with_guessed_format()
+        .map_err(|_| INVALID_IMAGE_DATA)?;
+    reader.limits(limits);
+    reader.decode().map_err(image_failure)
+}
+
+fn image_failure(error: ImageError) -> &'static str {
+    match error {
+        ImageError::Limits(_) => IMAGE_TOO_LARGE,
+        _ => INVALID_IMAGE_DATA,
+    }
+}
+
+fn scale_long_side(image: DynamicImage) -> DynamicImage {
+    let (width, height) = image.dimensions();
+    if width <= MAX_IMAGE_EDGE && height <= MAX_IMAGE_EDGE {
+        return image;
+    }
+    let scaled = image.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::Triangle);
+    let (scaled_width, scaled_height) = scaled.dimensions();
+    if scaled_width <= MAX_IMAGE_EDGE
+        && scaled_height <= MAX_IMAGE_EDGE
+        && scaled_width <= width
+        && scaled_height <= height
+    {
+        return scaled;
+    }
+    let long_side = width.max(height);
+    image.resize_exact(
+        proportional_edge(width, long_side),
+        proportional_edge(height, long_side),
+        FilterType::Triangle,
+    )
+}
+
+fn proportional_edge(side: u32, long_side: u32) -> u32 {
+    let scaled = u64::from(side) * u64::from(MAX_IMAGE_EDGE) / u64::from(long_side);
+    u32::try_from(scaled.max(1))
+        .unwrap_or(MAX_IMAGE_EDGE)
+        .min(MAX_IMAGE_EDGE)
+}
+
+fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+        .map_err(|_| INVALID_IMAGE_DATA)?;
+    Ok(bytes)
+}
+
+fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>, &'static str> {
+    let rgb = composite_on_white(image);
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 85)
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|_| INVALID_IMAGE_DATA)?;
+    Ok(bytes)
+}
+
+fn composite_on_white(image: &DynamicImage) -> image::RgbImage {
+    let (width, height) = image.dimensions();
+    let mut canvas = RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));
+    image::imageops::overlay(&mut canvas, &image.to_rgba8(), 0, 0);
+    DynamicImage::ImageRgba8(canvas).into_rgb8()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +485,182 @@ mod tests {
         assert_eq!(spans[0].start, 3);
         shift_image_spans(&mut spans, 1);
         assert_eq!(spans[0].start, 4);
+    }
+
+    #[test]
+    fn tiny_png_passes_through_and_wide_png_shrinks() {
+        let png = tiny_png();
+        let fitted = fit_image(&png).unwrap();
+        assert_eq!(fitted.mime, "image/png");
+        assert_eq!(fitted.bytes, png);
+        let wide = solid_png(3000, 10);
+        let shrunk = fit_image(&wide).unwrap();
+        assert!(shrunk.width <= 2048 && shrunk.height <= 2048);
+        assert!(shrunk.width < 3000);
+        assert!(shrunk.bytes.len() <= 5 * 1024 * 1024);
+
+        let jpeg = encode_rgb(1, 1, image::ImageFormat::Jpeg);
+        let fitted_jpeg = fit_image(&jpeg).unwrap();
+        assert_eq!(fitted_jpeg.mime, "image/jpeg");
+        assert_eq!(fitted_jpeg.bytes, jpeg);
+        assert_eq!((fitted_jpeg.width, fitted_jpeg.height), (1, 1));
+
+        let webp = encode_rgb(1, 1, image::ImageFormat::WebP);
+        let fitted_webp = fit_image(&webp).unwrap();
+        assert_eq!(fitted_webp.mime, "image/webp");
+        assert_eq!(fitted_webp.bytes, webp);
+        assert_eq!((fitted_webp.width, fitted_webp.height), (1, 1));
+
+        let gif = encode_rgb(1, 1, image::ImageFormat::Gif);
+        let fitted_gif = fit_image(&gif).unwrap();
+        assert_ne!(fitted_gif.bytes, gif);
+        assert_eq!(fitted_gif.mime, "image/png");
+        assert_eq!((fitted_gif.width, fitted_gif.height), (1, 1));
+        assert!(fitted_gif.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        assert_eq!(extension_for_mime("image/png"), Some(".png"));
+        assert_eq!(extension_for_mime("image/jpeg"), Some(".jpg"));
+        assert_eq!(extension_for_mime("image/webp"), Some(".webp"));
+        assert_eq!(extension_for_mime("image/gif"), None);
+        assert_eq!(extension_for_mime("text/plain"), None);
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert_eq!(
+            decode_data_url(&format!("data:image/png;base64,{encoded}")).unwrap(),
+            png
+        );
+        for (prefix, bytes) in [
+            ("data:image/jpeg;base64,", jpeg.as_slice()),
+            ("data:image/gif;base64,", gif.as_slice()),
+            ("data:image/webp;base64,", webp.as_slice()),
+        ] {
+            let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+            assert_eq!(
+                decode_data_url(&format!("{prefix}{payload}")).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn fit_rejects_bad_and_huge_inputs() {
+        assert_eq!(
+            fit_image(b"not an image").unwrap_err(),
+            "unsupported image format"
+        );
+        assert_eq!(
+            fit_image(&vec![0; 32 * 1024 * 1024 + 1]).unwrap_err(),
+            "image is too large"
+        );
+        assert_eq!(
+            fit_image(&truncated_png_header()).unwrap_err(),
+            "invalid image data"
+        );
+        let over_pixel_cap = png_header_over_pixel_cap();
+        assert!(over_pixel_cap.len() < 1024);
+        assert!(u64::from(8192u32) * u64::from(8192u32) > 48 * 1024 * 1024u64);
+        assert_eq!(
+            fit_image(&over_pixel_cap).unwrap_err(),
+            "image is too large"
+        );
+
+        assert_eq!(
+            decode_data_url("https://example.com/a.png").unwrap_err(),
+            "unsupported image URL"
+        );
+        assert_eq!(
+            decode_data_url("data:image/bmp;base64,YQ==").unwrap_err(),
+            "unsupported image URL"
+        );
+        assert_eq!(
+            decode_data_url("data:image/jpg;base64,YQ==").unwrap_err(),
+            "unsupported image URL"
+        );
+        assert_eq!(
+            decode_data_url("data:image/png;charset=utf-8;base64,YQ==").unwrap_err(),
+            "unsupported image URL"
+        );
+        assert_eq!(
+            decode_data_url("data:image/png;base64,@@@@").unwrap_err(),
+            "invalid image data"
+        );
+
+        let too_large = base64_payload_for_decoded_len(32 * 1024 * 1024 + 1);
+        assert_eq!(
+            decode_data_url(&format!("data:image/png;base64,{too_large}")).unwrap_err(),
+            "image is too large"
+        );
+        let at_limit = base64_payload_for_decoded_len(32 * 1024 * 1024);
+        assert_eq!(
+            decode_data_url(&format!("data:image/png;base64,{at_limit}"))
+                .unwrap()
+                .len(),
+            32 * 1024 * 1024
+        );
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        solid_png(1, 1)
+    }
+
+    fn solid_png(width: u32, height: u32) -> Vec<u8> {
+        encode_rgb(width, height, image::ImageFormat::Png)
+    }
+
+    fn encode_rgb(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .expect("encode test image");
+        bytes
+    }
+
+    fn truncated_png_header() -> Vec<u8> {
+        vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    }
+
+    /// IHDR for 8192×8192 (above the pixel cap) plus the start of an empty IDAT.
+    /// One decoded row is a few kilobytes, so rejecting this does not allocate the bitmap.
+    fn png_header_over_pixel_cap() -> Vec<u8> {
+        let width: u32 = 8192;
+        let height: u32 = 8192;
+        let mut ihdr_data = Vec::with_capacity(13);
+        ihdr_data.extend(width.to_be_bytes());
+        ihdr_data.extend(height.to_be_bytes());
+        ihdr_data.extend([8, 2, 0, 0, 0]);
+        let mut crc_input = b"IHDR".to_vec();
+        crc_input.extend(&ihdr_data);
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(&ihdr_data);
+        bytes.extend(png_crc32(&crc_input).to_be_bytes());
+        bytes.extend(0u32.to_be_bytes());
+        bytes.extend(b"IDAT");
+        bytes
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn base64_payload_for_decoded_len(decoded_len: usize) -> String {
+        let padding = (3 - (decoded_len % 3)) % 3;
+        let groups = (decoded_len + padding) / 3;
+        let mut payload = "A".repeat(groups * 4);
+        if padding > 0 {
+            let start = payload.len() - padding;
+            payload.replace_range(start.., &"=".repeat(padding));
+        }
+        payload
     }
 }
