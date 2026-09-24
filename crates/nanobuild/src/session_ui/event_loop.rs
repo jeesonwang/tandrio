@@ -522,6 +522,12 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
                             }
+                            if report.had_images {
+                                view.system(
+                                    "rewind restored text only; reattach images",
+                                    SystemKind::Info,
+                                );
+                            }
                         }
                         show_rewind_report(view, &report);
                     }

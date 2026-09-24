@@ -3345,6 +3345,7 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "edited-a".into(),
+        image_spans: Vec::new(),
         drain: true,
     });
     timeout(Duration::from_secs(2), started_a.notified())
@@ -3414,6 +3415,7 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "edited-a".into(),
+        image_spans: Vec::new(),
         drain: true,
     });
     let (running, _queued) = wait_queue_state(&mut ev, |running, queued| {
@@ -3488,6 +3490,7 @@ async fn queue_edit_non_head_starts_original_head() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "B".into(),
         text: "edited-b".into(),
+        image_spans: Vec::new(),
         drain: true,
     });
     timeout(Duration::from_secs(2), started_a.notified())
@@ -3538,6 +3541,7 @@ async fn queue_edit_skill_keeps_name() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "S".into(),
         text: "edited skill text".into(),
+        image_spans: Vec::new(),
         drain: false,
     });
     let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
@@ -3596,6 +3600,7 @@ async fn queue_edit_empty_text_keeps_hold() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "   ".into(),
+        image_spans: Vec::new(),
         drain: true,
     });
     release_c.notify_one();
@@ -3658,6 +3663,7 @@ async fn queue_edit_hold_defers_steer_lease_until_saved() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "edited-a".into(),
+        image_spans: Vec::new(),
         drain: true,
     });
     let (_, queued) = wait_queue_state(&mut ev, |_, queued| {
@@ -3739,6 +3745,7 @@ async fn queue_edit_with_stale_steer_target_drains_when_idle() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "edited".into(),
+        image_spans: Vec::new(),
         drain: true,
     });
     h.send(SessionCommand::QueueSteer {
@@ -3879,6 +3886,7 @@ async fn queue_take_non_held_row_does_not_start_head() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "A".into(),
         text: "first-queued".into(),
+        image_spans: Vec::new(),
         drain: false,
     });
     // Take B (not the held id). Head A must stay queued.
@@ -3972,6 +3980,7 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
     h.send(SessionCommand::QueueEdit {
         prompt_id: "B".into(),
         text: "edited-b".into(),
+        image_spans: Vec::new(),
         drain: false,
     });
     h.send(SessionCommand::QueueSendNow {

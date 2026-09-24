@@ -247,8 +247,11 @@ pub(crate) fn apply_restore_rows(
     rows: &[RestoredQueueItem],
 ) {
     if let Some(capture) = capture {
-        let current = view.input_text();
-        apply_planned_restore(view, plan_restore(&current, &capture, rows));
+        let current = view.input_draft();
+        match plan_restore(&current, &capture, rows) {
+            Ok(apply) => apply_planned_restore(view, apply),
+            Err(message) => view.system(message, SystemKind::Error),
+        }
     }
 }
 

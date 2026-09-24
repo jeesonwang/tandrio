@@ -4,7 +4,8 @@ use crate::tui::{
     cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
 };
 use crate::ui::{
-    InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, QueueEditThen, SessionView,
+    ComposerDraft, InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, QueueEditThen,
+    SessionView,
 };
 use shell::SessionCommand;
 
@@ -22,9 +23,9 @@ use super::session_ops::{
 };
 use super::UiOperation;
 
-fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<String>) {
+fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<ComposerDraft>) {
     match stash {
-        Some(text) => view.set_input(text),
+        Some(draft) => view.set_input_draft(draft),
         None => view.clear_input(),
     }
 }
@@ -33,7 +34,7 @@ fn abort_queued_edit(
     handle: &shell::SessionHandle,
     view: &mut dyn SessionView,
     aborted: bool,
-    stash: &Option<String>,
+    stash: &Option<ComposerDraft>,
 ) {
     if aborted {
         restore_edit_stash(view, stash);
@@ -276,12 +277,18 @@ impl SessionRuntime {
             InputEvent::QueueEdit {
                 prompt_id,
                 text,
+                image_spans,
                 then,
             } => {
+                if protocol::validate_image_spans(&text, &image_spans).is_err() {
+                    view.system("image attachment state invalid", SystemKind::Error);
+                    return None;
+                }
                 // Steer can become stale before the actor handles it. In that case
                 // the edited row must still be eligible for normal queue draining.
                 let drain = !matches!(then, QueueEditThen::SendNow);
-                self.handle.queue_edit(prompt_id.clone(), text, drain);
+                self.handle
+                    .queue_edit(prompt_id.clone(), text, image_spans, drain);
                 match then {
                     QueueEditThen::None => {}
                     QueueEditThen::SendNow => self.handle.queue_send_now(prompt_id),
@@ -358,7 +365,7 @@ impl SessionRuntime {
                 editing_prompt_id,
                 edit_stash,
             } => {
-                let s0 = view.input_text();
+                let s0 = view.input_draft();
                 if self.pending_rewind.take().is_some() {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                     abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);

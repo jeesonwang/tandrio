@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chat::ChatStateHandle;
-use protocol::{ConversationItem, ToolSpec};
+use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
@@ -137,10 +137,17 @@ impl SessionHandle {
         self.send(SessionCommand::QueueAbortEdit { drain });
     }
 
-    pub fn queue_edit(&self, prompt_id: String, text: String, drain: bool) {
+    pub fn queue_edit(
+        &self,
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        drain: bool,
+    ) {
         self.send(SessionCommand::QueueEdit {
             prompt_id,
             text,
+            image_spans,
             drain,
         });
     }

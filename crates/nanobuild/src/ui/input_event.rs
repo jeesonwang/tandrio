@@ -56,6 +56,7 @@ pub enum InputEvent {
     QueueEdit {
         prompt_id: String,
         text: String,
+        image_spans: Vec<ImageSpan>,
         then: QueueEditThen,
     },
     QueueSendNow(String),
@@ -66,7 +67,7 @@ pub enum InputEvent {
     CtrlC {
         queue_edit_aborted: bool,
         editing_prompt_id: Option<String>,
-        edit_stash: Option<String>,
+        edit_stash: Option<ComposerDraft>,
     },
     Eof,
     Error(String),

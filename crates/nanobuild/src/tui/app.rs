@@ -126,7 +126,7 @@ pub struct QueueEditSession {
     pub prompt_id: String,
     #[allow(dead_code)]
     pub original: String,
-    pub stash: Option<String>,
+    pub stash: Option<ComposerDraft>,
 }
 
 struct PendingEsc {
@@ -1047,9 +1047,15 @@ impl TuiView {
                         == Some(id.as_str())
                     {
                         None
-                    } else {
-                        self.begin_queue_edit(id.clone());
+                    } else if self.begin_queue_edit(id.clone()) {
                         Some(InputEvent::QueueBeginEdit(id))
+                    } else if queue_was_focused {
+                        if let Some(pane) = self.overlays.queue.as_mut() {
+                            pane.focused = true;
+                        }
+                        None
+                    } else {
+                        None
                     }
                 }
                 Some(InputEvent::QueueSendNow(id)) => {
@@ -3645,25 +3651,37 @@ impl TuiView {
         }
     }
 
-    fn begin_queue_edit(&mut self, prompt_id: String) {
+    fn begin_queue_edit(&mut self, prompt_id: String) -> bool {
         let Some(row) = self.queued.iter().find(|row| row.prompt_id == prompt_id) else {
-            return;
+            return false;
         };
-        let text = row.text.clone();
+        if protocol::validate_image_spans(&row.text, &row.image_spans).is_err() {
+            self.toast(
+                "image attachment state invalid",
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
+            return false;
+        }
         let original = row.text.clone();
+        let draft = ComposerDraft {
+            text: row.text.clone(),
+            image_spans: row.image_spans.clone(),
+        };
         let stash = if let Some(session) = self.editing_queue.as_ref() {
             session.stash.clone()
-        } else if self.input.buffer().is_empty() {
+        } else if self.input.buffer().is_empty() && self.input.image_spans().is_empty() {
             None
         } else {
-            Some(self.input.buffer().to_string())
+            Some(self.input_draft())
         };
-        self.set_input(&text);
+        self.set_input_draft(&draft);
         self.editing_queue = Some(QueueEditSession {
             prompt_id,
             original,
             stash,
         });
+        true
     }
 
     fn restore_queue_edit_stash(&mut self) {
@@ -3675,22 +3693,31 @@ impl TuiView {
             return;
         };
         match stash {
-            Some(text) => self.set_input(&text),
+            Some(draft) => self.set_input_draft(&draft),
             None => self.clear_input(),
         }
         self.cancel_esc_arm();
     }
 
     fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
-        let text = self.input.buffer().to_string();
-        if text.trim().is_empty() {
+        let draft = self.input_draft();
+        if draft.text.trim().is_empty() {
+            return None;
+        }
+        if protocol::validate_image_spans(&draft.text, &draft.image_spans).is_err() {
+            self.toast(
+                "image attachment state invalid",
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
             return None;
         }
         self.restore_queue_edit_stash();
         let session = self.editing_queue.take()?;
         Some(InputEvent::QueueEdit {
             prompt_id: session.prompt_id,
-            text,
+            text: draft.text,
+            image_spans: draft.image_spans,
             then,
         })
     }
@@ -10383,6 +10410,168 @@ mod tests {
     }
 
     #[test]
+    fn queue_edit_image_span_invalid_leaves_row_and_composer() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let bad = protocol::ImageSpan {
+            id: "bad".into(),
+            start: 0,
+            end: "alpha".len(),
+            placeholder: "[Image: missing]".into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![QueuedPromptView {
+                prompt_id: "a".into(),
+                preview: "alpha".into(),
+                text: "alpha".into(),
+                image_spans: vec![bad],
+                kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
+            }],
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        v.set_input("old draft");
+        let event = v.handle_crossterm(key('e'));
+        assert!(
+            event.is_none(),
+            "invalid spans must not begin edit: {event:?}"
+        );
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.editing_queue.is_none());
+        assert_eq!(v.queued.len(), 1);
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
+            "rejected edit must leave the queue row focused"
+        );
+        v.tick(Instant::now());
+        assert!(
+            buffer_has(&v, "image attachment state invalid"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn queue_edit_image_span_loads_chip_from_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let placeholder = "[Image: a.png]";
+        let text = format!("{placeholder} look");
+        let span = protocol::ImageSpan {
+            id: "img".into(),
+            start: 0,
+            end: placeholder.len(),
+            placeholder: placeholder.into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![QueuedPromptView {
+                prompt_id: "a".into(),
+                preview: text.clone(),
+                text: text.clone(),
+                image_spans: vec![span.clone()],
+                kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
+            }],
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let event = v.handle_crossterm(key('e'));
+        assert!(matches!(
+            event,
+            Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
+        ));
+        assert_eq!(v.input.buffer(), text);
+        assert_eq!(v.input.image_spans(), &[span]);
+    }
+
+    fn queue_row_with_span(text: &str, span: protocol::ImageSpan) -> QueuedPromptView {
+        QueuedPromptView {
+            prompt_id: "a".into(),
+            preview: text.into(),
+            text: text.into(),
+            image_spans: vec![span],
+            kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
+        }
+    }
+
+    fn open_row_for_edit(v: &mut TuiView, row: QueuedPromptView) {
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![row],
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+    }
+
+    #[test]
+    fn queue_edit_image_span_save_keeps_loaded_chip() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let placeholder = "[Image: a.png]";
+        let text = format!("{placeholder} look");
+        let span = protocol::ImageSpan {
+            id: "img".into(),
+            start: 0,
+            end: placeholder.len(),
+            placeholder: placeholder.into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        open_row_for_edit(&mut v, queue_row_with_span(&text, span.clone()));
+        assert!(v.handle_crossterm(key('e')).is_some());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueEdit {
+                prompt_id,
+                text: saved,
+                image_spans,
+                then: QueueEditThen::None,
+            }) if prompt_id == "a" && saved == text && image_spans == vec![span]
+        ));
+    }
+
+    #[test]
+    fn queue_edit_image_span_delete_chip_saves_empty() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let placeholder = "[Image: a.png]";
+        let text = format!("{placeholder} look");
+        let span = protocol::ImageSpan {
+            id: "img".into(),
+            start: 0,
+            end: placeholder.len(),
+            placeholder: placeholder.into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        open_row_for_edit(&mut v, queue_row_with_span(&text, span));
+        assert!(v.handle_crossterm(key('e')).is_some());
+        let tail = " look";
+        for _ in 0..tail.len() {
+            assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::Backspace)).is_none());
+        assert_eq!(v.input.buffer(), tail);
+        assert!(v.input.image_spans().is_empty());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueEdit {
+                prompt_id,
+                text: saved,
+                image_spans,
+                then: QueueEditThen::None,
+            }) if prompt_id == "a" && saved == tail && image_spans.is_empty()
+        ));
+    }
+
+    #[test]
     fn queue_pane_enter_emits_send_now() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
@@ -10409,8 +10598,8 @@ mod tests {
         v.set_input("edited-a");
         assert!(matches!(
             v.handle_crossterm(key_enter()),
-            Some(InputEvent::QueueEdit { prompt_id, text, then: QueueEditThen::None })
-                if prompt_id == "a" && text == "edited-a"
+            Some(InputEvent::QueueEdit { prompt_id, text, image_spans, then: QueueEditThen::None })
+                if prompt_id == "a" && text == "edited-a" && image_spans.is_empty()
         ));
         assert_eq!(v.input.buffer(), "old draft");
         assert!(v.editing_queue.is_none());
@@ -10557,8 +10746,9 @@ mod tests {
             Some(InputEvent::QueueEdit {
                 ref prompt_id,
                 ref text,
+                ref image_spans,
                 then: QueueEditThen::SendNow
-            }) if prompt_id == "a" && text == "edited-a"
+            }) if prompt_id == "a" && text == "edited-a" && image_spans.is_empty()
         ));
     }
 
@@ -10919,7 +11109,7 @@ mod tests {
                 queue_edit_aborted: true,
                 editing_prompt_id: Some(id),
                 edit_stash: Some(stash),
-            }) if id == "a" && stash == "old draft"
+            }) if id == "a" && stash.text == "old draft" && stash.image_spans.is_empty()
         ));
         assert_eq!(v.input.buffer(), "half-edited");
         assert!(v.editing_queue.is_none());

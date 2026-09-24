@@ -10,8 +10,8 @@ use protocol::{
 };
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, FollowUpRoute, QueuedPromptView, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionWiring, TurnKey, TurnOutcome,
+    AgentHost, FollowUpRoute, QueuedPromptView, RewindReport, SessionCommand, SessionEvent,
+    SessionEventReceiver, SessionHandle, SessionWiring, TurnKey, TurnOutcome,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -424,5 +424,230 @@ async fn idle_reject_mismatched_prompt_span() {
             _ => break,
         }
     }
+    handle.send(SessionCommand::Shutdown);
+}
+
+fn gated_blocker() -> (Arc<Notify>, Arc<Notify>, ScriptedResponse) {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let script = ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("blocker", vec![]),
+        }],
+    };
+    (started, release, script)
+}
+
+async fn rewind_target(handle: &SessionHandle, target: Option<u64>) -> RewindReport {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(8), rx)
+        .await
+        .expect("rewind timed out")
+        .expect("rewind dropped")
+}
+
+#[tokio::test]
+async fn queue_edit_image_span_save_persists_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, release, blocker_script) = gated_blocker();
+    let (handle, chat) = spawn_session(
+        dir.path().to_path_buf(),
+        vec![blocker_script, completed_text("from-edited")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let blocker = send_prompt(
+        &handle,
+        "block",
+        "running",
+        Vec::new(),
+        FollowUpRoute::Queue,
+    );
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("blocker should start");
+    let queued = send_prompt(
+        &handle,
+        "img",
+        PROMPT_TEXT,
+        vec![attached_span()],
+        FollowUpRoute::Queue,
+    );
+    wait_queue(&mut events, |running, queued| {
+        running.as_deref() == Some("block") && queued.len() == 1 && queued[0].prompt_id == "img"
+    })
+    .await;
+    handle.send(SessionCommand::QueueEdit {
+        prompt_id: "img".into(),
+        text: "look".into(),
+        image_spans: Vec::new(),
+        drain: false,
+    });
+    let (_, rows) = wait_queue(&mut events, |running, queued| {
+        running.as_deref() == Some("block")
+            && queued.len() == 1
+            && queued[0].text == "look"
+            && queued[0].image_spans.is_empty()
+    })
+    .await;
+    assert_eq!(rows[0].text, "look");
+    assert!(rows[0].image_spans.is_empty());
+    release.notify_one();
+    assert!(matches!(
+        outcome_within(blocker, "blocker").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        outcome_within(queued, "edited image prompt").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let edited_items = chat.items().await.unwrap();
+    let edited = user_containing(&edited_items, "look");
+    assert_eq!(edited.content, "look");
+    assert!(edited.images.is_empty());
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_edit_image_span_invalid_keeps_previous_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, release, blocker_script) = gated_blocker();
+    let (handle, chat) = spawn_session(
+        dir.path().to_path_buf(),
+        vec![
+            blocker_script,
+            completed_text("from-image"),
+            completed_text("from-next"),
+        ],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let blocker = send_prompt(
+        &handle,
+        "block",
+        "running",
+        Vec::new(),
+        FollowUpRoute::Queue,
+    );
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("blocker should start");
+    let image = send_prompt(
+        &handle,
+        "img",
+        PROMPT_TEXT,
+        vec![attached_span()],
+        FollowUpRoute::Queue,
+    );
+    let next = send_prompt(&handle, "next", "next", Vec::new(), FollowUpRoute::Queue);
+    let (_, before) = wait_queue(&mut events, |running, queued| {
+        running.as_deref() == Some("block") && queued.len() == 2 && queued[0].prompt_id == "img"
+    })
+    .await;
+    handle.send(SessionCommand::QueueEdit {
+        prompt_id: "img".into(),
+        text: "changed".into(),
+        image_spans: vec![mismatched_span()],
+        drain: true,
+    });
+    let notice = timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::Notice { text }) => return text,
+                Some(SessionEvent::PromptStarted { prompt_id, .. }) => {
+                    panic!("invalid edit started {prompt_id}");
+                }
+                Some(SessionEvent::PromptQueueState { queued, .. }) => {
+                    assert_eq!(queued, before, "invalid edit must keep the queued rows");
+                }
+                Some(_) => {}
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("invalid edit should surface an error");
+    assert_eq!(notice, "image attachment state invalid");
+    release.notify_one();
+    assert!(matches!(
+        outcome_within(blocker, "blocker").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        outcome_within(image, "kept image head").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        outcome_within(next, "following row").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let kept_items = chat.items().await.unwrap();
+    let kept = user_containing(&kept_items, PROMPT_TEXT);
+    assert_eq!(kept.images, vec![ImageRef::path("/tmp/a.png")]);
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn rewind_had_images_follows_user_item_not_placeholder_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_path = dir.path().join("session.jsonl");
+    let image_dir = chat::image_dir_for(&session_path);
+    let (handle, _chat) = spawn_session(
+        dir.path().to_path_buf(),
+        vec![completed_text("from-image"), completed_text("from-text")],
+    )
+    .await;
+    std::fs::create_dir_all(&image_dir).unwrap();
+    let kept = image_dir.join("keep.bin");
+    std::fs::write(&kept, b"png").unwrap();
+
+    let image = send_prompt(
+        &handle,
+        "img",
+        PROMPT_TEXT,
+        vec![attached_span()],
+        FollowUpRoute::Queue,
+    );
+    assert!(matches!(
+        outcome_within(image, "image turn").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let plain_text = "[Image: a.png] plain";
+    let plain = send_prompt(
+        &handle,
+        "plain",
+        plain_text,
+        Vec::new(),
+        FollowUpRoute::Queue,
+    );
+    assert!(matches!(
+        outcome_within(plain, "plain turn").await,
+        TurnOutcome::Completed { .. }
+    ));
+
+    let text_report = rewind_target(&handle, Some(2)).await;
+    assert_eq!(text_report.message, "rewound");
+    assert_eq!(text_report.prompt_text.as_deref(), Some(plain_text));
+    assert!(!text_report.had_images);
+    assert!(
+        kept.is_file(),
+        "rewind must not delete the session image directory"
+    );
+
+    let image_report = rewind_target(&handle, Some(1)).await;
+    assert_eq!(image_report.message, "rewound");
+    assert_eq!(image_report.prompt_text.as_deref(), Some(PROMPT_TEXT));
+    assert!(image_report.had_images);
+    assert!(
+        kept.is_file(),
+        "rewind must not delete the session image directory"
+    );
     handle.send(SessionCommand::Shutdown);
 }

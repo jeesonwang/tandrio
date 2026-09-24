@@ -161,6 +161,7 @@ pub enum SessionCommand {
     QueueEdit {
         prompt_id: String,
         text: String,
+        image_spans: Vec<ImageSpan>,
         drain: bool,
     },
     QueueSendNow {
@@ -244,6 +245,7 @@ pub enum SessionCommand {
 pub struct RewindReport {
     pub target: Option<u64>,
     pub prompt_text: Option<String>,
+    pub had_images: bool,
     pub restored: Vec<PathBuf>,
     pub deleted: Vec<PathBuf>,
     pub conflicts: Vec<Conflict>,

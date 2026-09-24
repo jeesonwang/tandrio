@@ -612,9 +612,15 @@ impl SessionActor {
     }
 
     fn start_next_queued(&mut self) {
-        if let Some(next) = self.queued.pop_front() {
-            self.start_turn(next.prompt_id, next.request, next.respond_to);
+        let next = match self.queued.pop_front() {
+            Some(next) => next,
+            None => return,
+        };
+        if !turn_request_spans_ok(&next.request) {
+            self.queued.push_front(next);
+            return;
         }
+        self.start_turn(next.prompt_id, next.request, next.respond_to);
     }
 
     fn maybe_start_next(&mut self) {
@@ -807,8 +813,20 @@ impl SessionActor {
         self.publish_queue_state();
     }
 
-    fn queue_edit(&mut self, prompt_id: String, text: String, drain: bool) {
+    fn queue_edit(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        drain: bool,
+    ) {
         if text.trim().is_empty() {
+            return;
+        }
+        if protocol::validate_image_spans(&text, &image_spans).is_err() {
+            let _ = self.turn_ctx.events.send(SessionEvent::Notice {
+                text: "image attachment state invalid".into(),
+            });
             return;
         }
         if self.row_is_leased(&prompt_id) {
@@ -838,15 +856,22 @@ impl SessionActor {
             return;
         };
         match &mut row.request {
-            TurnRequest::Prompt { text: existing, .. } => *existing = text,
+            TurnRequest::Prompt {
+                text: existing,
+                image_spans: spans,
+            } => {
+                *existing = text;
+                *spans = image_spans;
+            }
             TurnRequest::Skill {
                 name,
                 args,
                 original_input,
-                ..
+                image_spans: spans,
             } => {
                 *args = edited_skill_args(name, &text);
                 *original_input = text;
+                *spans = image_spans;
             }
         }
         self.publish_queue_state();
@@ -1509,8 +1534,13 @@ impl SessionActor {
                     Some(SessionCommand::QueueAbortEdit { drain }) => {
                         self.queue_abort_edit(drain);
                     }
-                    Some(SessionCommand::QueueEdit { prompt_id, text, drain }) => {
-                        self.queue_edit(prompt_id, text, drain);
+                    Some(SessionCommand::QueueEdit {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        drain,
+                    }) => {
+                        self.queue_edit(prompt_id, text, image_spans, drain);
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
                         self.queue_send_now(prompt_id, false);
@@ -1814,9 +1844,10 @@ impl SessionActor {
                 Some(SessionCommand::QueueEdit {
                     prompt_id,
                     text,
+                    image_spans,
                     drain,
                 }) => {
-                    self.queue_edit(prompt_id, text, drain);
+                    self.queue_edit(prompt_id, text, image_spans, drain);
                 }
                 Some(SessionCommand::QueueSendNow { prompt_id }) => {
                     self.queue_send_now(prompt_id, true);
