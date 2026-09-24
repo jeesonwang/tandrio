@@ -54,7 +54,6 @@ use super::overlays::{
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
 use super::todo_list::{clamp_todo_scroll, render_todo_list, todo_list_rows};
-use super::todo_palette;
 use super::turn_status::TurnStatus;
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
@@ -67,6 +66,7 @@ use super::{
     INPUT_FOCUS, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
     WRITING,
 };
+use super::{queue_palette, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
@@ -2094,8 +2094,6 @@ impl TuiView {
         }
 
         let mut queue_list_lines = Vec::new();
-        let mut queue_scrollbar = None;
-        let mut queue_item_band = Rect::default();
         let mut queue_row_hits = Vec::new();
         if self.overlays.queue_painted() && screen.queue_list.height > 0 {
             if let Some(overlay) = self.overlays.queue.as_ref() {
@@ -2105,54 +2103,41 @@ impl TuiView {
                 } else {
                     overlay.selected.min(n - 1)
                 };
-                let hint_rows = u16::from(!overlay.focused);
-                let item_cap = screen
-                    .queue_list
-                    .height
-                    .saturating_sub(1)
-                    .saturating_sub(hint_rows) as usize;
-                let vis = n.min(MAX_BODY_ROWS).min(item_cap);
-                let scroll = if vis > 0 && selected >= vis {
-                    selected.saturating_add(1).saturating_sub(vis)
-                } else {
-                    0
-                };
-                let show_bar = overlay.focused && n > vis && vis > 0;
-                let content_w =
-                    (screen.queue_list.width as usize).saturating_sub(usize::from(show_bar));
+                let palette = queue_palette(self.theme);
+                let scroll = self.overlays.queue_scroll;
                 queue_list_lines = queue_overlay::render_list(
                     &self.queued,
-                    content_w,
+                    screen.queue_list.width as usize,
                     overlay.focused,
                     selected,
                     scroll,
-                    vis,
                     self.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
+                    palette,
                 );
-                if show_bar {
-                    queue_scrollbar = scrollbar_thumb(scroll, n, vis);
-                    queue_item_band = Rect {
-                        x: screen.queue_list.x,
-                        y: screen.queue_list.y.saturating_add(1),
-                        width: screen.queue_list.width,
-                        height: (vis as u16).min(screen.queue_list.height.saturating_sub(1)),
-                    };
+                let height = screen.queue_list.height as usize;
+                if queue_list_lines.len() > height {
+                    queue_list_lines.truncate(height);
                 }
-                let item_y0 = screen.queue_list.y.saturating_add(1);
-                queue_row_hits = (0..vis)
-                    .filter_map(|visible_index| {
-                        let y = item_y0.saturating_add(visible_index as u16);
-                        (y < screen.queue_list.bottom()).then_some((
-                            scroll.saturating_add(visible_index),
-                            Rect {
-                                x: screen.queue_list.x,
-                                y,
-                                width: screen.queue_list.width,
-                                height: 1,
-                            },
-                        ))
-                    })
-                    .collect();
+                let mut item_ordinal = 0usize;
+                for (line_index, line) in queue_list_lines.iter().enumerate() {
+                    if !queue_line_is_item(line) {
+                        continue;
+                    }
+                    let y = screen.queue_list.y.saturating_add(line_index as u16);
+                    if y >= screen.queue_list.bottom() {
+                        break;
+                    }
+                    queue_row_hits.push((
+                        scroll.saturating_add(item_ordinal),
+                        Rect {
+                            x: screen.queue_list.x,
+                            y,
+                            width: screen.queue_list.width,
+                            height: 1,
+                        },
+                    ));
+                    item_ordinal += 1;
+                }
             }
         }
         self.row_hits = queue_row_hits;
@@ -2297,9 +2282,6 @@ impl TuiView {
                 let queue_a = screen.queue_list;
                 if queue_a.height > 0 && !queue_list_lines.is_empty() {
                     f.render_widget(Paragraph::new(queue_list_lines), queue_a);
-                    if let Some(thumb) = queue_scrollbar {
-                        paint_overlay_scrollbar(f, queue_item_band, thumb);
-                    }
                 }
                 if input_a.height > 0 {
                     let border = if input_focused {
@@ -3616,6 +3598,13 @@ impl TuiView {
         }
         Some(InputEvent::Line(line))
     }
+}
+
+fn queue_line_is_item(line: &Line<'_>) -> bool {
+    line.spans
+        .iter()
+        .find_map(|span| span.content.chars().next())
+        == Some('│')
 }
 
 fn newest_queued_index(previous: &[String], queued: &[QueuedPromptView]) -> usize {
@@ -9667,18 +9656,9 @@ mod tests {
             v.test_backend()
         );
         assert!(buffer_has(&v, "queued 2"), "{}", v.test_backend());
-        assert!(
-            buffer_has(&v, "Queued follow-up inputs"),
-            "{}",
-            v.test_backend()
-        );
+        assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
         assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
         assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
-        assert!(
-            !buffer_has(&v, " Queue "),
-            "must not paint the old card title\n{}",
-            v.test_backend()
-        );
     }
 
     #[test]
@@ -9789,20 +9769,11 @@ mod tests {
             "opening the queue pane must not load input history"
         );
         let _ = v.draw();
-        assert!(
-            buffer_has(&v, "Queued follow-up inputs"),
-            "{}",
-            v.test_backend()
-        );
+        assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
         assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
         assert!(
             !buffer_has(&v, "↑ to review"),
             "focused list must drop the unfocused hint\n{}",
-            v.test_backend()
-        );
-        assert!(
-            !buffer_has(&v, " Queue "),
-            "must not paint the old card title\n{}",
             v.test_backend()
         );
         assert!(
@@ -9861,11 +9832,7 @@ mod tests {
         assert!(!pane.focused);
         assert!(!v.modal_overlay_open());
         let _ = v.draw();
-        assert!(
-            buffer_has(&v, "Queued follow-up inputs"),
-            "{}",
-            v.test_backend()
-        );
+        assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
         assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
         assert!(v.handle_crossterm(key('x')).is_none());
         assert_eq!(v.input.buffer(), "x");
@@ -10700,11 +10667,7 @@ mod tests {
         );
         assert!(!v.queued.is_empty());
         let _ = v.draw();
-        assert!(
-            buffer_has(&v, "Queued follow-up inputs"),
-            "{}",
-            v.test_backend()
-        );
+        assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
     }
 
     #[test]
