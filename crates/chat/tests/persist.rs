@@ -1,5 +1,6 @@
 use chat::{
-    assemble_compacted_history, create_session_file, cwd_hash, last_user_index, ChatStateHandle,
+    assemble_compacted_history, create_session_file, cwd_hash, image_dir_for, last_user_index,
+    remove_session_artifacts, ChatStateHandle,
 };
 use protocol::conversation::messages::encode_messages;
 use protocol::{
@@ -657,4 +658,39 @@ async fn load_schema_v1_and_v2_jsonl_keeps_unindexed_user_as_compact_anchor() {
             .iter()
             .any(|item| matches!(item, ConversationItem::User(user) if user.content == "steer")));
     }
+}
+
+#[tokio::test]
+async fn remove_session_artifacts_deletes_image_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("s.jsonl");
+    std::fs::write(&session, b"").unwrap();
+    let images = image_dir_for(&session);
+    std::fs::create_dir(&images).unwrap();
+    std::fs::write(images.join("a.png"), b"png").unwrap();
+
+    remove_session_artifacts(&session).await.unwrap();
+
+    assert!(!session.exists());
+    assert!(!images.exists());
+    remove_session_artifacts(&session).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_session_artifacts_unlinks_image_dir_symlink_without_following() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("s.jsonl");
+    std::fs::write(&session, b"").unwrap();
+    let target = dir.path().join("real-images");
+    std::fs::create_dir(&target).unwrap();
+    let kept = target.join("keep.png");
+    std::fs::write(&kept, b"png").unwrap();
+    let images = image_dir_for(&session);
+    std::os::unix::fs::symlink(&target, &images).unwrap();
+
+    remove_session_artifacts(&session).await.unwrap();
+
+    assert!(std::fs::symlink_metadata(&images).is_err());
+    assert_eq!(std::fs::read(&kept).unwrap(), b"png");
 }

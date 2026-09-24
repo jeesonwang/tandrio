@@ -2,6 +2,7 @@ mod actor;
 mod commands;
 mod compact;
 mod handle;
+mod images;
 mod persist;
 pub mod rewind;
 mod rewind_txn;
@@ -17,6 +18,7 @@ pub use compact::{
     CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
+pub use images::{image_dir_for, SessionImageStore};
 pub use persist::fault as persist_fault;
 pub use persist::{
     ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
