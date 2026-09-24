@@ -3914,7 +3914,8 @@ impl SessionView for TuiView {
             }
         }
         let selected_now = self.overlays.queue.as_ref().map(|pane| pane.selected);
-        if new_len > 0 && (new_len > prev_len || selected_now != prev_selected) {
+        // A non-tail delete keeps the same index. Length is what says the row changed.
+        if new_len > 0 && (new_len != prev_len || selected_now != prev_selected) {
             self.overlays.reveal_queue();
         }
         self.dirty = true;
@@ -11151,6 +11152,49 @@ mod tests {
             buffer_has(&v, &format!("queued-item-{selected:02}")),
             "the dropped last line is revealed back into the window\n{}",
             v.test_backend()
+        );
+    }
+
+    #[test]
+    fn queue_card_delete_non_tail_reveals_the_selected_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue_visible, 5);
+        v.overlays.queue.as_mut().expect("pane").selected = 1;
+        v.overlays.queue_scroll = 2;
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue_scroll, 2, "draw must not pull a wheeled-away row");
+        let removed = v
+            .handle_crossterm(key_code(KeyCode::Char('d')))
+            .expect("d removes the selected row");
+        assert_eq!(removed, InputEvent::QueueRemove("id-1".into()));
+
+        let mut queued = v.queued.clone();
+        queued.remove(1);
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued,
+        });
+        let pane = v.overlays.queue.as_ref().expect("pane");
+        assert_eq!(pane.selected, 1, "a non-tail delete keeps the index");
+        assert!(
+            pane.selected >= v.overlays.queue_scroll
+                && pane.selected < v.overlays.queue_scroll + v.overlays.queue_visible,
+            "the kept index must be inside the window, scroll {}",
+            v.overlays.queue_scroll
+        );
+        let _ = v.draw();
+        assert!(
+            buffer_has(&v, "queued-item-02"),
+            "the row now under the kept index is on screen\n{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            v.handle_crossterm(key_code(KeyCode::Char('d'))),
+            Some(InputEvent::QueueRemove("id-2".into()))
         );
     }
 
