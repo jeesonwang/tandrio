@@ -1,13 +1,22 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
 use sampler::scripted_handle;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use shell::session::tool_calls::{execute_tool_calls, ToolBatch};
-use shell::{session_event_channel, SessionEvent, TurnCtx};
+use shell::{session_event_channel, SessionEvent, TurnCtx, TurnOutcome};
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tools::{AtomicPermission, BashEnforcement, PermissionPolicy, SessionPolicy, ToolBridge};
+use tools::{
+    AtomicPermission, BashEnforcement, PermissionPolicy, SessionPolicy, TodoItem, TodoListSnapshot,
+    TodoStatus, Tool, ToolBridge, ToolContext, ToolRunResult,
+};
 
 fn empty_policy() -> SessionPolicy {
     SessionPolicy {
@@ -63,6 +72,57 @@ async fn run(arguments: &str, id: &str, ctx: &TurnCtx, cancel: &CancellationToke
         &tools,
     )
     .await
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StagedTodoArgs {
+    id: String,
+}
+
+struct StagedTodoTool {
+    written: Arc<Mutex<Vec<String>>>,
+    delay_first: bool,
+    after_write: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+#[async_trait]
+impl Tool for StagedTodoTool {
+    type Args = StagedTodoArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "todo_write"
+    }
+
+    fn description(&self) -> &'static str {
+        "controlled todo writer for coordinator tests"
+    }
+
+    async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        if self.delay_first && args.id == "a" {
+            sleep(Duration::from_millis(100)).await;
+        }
+        let snapshot = {
+            let mut written = self.written.lock().expect("written todos");
+            written.push(args.id);
+            TodoListSnapshot {
+                generation: written.len() as u64,
+                items: written
+                    .iter()
+                    .map(|id| TodoItem {
+                        id: id.clone(),
+                        content: id.clone(),
+                        status: TodoStatus::Pending,
+                    })
+                    .collect(),
+            }
+        };
+        if let Some((written, release)) = &self.after_write {
+            written.notify_one();
+            release.notified().await;
+        }
+        ToolRunResult::new(true, rendered(&snapshot.items), "todos").with_todo_list(snapshot)
+    }
 }
 
 #[tokio::test]
@@ -255,6 +315,112 @@ async fn todo_write_batch_keeps_each_snapshot_with_its_prompt() {
     assert!(bodies.iter().any(|body| body.contains("one")));
     assert!(bodies.iter().any(|body| body.contains("two")));
     assert!(bodies.iter().all(|body| !body.contains("[truncated")));
+}
+
+#[tokio::test]
+async fn todo_write_batch_applies_calls_in_model_result_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut bridge = ToolBridge::new();
+    bridge.register(StagedTodoTool {
+        written: Arc::clone(&written),
+        delay_first: true,
+        after_write: None,
+    });
+    let (ctx, chat, mut rx) = turn_ctx(dir.path().to_path_buf(), Arc::new(bridge)).await;
+    let batch = execute_tool_calls(
+        vec![
+            ToolCall {
+                id: "c1".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"id":"a"}"#.into(),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"id":"b"}"#.into(),
+            },
+        ],
+        &ctx,
+        &CancellationToken::new(),
+        &ctx.bridge.snapshot(),
+    )
+    .await;
+    assert!(matches!(batch, ToolBatch::Continue));
+    assert_eq!(*written.lock().unwrap(), ["a", "b"]);
+    let updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            SessionEvent::TodosUpdated {
+                items, generation, ..
+            } => Some((items, generation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].1, 1);
+    assert_eq!(updates[0].0[0].id, "a");
+    assert_eq!(updates[1].1, 2);
+    assert_eq!(updates[1].0[1].id, "b");
+    let stored = chat.items().await.unwrap();
+    let bodies: Vec<_> = stored
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies, [rendered(&updates[0].0), rendered(&updates[1].0)]);
+}
+
+#[tokio::test]
+async fn cancelling_after_todo_write_preserves_its_result_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let wrote = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut bridge = ToolBridge::new();
+    bridge.register(StagedTodoTool {
+        written: Arc::clone(&written),
+        delay_first: false,
+        after_write: Some((Arc::clone(&wrote), Arc::clone(&release))),
+    });
+    let (ctx, chat, mut rx) = turn_ctx(dir.path().to_path_buf(), Arc::new(bridge)).await;
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let mut task =
+        tokio::spawn(async move { run(r#"{"id":"a"}"#, "c1", &ctx, &task_cancel).await });
+    timeout(Duration::from_secs(2), wrote.notified())
+        .await
+        .expect("todo write reached its post-write wait");
+    cancel.cancel();
+    let premature = timeout(Duration::from_millis(100), &mut task).await;
+    release.notify_one();
+    assert!(premature.is_err(), "the written call must not be aborted");
+    let batch = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("todo write completes after release")
+        .expect("tool batch task");
+    assert!(matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)));
+    assert_eq!(*written.lock().unwrap(), ["a"]);
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::TodosUpdated { items, .. } if items.len() == 1 && items[0].id == "a"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolFinished { call_id, ok: true, .. } if call_id == "c1"
+    )));
+    let stored = chat.items().await.unwrap();
+    assert!(stored.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(result)
+            if result.tool_call_id == "c1" && result.ok == Some(true)
+                && result.content == "- [pending] a: a\n"
+    )));
 }
 
 #[tokio::test]

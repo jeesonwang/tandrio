@@ -353,7 +353,11 @@ pub async fn execute_tool_calls(
                 break;
             }
             Preflight::Run(prepared) => {
-                let mutating = !matches!(prepared.lock_key, MutationLockKey::None);
+                let ordered_todo = prepared.call.name == "todo_write";
+                // A todo write changes shared session state even though it does
+                // not need the file mutation lock. Once started, cancellation
+                // must retain its actual result instead of aborting the task.
+                let mutating = ordered_todo || !matches!(prepared.lock_key, MutationLockKey::None);
                 coord.slots[index].mutating = mutating;
                 let ctx_task = ctx.clone();
                 let cancel_task = cancel.clone();
@@ -372,6 +376,12 @@ pub async fn execute_tool_calls(
                         result: TaskOutcome::Finished(Box::new(executed)),
                     });
                 }));
+                if ordered_todo {
+                    // The model sees tool results in slot order. Finish each
+                    // todo write before starting a later call in this batch so
+                    // result order matches shared-list update order.
+                    coord.wait_for_slot(index).await;
+                }
             }
         }
     }
@@ -434,6 +444,17 @@ struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
+    async fn wait_for_slot(&mut self, index: usize) {
+        while !self.slots[index].finished {
+            let completion = self
+                .done_rx
+                .recv()
+                .await
+                .expect("tool completion channel is held by the coordinator");
+            self.apply_completion(completion);
+        }
+    }
+
     fn finish_once(&mut self, index: usize, executed: ExecutedCall) {
         let slot = &mut self.slots[index];
         if slot.finished {
