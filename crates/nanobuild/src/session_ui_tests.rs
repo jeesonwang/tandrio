@@ -748,11 +748,19 @@ fn parse_slash_commands() {
     ));
     assert!(matches!(
         parse_input("/rewind"),
-        ParsedInput::Slash(SlashCommand::Rewind { target: None })
+        ParsedInput::Slash(SlashCommand::Rewind)
+    ));
+    assert!(matches!(
+        parse_input("/rewind "),
+        ParsedInput::Slash(SlashCommand::Rewind)
     ));
     assert!(matches!(
         parse_input("/rewind 3"),
-        ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "3"
+        ParsedInput::Slash(SlashCommand::Rewind)
+    ));
+    assert!(matches!(
+        parse_input("/rewind 1 extra"),
+        ParsedInput::Slash(SlashCommand::Rewind)
     ));
     assert!(matches!(
         parse_input("/resume"),
@@ -2363,6 +2371,29 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         turn_running: false
     }
     .can_submit());
+}
+
+#[tokio::test]
+async fn rewind_suffix_stays_busy_like_bare_rewind() {
+    let mut rt = test_runtime();
+    rt.queue.running_prompt_id = Some("busy".into());
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+
+    for line in ["/rewind 1", "/rewind abc", "/rewind 1 extra"] {
+        rt.handle_line(line.into(), &mut view).await;
+    }
+
+    assert_eq!(
+        systems.lock().expect("systems").as_slice(),
+        [
+            "a turn or queued prompt is already pending",
+            "a turn or queued prompt is already pending",
+            "a turn or queued prompt is already pending",
+        ]
+    );
+    assert!(rt.pending_rewind.is_none());
+    assert!(view.toasts.lock().expect("toasts").is_empty());
 }
 
 #[tokio::test]
@@ -4319,7 +4350,9 @@ async fn start_recording_rewind_ui(
 }
 
 async fn confirm_rewind(input_tx: &mpsc::UnboundedSender<InputEvent>, latch: &RewindLatch) {
-    input_tx.send(InputEvent::Line("/rewind".into())).unwrap();
+    input_tx
+        .send(InputEvent::Line("/rewind 1 extra".into()))
+        .unwrap();
     sleep(Duration::from_millis(50)).await;
     assert_eq!(latch.rewind_count.load(Ordering::SeqCst), 0);
     let rewind_started = latch.rewind_started.notified();

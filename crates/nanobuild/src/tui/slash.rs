@@ -115,7 +115,7 @@ const COMMANDS: &[SlashEntry] = &[
         command: "/rewind",
         help: "Rewind to a previous turn",
         tab: "/rewind ",
-        ghost: " [N]",
+        ghost: "",
     },
     SlashEntry {
         command: "/mcps",
@@ -626,7 +626,7 @@ mod tests {
                     "/compact ",
                     " compaction instructions"
                 ),
-                ("/rewind", "Rewind to a previous turn", "/rewind ", " [N]"),
+                ("/rewind", "Rewind to a previous turn", "/rewind ", ""),
                 (
                     "/mcps",
                     "List MCP servers or reconnect one",
