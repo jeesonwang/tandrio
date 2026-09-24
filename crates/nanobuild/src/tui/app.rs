@@ -220,6 +220,7 @@ pub struct TuiView {
     last_animation_frame: Instant,
     pub(crate) turn_status: TurnStatus,
     pub(crate) todos: Vec<tools::TodoItem>,
+    todo_generation: u64,
     scrollback: ScrollbackCache,
     header_hits: Vec<(InteractionTarget, Rect)>,
     body_hits: Vec<(InteractionTarget, Rect)>,
@@ -340,6 +341,7 @@ impl TuiView {
             last_animation_frame: Instant::now(),
             turn_status: TurnStatus::default(),
             todos: Vec::new(),
+            todo_generation: 0,
             scrollback: ScrollbackCache::new(),
             header_hits: Vec::new(),
             body_hits: Vec::new(),
@@ -1515,6 +1517,7 @@ impl TuiView {
 
     pub(crate) fn clear_todos(&mut self) {
         self.todos.clear();
+        self.todo_generation = 0;
         self.dirty = true;
     }
 
@@ -3604,8 +3607,14 @@ impl SessionView for TuiView {
             self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;
         }
-        if let SessionEvent::TodosUpdated { items, .. } = event {
-            self.todos = items.clone();
+        if let SessionEvent::TodosUpdated {
+            items, generation, ..
+        } = event
+        {
+            if *generation > self.todo_generation {
+                self.todo_generation = *generation;
+                self.todos = items.clone();
+            }
         }
         let now = Instant::now();
         if matches!(
@@ -20399,6 +20408,7 @@ Untracked files:
                 status: tools::TodoStatus::Pending,
             }],
             prompt_text: "- [pending] a: read registry\n".into(),
+            generation: 1,
         });
         v.draw().unwrap();
         assert!(buffer_has(&v, "read registry"));
@@ -20422,6 +20432,31 @@ Untracked files:
     }
 
     #[test]
+    fn older_todo_snapshot_does_not_replace_a_newer_list() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "b".into(),
+                content: "new".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: "- [pending] b: new\n".into(),
+            generation: 2,
+        });
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "a".into(),
+                content: "old".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: "- [pending] a: old\n".into(),
+            generation: 1,
+        });
+        assert_eq!(v.todos.len(), 1);
+        assert_eq!(v.todos[0].id, "b");
+    }
+
+    #[test]
     fn help_modal_click_over_the_todo_band_reaches_the_modal() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::TodosUpdated {
@@ -20431,6 +20466,7 @@ Untracked files:
                 status: tools::TodoStatus::Pending,
             }],
             prompt_text: "- [pending] a: read registry\n".into(),
+            generation: 1,
         });
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Help {

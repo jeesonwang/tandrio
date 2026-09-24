@@ -84,7 +84,9 @@ async fn todo_write_success_emits_snapshot_before_finish() {
         events.push(event);
     }
     let update = events.iter().find_map(|event| match event {
-        SessionEvent::TodosUpdated { items, prompt_text } => Some((items, prompt_text)),
+        SessionEvent::TodosUpdated {
+            items, prompt_text, ..
+        } => Some((items, prompt_text)),
         _ => None,
     });
     assert!(events.iter().any(|event| matches!(
@@ -168,4 +170,129 @@ async fn todo_write_duplicate_does_not_emit_or_change_state() {
         SessionEvent::ToolFinished { ok: false, preview, .. }
             if preview.contains("Duplicate todo ID")
     )));
+}
+
+fn rendered(items: &[tools::TodoItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        out.push_str(&format!(
+            "- [{}] {}: {}\n",
+            item.status.as_str(),
+            item.id,
+            item.content
+        ));
+    }
+    if out.is_empty() {
+        "No tasks currently tracked.".to_string()
+    } else {
+        out
+    }
+}
+
+#[tokio::test]
+async fn todo_write_batch_keeps_each_snapshot_with_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(ToolBridge::mvp());
+    let (ctx, chat, mut rx) = turn_ctx(dir.path().to_path_buf(), bridge).await;
+    let cancel = CancellationToken::new();
+    let tools = ctx.bridge.snapshot();
+    let batch = execute_tool_calls(
+        vec![
+            ToolCall {
+                id: "c1".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"todos":[{"id":"a","content":"one"}]}"#.into(),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"merge":false,"todos":[{"id":"b","content":"two"}]}"#.into(),
+            },
+        ],
+        &ctx,
+        &cancel,
+        &tools,
+    )
+    .await;
+    assert!(matches!(batch, ToolBatch::Continue));
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let updates: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::TodosUpdated {
+                items,
+                prompt_text,
+                generation,
+            } => Some((items, prompt_text, *generation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 2);
+    for (items, prompt_text, _) in &updates {
+        assert_eq!(prompt_text.as_str(), rendered(items));
+    }
+    let (_, _, newest) = updates
+        .iter()
+        .max_by_key(|(_, _, generation)| *generation)
+        .unwrap();
+    let latest = updates
+        .iter()
+        .find(|(_, _, generation)| generation == newest)
+        .unwrap();
+    assert_eq!(latest.0.as_slice(), ctx.bridge.todo_items().as_slice());
+    let stored = chat.items().await.unwrap();
+    let bodies: Vec<_> = stored
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies.iter().any(|body| body.contains("one")));
+    assert!(bodies.iter().any(|body| body.contains("two")));
+    assert!(bodies.iter().all(|body| !body.contains("[truncated")));
+}
+
+#[tokio::test]
+async fn todo_write_keeps_the_middle_of_a_long_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(ToolBridge::mvp());
+    let (ctx, chat, mut rx) = turn_ctx(dir.path().to_path_buf(), bridge).await;
+    let cancel = CancellationToken::new();
+    let mut body = "x".repeat(20_000);
+    body.replace_range(10_000..10_006, "MIDDLE");
+    let arguments = serde_json::json!({
+        "todos": [{"id": "a", "content": body.clone()}]
+    })
+    .to_string();
+    let batch = run(&arguments, "c1", &ctx, &cancel).await;
+    assert!(matches!(batch, ToolBatch::Continue));
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let (items, prompt_text) = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::TodosUpdated {
+                items, prompt_text, ..
+            } => Some((items, prompt_text)),
+            _ => None,
+        })
+        .expect("TodosUpdated");
+    assert!(prompt_text.contains("MIDDLE"), "{prompt_text}");
+    assert!(!prompt_text.contains("[truncated"));
+    assert_eq!(items[0].content, body);
+    let stored = chat.items().await.unwrap();
+    let persisted = stored.iter().find_map(|item| match item {
+        ConversationItem::ToolResult(result) => Some(result.content.as_str()),
+        _ => None,
+    });
+    let persisted = persisted.expect("tool result");
+    assert!(persisted.contains("MIDDLE"));
+    assert!(!persisted.contains("[truncated"));
 }

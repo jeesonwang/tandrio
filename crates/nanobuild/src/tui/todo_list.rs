@@ -10,7 +10,7 @@ pub(crate) fn todo_list_rows(items: &[TodoItem]) -> u16 {
     if items.is_empty() {
         0
     } else {
-        (items.len() as u16).min(6)
+        items.len().min(6) as u16
     }
 }
 
@@ -206,6 +206,12 @@ mod tests {
             lines[5].spans[0].style.fg,
             Some(Color::Rgb(DIM.0, DIM.1, DIM.2))
         );
+    }
+
+    #[test]
+    fn todo_rows_keep_a_band_when_the_list_exceeds_u16() {
+        let items = vec![item("a", TodoStatus::Pending); 65_536];
+        assert_eq!(todo_list_rows(&items), 6);
     }
 
     #[test]

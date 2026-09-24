@@ -81,6 +81,7 @@ pub enum SessionEvent {
     TodosUpdated {
         items: Vec<tools::TodoItem>,
         prompt_text: String,
+        generation: u64,
     },
     SkillInvocationUpdated {
         prompt_id: String,

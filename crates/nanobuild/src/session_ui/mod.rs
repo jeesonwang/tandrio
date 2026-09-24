@@ -560,6 +560,7 @@ mod tests {
                 status: tools::TodoStatus::Pending,
             }],
             prompt_text: "- [pending] a: read\n".into(),
+            generation: 1,
         });
         v.replace_items(&[]);
         assert_eq!(v.todos.len(), 1);

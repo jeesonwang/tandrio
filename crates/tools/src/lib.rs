@@ -29,7 +29,7 @@ pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
 pub use implementations::bash::truncate_head_tail;
 pub use implementations::load_skill::LoadSkillTool;
-pub use implementations::todo::{TodoItem, TodoStatus};
+pub use implementations::todo::{TodoItem, TodoListSnapshot, TodoStatus};
 pub use paths::{
     canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
 };

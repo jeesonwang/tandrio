@@ -24,6 +24,7 @@ pub async fn run_headless(
     });
 
     let mut outcome = None;
+    let mut latest_todo_generation = 0u64;
     let mut saw_turn_end = false;
     let mut cancel_ack = None::<oneshot::Receiver<Vec<RestoredQueueItem>>>;
     let mut sent_cancel = false;
@@ -54,7 +55,9 @@ pub async fn run_headless(
             }
             event = events.recv(), if !saw_turn_end => match event {
                 Some(event) => {
-                    if write_headless_event(stderr, &event).unwrap_or(false) {
+                    if write_headless_event(stderr, &event, &mut latest_todo_generation)
+                        .unwrap_or(false)
+                    {
                         saw_turn_end = true;
                     }
                 }
@@ -96,7 +99,11 @@ pub async fn run_headless(
     }
 }
 
-fn write_headless_event(stderr: &mut impl Write, event: &SessionEvent) -> io::Result<bool> {
+fn write_headless_event(
+    stderr: &mut impl Write,
+    event: &SessionEvent,
+    latest_todo_generation: &mut u64,
+) -> io::Result<bool> {
     match event {
         SessionEvent::ToolStarted { name, summary, .. } => {
             writeln!(stderr, "{name}: {summary}")?;
@@ -109,8 +116,15 @@ fn write_headless_event(stderr: &mut impl Write, event: &SessionEvent) -> io::Re
                 write_line(stderr, preview)?;
             }
         }
-        SessionEvent::TodosUpdated { prompt_text, .. } => {
-            write_line(stderr, prompt_text)?;
+        SessionEvent::TodosUpdated {
+            prompt_text,
+            generation,
+            ..
+        } => {
+            if *generation > *latest_todo_generation {
+                *latest_todo_generation = *generation;
+                write_line(stderr, prompt_text)?;
+            }
         }
         SessionEvent::ToolOutputDelta { text, .. } => {
             write!(stderr, "{text}")?;
@@ -164,6 +178,7 @@ mod tests {
     #[test]
     fn todo_write_headless_prints_prompt_and_failure_body() {
         let mut out = Vec::new();
+        let mut generation = 0;
         write_headless_event(
             &mut out,
             &SessionEvent::ToolStarted {
@@ -172,6 +187,7 @@ mod tests {
                 summary: "todos".into(),
                 display: None,
             },
+            &mut generation,
         )
         .unwrap();
         write_headless_event(
@@ -179,7 +195,9 @@ mod tests {
             &SessionEvent::TodosUpdated {
                 items: Vec::new(),
                 prompt_text: "No tasks currently tracked.".into(),
+                generation: 1,
             },
+            &mut generation,
         )
         .unwrap();
         write_headless_event(
@@ -194,6 +212,7 @@ mod tests {
                 preview_truncated: false,
                 display: None,
             },
+            &mut generation,
         )
         .unwrap();
         assert_eq!(
@@ -202,6 +221,7 @@ mod tests {
         );
 
         let mut failed = Vec::new();
+        let mut failed_generation = 0;
         write_headless_event(
             &mut failed,
             &SessionEvent::ToolFinished {
@@ -216,10 +236,40 @@ mod tests {
                 preview_truncated: false,
                 display: None,
             },
+            &mut failed_generation,
         )
         .unwrap();
         let text = String::from_utf8(failed).unwrap();
         assert!(text.starts_with("todo_write failed\nDuplicate todo ID"));
         assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn headless_skips_an_older_todo_snapshot() {
+        let mut out = Vec::new();
+        let mut generation = 0;
+        write_headless_event(
+            &mut out,
+            &SessionEvent::TodosUpdated {
+                items: Vec::new(),
+                prompt_text: "- [pending] b: new\n".into(),
+                generation: 2,
+            },
+            &mut generation,
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::TodosUpdated {
+                items: Vec::new(),
+                prompt_text: "- [pending] a: old\n".into(),
+                generation: 1,
+            },
+            &mut generation,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("- [pending] b: new\n"));
+        assert!(!text.contains("old"));
     }
 }

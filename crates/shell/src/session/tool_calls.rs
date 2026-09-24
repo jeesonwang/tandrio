@@ -66,6 +66,7 @@ struct ExecutedCall {
     preview_truncated: bool,
     display: Option<ToolDisplayData>,
     discovered: Vec<std::path::PathBuf>,
+    todo_list: Option<tools::TodoListSnapshot>,
 }
 
 impl ExecutedCall {
@@ -82,6 +83,7 @@ impl ExecutedCall {
             preview_truncated,
             display: None,
             discovered: Vec::new(),
+            todo_list: None,
         }
     }
 
@@ -118,7 +120,13 @@ impl ExecutedCall {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
-        let content = truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES);
+        // Head/tail truncation drops middle todo lines, so the model text and
+        // the pane snapshot would describe different lists.
+        let content = if name == "todo_write" {
+            result.prompt_text.clone()
+        } else {
+            truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES)
+        };
         let mut executed = Self {
             ok: result.ok,
             outcome: result.outcome,
@@ -128,6 +136,7 @@ impl ExecutedCall {
             preview_truncated,
             display: result.display,
             discovered: Vec::new(),
+            todo_list: result.todo_list,
         };
         if executed.display.is_none() {
             executed = executed.with_mcp_identity(origin, args, false);
@@ -436,10 +445,13 @@ impl Coordinator<'_> {
             executed.outcome == InvocationOutcome::Succeeded
         );
         if slot.name == "todo_write" && executed.ok {
-            let _ = self.ctx.events.send(SessionEvent::TodosUpdated {
-                items: self.ctx.bridge.todo_items(),
-                prompt_text: executed.content.clone(),
-            });
+            if let Some(snapshot) = &executed.todo_list {
+                let _ = self.ctx.events.send(SessionEvent::TodosUpdated {
+                    items: snapshot.items.clone(),
+                    prompt_text: executed.content.clone(),
+                    generation: snapshot.generation,
+                });
+            }
         }
         let _ = self.ctx.events.send(SessionEvent::tool_finished(
             slot.id.clone(),

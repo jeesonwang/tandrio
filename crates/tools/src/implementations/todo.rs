@@ -47,14 +47,25 @@ pub struct TodoUpdate {
     pub status: Option<TodoStatus>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoListSnapshot {
+    pub generation: u64,
+    pub items: Vec<TodoItem>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TodoState {
     items: Vec<TodoItem>,
+    generation: u64,
 }
 
 impl TodoState {
     pub fn items(&self) -> &[TodoItem] {
         &self.items
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -79,6 +90,7 @@ pub fn apply_todos(
     } else {
         replace_items(state, updates);
     }
+    state.generation = state.generation.saturating_add(1);
     Ok(())
 }
 
@@ -186,7 +198,14 @@ impl Tool for TodoWriteTool {
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let mut state = self.todos.lock().expect("todos");
         match apply_todos(&mut state, args.merge, &args.todos) {
-            Ok(()) => ToolRunResult::new(true, format_prompt(state.items()), "todos"),
+            Ok(()) => {
+                let prompt = format_prompt(state.items());
+                let snapshot = TodoListSnapshot {
+                    generation: state.generation(),
+                    items: state.items().to_vec(),
+                };
+                ToolRunResult::new(true, prompt, "todos").with_todo_list(snapshot)
+            }
             Err(message) => ToolRunResult::new(false, message.clone(), message),
         }
     }
@@ -460,5 +479,41 @@ mod tests {
         assert!(parameters.contains("in_progress"));
         assert!(parameters.contains("cancelled"));
         assert!(is_auto_allow("todo_write"));
+    }
+
+    #[tokio::test]
+    async fn todo_write_snapshot_stays_with_the_call_that_wrote_it() {
+        let bridge = ToolBridge::mvp();
+        let cwd = std::path::PathBuf::from("/tmp");
+        let first = bridge
+            .call(
+                ToolContext::new(cwd.clone(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"todos":[{"id":"a","content":"one"}]}),
+                "c1",
+            )
+            .await;
+        let second = bridge
+            .call(
+                ToolContext::new(cwd, CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"merge":false,"todos":[{"id":"b","content":"two"}]}),
+                "c2",
+            )
+            .await;
+        let first_list = first.todo_list.expect("first snapshot");
+        let second_list = second.todo_list.expect("second snapshot");
+        assert_eq!(
+            first_list.items,
+            vec![item("a", "one", TodoStatus::Pending)]
+        );
+        assert_eq!(first.prompt_text, format_prompt(&first_list.items));
+        assert!(first_list.generation < second_list.generation);
+        assert_eq!(
+            second_list.items,
+            vec![item("b", "two", TodoStatus::Pending)]
+        );
+        assert_eq!(second.prompt_text, format_prompt(&second_list.items));
+        assert!(!first.prompt_text.contains("two"));
     }
 }
