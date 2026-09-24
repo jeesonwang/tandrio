@@ -6835,6 +6835,221 @@ fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
         .contains("model = \"grok-4\""));
 }
 
+fn user_image_paths(items: &[ConversationItem]) -> Vec<Vec<String>> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => Some(
+                user.images
+                    .iter()
+                    .map(|image| match image {
+                        protocol::ImageRef::Path { path } => path.clone(),
+                        protocol::ImageRef::Url { url } => url.clone(),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_user_images(handle: &SessionHandle) -> Vec<Vec<String>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = handle.items().await.unwrap_or_default();
+        let images = user_image_paths(&items);
+        if images.iter().any(|row| !row.is_empty()) {
+            return images;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for user images: {items:?}");
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn spawn_image_session(
+    dir: &std::path::Path,
+    scripts: Vec<ScriptedResponse>,
+) -> SessionHandle {
+    let cwd = dir.to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(scripts);
+    AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    )
+}
+
+fn runtime_with_handle(handle: SessionHandle) -> SessionRuntime {
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt
+}
+
+fn enter_key() -> crossterm::event::Event {
+    crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+}
+
+fn ctrl_enter_key() -> crossterm::event::Event {
+    crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::CONTROL,
+    ))
+}
+
+#[tokio::test]
+async fn session_ui_chip_only_prompt_attaches_user_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = spawn_image_session(dir.path(), vec![completed_text("ok")]).await;
+    let mut rt = runtime_with_handle(handle);
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    assert!(view
+        .input
+        .insert_image("a.png", protocol::ImageRef::path("/tmp/a.png")));
+    let event = view.handle_crossterm(enter_key()).expect("chip submit");
+    rt.dispatch_input(event, &mut view).await;
+    let images = wait_user_images(&rt.handle).await;
+    assert_eq!(images, vec![vec!["/tmp/a.png".to_string()]]);
+}
+
+#[tokio::test]
+async fn session_ui_chip_steer_attaches_user_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handle = spawn_image_session(
+        dir.path(),
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            },
+            completed_text("after"),
+        ],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let mut rt = runtime_with_handle(handle);
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    rt.dispatch_input(InputEvent::Line("hold".into()), &mut view)
+        .await;
+    let key = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::PromptQueueState {
+                    running_key: Some(key),
+                    ..
+                }) => return key,
+                Some(_) => {}
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("running key");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("sampler started");
+    rt.running_key = Some(key);
+    assert!(view
+        .input
+        .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+    let event = view.handle_crossterm(ctrl_enter_key()).expect("steer");
+    assert!(matches!(event, InputEvent::SteerSubmit));
+    rt.dispatch_input(event, &mut view).await;
+    release.notify_one();
+    let images = wait_user_images(&rt.handle).await;
+    assert!(
+        images
+            .iter()
+            .any(|row| row == &vec!["/tmp/shot.png".to_string()]),
+        "{images:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_ui_chip_skill_attaches_user_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(".nanobuild/skills/review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "Review the diff.\n").unwrap();
+    let handle = spawn_image_session(dir.path(), vec![completed_text("ok")]).await;
+    let mut rt = runtime_with_handle(handle);
+    rt.skills_cache = rt.handle.skills_status();
+    assert!(
+        rt.skills_cache.iter().any(|skill| skill.name == "review"),
+        "review skill must be discovered: {:?}",
+        rt.skills_cache
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect::<Vec<_>>()
+    );
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    view.input.insert_str("/skills review ");
+    assert!(view
+        .input
+        .insert_image("a.png", protocol::ImageRef::path("/tmp/a.png")));
+    let event = view.handle_crossterm(enter_key()).expect("skill submit");
+    rt.dispatch_input(event, &mut view).await;
+    let images = wait_user_images(&rt.handle).await;
+    assert_eq!(images, vec![vec!["/tmp/a.png".to_string()]]);
+}
+
+#[tokio::test]
+async fn session_ui_chip_compact_is_a_prompt() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let text = "/compact [Image: a.png]";
+    let placeholder = "[Image: a.png]";
+    let start = text.find(placeholder).unwrap();
+    let mut view = RecordingView::new();
+    rt.dispatch_input(
+        InputEvent::ComposerSubmit(crate::ui::Submission {
+            text: text.into(),
+            image_spans: vec![protocol::ImageSpan {
+                id: "img-1".into(),
+                start,
+                end: start + placeholder.len(),
+                placeholder: placeholder.into(),
+                image: protocol::ImageRef::path("/tmp/a.png"),
+            }],
+            command_text: "/compact".into(),
+        }),
+        &mut view,
+    )
+    .await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt {
+            text: got,
+            image_spans,
+            ..
+        }) => {
+            assert_eq!(got, text);
+            assert_eq!(image_spans.len(), 1);
+            assert!(matches!(
+                &image_spans[0].image,
+                protocol::ImageRef::Path { path } if path == "/tmp/a.png"
+            ));
+        }
+        Ok(SessionCommand::Compact { .. }) => panic!("compact must not run with an image chip"),
+        Ok(_) => panic!("expected Prompt, not another command"),
+        Err(_) => panic!("expected Prompt"),
+    }
+}
+
 #[test]
 fn settings_missing_config_path_keeps_persisted_rows() {
     let mut rt = test_runtime();

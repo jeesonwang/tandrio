@@ -45,7 +45,8 @@ mod session_ops;
 pub(crate) use crate::ui::UiOperation;
 #[allow(unused_imports)]
 pub use crate::ui::{
-    InputEvent, McpsOverlayRow, PromptQueueView, RewindPick, SessionPickerEntry, SkillsOverlayItem,
+    ComposerDraft, InputEvent, McpsOverlayRow, PromptQueueView, RewindPick, SessionPickerEntry,
+    SkillsOverlayItem, Submission,
 };
 pub use shell::{QueuedKind, QueuedPromptView};
 
@@ -720,6 +721,7 @@ mod tests {
             "review".into(),
             String::new(),
             "/skills review".into(),
+            Vec::new(),
         );
         assert!(
             view.overlay_open(OverlayKind::Skills),
@@ -746,6 +748,7 @@ mod tests {
             "review".into(),
             String::new(),
             "/skills review".into(),
+            Vec::new(),
         );
         assert!(
             !view.overlay_open(OverlayKind::Skills),
@@ -900,6 +903,7 @@ mod tests {
             "review".into(),
             String::new(),
             "/skills review".into(),
+            Vec::new(),
         );
         assert!(
             view.overlay_open(crate::ui::OverlayKind::Skills),

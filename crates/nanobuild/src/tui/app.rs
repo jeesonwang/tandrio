@@ -41,7 +41,7 @@ use super::file_mentions::{
     filter_mention_files, list_mention_files, mention_chip_parts, rank_mention_files,
     MentionChipPart, MentionHit,
 };
-use super::input_box::{input_cursor_stops, input_grapheme_width};
+use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
     copy as copy_overlay, delete as delete_overlay, help as help_overlay, mcps as mcps_overlay,
@@ -72,8 +72,8 @@ use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, R
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
-    InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
-    PromptQueueView, QueueEditThen, UiOperation,
+    ComposerDraft, InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,
+    OverlayRefresh, PromptQueueView, QueueEditThen, Submission, UiOperation,
 };
 use shell::{QueuedPromptView, SessionEvent};
 
@@ -515,7 +515,23 @@ impl TuiView {
             Event::Paste(text) => {
                 self.cancel_esc_arm();
                 self.focus = Focus::Input;
-                self.input.insert_str(&text);
+                let home = dirs::home_dir();
+                if let Some(paths) = image_paths_from_paste(&text, &self.cwd, home.as_deref()) {
+                    for path in &paths {
+                        let label = match path.file_name() {
+                            Some(name) => name.to_string_lossy().into_owned(),
+                            None => "image".to_string(),
+                        };
+                        let _ = self.input.insert_image(
+                            &label,
+                            protocol::ImageRef::path(path.display().to_string()),
+                        );
+                    }
+                    self.input.dismiss_slash();
+                    self.input.dismiss_mention();
+                } else {
+                    self.input.insert_str(&text);
+                }
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 None
@@ -1070,14 +1086,7 @@ impl TuiView {
                 );
                 None
             }
-            KeyCode::Enter => {
-                let event = self.input.submit().map(InputEvent::Line);
-                if matches!(&event, Some(InputEvent::Line(line)) if is_new_command(line)) {
-                    self.restore_queue_edit_stash();
-                    self.editing_queue = None;
-                }
-                event
-            }
+            KeyCode::Enter => self.composer_submit_event(),
             _ => self.handle_key(key),
         }
     }
@@ -1645,6 +1654,7 @@ impl TuiView {
             &ghost,
             &self.input.file_ref_ranges(),
             self.input.slash_paint_range(),
+            &self.input.image_ranges(),
         );
         let status_line = self
             .turn_status
@@ -1812,6 +1822,7 @@ impl TuiView {
             &ghost,
             &self.input.file_ref_ranges(),
             self.input.slash_paint_range(),
+            &self.input.image_ranges(),
         );
         let follow = self.follow;
         let scroll = self.scroll;
@@ -3070,9 +3081,9 @@ impl TuiView {
             };
             return self.finish_queue_edit(then);
         }
-        if self.input.buffer().trim().is_empty() {
+        if self.input.buffer().trim().is_empty() && self.input.image_spans().is_empty() {
             let head = self.running_queue_head();
-            let _ = self.input.submit();
+            let _ = self.input.take_submission();
             return head.map(InputEvent::QueueSendNow);
         }
         Some(InputEvent::SteerSubmit)
@@ -3599,6 +3610,10 @@ impl TuiView {
         if self.editing_queue.is_some() && !self.slash_card_open() && !self.mention_card_open() {
             return self.finish_queue_edit(QueueEditThen::None);
         }
+        self.composer_submit_event()
+    }
+
+    fn composer_submit_event(&mut self) -> Option<InputEvent> {
         let head =
             if self.editing_queue.is_none() && !self.slash_card_open() && !self.mention_card_open()
             {
@@ -3606,15 +3621,19 @@ impl TuiView {
             } else {
                 None
             };
-        let line = self.input.submit()?;
-        if line.trim().is_empty() {
+        let submission = self.input.take_submission()?;
+        if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return head.map(InputEvent::QueueSendNow);
         }
-        if is_new_command(&line) {
+        if is_new_command(&submission.text) {
             self.restore_queue_edit_stash();
             self.editing_queue = None;
         }
-        Some(InputEvent::Line(line))
+        if submission.image_spans.is_empty() {
+            Some(InputEvent::Line(submission.text))
+        } else {
+            Some(InputEvent::ComposerSubmit(submission))
+        }
     }
 }
 
@@ -3942,10 +3961,36 @@ impl SessionView for TuiView {
 
     fn take_input(&mut self) -> Option<String> {
         self.cancel_esc_arm();
+        if !self.input.image_spans().is_empty() {
+            return None;
+        }
         let text = self.input.submit();
         self.sync_mention_list();
         self.dirty = true;
         text
+    }
+
+    fn input_draft(&self) -> ComposerDraft {
+        ComposerDraft {
+            text: self.input.buffer().to_string(),
+            image_spans: self.input.image_spans().to_vec(),
+        }
+    }
+
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.cancel_esc_arm();
+        self.input.restore_draft(&draft.text, &draft.image_spans);
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn take_input_submission(&mut self) -> Option<Submission> {
+        self.cancel_esc_arm();
+        let submission = self.input.take_submission()?;
+        self.sync_mention_list();
+        self.dirty = true;
+        Some(submission)
     }
 
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
@@ -4273,14 +4318,25 @@ enum InputPaint {
     Plain,
     Mention(MentionChipPart),
     Slash,
+    Image,
+}
+
+fn image_range_at(ranges: &[(usize, usize)], index: usize) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| index >= start && index < end)
 }
 
 fn input_paint_at(
     buffer: &str,
     chips: &[(usize, usize)],
     slash_cmd: Option<(usize, usize)>,
+    image_ranges: &[(usize, usize)],
     index: usize,
 ) -> InputPaint {
+    if image_range_at(image_ranges, index) {
+        return InputPaint::Image;
+    }
     if let Some(part) = mention_part_at(buffer, chips, index) {
         return InputPaint::Mention(part);
     }
@@ -4295,6 +4351,7 @@ fn input_paint_style(paint: InputPaint) -> Style {
         InputPaint::Plain => Style::default(),
         InputPaint::Mention(part) => mention_span_style(Some(part)),
         InputPaint::Slash => Style::default().fg(rgb(BRANCH)),
+        InputPaint::Image => Style::default().fg(rgb(FG)),
     }
 }
 
@@ -4306,6 +4363,7 @@ pub(crate) fn layout_input(
     ghost: &str,
     file_refs: &[(usize, usize)],
     slash_cmd: Option<(usize, usize)>,
+    image_ranges: &[(usize, usize)],
 ) -> InputLayout {
     let inner_width = inner_width.max(1);
     let max_rows = max_rows.max(1);
@@ -4340,7 +4398,7 @@ pub(crate) fn layout_input(
         push_input_span(
             &mut rows[row],
             text,
-            input_paint_at(buffer, chips, slash_cmd, index),
+            input_paint_at(buffer, chips, slash_cmd, image_ranges, index),
         );
     }
     let (_, cursor_row, col) = stops
@@ -7897,7 +7955,7 @@ mod tests {
         rows: usize,
         refs: &[(usize, usize)],
     ) -> InputLayout {
-        layout_input(buf, buf.len(), inner, rows, "", refs, None)
+        layout_input(buf, buf.len(), inner, rows, "", refs, None, &[])
     }
 
     fn line_text(line: &Line<'_>) -> String {
@@ -8042,6 +8100,7 @@ mod tests {
             "",
             &[],
             box_.slash_paint_range(),
+            &[],
         );
         let line = &layout.lines[0];
         assert_fg_only(span_containing(line, "/resume"), BRANCH);
@@ -8061,12 +8120,21 @@ mod tests {
         box_.complete_mention("src/main.rs");
         let buf = box_.buffer().to_string();
         let refs = box_.file_ref_ranges();
-        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None);
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None, &[]);
         assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
         box_.clear();
         box_.insert_str("@对吧");
         let buf = box_.buffer().to_string();
-        let layout = layout_input(&buf, buf.len(), 40, 1, "", &box_.file_ref_ranges(), None);
+        let layout = layout_input(
+            &buf,
+            buf.len(),
+            40,
+            1,
+            "",
+            &box_.file_ref_ranges(),
+            None,
+            &[],
+        );
         assert!(
             layout
                 .lines
@@ -11584,7 +11652,16 @@ mod tests {
 
     #[test]
     fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
-        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "", &[], None);
+        let layout = layout_input(
+            "abcd\n你efgh",
+            "abcd\n你efgh".len(),
+            6,
+            2,
+            "",
+            &[],
+            None,
+            &[],
+        );
         let lines: Vec<String> = layout
             .lines
             .iter()
@@ -19800,7 +19877,7 @@ Untracked files:
     #[test]
     fn emoji_cursor_and_wrap_share_grapheme_widths() {
         for value in ["👩‍💻", "e\u{301}", "🇨🇳", "👍🏽", "中👩‍💻文"] {
-            let layout = layout_input(value, value.len(), 40, 6, "", &[], None);
+            let layout = layout_input(value, value.len(), 40, 6, "", &[], None, &[]);
             assert_eq!(
                 layout.cursor_col as usize,
                 layout.lines[0].width(),
@@ -19816,7 +19893,7 @@ Untracked files:
             assert_eq!(input.cursor(), value.len());
         }
         let value = "👩‍💻👩‍💻";
-        let layout = layout_input(value, value.len(), 6, 6, "", &[], None);
+        let layout = layout_input(value, value.len(), 6, 6, "", &[], None, &[]);
         assert_eq!(layout.lines.len(), 2, "full row reserves next-row caret");
         assert_eq!(layout.cursor_col, 2);
         assert_eq!(layout.cursor_row, 1);

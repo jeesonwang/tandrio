@@ -525,6 +525,7 @@ impl SessionRuntime {
                     name,
                     args,
                     text,
+                    Vec::new(),
                 );
             }
             ParsedInput::Slash(SlashCommand::Copy) => {
@@ -608,6 +609,7 @@ impl SessionRuntime {
                             name,
                             args,
                             text,
+                            Vec::new(),
                         );
                         return None;
                     }
@@ -616,5 +618,99 @@ impl SessionRuntime {
             }
         }
         None
+    }
+
+    pub(crate) async fn handle_submission(
+        &mut self,
+        submission: crate::ui::Submission,
+        view: &mut dyn SessionView,
+        force_steer: bool,
+    ) -> Option<i32> {
+        if submission.image_spans.is_empty()
+            || self.pending_rewind.is_some()
+            || self.active_ask.is_some()
+        {
+            return self
+                .handle_line_with_route(submission.text, view, force_steer)
+                .await;
+        }
+        if protocol::validate_image_spans(&submission.text, &submission.image_spans).is_err() {
+            return None;
+        }
+        let crate::ui::Submission {
+            text,
+            image_spans,
+            command_text,
+        } = submission;
+        match parse_input(&command_text) {
+            ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
+                try_invoke_skill(
+                    &self.handle,
+                    &mut self.queue,
+                    &mut self.echoed,
+                    &self.rewind_rx,
+                    &self.skills_cache,
+                    view,
+                    name,
+                    args,
+                    text,
+                    image_spans,
+                );
+            }
+            ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
+                if let Some((name, args)) = unknown_skill_parts(&cmd) {
+                    if cached_skill(&self.skills_cache, &name).is_some() {
+                        try_invoke_skill(
+                            &self.handle,
+                            &mut self.queue,
+                            &mut self.echoed,
+                            &self.rewind_rx,
+                            &self.skills_cache,
+                            view,
+                            name,
+                            args,
+                            text,
+                            image_spans,
+                        );
+                        return None;
+                    }
+                }
+                self.send_image_prompt(text, image_spans, view, force_steer);
+            }
+            ParsedInput::Slash(_) | ParsedInput::Empty | ParsedInput::Prompt(_) => {
+                self.send_image_prompt(text, image_spans, view, force_steer);
+            }
+        }
+        None
+    }
+
+    fn send_image_prompt(
+        &mut self,
+        text: String,
+        image_spans: Vec<protocol::ImageSpan>,
+        view: &mut dyn SessionView,
+        force_steer: bool,
+    ) {
+        if self.rewind_rx.is_some() {
+            view.system(reject_rewind_message(true), SystemKind::Error);
+            return;
+        }
+        let busy = self.queue.busy();
+        if !busy {
+            view.echo_user(&text);
+            view.begin_turn();
+        }
+        let prompt_id = send_prompt_with_images(
+            &self.handle,
+            text,
+            image_spans,
+            self.route_for_submit(force_steer),
+        );
+        if !busy {
+            self.echoed.insert(prompt_id.clone());
+        }
+        self.queue.mark_submitted(prompt_id.clone());
+        self.queue.note_unconfirmed(prompt_id);
+        view.set_queue(&self.queue);
     }
 }

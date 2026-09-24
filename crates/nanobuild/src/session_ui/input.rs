@@ -61,6 +61,19 @@ impl SessionRuntime {
                 }
                 self.handle_line(line, view).await
             }
+            InputEvent::ComposerSubmit(submission) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                self.handle_submission(submission, view, false).await
+            }
             InputEvent::RewindConfirm { target } => {
                 self.pending_rewind = None;
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
@@ -307,10 +320,10 @@ impl SessionRuntime {
                     );
                     return None;
                 }
-                let Some(text) = view.take_input() else {
+                let Some(submission) = view.take_input_submission() else {
                     return None;
                 };
-                if text.trim().is_empty() {
+                if submission.text.trim().is_empty() {
                     let turn_running =
                         self.running_key.is_some() || self.queue.running_prompt_id.is_some();
                     if turn_running {
@@ -320,7 +333,7 @@ impl SessionRuntime {
                     }
                     return None;
                 }
-                self.handle_line_with_route(text, view, self.running_key.is_some())
+                self.handle_submission(submission, view, self.running_key.is_some())
                     .await
             }
             InputEvent::CyclePermission => {

@@ -577,8 +577,10 @@ pub(crate) fn submit_skill_turn(
     name: String,
     args: String,
     original_input: String,
+    image_spans: Vec<protocol::ImageSpan>,
 ) {
-    let submitted = handle.submit_skill(name.clone(), args, original_input.clone());
+    let submitted =
+        handle.submit_skill_with_images(name.clone(), args, original_input.clone(), image_spans);
     let busy = queue.busy();
     if !busy {
         view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
@@ -871,6 +873,7 @@ pub(crate) fn try_invoke_skill(
     name: String,
     args: String,
     original_input: String,
+    image_spans: Vec<protocol::ImageSpan>,
 ) {
     if rewind_rx.is_some() {
         view.system(reject_rewind_message(true), SystemKind::Error);
@@ -894,6 +897,7 @@ pub(crate) fn try_invoke_skill(
                 invoke_name,
                 args,
                 original_input,
+                image_spans,
             );
         }
         Err(err) => {

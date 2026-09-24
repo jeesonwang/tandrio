@@ -1,6 +1,21 @@
 use std::path::PathBuf;
 
+use protocol::ImageSpan;
+
 use crate::settings_menu::SettingId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerDraft {
+    pub text: String,
+    pub image_spans: Vec<ImageSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub text: String,
+    pub image_spans: Vec<ImageSpan>,
+    pub command_text: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueEditThen {
@@ -12,6 +27,7 @@ pub enum QueueEditThen {
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Line(String),
+    ComposerSubmit(Submission),
     ResumeSession(PathBuf),
     DeleteListedSession(PathBuf),
     RewindConfirm {

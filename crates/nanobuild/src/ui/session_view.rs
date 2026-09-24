@@ -6,8 +6,8 @@ use shell::SessionEvent;
 
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
 use crate::ui::{
-    OverlayAck, OverlayCommand, OverlayKind, PromptQueueView, SkillSlashEntry, SystemKind,
-    ToastKind, UiOperation,
+    ComposerDraft, OverlayAck, OverlayCommand, OverlayKind, PromptQueueView, SkillSlashEntry,
+    Submission, SystemKind, ToastKind, UiOperation,
 };
 
 pub trait SessionView: Send {
@@ -60,6 +60,23 @@ pub trait SessionView: Send {
     fn set_input(&mut self, text: &str);
     fn take_input(&mut self) -> Option<String> {
         None
+    }
+    fn input_draft(&self) -> ComposerDraft {
+        ComposerDraft {
+            text: self.input_text(),
+            image_spans: Vec::new(),
+        }
+    }
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.set_input(&draft.text);
+    }
+    fn take_input_submission(&mut self) -> Option<Submission> {
+        let text = self.take_input()?;
+        Some(Submission {
+            command_text: text.clone(),
+            text,
+            image_spans: Vec::new(),
+        })
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
