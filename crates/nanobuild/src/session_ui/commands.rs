@@ -407,7 +407,7 @@ impl SessionRuntime {
                 });
                 self.compact_rx = Some(rx);
             }
-            ParsedInput::Slash(SlashCommand::Rewind { target }) => {
+            ParsedInput::Slash(SlashCommand::Rewind) => {
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
                     view.system(
                         reject_rewind_message(self.rewind_rx.is_some()),
@@ -415,46 +415,17 @@ impl SessionRuntime {
                     );
                     return None;
                 }
-                let target = match target {
-                    None => None,
-                    Some(raw) => match raw.parse::<u64>() {
-                        Ok(value) => Some(value),
-                        Err(_) => {
-                            view.system("unknown command: /rewind", SystemKind::Info);
-                            return None;
-                        }
-                    },
-                };
                 let items = self.handle.rewind_history().await.unwrap_or_default();
                 let picks = rewind_picks_from_items(&items);
                 if picks.is_empty() {
                     view.system("no rewind points recorded yet", SystemKind::Error);
                     return None;
                 }
-                match target {
-                    None => {
-                        let last = picks.last().expect("non-empty rewind picks").prompt_index;
-                        self.pending_rewind = Some(last);
-                        let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
-                            points: picks,
-                        }));
-                    }
-                    Some(target) => {
-                        let Some(pick) = picks.iter().find(|pick| pick.prompt_index == target)
-                        else {
-                            view.system(
-                                    "rewind target is not present in the remaining conversation; it may have been compacted",
-                                    SystemKind::Error,
-                                );
-                            return None;
-                        };
-                        self.pending_rewind = Some(target);
-                        let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
-                            target,
-                            preview: pick.preview.clone(),
-                        }));
-                    }
-                }
+                let last = picks.last().expect("non-empty rewind picks").prompt_index;
+                self.pending_rewind = Some(last);
+                let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+                    points: picks,
+                }));
             }
             ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
                 if session_is_empty(&self.handle).await {

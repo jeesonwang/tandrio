@@ -10,9 +10,7 @@ pub enum SlashCommand {
     Compact {
         focus: Option<String>,
     },
-    Rewind {
-        target: Option<String>,
-    },
+    Rewind,
     Resume,
     McpList,
     McpReconnect(String),
@@ -84,9 +82,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
                     .map(str::to_string);
                 SlashCommand::Compact { focus }
             }
-            "/rewind" => SlashCommand::Rewind {
-                target: parts.next().map(str::to_string),
-            },
+            "/rewind" => SlashCommand::Rewind,
             "/resume" if parts.next().is_none() => SlashCommand::Resume,
             "/resume" => SlashCommand::InvalidUsage {
                 command: "/resume",
@@ -259,18 +255,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_rewind_optional_target() {
+    fn parse_rewind_ignores_trailing_text() {
+        for line in [
+            "/rewind",
+            "/rewind ",
+            "/rewind 1",
+            "/rewind 3",
+            "/rewind abc",
+            "/rewind 1 extra",
+        ] {
+            assert!(
+                matches!(parse_input(line), ParsedInput::Slash(SlashCommand::Rewind)),
+                "{line}"
+            );
+        }
         assert!(matches!(
-            parse_input("/rewind"),
-            ParsedInput::Slash(SlashCommand::Rewind { target: None })
-        ));
-        assert!(matches!(
-            parse_input("/rewind 3"),
-            ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "3"
-        ));
-        assert!(matches!(
-            parse_input("/rewind abc"),
-            ParsedInput::Slash(SlashCommand::Rewind { target: Some(ref s) }) if s == "abc"
+            parse_input("/rewindfoo"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/rewindfoo"
         ));
     }
 
