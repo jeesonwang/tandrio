@@ -420,6 +420,7 @@ pub enum ProviderStateError {
         bytes: usize,
         limit: usize,
     },
+    UnsupportedImageUrl,
 }
 
 impl fmt::Display for ProviderStateError {
@@ -450,7 +451,28 @@ impl fmt::Display for ProviderStateError {
                     "provider state in response too large: {bytes} bytes exceeds {limit}"
                 )
             }
+            Self::UnsupportedImageUrl => write!(f, "unsupported image URL"),
         }
+    }
+}
+
+pub(crate) fn prepared_image(
+    image: &ImageRef,
+) -> Result<crate::image::PreparedImageUrl<'_>, ProviderStateError> {
+    let ImageRef::Url { url } = image else {
+        return Err(ProviderStateError::UnsupportedImageUrl);
+    };
+    crate::image::prepared_image_url(url).map_err(|_| ProviderStateError::UnsupportedImageUrl)
+}
+
+pub(crate) fn require_image_url(image: &ImageRef) -> Result<&str, ProviderStateError> {
+    match image {
+        ImageRef::Url { url } => {
+            crate::image::prepared_image_url(url)
+                .map_err(|_| ProviderStateError::UnsupportedImageUrl)?;
+            Ok(url)
+        }
+        ImageRef::Path { .. } => Err(ProviderStateError::UnsupportedImageUrl),
     }
 }
 

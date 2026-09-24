@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
 
 use super::{
-    sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
-    ProviderStateError, ToolChoice,
+    require_image_url, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
+    ConversationRequest, ProviderStateError, ToolChoice, ToolResultItem, UserItem,
 };
 use crate::ApiBackend;
 
@@ -28,7 +28,7 @@ pub fn encode_responses_with_options(
             ConversationItem::User(u) => input.push(json!({
                 "type": "message",
                 "role": "user",
-                "content": [{ "type": "input_text", "text": u.content }],
+                "content": responses_user_content(u)?,
             })),
             ConversationItem::SystemReminder(s) => input.push(json!({
                 "type": "message",
@@ -55,7 +55,7 @@ pub fn encode_responses_with_options(
             ConversationItem::ToolResult(t) => input.push(json!({
                 "type": "function_call_output",
                 "call_id": t.tool_call_id,
-                "output": t.content,
+                "output": responses_tool_output(t)?,
             })),
             ConversationItem::Reasoning(r) => {
                 if r.scope != req.provider_scope
@@ -129,6 +129,48 @@ pub fn encode_responses_with_options(
         }
     }
     Ok(body)
+}
+
+fn responses_user_content(user: &UserItem) -> Result<Vec<Value>, ProviderStateError> {
+    if user.images.is_empty() {
+        return Ok(vec![json!({"type": "input_text", "text": user.content})]);
+    }
+    let mut parts = Vec::new();
+    if !user.content.is_empty() {
+        parts.push(json!({"type": "input_text", "text": user.content}));
+    }
+    for (index, image) in user.images.iter().enumerate() {
+        parts.push(json!({
+            "type": "input_text",
+            "text": crate::attached_image_label(index + 1),
+        }));
+        parts.push(responses_image_part(image)?);
+    }
+    Ok(parts)
+}
+
+fn responses_tool_output(tool: &ToolResultItem) -> Result<Value, ProviderStateError> {
+    if tool.images.is_empty() {
+        return Ok(json!(tool.content));
+    }
+    let mut parts = vec![json!({"type": "input_text", "text": tool.content})];
+    for (index, image) in tool.images.iter().enumerate() {
+        parts.push(json!({
+            "type": "input_text",
+            "text": crate::tool_image_label(index + 1, &tool.tool_call_id),
+        }));
+        parts.push(responses_image_part(image)?);
+    }
+    Ok(json!(parts))
+}
+
+fn responses_image_part(image: &crate::ImageRef) -> Result<Value, ProviderStateError> {
+    let url = require_image_url(image)?;
+    Ok(json!({
+        "type": "input_image",
+        "image_url": url,
+        "detail": "auto",
+    }))
 }
 
 fn strip_responses_output_only_fields(wire: &mut Value) {

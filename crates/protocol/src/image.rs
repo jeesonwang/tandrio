@@ -221,6 +221,71 @@ pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
+/// `n` is already 1-based and restarts at 1 for each encoded container.
+pub fn attached_image_label(n: usize) -> String {
+    format!("[attached image {n}]")
+}
+
+/// `n` is already 1-based. Only `call_id` is escaped, so the label stays one line.
+pub fn tool_image_label(n: usize, call_id: &str) -> String {
+    format!(
+        "[tool image {n} from call ID {}]",
+        escape_tool_call_id(call_id)
+    )
+}
+
+fn escape_tool_call_id(call_id: &str) -> String {
+    let mut escaped = String::with_capacity(call_id.len());
+    for ch in call_id.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            ']' => escaped.push_str(r"\]"),
+            '\r' => escaped.push_str(r"\r"),
+            '\n' => escaped.push_str(r"\n"),
+            '\t' => escaped.push_str(r"\t"),
+            ch if ch.is_ascii_control() => {
+                escaped.push_str(&format!("\\u{{{:02X}}}", u32::from(ch)));
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreparedImageUrl<'a> {
+    Remote(&'a str),
+    Data {
+        media_type: &'static str,
+        data: &'a str,
+    },
+}
+
+pub(crate) fn prepared_image_url(url: &str) -> Result<PreparedImageUrl<'_>, &'static str> {
+    if url.starts_with("https:") || url.starts_with("http:") {
+        return Ok(PreparedImageUrl::Remote(url));
+    }
+    if let Some((media_type, data)) = split_data_image_url(url) {
+        return Ok(PreparedImageUrl::Data { media_type, data });
+    }
+    Err(UNSUPPORTED_IMAGE_URL)
+}
+
+fn split_data_image_url(url: &str) -> Option<(&'static str, &str)> {
+    const PREFIXES: [(&str, &str); 4] = [
+        ("data:image/png;base64,", "image/png"),
+        ("data:image/jpeg;base64,", "image/jpeg"),
+        ("data:image/gif;base64,", "image/gif"),
+        ("data:image/webp;base64,", "image/webp"),
+    ];
+    for (prefix, media_type) in PREFIXES {
+        if let Some(data) = url.strip_prefix(prefix) {
+            return Some((media_type, data));
+        }
+    }
+    None
+}
+
 pub fn decode_data_url(url: &str) -> Result<Vec<u8>, &'static str> {
     let payload = data_url_payload(url)?;
     let decoded_len = standard_decoded_len(payload)?;
@@ -241,18 +306,9 @@ pub fn decode_data_url(url: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 fn data_url_payload(url: &str) -> Result<&str, &'static str> {
-    const PREFIXES: [&str; 4] = [
-        "data:image/png;base64,",
-        "data:image/jpeg;base64,",
-        "data:image/gif;base64,",
-        "data:image/webp;base64,",
-    ];
-    for prefix in PREFIXES {
-        if let Some(payload) = url.strip_prefix(prefix) {
-            return Ok(payload);
-        }
-    }
-    Err(UNSUPPORTED_IMAGE_URL)
+    split_data_image_url(url)
+        .map(|(_, data)| data)
+        .ok_or(UNSUPPORTED_IMAGE_URL)
 }
 
 fn standard_decoded_len(payload: &str) -> Result<usize, &'static str> {
