@@ -2157,10 +2157,18 @@ impl TuiView {
                 self.overlays.queue_scroll = 0;
                 self.overlays.queue_visible = 0;
             } else {
+                let scroll = self.overlays.queue_scroll;
+                let selected = self.overlays.queue.as_ref().map(|pane| pane.selected);
                 let grew_from_zero = prev == 0 && visible > 0;
-                let shrank = visible < prev;
+                // Shrink reveals only a row that was inside the previous window.
+                let dropped = visible < prev
+                    && selected.is_some_and(|idx| {
+                        let in_prev = idx >= scroll && idx < scroll.saturating_add(prev);
+                        let in_next = idx >= scroll && idx < scroll.saturating_add(visible);
+                        in_prev && !in_next
+                    });
                 self.overlays.queue_visible = visible;
-                if grew_from_zero || shrank {
+                if grew_from_zero || dropped {
                     self.overlays.reveal_queue();
                 }
                 self.overlays.queue_scroll = queue_overlay::clamp_queue_scroll(
@@ -11071,6 +11079,79 @@ mod tests {
         assert!(v.handle_crossterm(Event::Resize(80, 24)).is_none());
         let _ = v.draw();
         assert!(buffer_has(&v, "queued-item-08"), "{}", v.test_backend());
+    }
+
+    #[test]
+    fn queue_card_shrink_keeps_an_offscreen_row_outside() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue_visible, 5);
+        v.overlays.queue_scroll = 0;
+        v.overlays.queue.as_mut().expect("pane").selected = 4;
+        let above = v.queue_list_area.y.saturating_sub(1);
+        assert!(above < v.queue_list_area.y);
+        assert!(v
+            .handle_crossterm(mouse_scroll(
+                MouseEventKind::ScrollDown,
+                v.queue_list_area.x,
+                above,
+            ))
+            .is_none());
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
+        assert_eq!(v.overlays.queue_scroll, 1);
+        let row = v.queue_list_area.y + 1;
+        assert!(v
+            .handle_crossterm(mouse_scroll(
+                MouseEventKind::ScrollUp,
+                v.queue_list_area.x,
+                row
+            ))
+            .is_none());
+        assert_eq!(v.overlays.queue_scroll, 0);
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
+        // 80×11 drops one visible row (5 → 4) without zeroing the list.
+        v.test_backend_mut().resize(80, 11);
+        assert!(v.handle_crossterm(Event::Resize(80, 11)).is_none());
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue_visible, 4);
+        assert_eq!(
+            v.overlays.queue_scroll, 0,
+            "a row the wheel already left outside stays outside"
+        );
+        assert!(
+            !buffer_has(&v, "queued-item-05"),
+            "shrink must not pull the off-screen row back\n{}",
+            v.test_backend()
+        );
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        let _ = v.draw();
+        let visible = v.overlays.queue_visible;
+        let scroll = v.overlays.queue_scroll;
+        let selected = v.overlays.queue.as_ref().expect("pane").selected;
+        assert_eq!(visible, 5);
+        assert_eq!(
+            selected,
+            scroll + visible - 1,
+            "selected row sits on the last visible line"
+        );
+        v.test_backend_mut().resize(80, 11);
+        assert!(v.handle_crossterm(Event::Resize(80, 11)).is_none());
+        let _ = v.draw();
+        assert_eq!(v.overlays.queue_visible, visible - 1);
+        assert_eq!(v.overlays.queue_scroll, selected + 1 - (visible - 1));
+        let scroll = v.overlays.queue_scroll;
+        let visible = v.overlays.queue_visible;
+        assert!(selected >= scroll && selected < scroll + visible);
+        assert!(
+            buffer_has(&v, &format!("queued-item-{selected:02}")),
+            "the dropped last line is revealed back into the window\n{}",
+            v.test_backend()
+        );
     }
 
     #[test]

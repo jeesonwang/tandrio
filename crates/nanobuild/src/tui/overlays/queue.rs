@@ -862,7 +862,7 @@ mod tests {
         };
         let mut steer = item("s", "alpha");
         steer.inject = true;
-        let lines = render_list(&[steer], 40, true, 0, 0, None, palette);
+        let lines = render_list(&[steer.clone()], 40, true, 0, 0, None, palette);
         let top = &lines[0];
         assert_span_fg(top, "╭", palette.border);
         assert_span_fg(top, "≡", palette.header_accent);
@@ -874,6 +874,16 @@ mod tests {
         assert_span_fg(row, "steer", palette.suffix);
         assert_span_bg(row, "alpha", palette.selected_bg);
         assert_span_fg(&lines[2], "╰", palette.border);
+        let unfocused = render_list(&[steer], 40, false, 0, 0, None, palette);
+        let hint = unfocused
+            .last()
+            .expect("bottom border")
+            .spans
+            .iter()
+            .find(|span| span.content.contains('↑'))
+            .expect("hint span");
+        assert_eq!(hint.style.fg, Some(rgb(palette.hint)));
+        assert!(!hint.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
