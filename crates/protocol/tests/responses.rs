@@ -125,6 +125,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
@@ -174,6 +175,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         model: "model-b".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "model-b"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
@@ -203,6 +205,7 @@ fn empty_id_only_reasoning_is_skipped() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();

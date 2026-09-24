@@ -131,14 +131,16 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
     for item in items {
         match item {
             ConversationItem::System(i) => bytes += i.content.len(),
-            ConversationItem::User(i) => bytes += i.content.len() + i.images.len() * 1_200,
+            ConversationItem::User(i) => bytes += i.content.len() + i.images.len() * 24_000,
             ConversationItem::Assistant(i) => {
                 bytes += i.content.len();
                 for call in &i.tool_calls {
                     bytes += call.name.len() + call.arguments.len();
                 }
             }
-            ConversationItem::ToolResult(i) => bytes += i.content.len(),
+            ConversationItem::ToolResult(i) => {
+                bytes += i.content.len() + i.images.len() * 24_000;
+            }
             ConversationItem::SystemReminder(i) => bytes += i.content.len(),
             ConversationItem::Reasoning(i) => {
                 if let Some(raw) = &i.raw {
@@ -245,6 +247,8 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
+    use protocol::ImageRef;
+
     use super::*;
 
     #[test]
@@ -471,6 +475,33 @@ mod tests {
         let encoded = serde_json::to_string(&meta).unwrap();
         assert!(encoded.contains("\"schema_version\":2"));
         assert!(!encoded.contains("\"schema_version\":0"));
+    }
+
+    #[test]
+    fn user_and_tool_result_images_add_6000_tokens_each() {
+        let text_only = vec![
+            ConversationItem::user("hi"),
+            ConversationItem::tool_result("call", "out"),
+        ];
+        let mut with_images = text_only.clone();
+        match &mut with_images[0] {
+            ConversationItem::User(user) => {
+                user.images
+                    .push(ImageRef::remote("https://example.com/u.png").unwrap());
+            }
+            other => panic!("{other:?}"),
+        }
+        match &mut with_images[1] {
+            ConversationItem::ToolResult(tool) => {
+                tool.images.push(ImageRef::path("/tmp/t.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let delta = estimate_items_tokens(&with_images) - estimate_items_tokens(&text_only);
+        assert_eq!(delta, 2 * 6_000);
+        let tail_delta =
+            estimate_items_tokens(&with_images[1..]) - estimate_items_tokens(&text_only[1..]);
+        assert_eq!(tail_delta, 6_000);
     }
 
     #[test]

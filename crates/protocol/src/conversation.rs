@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -318,6 +319,9 @@ pub struct ConversationRequest {
     /// Live turns keep Auto (omitted on the wire). Compact sets None with tools attached.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub tool_choice: ToolChoice,
+    /// Directory of on-disk image bytes for this session. Not part of the provider body.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub image_root: Option<PathBuf>,
 }
 
 impl ConversationRequest {
@@ -337,6 +341,7 @@ impl ConversationRequest {
             provider_scope,
             prompt_cache_key: None,
             tool_choice: ToolChoice::Auto,
+            image_root: None,
         }
     }
 

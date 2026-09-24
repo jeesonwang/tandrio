@@ -206,6 +206,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -237,6 +238,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -264,6 +266,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -290,6 +293,7 @@ fn text_only_reasoning_is_skipped() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -326,6 +330,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -371,6 +376,7 @@ fn user_images_encode_as_content_parts() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();

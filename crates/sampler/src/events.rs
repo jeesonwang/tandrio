@@ -63,6 +63,8 @@ pub enum SamplingError {
     ContextWindowExceeded,
     #[error("transport: {message}")]
     Transport { message: String },
+    #[error("{message}")]
+    Image { message: String },
     #[error("cancelled")]
     Cancelled,
     #[error("lagged")]

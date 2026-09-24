@@ -354,16 +354,20 @@ fn encode_body(
     max_completion_tokens: u32,
     include_stream_options: bool,
 ) -> Result<serde_json::Value, SamplingError> {
+    let prepared = crate::image_prepare::prepare_images(request)
+        .map_err(|message| SamplingError::Image { message })?;
     match backend {
         ApiBackend::ChatCompletions => encode_chat_completions_with_options(
-            request,
+            &prepared,
             Some(max_completion_tokens),
             include_stream_options,
         ),
         ApiBackend::Responses => {
-            encode_responses_with_options(request, Some(max_completion_tokens))
+            encode_responses_with_options(&prepared, Some(max_completion_tokens))
         }
-        ApiBackend::Messages => encode_messages_with_options(request, Some(max_completion_tokens)),
+        ApiBackend::Messages => {
+            encode_messages_with_options(&prepared, Some(max_completion_tokens))
+        }
     }
     .map_err(SamplingError::from)
 }

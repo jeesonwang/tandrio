@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod events;
 mod handle;
+mod image_prepare;
 mod models;
 mod provider_error;
 mod retry;

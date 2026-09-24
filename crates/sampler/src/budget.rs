@@ -64,7 +64,7 @@ struct TokenEstimateBuilder {
     conservative_tokens: u64,
 }
 
-const IMAGE_ESTIMATE_CHARS: usize = 1_200;
+const IMAGE_ESTIMATE_CHARS: usize = 24_000;
 
 impl TokenEstimateBuilder {
     fn add_item(&mut self, item: &ConversationItem) {
@@ -83,7 +83,12 @@ impl TokenEstimateBuilder {
                     self.add_text(&call.arguments);
                 }
             }
-            ConversationItem::ToolResult(item) => self.add_text(&item.content),
+            ConversationItem::ToolResult(item) => {
+                self.add_text(&item.content);
+                for _ in &item.images {
+                    self.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
+                }
+            }
             ConversationItem::SystemReminder(item) => self.add_text(&item.content),
             ConversationItem::Reasoning(item) => {
                 if let Some(raw) = &item.raw {
@@ -185,6 +190,39 @@ mod tests {
             effective_max_completion_tokens(estimate_request_token_budget(&request), 4_096, 8_192),
             1
         );
+    }
+
+    #[test]
+    fn user_and_tool_result_images_increase_the_sampler_budget() {
+        let text_only = ConversationRequest::new(
+            protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "test-model",
+            ),
+            vec![
+                ConversationItem::user("hi"),
+                ConversationItem::tool_result("call", "out"),
+            ],
+            vec![],
+        );
+        let mut with_images = text_only.clone();
+        match &mut with_images.items[0] {
+            ConversationItem::User(user) => {
+                user.images
+                    .push(protocol::ImageRef::remote("https://example.com/u.png").unwrap());
+            }
+            other => panic!("{other:?}"),
+        }
+        match &mut with_images.items[1] {
+            ConversationItem::ToolResult(tool) => {
+                tool.images.push(protocol::ImageRef::path("/tmp/t.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let delta = estimate_request_token_budget(&with_images).input_tokens()
+            - estimate_request_token_budget(&text_only).input_tokens();
+        assert_eq!(delta, 2 * 6_000);
     }
 
     #[test]

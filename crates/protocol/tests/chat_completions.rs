@@ -201,6 +201,7 @@ fn opaque_items_are_skipped_entirely() {
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_chat_completions(&req).unwrap();
@@ -228,6 +229,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_chat_completions(&req).unwrap();
