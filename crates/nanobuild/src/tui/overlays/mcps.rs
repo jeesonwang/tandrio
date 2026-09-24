@@ -31,7 +31,7 @@ const MCPS_MODAL_SHORTCUTS: &[&str] = &[
     "Enter tools",
     "PgUp/PgDn details",
     "r reconnect",
-    "←/→ fold",
+    "←/→ expand",
     "Esc close",
 ];
 
@@ -313,30 +313,42 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
                 if let Some(id) =
                     selected_row(&old, modal_list).map(|row| row.group_id().to_string())
                 {
                     set_fold(modal_list, &id, true);
                     fold_changed = true;
                 }
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
+            } else if let Some(name) = selected_server(state, modal_list) {
+                if state.expanded.remove(&name) {
+                    fold_changed = true;
+                }
             }
             None
         }
         KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
                 if let Some(id) =
                     selected_row(&old, modal_list).map(|row| row.group_id().to_string())
                 {
                     set_fold(modal_list, &id, false);
                     fold_changed = true;
                 }
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
+            } else if let Some(name) = selected_server(state, modal_list) {
+                if state.expanded.insert(name) {
+                    fold_changed = true;
+                }
             }
             None
         }

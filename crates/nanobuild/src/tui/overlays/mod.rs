@@ -592,6 +592,12 @@ impl OverlayHost {
             consumed
         } else if let Some(state) = self.mcps.as_ref() {
             mcps::scroll_details(state, &mut self.modal_list, delta, ctx)
+        } else if let Some(state) = self.help.as_ref() {
+            help::scroll_details(state, &mut self.modal_list, delta, ctx)
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::scroll_details(&snapshot, &mut self.modal_list, delta, ctx)
+        } else if let Some(state) = self.skills.as_ref() {
+            skills::scroll_details(state, &mut self.modal_list, delta, ctx)
         } else {
             false
         }
@@ -604,10 +610,17 @@ impl OverlayHost {
     }
 
     pub fn details_view_rows(&self, width: u16, height: u16) -> usize {
+        let search = self.modal_list.search_active;
         if let Some(state) = self.resume.as_ref() {
-            resume::list_view_rows(width, height, state, self.modal_list.search_active)
+            resume::list_view_rows(width, height, state, search)
+        } else if self.help.is_some() {
+            help::list_view_rows(width, height, search)
+        } else if self.settings.is_some() {
+            settings::list_view_rows(width, height, search)
+        } else if self.skills.is_some() {
+            skills::list_view_rows(width, height, search)
         } else {
-            mcps::list_view_rows(width, height, self.modal_list.search_active)
+            mcps::list_view_rows(width, height, search)
         }
     }
 

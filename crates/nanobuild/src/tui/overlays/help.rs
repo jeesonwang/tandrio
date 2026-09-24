@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
@@ -11,18 +11,20 @@ use super::{
 };
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
-    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
-    push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
-    sync_selection, toggle_fold, visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+    backspace_query, detail_body_skip, detail_hides_title, dismiss_search, ensure_heights_visible,
+    move_selection, push_query_char, push_query_paste, retain_selection, scroll_expanded_detail,
+    selected_row, set_fold, step_search_or_list, sync_selection, toggle_fold, visible_rows,
+    ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
     ModalListRightAlign, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
+use crate::tui::wrap::wrap_display;
 use crate::tui::{help_modal_sections, HelpRow, DIM};
 use crate::ui::InputEvent;
 
-const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ fold", "Esc close"];
+const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Esc close"];
 
 pub struct HelpState {
     pub session_id: String,
@@ -43,6 +45,7 @@ pub(crate) fn handle_key(
     if overlay_blocks_modified_char(&key) {
         return None;
     }
+    modal_list.detail_scroll = 0;
     let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(&state.session_id);
     let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
     let old = visible_rows(&groups, modal_list);
@@ -53,48 +56,68 @@ pub(crate) fn handle_key(
     match key.code {
         KeyCode::Up => {
             if step_search_or_list(modal_list, &old, -1) {
-                ensure_visible(modal_list, old.len(), list_view_rows);
+                pin_help(
+                    modal_list, &old, &keyboard, &commands, ctx.width, ctx.height,
+                );
             }
         }
         KeyCode::Down => {
             if step_search_or_list(modal_list, &old, 1) {
-                ensure_visible(modal_list, old.len(), list_view_rows);
+                pin_help(
+                    modal_list, &old, &keyboard, &commands, ctx.width, ctx.height,
+                );
             }
         }
         KeyCode::PageUp => {
             modal_list.search_active = false;
             move_selection(modal_list, &old, -(list_view_rows.max(1) as i32));
-            ensure_visible(modal_list, old.len(), list_view_rows);
+            pin_help(
+                modal_list, &old, &keyboard, &commands, ctx.width, ctx.height,
+            );
         }
         KeyCode::PageDown => {
             modal_list.search_active = false;
             move_selection(modal_list, &old, list_view_rows.max(1) as i32);
-            ensure_visible(modal_list, old.len(), list_view_rows);
+            pin_help(
+                modal_list, &old, &keyboard, &commands, ctx.width, ctx.height,
+            );
         }
         KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
                 if let Some(id) =
                     selected_row(&old, modal_list).map(|row| row.group_id().to_string())
                 {
                     set_fold(modal_list, &id, true);
                     fold_changed = true;
                 }
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
+            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                if modal_list.expanded.remove(&id) {
+                    fold_changed = true;
+                }
             }
         }
         KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
                 if let Some(id) =
                     selected_row(&old, modal_list).map(|row| row.group_id().to_string())
                 {
                     set_fold(modal_list, &id, false);
                     fold_changed = true;
                 }
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
+            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                if modal_list.expanded.insert(id) {
+                    fold_changed = true;
+                }
             }
         }
         KeyCode::Enter => {
@@ -130,7 +153,9 @@ pub(crate) fn handle_key(
     if query_changed || fold_changed {
         let new = visible_rows(&groups, modal_list);
         retain_selection(modal_list, &old, &new);
-        ensure_visible(modal_list, new.len(), list_view_rows);
+        pin_help(
+            modal_list, &new, &keyboard, &commands, ctx.width, ctx.height,
+        );
     }
     None
 }
@@ -145,9 +170,10 @@ pub(crate) fn move_help_selection(
     let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
     let rows = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &rows);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
     if step_search_or_list(modal_list, &rows, delta) {
-        ensure_visible(modal_list, rows.len(), list_view_rows);
+        pin_help(
+            modal_list, &rows, &keyboard, &commands, ctx.width, ctx.height,
+        );
     }
 }
 
@@ -163,11 +189,12 @@ pub(crate) fn push_help_query_chars(
     push_query_paste(modal_list, chars);
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
-    ensure_visible(modal_list, new.len(), list_view_rows);
+    pin_help(
+        modal_list, &new, &keyboard, &commands, ctx.width, ctx.height,
+    );
 }
 
-fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
+fn list_metrics(width: u16, height: u16, search_active: bool) -> (usize, usize) {
     let (_, content, _) = modal_regions(
         Rect::new(0, 0, width, height),
         &ModalSizing::large(),
@@ -177,10 +204,178 @@ fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
             HELP_MODAL_SHORTCUTS
         },
     );
-    let extra = if content.height >= 5 { 1 } else { 0 };
+    let extra = u16::from(content.height >= 5);
     modal_search_stack(content, extra)
-        .map(|(_, _, list)| list.height as usize)
-        .unwrap_or(1)
+        .map(|(_, _, list)| (list.width as usize, list.height as usize))
+        .unwrap_or((1, 1))
+}
+
+pub(crate) fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
+    list_metrics(width, height, search_active).1
+}
+
+fn selected_leaf_id(rows: &[VisibleRow], list: &ModalListState) -> Option<String> {
+    match selected_row(rows, list) {
+        Some(VisibleRow::Leaf { item_id, .. }) => Some(item_id.clone()),
+        _ => None,
+    }
+}
+
+fn help_detail<'a>(
+    keyboard: &'a [HelpRow],
+    commands: &'a [HelpRow],
+    group_id: &str,
+    item_id: &str,
+) -> &'a str {
+    let src = if group_id == "commands" {
+        commands
+    } else {
+        keyboard
+    };
+    src.iter()
+        .find(|item| item.label == item_id)
+        .map(|item| item.detail.as_str())
+        .unwrap_or("")
+}
+
+fn detail_lines(text: &str, inner_w: usize) -> Vec<String> {
+    if inner_w == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let indent = 4.min(inner_w.saturating_sub(1));
+    let wrap_w = inner_w.saturating_sub(indent).max(1);
+    wrap_display(text, wrap_w)
+        .into_iter()
+        .map(|line| format!("{:indent$}{line}", "", indent = indent))
+        .collect()
+}
+
+fn row_detail_lines(
+    list: &ModalListState,
+    row: &VisibleRow,
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    inner_w: usize,
+) -> Vec<String> {
+    let VisibleRow::Leaf { item_id, group_id } = row else {
+        return Vec::new();
+    };
+    if !list.expanded.contains(item_id) {
+        return Vec::new();
+    }
+    detail_lines(help_detail(keyboard, commands, group_id, item_id), inner_w)
+}
+
+fn row_visual_height(
+    list: &ModalListState,
+    row: &VisibleRow,
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    inner_w: usize,
+) -> usize {
+    1 + row_detail_lines(list, row, keyboard, commands, inner_w).len()
+}
+
+fn visual_offset(
+    rows: &[VisibleRow],
+    list: &ModalListState,
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    inner_w: usize,
+    from: usize,
+    index: usize,
+) -> usize {
+    let end = index.min(rows.len());
+    if end <= from {
+        return 0;
+    }
+    rows[from..end]
+        .iter()
+        .map(|row| row_visual_height(list, row, keyboard, commands, inner_w))
+        .sum()
+}
+
+fn visual_len(
+    rows: &[VisibleRow],
+    list: &ModalListState,
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    inner_w: usize,
+) -> usize {
+    visual_offset(rows, list, keyboard, commands, inner_w, 0, rows.len())
+}
+
+fn content_width(
+    list_w: usize,
+    rows: &[VisibleRow],
+    list: &ModalListState,
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    view_rows: usize,
+) -> usize {
+    if list_w == 0 {
+        return 0;
+    }
+    if visual_len(rows, list, keyboard, commands, list_w) > view_rows && list_w > 1 {
+        list_w - 1
+    } else {
+        list_w
+    }
+}
+
+fn ensure_help_visible(
+    state: &mut ModalListState,
+    rows: &[VisibleRow],
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    inner_w: usize,
+    view_rows: usize,
+) {
+    let heights: Vec<usize> = rows
+        .iter()
+        .map(|row| row_visual_height(state, row, keyboard, commands, inner_w))
+        .collect();
+    ensure_heights_visible(state, &heights, view_rows);
+}
+
+pub(crate) fn scroll_details(
+    state: &HelpState,
+    modal_list: &mut ModalListState,
+    delta: i32,
+    ctx: OverlayCtx<'_>,
+) -> bool {
+    if modal_list.search_active {
+        return false;
+    }
+    let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(&state.session_id);
+    let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+    let rows = visible_rows(&groups, modal_list);
+    let (list_w, view_rows) = list_metrics(ctx.width, ctx.height, false);
+    let inner_w = content_width(list_w, &rows, modal_list, &keyboard, &commands, view_rows);
+    let extra = selected_row(&rows, modal_list)
+        .map(|row| row_detail_lines(modal_list, row, &keyboard, &commands, inner_w).len())
+        .unwrap_or(0);
+    scroll_expanded_detail(&mut modal_list.detail_scroll, extra, view_rows, delta)
+}
+
+fn pin_help(
+    modal_list: &mut ModalListState,
+    rows: &[VisibleRow],
+    keyboard: &[HelpRow],
+    commands: &[HelpRow],
+    term_w: u16,
+    term_h: u16,
+) {
+    let (list_w, view_rows) = list_metrics(term_w, term_h, modal_list.search_active);
+    let inner_w = content_width(list_w, rows, modal_list, keyboard, commands, view_rows);
+    ensure_help_visible(modal_list, rows, keyboard, commands, inner_w, view_rows);
+}
+
+fn paint_detail_line(text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default().fg(rgb(DIM)),
+    ))
 }
 
 fn help_row_search_text(row: &HelpRow) -> String {
@@ -279,13 +474,22 @@ pub(crate) fn render(
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
-    ensure_visible(list, rows.len(), view_rows);
-    let thumb = scrollbar_thumb(list.scroll, rows.len(), view_rows);
-    let inner_w = if thumb.is_some() {
-        list_area.width.saturating_sub(1) as usize
-    } else {
-        list_area.width as usize
-    };
+    let list_w = list_area.width as usize;
+    let inner_w = content_width(list_w, &rows, list, &keyboard, &commands, view_rows);
+    ensure_help_visible(list, &rows, &keyboard, &commands, inner_w, view_rows);
+    let extra = selected_row(&rows, list)
+        .map(|row| row_detail_lines(list, row, &keyboard, &commands, inner_w).len())
+        .unwrap_or(0);
+    list.detail_scroll = list
+        .detail_scroll
+        .min((1 + extra).saturating_sub(view_rows.max(1)));
+    let visual_n = visual_len(&rows, list, &keyboard, &commands, inner_w);
+    let thumb = scrollbar_thumb(
+        visual_offset(&rows, list, &keyboard, &commands, inner_w, 0, list.scroll)
+            + list.detail_scroll,
+        visual_n,
+        view_rows,
+    );
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
@@ -294,55 +498,146 @@ pub(crate) fn render(
         return;
     }
     let start = list.scroll.min(rows.len().saturating_sub(1));
-    let end = start.saturating_add(view_rows).min(rows.len());
-    for (offset, row) in rows[start..end].iter().enumerate() {
-        let selected = !list.search_active && start + offset == list.selected;
-        let line = match row {
-            VisibleRow::Header {
-                group_id,
-                count,
-                collapsed,
-            } => {
-                let label = if group_id == "keyboard" {
-                    "Keyboard"
-                } else {
-                    "Commands"
-                };
-                paint_modal_header(&format!("{label} ({count})"), *collapsed, selected, inner_w)
+    let mut visual = 0usize;
+    let mut idx = start;
+    while idx < rows.len() && visual < view_rows {
+        let row = &rows[idx];
+        let selected = !list.search_active && idx == list.selected;
+        let hide_title = detail_hides_title(selected, view_rows, list.detail_scroll);
+        if !hide_title {
+            let line = match row {
+                VisibleRow::Header {
+                    group_id,
+                    count,
+                    collapsed,
+                } => {
+                    let label = if group_id == "keyboard" {
+                        "Keyboard"
+                    } else {
+                        "Commands"
+                    };
+                    paint_modal_header(&format!("{label} ({count})"), *collapsed, selected, inner_w)
+                }
+                VisibleRow::Leaf { item_id, group_id } => {
+                    let detail = help_detail(&keyboard, &commands, group_id, item_id);
+                    let expanded = list.expanded.contains(item_id);
+                    paint_modal_leaf(
+                        item_id,
+                        detail,
+                        selected,
+                        inner_w,
+                        expanded.then_some(false),
+                        ModalListRightAlign::Trailing,
+                        None,
+                        false,
+                    )
+                }
+            };
+            let row_rect = Rect {
+                x: list_area.x,
+                y: list_area.y.saturating_add(visual as u16),
+                width: list_area.width,
+                height: 1,
+            };
+            hits.push(modal_hit(idx, row_rect, row));
+            frame.render_widget(Paragraph::new(line), row_rect);
+            visual = visual.saturating_add(1);
+        }
+        let skip = detail_body_skip(selected, view_rows, list.detail_scroll);
+        for text in row_detail_lines(list, row, &keyboard, &commands, inner_w)
+            .into_iter()
+            .skip(skip)
+        {
+            if visual >= view_rows {
+                break;
             }
-            VisibleRow::Leaf { item_id, group_id } => {
-                let src = if group_id == "commands" {
-                    commands.as_slice()
-                } else {
-                    keyboard.as_slice()
-                };
-                let (label, detail) = src
-                    .iter()
-                    .find(|item| item.label == *item_id)
-                    .map(|item| (item.label.as_str(), item.detail.as_str()))
-                    .unwrap_or((item_id.as_str(), ""));
-                paint_modal_leaf(
-                    label,
-                    detail,
-                    selected,
-                    inner_w,
-                    None,
-                    ModalListRightAlign::Trailing,
-                    None,
-                    false,
-                )
-            }
-        };
-        let row_rect = Rect {
-            x: list_area.x,
-            y: list_area.y.saturating_add(offset as u16),
-            width: list_area.width,
-            height: 1,
-        };
-        hits.push(modal_hit(start + offset, row_rect, row));
-        frame.render_widget(Paragraph::new(line), row_rect);
+            let detail_rect = Rect {
+                x: list_area.x,
+                y: list_area.y.saturating_add(visual as u16),
+                width: list_area.width,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(paint_detail_line(&text)), detail_rect);
+            visual = visual.saturating_add(1);
+        }
+        idx = idx.saturating_add(1);
     }
     if let Some(thumb) = thumb {
         paint_overlay_scrollbar(frame, list_area, thumb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctx() -> OverlayCtx<'static> {
+        OverlayCtx {
+            width: 100,
+            height: 40,
+            page_step: 10,
+            queued: &[],
+            cwd: Path::new("."),
+        }
+    }
+
+    #[test]
+    fn help_right_expands_esc_and_left_collapses_it() {
+        let mut state = HelpState {
+            session_id: "sess".into(),
+        };
+        let mut list = ModalListState::new();
+        let mut chrome = ModalWindowState::new();
+        assert!(handle_key(
+            &mut state,
+            key(KeyCode::Right),
+            ctx(),
+            &mut list,
+            &mut chrome
+        )
+        .is_none());
+        assert!(list.expanded.contains("Esc"), "{:?}", list.expanded);
+        handle_key(
+            &mut state,
+            key(KeyCode::Left),
+            ctx(),
+            &mut list,
+            &mut chrome,
+        );
+        assert!(!list.expanded.contains("Esc"));
+    }
+
+    #[test]
+    fn help_header_arrows_still_fold_the_group() {
+        let mut state = HelpState {
+            session_id: "sess".into(),
+        };
+        let mut list = ModalListState::new();
+        let mut chrome = ModalWindowState::new();
+        handle_key(&mut state, key(KeyCode::Up), ctx(), &mut list, &mut chrome);
+        handle_key(
+            &mut state,
+            key(KeyCode::Left),
+            ctx(),
+            &mut list,
+            &mut chrome,
+        );
+        assert!(list.collapsed.contains("keyboard"));
+        handle_key(
+            &mut state,
+            key(KeyCode::Right),
+            ctx(),
+            &mut list,
+            &mut chrome,
+        );
+        assert!(!list.collapsed.contains("keyboard"));
     }
 }

@@ -8424,6 +8424,29 @@ mod tests {
     }
 
     #[test]
+    fn settings_right_expands_the_focused_row() {
+        let mut v = TuiView::headless_for_test(100, 40);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        let _ = v.draw();
+        for _ in 0..3 {
+            assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "Does not change this session"),
+            "right arrow must expand the focused setting\n{}",
+            v.test_backend()
+        );
+        assert!(!popup_has(&v, "This session only"));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let _ = v.draw();
+        assert!(!popup_has(&v, "Does not change this session"));
+    }
+
+    #[test]
     fn settings_tui_enter_cycles_and_does_not_submit() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.set_input("draft");
@@ -15156,6 +15179,34 @@ Untracked files:
     }
 
     #[test]
+    fn help_right_expands_the_focused_shortcut() {
+        let mut v = TuiView::headless_for_test(100, 40);
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "sess-1".into(),
+            })),
+            OverlayAck::Hosted
+        );
+        let _ = v.draw();
+        assert!(
+            !popup_has(&v, "arms rewind"),
+            "collapsed help keeps the tail hidden\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "arms rewind"),
+            "right arrow must expand the focused shortcut\n{}",
+            v.test_backend()
+        );
+        assert!(v.overlays.modal_list.expanded.contains("Esc"));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let _ = v.draw();
+        assert!(!popup_has(&v, "arms rewind"));
+    }
+
+    #[test]
     fn help_modal_plain_leaves_use_caret_slot() {
         let mut v = TuiView::headless_for_test(80, 24);
         assert_eq!(
@@ -15522,6 +15573,39 @@ Untracked files:
     }
 
     #[test]
+    fn mcps_right_expands_tools_and_left_collapses_them() {
+        let mut v = TuiView::headless_for_test(80, 36);
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+                servers: vec![McpsOverlayRow {
+                    name: "docs".into(),
+                    status: McpServerStatus::Ready,
+                    tool_count: 1,
+                    last_error: None,
+                    tools: vec!["echo".into()],
+                }]
+            })),
+            OverlayAck::Hosted
+        );
+        let _ = v.draw();
+        assert!(
+            !popup_has(&v, "echo"),
+            "tools stay hidden until expand\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "echo"),
+            "right arrow must expand the focused server\n{}",
+            v.test_backend()
+        );
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let _ = v.draw();
+        assert!(!popup_has(&v, "echo"));
+    }
+
+    #[test]
     fn mcps_overlay_lists_servers_and_reconnects_selected() {
         let mut v = TuiView::headless_for_test(80, 36);
         assert_eq!(
@@ -15684,6 +15768,74 @@ Untracked files:
 
     fn overlay_item(skill: SkillInfo, group: SkillModalGroup) -> SkillsOverlayItem {
         SkillsOverlayItem::Skill { skill, group }
+    }
+
+    #[test]
+    fn skills_expanded_description_scrolls_to_the_tail() {
+        let mut skill = overlay_skill(true, true);
+        skill.description = format!("{} unique-skill-tail.", "detail ".repeat(80));
+        let mut v = TuiView::headless_for_test(36, 14);
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+                items: vec![overlay_item(skill, SkillModalGroup::Project)]
+            })),
+            OverlayAck::Hosted
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        v.draw().unwrap();
+        assert!(
+            !popup_has(&v, "unique-skill-tail"),
+            "the tail starts below the viewport\n{}",
+            v.test_backend()
+        );
+        for _ in 0..40 {
+            v.handle_wheel(1);
+            v.draw().unwrap();
+        }
+        assert!(
+            popup_has(&v, "unique-skill-tail"),
+            "wheel must reach the rest of the description\n{}",
+            v.test_backend()
+        );
+        assert!(v.overlays.modal_list.detail_scroll > 0);
+        for _ in 0..40 {
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+            v.draw().unwrap();
+        }
+        assert_eq!(v.overlays.modal_list.detail_scroll, 0);
+        assert!(popup_has(&v, "review"));
+    }
+
+    #[test]
+    fn skills_right_expands_the_description() {
+        let mut skill = overlay_skill(true, true);
+        skill.description = format!(
+            "Review the diff. {} unique-skill-tail.",
+            "detail ".repeat(12)
+        );
+        let mut v = TuiView::headless_for_test(80, 30);
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+                items: vec![overlay_item(skill, SkillModalGroup::Project)]
+            })),
+            OverlayAck::Hosted
+        );
+        let _ = v.draw();
+        assert!(
+            !popup_has(&v, "unique-skill-tail"),
+            "collapsed skill keeps the description tail hidden\n{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let _ = v.draw();
+        assert!(
+            popup_has(&v, "unique-skill-tail"),
+            "right arrow must expand the focused skill\n{}",
+            v.test_backend()
+        );
+        v.handle_crossterm(key_code(KeyCode::Left));
+        let _ = v.draw();
+        assert!(!popup_has(&v, "unique-skill-tail"));
     }
 
     #[test]

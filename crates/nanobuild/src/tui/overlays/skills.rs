@@ -3,7 +3,7 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use skills::SkillInfo;
@@ -17,14 +17,16 @@ use crate::extensions_ui::{
 };
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
-    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
-    push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
-    sync_selection, toggle_fold, visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+    backspace_query, detail_body_skip, detail_hides_title, dismiss_search, ensure_heights_visible,
+    height_offset, move_selection, push_query_char, push_query_paste, retain_selection,
+    scroll_expanded_detail, selected_row, set_fold, step_search_or_list, sync_selection,
+    toggle_fold, visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
     ModalListBadge, ModalListRightAlign, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
+use crate::tui::wrap::wrap_display;
 use crate::tui::{ACCENT_ERROR, DIM};
 use crate::ui::{InputEvent, SkillsOverlayItem};
 
@@ -33,7 +35,7 @@ const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
     "Enter run",
     "space toggle",
     "r reload",
-    "←/→ fold",
+    "←/→ expand",
     "Esc close",
 ];
 
@@ -215,7 +217,7 @@ fn skills_diagnostic_columns(
     )
 }
 
-fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
+fn list_metrics(width: u16, height: u16, search_active: bool) -> (usize, usize) {
     let (_, content, _) = modal_regions(
         Rect::new(0, 0, width, height),
         &ModalSizing::large(),
@@ -226,8 +228,212 @@ fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
         },
     );
     modal_search_stack(content, 0)
-        .map(|(_, _, list)| list.height as usize)
-        .unwrap_or(1)
+        .map(|(_, _, list)| (list.width as usize, list.height as usize))
+        .unwrap_or((1, 1))
+}
+
+pub(crate) fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
+    list_metrics(width, height, search_active).1
+}
+
+fn selected_leaf_id(rows: &[VisibleRow], list: &ModalListState) -> Option<String> {
+    match selected_row(rows, list) {
+        Some(VisibleRow::Leaf { item_id, .. }) => Some(item_id.clone()),
+        _ => None,
+    }
+}
+
+fn item_detail(item: &SkillsOverlayItem) -> &str {
+    match item {
+        SkillsOverlayItem::Skill { skill, .. } => skill.description.trim(),
+        SkillsOverlayItem::Diagnostic(diagnostic) => diagnostic.message.trim(),
+    }
+}
+
+fn detail_lines(text: &str, inner_w: usize) -> Vec<String> {
+    if inner_w == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let indent = 4.min(inner_w.saturating_sub(1));
+    let wrap_w = inner_w.saturating_sub(indent).max(1);
+    wrap_display(text, wrap_w)
+        .into_iter()
+        .map(|line| format!("{:indent$}{line}", "", indent = indent))
+        .collect()
+}
+
+fn row_detail_lines(
+    overlay: &SkillsState,
+    list: &ModalListState,
+    row: &VisibleRow,
+    inner_w: usize,
+) -> Vec<String> {
+    let VisibleRow::Leaf { item_id, .. } = row else {
+        return Vec::new();
+    };
+    if !list.expanded.contains(item_id) {
+        return Vec::new();
+    }
+    let Some(item) = overlay
+        .items
+        .iter()
+        .find(|item| skills_overlay_item_key(item) == *item_id)
+    else {
+        return Vec::new();
+    };
+    detail_lines(item_detail(item), inner_w)
+}
+
+fn row_heights(
+    overlay: &SkillsState,
+    rows: &[VisibleRow],
+    list: &ModalListState,
+    inner_w: usize,
+) -> Vec<usize> {
+    rows.iter()
+        .map(|row| 1 + row_detail_lines(overlay, list, row, inner_w).len())
+        .collect()
+}
+
+fn layout_widths(
+    list_w: usize,
+    view_rows: usize,
+    overlay: &SkillsState,
+    rows: &[VisibleRow],
+    list: &ModalListState,
+) -> (usize, Vec<usize>) {
+    if list_w == 0 {
+        return (0, row_heights(overlay, rows, list, 0));
+    }
+    let full = row_heights(overlay, rows, list, list_w);
+    let total: usize = full.iter().sum();
+    if total > view_rows && list_w > 1 {
+        let inner = list_w - 1;
+        (inner, row_heights(overlay, rows, list, inner))
+    } else {
+        (list_w, full)
+    }
+}
+
+pub(crate) fn scroll_details(
+    overlay: &SkillsState,
+    modal_list: &mut ModalListState,
+    delta: i32,
+    ctx: OverlayCtx<'_>,
+) -> bool {
+    if modal_list.search_active {
+        return false;
+    }
+    let prep = prepare_skills_modal(overlay);
+    let groups = skills_modal_groups(&prep);
+    let rows = visible_rows(&groups, modal_list);
+    let (list_w, view_rows) = list_metrics(ctx.width, ctx.height, false);
+    let (inner_w, _) = layout_widths(list_w, view_rows, overlay, &rows, modal_list);
+    let extra = selected_row(&rows, modal_list)
+        .map(|row| row_detail_lines(overlay, modal_list, row, inner_w).len())
+        .unwrap_or(0);
+    scroll_expanded_detail(&mut modal_list.detail_scroll, extra, view_rows, delta)
+}
+
+fn pin_skills(
+    overlay: &SkillsState,
+    modal_list: &mut ModalListState,
+    rows: &[VisibleRow],
+    term_w: u16,
+    term_h: u16,
+) {
+    let (list_w, view_rows) = list_metrics(term_w, term_h, modal_list.search_active);
+    let (_, heights) = layout_widths(list_w, view_rows, overlay, rows, modal_list);
+    ensure_heights_visible(modal_list, &heights, view_rows);
+}
+
+fn paint_skill_line(
+    overlay: &SkillsState,
+    list: &ModalListState,
+    row: &VisibleRow,
+    selected: bool,
+    inner_w: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Line<'static> {
+    match row {
+        VisibleRow::Header {
+            group_id,
+            count,
+            collapsed,
+        } => {
+            let group = match group_id.as_str() {
+                "user" => SkillModalGroup::User,
+                "config" => SkillModalGroup::Config,
+                "diagnostics" => SkillModalGroup::Diagnostics,
+                _ => SkillModalGroup::Project,
+            };
+            paint_modal_header(
+                &skill_group_header(group, *count),
+                *collapsed,
+                selected,
+                inner_w,
+            )
+        }
+        VisibleRow::Leaf { item_id, .. } => overlay
+            .items
+            .iter()
+            .find(|item| skills_overlay_item_key(item) == *item_id)
+            .map(|item| match item {
+                SkillsOverlayItem::Skill { skill, .. } => {
+                    let (label, right) = skills_skill_columns(skill, cwd, home);
+                    let badge = skill_modal_badge(skill).map(|text| ModalListBadge {
+                        text,
+                        fg: ACCENT_ERROR,
+                    });
+                    let dim_label = badge.is_some() && !selected;
+                    let expanded = list.expanded.contains(item_id);
+                    paint_modal_leaf(
+                        &label,
+                        &right,
+                        selected,
+                        inner_w,
+                        expanded.then_some(false),
+                        ModalListRightAlign::FollowTitle,
+                        badge,
+                        dim_label,
+                    )
+                }
+                SkillsOverlayItem::Diagnostic(diagnostic) => {
+                    let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home);
+                    let expanded = list.expanded.contains(item_id);
+                    paint_modal_leaf(
+                        &label,
+                        &right,
+                        selected,
+                        inner_w,
+                        expanded.then_some(false),
+                        ModalListRightAlign::FollowTitle,
+                        None,
+                        false,
+                    )
+                }
+            })
+            .unwrap_or_else(|| {
+                paint_modal_leaf(
+                    item_id,
+                    "",
+                    selected,
+                    inner_w,
+                    None,
+                    ModalListRightAlign::Trailing,
+                    None,
+                    false,
+                )
+            }),
+    }
+}
+
+fn paint_detail_line(text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default().fg(rgb(DIM)),
+    ))
 }
 
 fn selected_skill(state: &SkillsState, modal_list: &ModalListState) -> Option<String> {
@@ -278,6 +484,7 @@ pub(crate) fn handle_key(
     if overlay_blocks_modified_char(&key) {
         return None;
     }
+    modal_list.detail_scroll = 0;
     let prep = prepare_skills_modal(state);
     let groups = skills_modal_groups(&prep);
     let old = visible_rows(&groups, modal_list);
@@ -288,53 +495,65 @@ pub(crate) fn handle_key(
     let event = match key.code {
         KeyCode::Up => {
             if step_search_or_list(modal_list, &old, -1) {
-                ensure_visible(modal_list, old.len(), list_view_rows);
+                pin_skills(state, modal_list, &old, ctx.width, ctx.height);
             }
             None
         }
         KeyCode::Down => {
             if step_search_or_list(modal_list, &old, 1) {
-                ensure_visible(modal_list, old.len(), list_view_rows);
+                pin_skills(state, modal_list, &old, ctx.width, ctx.height);
             }
             None
         }
         KeyCode::PageUp => {
             modal_list.search_active = false;
             move_selection(modal_list, &old, -(list_view_rows.max(1) as i32));
-            ensure_visible(modal_list, old.len(), list_view_rows);
+            pin_skills(state, modal_list, &old, ctx.width, ctx.height);
             None
         }
         KeyCode::PageDown => {
             modal_list.search_active = false;
             move_selection(modal_list, &old, list_view_rows.max(1) as i32);
-            ensure_visible(modal_list, old.len(), list_view_rows);
+            pin_skills(state, modal_list, &old, ctx.width, ctx.height);
             None
         }
         KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
                 if let Some(id) =
                     selected_row(&old, modal_list).map(|row| row.group_id().to_string())
                 {
                     set_fold(modal_list, &id, true);
                     fold_changed = true;
                 }
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
+            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                if modal_list.expanded.remove(&id) {
+                    fold_changed = true;
+                }
             }
             None
         }
         KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
                 if let Some(id) =
                     selected_row(&old, modal_list).map(|row| row.group_id().to_string())
                 {
                     set_fold(modal_list, &id, false);
                     fold_changed = true;
                 }
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
+            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                if modal_list.expanded.insert(id) {
+                    fold_changed = true;
+                }
             }
             None
         }
@@ -381,7 +600,7 @@ pub(crate) fn handle_key(
     if query_changed || fold_changed {
         let new = visible_rows(&groups, modal_list);
         retain_selection(modal_list, &old, &new);
-        ensure_visible(modal_list, new.len(), list_view_rows);
+        pin_skills(state, modal_list, &new, ctx.width, ctx.height);
     }
     event
 }
@@ -396,9 +615,8 @@ pub(crate) fn move_selection_by(
     let groups = skills_modal_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &rows);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
     if step_search_or_list(modal_list, &rows, delta) {
-        ensure_visible(modal_list, rows.len(), list_view_rows);
+        pin_skills(state, modal_list, &rows, ctx.width, ctx.height);
     }
 }
 
@@ -414,8 +632,7 @@ pub(crate) fn push_query_chars(
     push_query_paste(modal_list, chars);
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
-    ensure_visible(modal_list, new.len(), list_view_rows);
+    pin_skills(state, modal_list, &new, ctx.width, ctx.height);
 }
 
 pub(crate) fn refresh(
@@ -457,8 +674,7 @@ pub(crate) fn refresh(
     } else {
         retain_selection(modal_list, &old_rows, &new_rows);
     }
-    let list_view_rows = list_view_rows(width, height, modal_list.search_active);
-    ensure_visible(modal_list, new_rows.len(), list_view_rows);
+    pin_skills(overlay, modal_list, &new_rows, width, height);
 }
 
 pub(crate) fn render(
@@ -520,13 +736,21 @@ pub(crate) fn render(
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
-    ensure_visible(list, rows.len(), view_rows);
-    let thumb = scrollbar_thumb(list.scroll, rows.len(), view_rows);
-    let inner_w = if thumb.is_some() {
-        list_area.width.saturating_sub(1) as usize
-    } else {
-        list_area.width as usize
-    };
+    let (inner_w, heights) =
+        layout_widths(list_area.width as usize, view_rows, overlay, &rows, list);
+    ensure_heights_visible(list, &heights, view_rows);
+    let extra = selected_row(&rows, list)
+        .map(|row| row_detail_lines(overlay, list, row, inner_w).len())
+        .unwrap_or(0);
+    list.detail_scroll = list
+        .detail_scroll
+        .min((1 + extra).saturating_sub(view_rows.max(1)));
+    let visual_n: usize = heights.iter().sum();
+    let thumb = scrollbar_thumb(
+        height_offset(&heights, 0, list.scroll) + list.detail_scroll,
+        visual_n,
+        view_rows,
+    );
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
@@ -535,86 +759,42 @@ pub(crate) fn render(
         return;
     }
     let start = list.scroll.min(rows.len().saturating_sub(1));
-    let end = start.saturating_add(view_rows).min(rows.len());
-    for (offset, row) in rows[start..end].iter().enumerate() {
-        let selected = !list.search_active && start + offset == list.selected;
-        let line = match row {
-            VisibleRow::Header {
-                group_id,
-                count,
-                collapsed,
-            } => {
-                let group = match group_id.as_str() {
-                    "user" => SkillModalGroup::User,
-                    "config" => SkillModalGroup::Config,
-                    "diagnostics" => SkillModalGroup::Diagnostics,
-                    _ => SkillModalGroup::Project,
-                };
-                paint_modal_header(
-                    &skill_group_header(group, *count),
-                    *collapsed,
-                    selected,
-                    inner_w,
-                )
+    let mut visual = 0usize;
+    let mut idx = start;
+    while idx < rows.len() && visual < view_rows {
+        let row = &rows[idx];
+        let selected = !list.search_active && idx == list.selected;
+        let hide_title = detail_hides_title(selected, view_rows, list.detail_scroll);
+        if !hide_title {
+            let line = paint_skill_line(overlay, list, row, selected, inner_w, cwd, home);
+            let row_rect = Rect {
+                x: list_area.x,
+                y: list_area.y.saturating_add(visual as u16),
+                width: list_area.width,
+                height: 1,
+            };
+            hits.push(modal_hit(idx, row_rect, row));
+            frame.render_widget(Paragraph::new(line), row_rect);
+            visual = visual.saturating_add(1);
+        }
+        let skip = detail_body_skip(selected, view_rows, list.detail_scroll);
+        for text in row_detail_lines(overlay, list, row, inner_w)
+            .into_iter()
+            .skip(skip)
+        {
+            if visual >= view_rows {
+                break;
             }
-            VisibleRow::Leaf { item_id, .. } => overlay
-                .items
-                .iter()
-                .find(|item| skills_overlay_item_key(item) == *item_id)
-                .map(|item| match item {
-                    SkillsOverlayItem::Skill { skill, .. } => {
-                        let (label, right) = skills_skill_columns(skill, cwd, home);
-                        let badge = skill_modal_badge(skill).map(|text| ModalListBadge {
-                            text,
-                            fg: ACCENT_ERROR,
-                        });
-                        let dim_label = badge.is_some() && !selected;
-                        paint_modal_leaf(
-                            &label,
-                            &right,
-                            selected,
-                            inner_w,
-                            None,
-                            ModalListRightAlign::FollowTitle,
-                            badge,
-                            dim_label,
-                        )
-                    }
-                    SkillsOverlayItem::Diagnostic(diagnostic) => {
-                        let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home);
-                        paint_modal_leaf(
-                            &label,
-                            &right,
-                            selected,
-                            inner_w,
-                            None,
-                            ModalListRightAlign::FollowTitle,
-                            None,
-                            false,
-                        )
-                    }
-                })
-                .unwrap_or_else(|| {
-                    paint_modal_leaf(
-                        item_id,
-                        "",
-                        selected,
-                        inner_w,
-                        None,
-                        ModalListRightAlign::Trailing,
-                        None,
-                        false,
-                    )
-                }),
-        };
-        let row_rect = Rect {
-            x: list_area.x,
-            y: list_area.y.saturating_add(offset as u16),
-            width: list_area.width,
-            height: 1,
-        };
-        hits.push(modal_hit(start + offset, row_rect, row));
-        frame.render_widget(Paragraph::new(line), row_rect);
+            let detail_rect = Rect {
+                x: list_area.x,
+                y: list_area.y.saturating_add(visual as u16),
+                width: list_area.width,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(paint_detail_line(&text)), detail_rect);
+            visual = visual.saturating_add(1);
+        }
+        idx = idx.saturating_add(1);
     }
     if let Some(thumb) = thumb {
         paint_overlay_scrollbar(frame, list_area, thumb);

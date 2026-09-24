@@ -10,6 +10,8 @@ pub struct ModalListState {
     pub detail_scroll: usize,
     pub fresh: bool,
     pub search_active: bool,
+    /// Leaf ids with an inline detail open. Settings uses this; other modals leave it empty.
+    pub expanded: BTreeSet<String>,
 }
 
 impl ModalListState {
@@ -155,6 +157,78 @@ pub fn retain_selection(state: &mut ModalListState, old: &[VisibleRow], new: &[V
         }
     }
     state.selected = first_leaf_index(new).min(new.len() - 1);
+}
+
+pub fn height_offset(heights: &[usize], from: usize, index: usize) -> usize {
+    let end = index.min(heights.len());
+    if end <= from {
+        return 0;
+    }
+    heights[from..end].iter().sum()
+}
+
+/// Keep `selected` on screen when rows have uneven heights.
+pub fn ensure_heights_visible(state: &mut ModalListState, heights: &[usize], view_rows: usize) {
+    let n = heights.len();
+    if view_rows == 0 || n == 0 {
+        state.scroll = 0;
+        return;
+    }
+    let total: usize = heights.iter().sum();
+    if total <= view_rows {
+        state.scroll = 0;
+        return;
+    }
+    let selected = state.selected.min(n - 1);
+    if selected < state.scroll {
+        state.scroll = selected;
+    }
+    let needed = heights[selected].min(view_rows);
+    while state.scroll < selected {
+        let offset = height_offset(heights, state.scroll, selected);
+        if offset.saturating_add(needed) <= view_rows {
+            break;
+        }
+        state.scroll = state.scroll.saturating_add(1);
+    }
+    // Fill a short tail only while the selected row stays inside the viewport.
+    while state.scroll > 0 && height_offset(heights, state.scroll, n) < view_rows {
+        let next = state.scroll - 1;
+        let offset = height_offset(heights, next, selected);
+        if offset.saturating_add(needed) > view_rows {
+            break;
+        }
+        state.scroll = next;
+    }
+}
+
+/// How many expanded-body lines to skip. A one-row viewport also scrolls the title away.
+pub fn detail_body_skip(is_selected: bool, view_rows: usize, detail_scroll: usize) -> usize {
+    if !is_selected {
+        0
+    } else if view_rows <= 1 {
+        detail_scroll.saturating_sub(1)
+    } else {
+        detail_scroll
+    }
+}
+
+pub fn detail_hides_title(is_selected: bool, view_rows: usize, detail_scroll: usize) -> bool {
+    is_selected && view_rows <= 1 && detail_scroll > 0
+}
+
+/// Pan within an expanded row. Returns whether the body is taller than the viewport.
+pub fn scroll_expanded_detail(
+    detail_scroll: &mut usize,
+    extra_lines: usize,
+    view_rows: usize,
+    delta: i32,
+) -> bool {
+    let max = extra_lines.saturating_sub(view_rows.saturating_sub(1));
+    let old = (*detail_scroll).min(max);
+    let next = (old as i64 + i64::from(delta)).clamp(0, max as i64) as usize;
+    *detail_scroll = next;
+    max > 0
 }
 
 pub fn ensure_visible(state: &mut ModalListState, n_rows: usize, view_rows: usize) {
@@ -543,6 +617,23 @@ mod tests {
         assert!(
             !query_hits("cd", "code-review"),
             "gaps are not fuzzy-matched"
+        );
+    }
+
+    #[test]
+    fn ensure_heights_visible_does_not_backfill_the_selection_offscreen() {
+        let heights = [1, 4, 4, 1];
+        let mut state = ModalListState {
+            selected: 3,
+            fresh: false,
+            ..ModalListState::default()
+        };
+        ensure_heights_visible(&mut state, &heights, 6);
+        let offset = height_offset(&heights, state.scroll, 3);
+        assert!(
+            offset + heights[3] <= 6,
+            "selected row must stay in the viewport, scroll {} offset {offset}",
+            state.scroll
         );
     }
 

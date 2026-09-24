@@ -43,6 +43,17 @@ pub fn group_of(id: SettingId) -> &'static str {
     }
 }
 
+pub fn description(id: SettingId) -> &'static str {
+    match id {
+        SettingId::Permission => "This session only. Same cycle as Shift+Tab. Not saved.",
+        SettingId::FollowUp => "Where the next message goes while a turn is running.",
+        SettingId::StartupModel => "Saved for the next launch. Does not change this session.",
+        SettingId::Threshold => "Context percent that starts the next auto-compact.",
+        SettingId::RunEdit => "How new and restored Run and Edit cards start.",
+        SettingId::Theme => "oscura uses the dark palette. terminal uses the terminal background.",
+    }
+}
+
 pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
     let mut next = snapshot.clone();
     match id {
