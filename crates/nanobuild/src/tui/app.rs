@@ -10766,7 +10766,7 @@ mod tests {
     }
 
     #[test]
-    fn short_terminal_keeps_selected_queue_row_on_screen() {
+    fn short_terminal_shows_the_unscrolled_window() {
         let mut v = TuiView::headless_for_test(80, 12);
         let queued: Vec<_> = (0..9)
             .map(|i| queued_view(&format!("id-{i}"), &format!("queued-item-{i:02}")))
@@ -10779,9 +10779,11 @@ mod tests {
         v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
         let _ = v.draw();
         assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(8));
+        assert!(buffer_has(&v, "queued-item-00"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "queued-item-04"), "{}", v.test_backend());
         assert!(
-            buffer_has(&v, "queued-item-08"),
-            "selected last row must stay inside the allocated list slot\n{}",
+            !buffer_has(&v, "queued-item-08"),
+            "scroll stays at zero until a later reveal\n{}",
             v.test_backend()
         );
     }
