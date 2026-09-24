@@ -64,6 +64,8 @@ pub enum OverlayOpen {
     RewindPicker {
         points: Vec<RewindPick>,
     },
+    /// `/rewind` opens the picker. Tests still construct this to open the confirm card.
+    #[cfg_attr(not(test), allow(dead_code))]
     RewindConfirm {
         target: u64,
         preview: String,
