@@ -10766,7 +10766,7 @@ mod tests {
     }
 
     #[test]
-    fn short_terminal_shows_the_unscrolled_window() {
+    fn short_terminal_queue_window_stays_at_scroll_zero() {
         let mut v = TuiView::headless_for_test(80, 12);
         let queued: Vec<_> = (0..9)
             .map(|i| queued_view(&format!("id-{i}"), &format!("queued-item-{i:02}")))
