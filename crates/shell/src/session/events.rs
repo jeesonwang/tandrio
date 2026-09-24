@@ -78,6 +78,11 @@ pub enum SessionEvent {
         preview_truncated: bool,
         display: Option<ToolDisplayData>,
     },
+    TodosUpdated {
+        items: Vec<tools::TodoItem>,
+        prompt_text: String,
+        generation: u64,
+    },
     SkillInvocationUpdated {
         prompt_id: String,
         phase: Option<InvocationPhase>,

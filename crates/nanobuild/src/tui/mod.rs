@@ -20,6 +20,7 @@ mod test_support;
 mod text_element;
 mod text_selection;
 mod theme;
+pub mod todo_list;
 mod tool_display;
 mod tool_renderers;
 mod transcript;

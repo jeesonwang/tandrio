@@ -1568,13 +1568,18 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
 #[tokio::test]
 async fn complete_conservative_over_window_keeps_valid_text() {
     let text = "完".repeat(700);
+    // Pre-response occupancy is about 2715 and the post-response ledger is
+    // about 3100. Auto-compact is 85% of the window, and the post-response
+    // check uses the ledger, not the conservative CJK estimate (about 4000).
+    // 3000 crossed the auto line once `todo_write` joined the tool schemas.
+    // Stay under that conservative estimate so a valid completion is kept.
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
             completed_text(&text),
             completed_compact_summary("should-not-compact"),
             completed_text("resampled"),
         ],
-        3000,
+        3600,
     )
     .await;
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;

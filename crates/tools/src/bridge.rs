@@ -11,6 +11,7 @@ use skills::SkillCatalog;
 use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
 use crate::implementations::load_skill::LoadSkillTool;
+use crate::implementations::todo::{TodoItem, TodoState};
 use crate::registry::{
     RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
 };
@@ -56,6 +57,7 @@ pub struct ToolBridge {
     registry: RwLock<ToolSnapshot>,
     pub bash: Arc<BashRegistry>,
     pub tasks: Arc<TaskRegistry>,
+    pub todos: Arc<Mutex<TodoState>>,
     shell_state: Arc<Mutex<ShellState>>,
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
@@ -67,6 +69,7 @@ impl ToolBridge {
             registry: RwLock::new(ToolSnapshot::default()),
             bash: Arc::new(BashRegistry::new()),
             tasks: Arc::new(TaskRegistry::new()),
+            todos: Arc::new(Mutex::new(TodoState::default())),
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
@@ -144,6 +147,10 @@ impl ToolBridge {
         Arc::clone(&self.shell_state)
     }
 
+    pub fn todo_items(&self) -> Vec<TodoItem> {
+        self.todos.lock().expect("todos").items().to_vec()
+    }
+
     pub fn mvp() -> Self {
         let mut b = Self::new();
         b.register(crate::implementations::read_file::ReadFileTool);
@@ -163,6 +170,9 @@ impl ToolBridge {
             tasks: tasks.clone(),
         });
         b.register(crate::implementations::kill_task::KillTaskTool { tasks });
+        b.register(crate::implementations::todo::TodoWriteTool {
+            todos: b.todos.clone(),
+        });
         b
     }
 

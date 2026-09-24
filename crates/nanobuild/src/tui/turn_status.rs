@@ -179,7 +179,8 @@ impl TurnStatus {
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. }
-            | SessionEvent::Notice { .. } => {}
+            | SessionEvent::Notice { .. }
+            | SessionEvent::TodosUpdated { .. } => {}
         }
     }
 
@@ -502,6 +503,7 @@ fn writing_tool_label(name: Option<&str>) -> String {
         Some("bash" | "run_terminal_command" | "run_terminal_cmd") => {
             "Writing command…".to_string()
         }
+        Some("todo_write") => "Updating todos…".to_string(),
         Some(name) => format!("Preparing {}…", name.replace('_', " ")),
         None => "Preparing tool…".to_string(),
     }
@@ -1244,5 +1246,10 @@ mod tests {
             expected.chars().count(),
             "one span per visible label char: {labels:?}"
         );
+    }
+
+    #[test]
+    fn todo_write_arguments_say_updating_todos() {
+        assert_eq!(writing_tool_label(Some("todo_write")), "Updating todos…");
     }
 }

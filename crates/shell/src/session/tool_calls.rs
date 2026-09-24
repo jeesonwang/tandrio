@@ -66,6 +66,7 @@ struct ExecutedCall {
     preview_truncated: bool,
     display: Option<ToolDisplayData>,
     discovered: Vec<std::path::PathBuf>,
+    todo_list: Option<tools::TodoListSnapshot>,
 }
 
 impl ExecutedCall {
@@ -82,6 +83,7 @@ impl ExecutedCall {
             preview_truncated,
             display: None,
             discovered: Vec::new(),
+            todo_list: None,
         }
     }
 
@@ -118,7 +120,13 @@ impl ExecutedCall {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
-        let content = truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES);
+        // Head/tail truncation drops middle todo lines, so the model text and
+        // the pane snapshot would describe different lists.
+        let content = if name == "todo_write" {
+            result.prompt_text.clone()
+        } else {
+            truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES)
+        };
         let mut executed = Self {
             ok: result.ok,
             outcome: result.outcome,
@@ -128,6 +136,7 @@ impl ExecutedCall {
             preview_truncated,
             display: result.display,
             discovered: Vec::new(),
+            todo_list: result.todo_list,
         };
         if executed.display.is_none() {
             executed = executed.with_mcp_identity(origin, args, false);
@@ -344,7 +353,11 @@ pub async fn execute_tool_calls(
                 break;
             }
             Preflight::Run(prepared) => {
-                let mutating = !matches!(prepared.lock_key, MutationLockKey::None);
+                let ordered_todo = prepared.call.name == "todo_write";
+                // A todo write changes shared session state even though it does
+                // not need the file mutation lock. Once started, cancellation
+                // must retain its actual result instead of aborting the task.
+                let mutating = ordered_todo || !matches!(prepared.lock_key, MutationLockKey::None);
                 coord.slots[index].mutating = mutating;
                 let ctx_task = ctx.clone();
                 let cancel_task = cancel.clone();
@@ -363,6 +376,12 @@ pub async fn execute_tool_calls(
                         result: TaskOutcome::Finished(Box::new(executed)),
                     });
                 }));
+                if ordered_todo {
+                    // The model sees tool results in slot order. Finish each
+                    // todo write before starting a later call in this batch so
+                    // result order matches shared-list update order.
+                    coord.wait_for_slot(index).await;
+                }
             }
         }
     }
@@ -425,6 +444,17 @@ struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
+    async fn wait_for_slot(&mut self, index: usize) {
+        while !self.slots[index].finished {
+            let completion = self
+                .done_rx
+                .recv()
+                .await
+                .expect("tool completion channel is held by the coordinator");
+            self.apply_completion(completion);
+        }
+    }
+
     fn finish_once(&mut self, index: usize, executed: ExecutedCall) {
         let slot = &mut self.slots[index];
         if slot.finished {
@@ -435,6 +465,15 @@ impl Coordinator<'_> {
             executed.ok,
             executed.outcome == InvocationOutcome::Succeeded
         );
+        if slot.name == "todo_write" && executed.ok {
+            if let Some(snapshot) = &executed.todo_list {
+                let _ = self.ctx.events.send(SessionEvent::TodosUpdated {
+                    items: snapshot.items.clone(),
+                    prompt_text: executed.content.clone(),
+                    generation: snapshot.generation,
+                });
+            }
+        }
         let _ = self.ctx.events.send(SessionEvent::tool_finished(
             slot.id.clone(),
             slot.name.clone(),

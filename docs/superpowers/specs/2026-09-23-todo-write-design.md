@@ -129,10 +129,12 @@ footer
 
 | 状态 | 图标 | 样式 |
 | --- | --- | --- |
-| `pending` | □ | 图标和正文都是 `FG` |
-| `in_progress` | ▶ | 图标 `WRITING`，正文 `FG` 加粗 |
-| `completed` | ✓ | 图标 `TOOL_PATH`，正文 `DIM` |
-| `cancelled` | ✗ | 图标 `FAILED`，正文 `DIM` 加删除线 |
+| `pending` | □ | 图标和正文都是 `DIM` |
+| `in_progress` | ▶ | 图标和正文都是 `#63A8F8` 加粗 |
+| `completed` | ✔ | 图标和正文都是 `DIM` 加删除线 |
+| `cancelled` | ✗ | 图标和正文都是 `DIM` 加删除线 |
+
+颜色对齐 Codex 计划行：只有 `in_progress` 用前景色，蓝色是 `#63A8F8`。`cancelled` 仍保留，和完成行一样变暗加删除线，靠 `✗` 区分。
 
 全部完成或取消的条目仍留在列表里，直到一次成功调用把它们替换或合并掉。
 

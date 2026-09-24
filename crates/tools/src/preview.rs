@@ -78,6 +78,7 @@ pub fn history_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Optio
         "search_replace" => Some(path_argument_summary(cwd, args, "file_path")),
         "bash" => Some(bash_summary(args)),
         "get_task_output" | "kill_task" => Some(task_id_summary(args)),
+        "todo_write" => Some("todos".to_string()),
         _ => None,
     }
 }

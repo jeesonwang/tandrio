@@ -141,7 +141,7 @@ async fn no_skill_dir_keeps_eight_builtins_without_load_skill() {
         vec![completed("ok")],
     )
     .await;
-    assert_eq!(handle.tool_definitions().len(), 8);
+    assert_eq!(handle.tool_definitions().len(), 9);
     assert!(!has_load_skill(&handle));
     assert!(handle.skills_status().is_empty());
     handle.send(SessionCommand::Shutdown);
@@ -163,7 +163,7 @@ async fn model_invocable_skill_registers_load_skill() {
     )
     .await;
     assert!(has_load_skill(&handle), "{:?}", tool_names(&handle));
-    assert!(handle.tool_definitions().len() > 8);
+    assert!(handle.tool_definitions().len() > 9);
     let names: Vec<_> = handle
         .skills_status()
         .into_iter()
@@ -197,7 +197,7 @@ enabled = false
         vec![completed("ok")],
     )
     .await;
-    assert_eq!(handle.tool_definitions().len(), 8);
+    assert_eq!(handle.tool_definitions().len(), 9);
     assert!(!has_load_skill(&handle));
     assert!(handle.skills_status().is_empty());
     let submitted = handle.submit_skill("review".into(), String::new(), "/skill review".into());
@@ -231,7 +231,7 @@ async fn user_only_skill_does_not_register_load_skill() {
         vec![completed("ok")],
     )
     .await;
-    assert_eq!(handle.tool_definitions().len(), 8);
+    assert_eq!(handle.tool_definitions().len(), 9);
     assert!(!has_load_skill(&handle));
     let status = handle.skills_status();
     assert_eq!(status.len(), 1);
@@ -515,7 +515,7 @@ async fn reload_adds_and_removes_load_skill() {
         .expect("oneshot")
         .expect("reload ok");
     assert!(!has_load_skill(&handle));
-    assert_eq!(handle.tool_definitions().len(), 8);
+    assert_eq!(handle.tool_definitions().len(), 9);
     handle.send(SessionCommand::Shutdown);
 }
 

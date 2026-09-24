@@ -184,6 +184,9 @@ pub struct ToolRunResult {
     pub summary: String,
     pub display: Option<ToolDisplayData>,
     pub outcome: InvocationOutcome,
+    /// List captured under the same lock as `prompt_text`. Later calls must
+    /// not change this snapshot.
+    pub todo_list: Option<crate::implementations::todo::TodoListSnapshot>,
 }
 
 impl ToolRunResult {
@@ -198,7 +201,16 @@ impl ToolRunResult {
             } else {
                 InvocationOutcome::Failed
             },
+            todo_list: None,
         }
+    }
+
+    pub fn with_todo_list(
+        mut self,
+        snapshot: crate::implementations::todo::TodoListSnapshot,
+    ) -> Self {
+        self.todo_list = Some(snapshot);
+        self
     }
 
     pub fn from_outcome(
@@ -212,6 +224,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             outcome,
+            todo_list: None,
         }
     }
 

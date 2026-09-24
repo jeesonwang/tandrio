@@ -16,6 +16,7 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "get_task_output",
     "kill_task",
     "load_skill",
+    "todo_write",
 ];
 
 pub fn is_auto_allow(name: &str) -> bool {

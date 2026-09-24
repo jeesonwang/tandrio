@@ -593,6 +593,7 @@ pub(crate) fn apply_replaced_session_to_view(
     view.set_queue(queue);
     view.set_permission_ask(None);
     let _ = view.overlay(OverlayCommand::CloseAll);
+    view.clear_todos();
     view.replace_items(items);
     view.reset_usage();
     view.set_ui_operation(None);

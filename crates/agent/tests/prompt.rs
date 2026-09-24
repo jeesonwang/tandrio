@@ -32,6 +32,7 @@ fn builtin_tools_are_the_mvp_names() {
             "bash",
             "get_task_output",
             "kill_task",
+            "todo_write",
         ]
     );
 }
@@ -39,7 +40,7 @@ fn builtin_tools_are_the_mvp_names() {
 #[test]
 fn tool_descriptions_stay_small() {
     let bridge = ToolBridge::mvp();
-    assert_eq!(bridge.tool_definitions().len(), 8);
+    assert_eq!(bridge.tool_definitions().len(), 9);
     let joined: String = bridge
         .tool_definitions()
         .iter()
