@@ -3145,6 +3145,7 @@ impl TuiView {
         if self.input.buffer().trim().is_empty() && self.input.image_spans().is_empty() {
             let head = self.running_queue_head();
             let _ = self.input.take_submission();
+            self.note_composer_replaced();
             return head.map(InputEvent::QueueSendNow);
         }
         Some(InputEvent::SteerSubmit)
@@ -3183,13 +3184,19 @@ impl TuiView {
             KeyCode::Char('p' | 'P') if ctrl => self.input_move_vertical(-1),
             KeyCode::Char('n' | 'N') if ctrl => self.input_move_vertical(1),
             KeyCode::Char('Z') if ctrl || super_ => {
-                let _ = self.input.redo();
+                if self.input.redo() {
+                    self.note_composer_replaced();
+                }
             }
             KeyCode::Char('z') if (ctrl || super_) && mods.contains(KeyModifiers::SHIFT) => {
-                let _ = self.input.redo();
+                if self.input.redo() {
+                    self.note_composer_replaced();
+                }
             }
             KeyCode::Char('z') if ctrl || super_ => {
-                let _ = self.input.undo();
+                if self.input.undo() {
+                    self.note_composer_replaced();
+                }
             }
             _ => return false,
         }
@@ -3203,8 +3210,8 @@ impl TuiView {
             self.move_mention_selection(delta);
         } else {
             let width = self.content_cols().saturating_sub(4).max(1);
-            if !self.input.move_visual_vertical(delta, width) {
-                self.input.history(delta);
+            if !self.input.move_visual_vertical(delta, width) && self.input.history(delta) {
+                self.note_composer_replaced();
             }
         }
     }
@@ -3425,7 +3432,11 @@ impl TuiView {
                         ToastKind::Danger,
                     );
                 }
-                Err(ClipboardError::NoImage | ClipboardError::Unsupported) => {}
+                Err(
+                    ClipboardError::NoImage
+                    | ClipboardError::Unsupported
+                    | ClipboardError::TooLarge,
+                ) => {}
             }
         }
     }
@@ -3706,7 +3717,12 @@ impl TuiView {
             } else {
                 None
             };
-        let submission = self.input.take_submission()?;
+        let submission = self.input.take_submission();
+        self.note_composer_replaced();
+        let submission = match submission {
+            Some(submission) => submission,
+            None => return None,
+        };
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return head.map(InputEvent::QueueSendNow);
         }
@@ -21265,5 +21281,93 @@ Untracked files:
         assert_eq!(v.input.buffer(), "session target");
         assert!(v.input.image_spans().is_empty());
         assert!(v.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn replaced_composer_discards_inflight_clipboard_paste() {
+        let (mut v, _dir) = view_with_image_store().await;
+        v.input.insert_str("draft");
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        assert!(v
+            .handle_crossterm(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE
+            )))
+            .is_some());
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+
+        v.input.remember("older".into());
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        assert!(v
+            .handle_crossterm(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)))
+            .is_none());
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "older");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn clipboard_read_timeout_does_not_store() {
+        let (mut v, dir) = view_with_image_store().await;
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        struct ReleaseGate<'a>(&'a GatedImageClipboard);
+        impl Drop for ReleaseGate<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _guard = ReleaseGate(clipboard.as_ref());
+
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            buffer_has(&v, "clipboard timeout"),
+            "timed-out read must toast\n{}",
+            v.test_backend()
+        );
+        assert!(
+            image_dir_entries(dir.path()).is_empty(),
+            "timeout must not store"
+        );
+        clipboard.release();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        v.tick(Instant::now());
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            image_dir_entries(dir.path()).is_empty(),
+            "a late read must not store after timeout"
+        );
+    }
+
+    fn image_dir_entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let image_dir = chat::image_dir_for(&dir.join("session.jsonl"));
+        let mut names = Vec::new();
+        let entries = match std::fs::read_dir(&image_dir) {
+            Ok(entries) => entries,
+            Err(_) => return names,
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            names.push(entry.file_name());
+        }
+        names
     }
 }

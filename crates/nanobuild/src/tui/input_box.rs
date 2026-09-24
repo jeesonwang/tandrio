@@ -465,15 +465,15 @@ impl InputBox {
         self.slash_idx = index.min(n - 1);
     }
 
-    pub fn history(&mut self, delta: i32) {
+    pub fn history(&mut self, delta: i32) -> bool {
         if self.overlay_open() || self.mention_open() || self.history.is_empty() || delta == 0 {
-            return;
+            return false;
         }
         let len = self.history.len();
         match self.hist_idx {
             None => {
                 if delta > 0 {
-                    return;
+                    return false;
                 }
                 self.push_history_checkpoint();
                 self.hist_draft = Some((
@@ -505,26 +505,29 @@ impl InputBox {
                     self.slash_dismissed = true;
                     self.mention_dismissed = true;
                     self.undo.last_cursor = self.cursor;
-                    return;
+                    return true;
                 }
                 if idx == 0 && delta < 0 {
-                    return;
+                    return false;
                 }
                 self.push_history_checkpoint();
                 self.hist_idx = Some(next.max(0) as usize);
             }
         }
-        if let Some(idx) = self.hist_idx {
-            if let Some(line) = self.history.get(idx) {
-                self.buffer = line.clone();
-                self.elements.clear();
-                self.image_spans.clear();
-                self.cursor = self.buffer.len();
-                self.slash_dismissed = true;
-                self.mention_dismissed = true;
-                self.undo.last_cursor = self.cursor;
-            }
-        }
+        let Some(idx) = self.hist_idx else {
+            return false;
+        };
+        let Some(line) = self.history.get(idx) else {
+            return false;
+        };
+        self.buffer = line.clone();
+        self.elements.clear();
+        self.image_spans.clear();
+        self.cursor = self.buffer.len();
+        self.slash_dismissed = true;
+        self.mention_dismissed = true;
+        self.undo.last_cursor = self.cursor;
+        true
     }
 
     pub fn submit(&mut self) -> Option<String> {

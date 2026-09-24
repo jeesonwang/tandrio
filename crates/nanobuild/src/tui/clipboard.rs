@@ -20,7 +20,11 @@ pub(crate) enum ClipboardError {
     NoImage,
     #[error("clipboard image paste is unsupported")]
     Unsupported,
+    #[error("image is too large")]
+    TooLarge,
 }
+
+const MAX_CLIPBOARD_BITMAP_PIXELS: u64 = 48 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClipboardImage {
@@ -141,18 +145,7 @@ pub(crate) fn spawn_image_paste(
     tx: mpsc::UnboundedSender<ImagePasteResult>,
 ) {
     tokio::spawn(async move {
-        let joined = tokio::time::timeout(
-            COPY_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                store_clipboard_image(clipboard.as_ref(), store.as_ref())
-            }),
-        )
-        .await;
-        let outcome = match joined {
-            Err(_) => Err(ClipboardError::Timeout.to_string()),
-            Ok(Err(_)) => Err(ClipboardError::Unavailable.to_string()),
-            Ok(Ok(result)) => result,
-        };
+        let outcome = paste_image_outcome(clipboard, store).await;
         let _ = tx.send(ImagePasteResult {
             session_id,
             generation,
@@ -161,14 +154,46 @@ pub(crate) fn spawn_image_paste(
     });
 }
 
-pub(crate) fn store_clipboard_image(
-    clipboard: &dyn Clipboard,
-    store: &chat::SessionImageStore,
+async fn paste_image_outcome(
+    clipboard: Arc<dyn Clipboard>,
+    store: Arc<chat::SessionImageStore>,
 ) -> Result<PathBuf, String> {
+    let read = tokio::time::timeout(
+        COPY_TIMEOUT,
+        tokio::task::spawn_blocking(move || read_clipboard_bytes(clipboard.as_ref())),
+    )
+    .await;
+    let bytes = match read {
+        Err(_) => return Err(ClipboardError::Timeout.to_string()),
+        Ok(Err(_)) => return Err(ClipboardError::Unavailable.to_string()),
+        Ok(Ok(result)) => match result {
+            Ok(bytes) => bytes,
+            Err(message) => return Err(message),
+        },
+    };
+    let stored =
+        tokio::task::spawn_blocking(move || store_fitted_bytes(bytes, store.as_ref())).await;
+    match stored {
+        Ok(result) => result,
+        Err(_) => Err(ClipboardError::Unavailable.to_string()),
+    }
+}
+
+fn read_clipboard_bytes(clipboard: &dyn Clipboard) -> Result<Vec<u8>, String> {
     let image = clipboard.read_image().map_err(|err| err.to_string())?;
-    let bytes = bytes_from_clipboard_image(image)?;
+    bytes_from_clipboard_image(image)
+}
+
+fn store_fitted_bytes(bytes: Vec<u8>, store: &chat::SessionImageStore) -> Result<PathBuf, String> {
     let fitted = protocol::fit_image(&bytes).map_err(str::to_string)?;
     store.store(&fitted).map_err(str::to_string)
+}
+
+pub(crate) fn bitmap_pixels_allowed(width: u32, height: u32) -> bool {
+    match u64::from(width).checked_mul(u64::from(height)) {
+        Some(pixels) => pixels <= MAX_CLIPBOARD_BITMAP_PIXELS,
+        None => false,
+    }
 }
 
 pub(crate) fn bytes_from_clipboard_image(image: ClipboardImage) -> Result<Vec<u8>, String> {
@@ -334,7 +359,10 @@ fn bitmap_to_png(image: arboard::ImageData<'_>) -> Result<ClipboardImage, Clipbo
         Ok(height) => height,
         Err(_) => return Err(ClipboardError::Unavailable),
     };
-    let pixels = match image.width.checked_mul(image.height) {
+    if !bitmap_pixels_allowed(width, height) {
+        return Err(ClipboardError::TooLarge);
+    }
+    let pixels = match u64::from(width).checked_mul(u64::from(height)) {
         Some(pixels) => pixels,
         None => return Err(ClipboardError::Unavailable),
     };
@@ -342,13 +370,22 @@ fn bitmap_to_png(image: arboard::ImageData<'_>) -> Result<ClipboardImage, Clipbo
         Some(expected) => expected,
         None => return Err(ClipboardError::Unavailable),
     };
-    if image.bytes.len() != expected {
+    if u64::try_from(image.bytes.len()).ok() != Some(expected) {
         return Err(ClipboardError::Unavailable);
     }
-    if image.bytes.len() > protocol::MAX_RAW_IMAGE_BYTES {
-        return Ok(ClipboardImage::Png(image.bytes.into_owned()));
+    match encode_clipboard_bitmap(width, height, &image.bytes) {
+        Ok(png) => Ok(ClipboardImage::Png(png)),
+        Err(_) => Err(ClipboardError::Unavailable),
     }
-    let buffer = match image::RgbaImage::from_raw(width, height, image.bytes.into_owned()) {
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn encode_clipboard_bitmap(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Vec<u8>, ClipboardError> {
+    let buffer = match image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
         Some(buffer) => buffer,
         None => return Err(ClipboardError::Unavailable),
     };
@@ -358,7 +395,7 @@ fn bitmap_to_png(image: arboard::ImageData<'_>) -> Result<ClipboardImage, Clipbo
     if encoded.is_err() {
         return Err(ClipboardError::Unavailable);
     }
-    Ok(ClipboardImage::Png(png))
+    Ok(png)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -733,5 +770,23 @@ mod tests {
         let chosen = preferred_image_file(&[text, png.clone(), later]).expect("first image");
         assert_eq!(chosen, png);
         assert!(preferred_image_file(&[dir.path().join("missing.txt")]).is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn clipboard_bitmap_encodes_png_within_pixel_cap() {
+        let rgba_len = 4096usize.saturating_mul(4096).saturating_mul(4);
+        assert!(
+            rgba_len > protocol::MAX_RAW_IMAGE_BYTES,
+            "this RGBA size is over the raw file cap and must still be encodable"
+        );
+        assert!(bitmap_pixels_allowed(4096, 4096));
+        assert!(!bitmap_pixels_allowed(8192, 8192));
+
+        let png = encode_clipboard_bitmap(1, 1, &[12, 34, 56, 255]).expect("encode bitmap");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let fitted = protocol::fit_image(&png).expect("fit encoded png");
+        assert_eq!(fitted.mime, "image/png");
+        assert_eq!(fitted.bytes, png);
     }
 }
