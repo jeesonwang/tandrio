@@ -126,7 +126,7 @@ footer
 
 队列列表的标题、条目、hint 和抢键不变。todo 带是一张圆角卡片，不能聚焦，不进入 `modal_overlay_open`，不改变 footer。空输入 `↑` 仍聚焦队列，不进入 todo 带。点击卡片不改变焦点，也不选中滚动区里的块。
 
-卡片颜色不写在绘制函数里，来自当前主题的 `TodoPalette`（`tui/theme.rs` 的 `todo_palette`）。`oscura` 和 `terminal` 现在共用这一套：边框 `INPUT_FOCUS`（`#5B4D82`），标题里的 `≡` 和 `{completed}/{total} done` 为 `BRANCH` 加粗，`Todos` 也是 `BRANCH` 加粗，待办 `FG`，进行中 `TODO_IN_PROGRESS`（`#63A8F8`）加粗，完成和取消 `DIM`。完成项不加删除线。取消项保留删除线，靠 `✗` 区分。新主题在 `todo_palette` 里加一支，设置里切换 `theme` 后下一帧就用新配色。已完成只数 `completed`。界面上的文字用英文。
+卡片颜色不写在绘制函数里，来自当前主题的 `TodoPalette`（`tui/theme.rs` 的 `todo_palette`）。`oscura` 和 `terminal` 现在共用这一套：边框 `INPUT_FOCUS`（`#5B4D82`），标题里的 `≡` 和 `{completed}/{total} done` 为 `BRANCH` 加粗，`Todos` 也是 `BRANCH` 加粗，待办 `FG`，进行中 `TODO_IN_PROGRESS`（`#A78BFA`）加粗，完成和取消 `DIM`。完成项不加删除线。取消项保留删除线，靠 `✗` 区分。新主题在 `todo_palette` 里加一支，设置里切换 `theme` 后下一帧就用新配色。已完成只数 `completed`。界面上的文字用英文。
 
 标题嵌在上边框里，不单独占一行：`╭─ ≡ Todos 2/5 done ──╮`。宽度不够时先逐字缩短 `Todos`，再裁进度文字，左右角 `╭` `╮` 始终占满这一行。空清单不画卡片。
 
@@ -137,11 +137,11 @@ Ctrl+T 切换这张卡片，输入焦点、滚动区焦点、队列焦点和已�
 | 状态 | 图标 | 样式 |
 | --- | --- | --- |
 | `pending` | □ | 图标和正文都是 `FG` |
-| `in_progress` | ▶ | 图标和正文都是 `#63A8F8` 加粗 |
+| `in_progress` | ▶ | 图标和正文都是 `#A78BFA` 加粗 |
 | `completed` | ✔ | 图标和正文都是 `DIM`，不加删除线 |
 | `cancelled` | ✗ | 图标和正文都是 `DIM` 加删除线 |
 
-`pending` 用正文色 `FG`，还没做的条目保持可读。`in_progress` 用 `#63A8F8` 加粗。完成项用 `DIM` 和 `✔`，正文保持可读。取消项用 `DIM` 加删除线。
+`pending` 用正文色 `FG`，还没做的条目保持可读。`in_progress` 用 `#A78BFA` 加粗。和标题的 `BRANCH` `#C4B5FD` 同一段紫，饱和度更高，不再用蓝色。完成项用 `DIM` 和 `✔`，正文保持可读。取消项用 `DIM` 加删除线。
 
 全部完成或取消的条目仍留在列表里，直到一次成功调用把它们替换或合并掉。
 

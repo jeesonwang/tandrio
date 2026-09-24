@@ -87,8 +87,8 @@ pub const INPUT_BORDER: (u8, u8, u8) = (0x3A, 0x3A, 0x3A);
 /// Focused input box border `#5B4D82`.
 pub const INPUT_FOCUS: (u8, u8, u8) = (0x5B, 0x4D, 0x82);
 
-/// In-progress checklist row `#63A8F8`.
-pub const TODO_IN_PROGRESS: (u8, u8, u8) = (0x63, 0xA8, 0xF8);
+/// In-progress checklist row `#A78BFA`. Same violet as `BRANCH`, more saturated.
+pub const TODO_IN_PROGRESS: (u8, u8, u8) = (0xA7, 0x8B, 0xFA);
 
 /// Colors for the checklist card. A new theme adds a `todo_palette` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

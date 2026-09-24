@@ -32,7 +32,7 @@ Use for any task with 3+ steps. Skip for trivial single-step work.
 - Success emits `SessionEvent::TodosUpdated { items, prompt_text }` before that call's `ToolFinished`. Failure, permission denial, and cancel-before-write do not emit it. `items` is the full list after the call. `prompt_text` is what the model receives.
 - The list is not written to a file and is not restored from jsonl. `replace_items` does not clear the pane. `apply_replaced_session_to_view` does. Rewind keeps the latest pane.
 - The pane is a rounded card painted from `todo_palette(theme)`. The title sits on the top border: `≡ Todos {completed}/{total} done`. `Todos` uses `header_title` (Oscura `BRANCH`, not white). A narrow width shortens `Todos` before the progress text, and the corners stay intact. At most 5 tasks are visible; the mouse wheel over the card scrolls the rest. Completed rows are `DIM` with `✔` and no strikethrough. In progress stays `TODO_IN_PROGRESS` and bold. A new theme adds a `todo_palette` arm. The card does not take focus. An empty list draws nothing. Ctrl+T toggles the card: hidden passes 0 rows, keeps items and scroll, and stays hidden across later snapshots and across `/new`, `/clear`, and `/resume`. Help text is `hide or show the todo list`.
-- Icons and colors: pending `□` with `FG` icon and text; in progress `▶` with `#63A8F8` bold icon and text; completed `✔` with `DIM` struck-through icon and text; cancelled `✗` with `DIM` struck-through icon and text. Inside the card the prefix is one space, the icon, and one space. Newlines and tabs in content become spaces. Clip by display columns and end a clipped body with `…`.
+- Icons and colors: pending `□` with `FG` icon and text; in progress `▶` with `#A78BFA` bold icon and text; completed `✔` with `DIM` struck-through icon and text; cancelled `✗` with `DIM` struck-through icon and text. Inside the card the prefix is one space, the icon, and one space. Newlines and tabs in content become spaces. Clip by display columns and end a clipped body with `…`.
 - Visible item rows are `min(len, 6)`. More than 6 items: first 5 rows, then a `DIM` row ` … {len - 5} more`. Card height adds 3 for the top border, header, and bottom border. On a short terminal, shrink this band to 0 before shrinking `queue_list`. If the allocated height is shorter than the desired rows, paint the prefix of those desired rows.
 - Do not insert a transcript entry for `todo_write`. `ToolCallPrepared` and `ToolStarted` still finish the live assistant and the live thought. Replay of a `todo_write` tool result does not create a card and does not fill the pane.
 - `-p` still prints `todo_write: todos` and `todo_write ok` / `todo_write failed`. On `TodosUpdated`, write `prompt_text` to stderr and add a newline when it does not already end with one. On a failed `todo_write`, write the error preview the same way.
@@ -1224,7 +1224,7 @@ git commit -m "feat: label todo_write while it is streaming"
 - Test: `todo_list.rs`, `card.rs`, `app.rs`, `session_ui/mod.rs`
 
 **Interfaces:**
-- Consumes: `tools::TodoItem`, `tools::TodoStatus`, `SessionEvent::TodosUpdated`, `DIM`, in-progress `#63A8F8`
+- Consumes: `tools::TodoItem`, `tools::TodoStatus`, `SessionEvent::TodosUpdated`, `DIM`, in-progress `#A78BFA`
 - Produces:
   - `todo_list_rows(items: &[TodoItem]) -> u16`
   - `render_todo_list(items: &[TodoItem], width: usize) -> Vec<Line<'static>>`
