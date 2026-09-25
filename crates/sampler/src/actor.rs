@@ -364,6 +364,45 @@ fn encode_body(
     )
 }
 
+/// `fit_image` can take seconds for a screenshot. Run it on the blocking pool
+/// so one worker is not stuck, and let cancel win without waiting for it.
+async fn encode_body_off_runtime(
+    cancel: &CancellationToken,
+    backend: ApiBackend,
+    request: ConversationRequest,
+    max_completion_tokens: u32,
+    include_stream_options: bool,
+) -> Result<serde_json::Value, AttemptOutcome> {
+    select_blocking(cancel, move || {
+        encode_body(
+            backend,
+            &request,
+            max_completion_tokens,
+            include_stream_options,
+        )
+    })
+    .await
+}
+
+async fn select_blocking<T, F>(cancel: &CancellationToken, work: F) -> Result<T, AttemptOutcome>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SamplingError> + Send + 'static,
+{
+    let task = tokio::task::spawn_blocking(work);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AttemptOutcome::Cancelled),
+        joined = task => match joined {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(AttemptOutcome::Fatal(error)),
+            Err(_) => Err(AttemptOutcome::Fatal(SamplingError::Transport {
+                message: "image prepare failed".into(),
+            })),
+        },
+    }
+}
+
 pub(crate) fn encode_prepared_body(
     backend: ApiBackend,
     prepared: &ConversationRequest,
@@ -489,14 +528,29 @@ async fn do_attempt(
         Ok(url) => url,
         Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
     };
-    let body = match encode_body(
-        config.api_backend,
-        request,
-        config.max_completion_tokens,
-        config.include_stream_options,
-    ) {
-        Ok(body) => body,
-        Err(error) => return AttemptOutcome::Fatal(error),
+    let body = if crate::image_prepare::request_has_images(request) {
+        match encode_body_off_runtime(
+            cancel,
+            config.api_backend,
+            request.clone(),
+            config.max_completion_tokens,
+            config.include_stream_options,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(outcome) => return outcome,
+        }
+    } else {
+        match encode_body(
+            config.api_backend,
+            request,
+            config.max_completion_tokens,
+            config.include_stream_options,
+        ) {
+            Ok(body) => body,
+            Err(error) => return AttemptOutcome::Fatal(error),
+        }
     };
     let builder = client.post(&url).json(&body);
     let builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
@@ -719,4 +773,67 @@ fn apply_sse(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::{select_blocking, AttemptOutcome};
+    use crate::SamplingError;
+
+    #[tokio::test]
+    async fn cancelling_during_image_prepare_does_not_wait_for_it() {
+        let cancel = CancellationToken::new();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&started);
+        let cancel_for_task = cancel.clone();
+        let task = tokio::spawn(async move {
+            select_blocking(&cancel_for_task, move || {
+                started_flag.store(true, Ordering::SeqCst);
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+                Ok::<(), SamplingError>(())
+            })
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                let _ = release_tx.send(());
+                panic!("blocking prepare did not start");
+            }
+            tokio::task::yield_now().await;
+        }
+
+        struct Release(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let release = Release(Some(release_tx));
+
+        cancel.cancel();
+        let started_at = Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("cancel must not wait for image prepare")
+            .expect("task");
+        assert!(started_at.elapsed() < Duration::from_millis(500));
+        assert!(matches!(outcome, Err(AttemptOutcome::Cancelled)));
+        drop(release);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking prepare must finish after release");
+    }
 }

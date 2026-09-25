@@ -39,7 +39,8 @@
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | 会话里存什么 | `ImageRef::Path` 或 `ImageRef::Url` | JSONL 不涨到每张截图几 MB。旧的 URL 字符串仍能读 |
-| 剪贴板、MCP 和 `read_file` 字节 | 先适配，再写入 `{session_path}.images/` | 工具读取后的字节必须与通过权限检查的字节相同；剪贴板和 MCP 也没有稳定原文件 |
+| 剪贴板字节 | 校验文件头、32 MiB 和像素上限后写入 `{session_path}.images/`。PNG、JPEG、WebP 保留原编码。GIF 先取第一帧并编成 PNG | 粘贴时解码再缩小会让芯片等数秒。会话目录没有 `.gif`。发送时 sampler 再适配 |
+| MCP 和 `read_file` 字节 | 先适配，再写入 `{session_path}.images/` | 工具读取后的字节必须与通过权限检查的字节相同；这两处没有稳定原文件 |
 | 用户粘贴的路径 | 记绝对路径，不复制 | 原文件被用户自己保存；请求时再读 |
 | 编码时机 | sampler 发 HTTP 前，在副本上把路径换成 data URL | 三个编码器保持纯转换。文件不见了就失败，不发残缺请求 |
 | 本地路径怎么读 | `read_file` 用已获准的句柄生成快照；用户粘贴路径发送时用 `open_leaf_nofollow` | 工具权限检查和发送使用同一份字节；用户明确粘贴的路径保留实时读取语义 |
@@ -90,7 +91,7 @@ enum ImageRef {
 
 `https` 与 `http` URL 不进入这个函数，原样放进请求；它们的远端大小无法在本地预检，provider 拒绝时如实报错。旧 `data:` URL 在发送前先限量解码，再走同一套适配。
 
-剪贴板、MCP 和 `read_file` 在写入 `{session}.images` 之前适配。之后发送时这些文件已经满足限制，但仍重新验证文件头、大小和 MIME；快照文件后来被改坏、超过限制或打不开，这一轮失败。
+MCP 和 `read_file` 在写入 `{session}.images` 之前适配。剪贴板粘贴只校验文件头、字节上限和像素上限。PNG、JPEG、WebP 把原始编码写入会话目录，芯片马上出现。GIF 没有会话扩展名，落盘前取第一帧并编成 PNG。发送时 sampler 在阻塞线程上适配内存副本，取消不必等这次适配结束。Command+V 附上的路径也在这时适配。粘贴时若先解码再缩小，一张普通截图就要数秒，芯片才会出来。之后发送时仍重新验证文件头、大小和 MIME；快照文件后来被改坏、超过限制或打不开，这一轮失败。
 
 用户粘贴的路径和 `read_file` 的工作区原文件都不修改。前者在 sampler 的内存副本中适配；后者从通过权限检查的同一个文件句柄取得字节，适配后写会话快照，再作为工具结果附上。不得先检查原文件、随后让 sampler 按原路径重新读取。
 
@@ -100,9 +101,9 @@ enum ImageRef {
 
 路径不写进 buffer。每颗 Image element 在平行列表里有一条 `ImageSpan { id, start, end, placeholder, image: ImageRef }`；`placeholder` 保存插入时的显示文字，用于校验而非反向查找图片，`start..end` 是它的 UTF-8 字节区间。`id` 是会话范围生成的 UUID，在草稿和各队列段合并时仍唯一且稳定。两条列表按 `id` 一一对应，插入、删除、移动和 undo 必须同时更新区间与引用，不通过扫描 `[Image: …]` 恢复。现有 `InputElement` 是 `Copy` 类型；加入字符串 ID 时改成 `Clone` 并同步调整元素辅助函数的复制调用。光标、Backspace 和删除与 FileRef 使用同一套区间规则。undo 快照同时恢复 ImageSpan。Image 芯片整段用 `FG`，不加新主题色，也不走 `mention_chip_parts`。
 
-只有输入框在接收字符、且没有浮层时，Ctrl+V 和 Alt+V 才读剪贴板。带 Shift 也算。浮层打开或队列列表握着按键时，这两个键留给那个界面。读剪贴板在阻塞线程上进行，超时 1 秒，与现有复制相同。
+只有输入框在接收字符、且没有浮层时，Ctrl+V 和 Alt+V 才读剪贴板。带 Shift 也算。浮层打开或队列列表握着按键时，这两个键留给那个界面。读剪贴板在阻塞线程上进行，不阻塞 TUI。文本复制仍是 1 秒超时。图片粘贴的读取预算是 10 秒。Grok 的粘贴探测同样给 10 秒；Codex 不给这次读取设超时。会话开始时在后台打开一次剪贴板，这次打开不占用后续读取。某次读取卡住并超时后，下一次 Ctrl+V 重新读当前剪贴板，不等待上一次系统调用结束。芯片要等读取和落盘结束。PNG、JPEG、WebP 不在这一步解码缩小，缩小留到发送；留在粘贴里做的话，一张普通截图要数秒才会出现芯片。
 
-剪贴板顺序与 Codex 相同：文件列表里第一份能通过文件头嗅探的普通文件优先；没有再取位图，编成 PNG 后适配并落盘。文件列表路径的读取使用 §3.1 的字节和像素上限，不直接用无界 `image::open`。剪贴板读取、适配和落盘在阻塞任务中完成，不阻塞 TUI；返回时只有会话和 composer 仍是发起粘贴时的目标才插入芯片，否则丢弃这次待插入结果。成功后关掉 `@` 与斜杠下拉。没有图片时提示 `clipboard has no image`，不插入文字。剪贴板打不开是 `clipboard unavailable`，超时是 `clipboard timeout`。macOS 与 Linux 用 arboard ≥ 3.5 的 `file_list` 和图片功能；Linux 构建启用所需的 Wayland data-control 功能，运行环境仍不能读取时归入 `clipboard unavailable`。其他系统提示 `clipboard image paste is unsupported`。适配或落盘失败时提示 §8 的对应错误，composer 保持原样。
+剪贴板顺序与 Codex 相同：文件列表里第一份能通过文件头嗅探的普通文件优先。没有文件时，macOS 按 PNG、JPEG、GIF、WebP 的顺序看剪贴板已经提供的编码。签名、文件头、字节上限和像素上限都通过才用这一份；签名对但文件头损坏就试下一种。这些编码都不可用时才取位图并编成 PNG。某一份超过字节或像素上限，且后面没有能通过校验的编码时，粘贴失败为 `image is too large`，不再解码 TIFF。通过校验的 PNG、JPEG、WebP 原样落盘，不在粘贴时缩放。GIF 先取第一帧并编成 PNG 再落盘。文件列表路径的读取使用 §3.1 的字节和像素上限，不直接用无界 `image::open`。剪贴板读取、校验和落盘在阻塞任务中完成，不阻塞 TUI；返回时只有会话和 composer 仍是发起粘贴时的目标才插入芯片，否则丢弃这次待插入结果。成功后关掉 `@` 与斜杠下拉。没有图片时提示 `clipboard has no image`，不插入文字。剪贴板打不开是 `clipboard unavailable`，超时是 `clipboard timeout`。macOS 与 Linux 用 arboard ≥ 3.5 的 `file_list` 和图片功能；Linux 构建启用所需的 Wayland data-control 功能，运行环境仍不能读取时归入 `clipboard unavailable`。其他系统提示 `clipboard image paste is unsupported`。校验或落盘失败时提示 §8 的对应错误，composer 保持原样。
 
 括号粘贴或 Cmd+V 进来的文本按下面的规则判断，判断失败就按今天的文本粘贴（保留换行和制表符，丢掉其他控制字符）：
 

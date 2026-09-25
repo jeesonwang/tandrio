@@ -10,6 +10,22 @@ use tokio::sync::mpsc;
 
 pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Image paste budget. Text copy stays at [`COPY_TIMEOUT`].
+///
+/// Grok waits 10s for a pasteboard probe. Codex does not time the read out.
+pub(crate) const IMAGE_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn image_read_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(250)
+    }
+    #[cfg(not(test))]
+    {
+        IMAGE_PASTE_TIMEOUT
+    }
+}
+
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardError {
     #[error("clipboard unavailable")]
@@ -30,7 +46,8 @@ const MAX_CLIPBOARD_BITMAP_PIXELS: u64 = 48 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClipboardImage {
     File(std::path::PathBuf),
-    Png(Vec<u8>),
+    /// PNG, JPEG, GIF, or WebP bytes already on the clipboard, or a PNG we encoded from a bitmap.
+    Encoded(Vec<u8>),
 }
 
 #[async_trait::async_trait]
@@ -160,7 +177,7 @@ async fn paste_image_outcome(
     store: Arc<chat::SessionImageStore>,
 ) -> Result<PathBuf, String> {
     let read = tokio::time::timeout(
-        COPY_TIMEOUT,
+        image_read_timeout(),
         tokio::task::spawn_blocking(move || read_clipboard_bytes(clipboard.as_ref())),
     )
     .await;
@@ -186,8 +203,17 @@ fn read_clipboard_bytes(clipboard: &dyn Clipboard) -> Result<Vec<u8>, String> {
 }
 
 fn store_fitted_bytes(bytes: Vec<u8>, store: &chat::SessionImageStore) -> Result<PathBuf, String> {
-    let fitted = protocol::fit_image(&bytes).map_err(str::to_string)?;
-    store.store(&fitted).map_err(str::to_string)
+    // Header check only for encodings the session directory can keep. Decoding and
+    // scaling a screenshot here takes seconds and is what made Ctrl+V lag.
+    // The sampler fits the stored bytes on send.
+    // GIF has no session extension. `fit_image` keeps the first frame as PNG.
+    let image = protocol::accept_encoded_image(&bytes).map_err(str::to_string)?;
+    let image = if protocol::extension_for_mime(image.mime).is_none() {
+        protocol::fit_image(&bytes).map_err(str::to_string)?
+    } else {
+        image
+    };
+    store.store(&image).map_err(str::to_string)
 }
 
 pub(crate) fn bitmap_pixels_allowed(width: u32, height: u32) -> bool {
@@ -199,7 +225,7 @@ pub(crate) fn bitmap_pixels_allowed(width: u32, height: u32) -> bool {
 
 pub(crate) fn bytes_from_clipboard_image(image: ClipboardImage) -> Result<Vec<u8>, String> {
     match image {
-        ClipboardImage::Png(bytes) => {
+        ClipboardImage::Encoded(bytes) => {
             if bytes.len() > protocol::MAX_RAW_IMAGE_BYTES {
                 return Err("image is too large".to_string());
             }
@@ -381,8 +407,115 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
+const ENCODED_PASTEBOARD_TYPES: &[&str] = &[
+    "public.png",
+    "public.jpeg",
+    "public.gif",
+    "org.webmproject.webp",
+    "public.webp",
+];
+
+enum EncodedPasteboardRead {
+    Missing,
+    Bytes(Vec<u8>),
+    TooLarge,
+}
+
+/// Prefer an encoded image the pasteboard already has.
+///
+/// A matching signature is not enough. The header, byte cap, and pixel cap have
+/// to pass, or a broken PNG hides a later JPEG and the TIFF bitmap fallback.
+/// `public.tiff` is absent here. Screenshots already advertise `public.png`.
+fn first_encoded_pasteboard_image(
+    mut read: impl FnMut(&str) -> EncodedPasteboardRead,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
+    let mut saw_too_large = false;
+    for uti in ENCODED_PASTEBOARD_TYPES {
+        match read(uti) {
+            EncodedPasteboardRead::Bytes(bytes) if image_magic(&bytes) => {
+                match protocol::accept_encoded_image(&bytes) {
+                    Ok(_) => return Ok(Some(bytes)),
+                    Err(message) if message == "image is too large" => saw_too_large = true,
+                    Err(_) => {}
+                }
+            }
+            EncodedPasteboardRead::TooLarge => saw_too_large = true,
+            EncodedPasteboardRead::Bytes(_) | EncodedPasteboardRead::Missing => {}
+        }
+    }
+    if saw_too_large {
+        Err(ClipboardError::TooLarge)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_encoded_pasteboard_image() -> Result<Option<Vec<u8>>, ClipboardError> {
+    objc2::rc::autoreleasepool(|_| {
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::NSString;
+
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let Some(types) = pasteboard.types() else {
+            return Ok(None);
+        };
+        let mut names = Vec::with_capacity(types.count());
+        for index in 0..types.count() {
+            names.push(types.objectAtIndex(index).to_string());
+        }
+        first_encoded_pasteboard_image(|uti| {
+            if !names.iter().any(|name| name == uti) {
+                return EncodedPasteboardRead::Missing;
+            }
+            let Some(data) = pasteboard.dataForType(&NSString::from_str(uti)) else {
+                return EncodedPasteboardRead::Missing;
+            };
+            if data.len() > protocol::MAX_RAW_IMAGE_BYTES {
+                let prefix = nsdata_prefix(&data, 12);
+                return if image_magic(&prefix) {
+                    EncodedPasteboardRead::TooLarge
+                } else {
+                    EncodedPasteboardRead::Missing
+                };
+            }
+            EncodedPasteboardRead::Bytes(data.to_vec())
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn nsdata_prefix(data: &objc2_foundation::NSData, max: usize) -> Vec<u8> {
+    use std::ptr::NonNull;
+
+    let len = max.min(data.len());
+    let mut buf = vec![0u8; len];
+    if let Some(ptr) = NonNull::new(buf.as_mut_ptr().cast()) {
+        unsafe { data.getBytes_length(ptr, len) };
+    }
+    buf
+}
+
+/// Open arboard once at session start, off the UI thread.
+///
+/// This does not decode the clipboard and does not share a lock with Ctrl+V.
+/// A stuck read must not make the next paste wait out its timeout.
+pub(crate) fn prewarm_image_pasteboard() {
+    #[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+    {
+        tokio::spawn(async {
+            let _ = tokio::task::spawn_blocking(|| {
+                let _ = arboard::Clipboard::new();
+            })
+            .await;
+        });
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn platform_clipboard_image() -> Result<ClipboardImage, ClipboardError> {
+    // Each read opens its own clipboard. Holding a process lock across the
+    // system call would keep later pastes queued behind a timed-out read.
     let mut clipboard = match arboard::Clipboard::new() {
         Ok(clipboard) => clipboard,
         Err(_) => return Err(ClipboardError::Unavailable),
@@ -391,6 +524,12 @@ fn platform_clipboard_image() -> Result<ClipboardImage, ClipboardError> {
         if let Some(path) = preferred_image_file(&paths) {
             return Ok(ClipboardImage::File(path));
         }
+    }
+    #[cfg(target_os = "macos")]
+    match macos_encoded_pasteboard_image() {
+        Ok(Some(bytes)) => return Ok(ClipboardImage::Encoded(bytes)),
+        Ok(None) => {}
+        Err(err) => return Err(err),
     }
     match clipboard.get_image() {
         Ok(image) => bitmap_to_png(image),
@@ -424,7 +563,7 @@ fn bitmap_to_png(image: arboard::ImageData<'_>) -> Result<ClipboardImage, Clipbo
         return Err(ClipboardError::Unavailable);
     }
     match encode_clipboard_bitmap(width, height, &image.bytes) {
-        Ok(png) => Ok(ClipboardImage::Png(png)),
+        Ok(png) => Ok(ClipboardImage::Encoded(png)),
         Err(_) => Err(ClipboardError::Unavailable),
     }
 }
@@ -537,7 +676,7 @@ pub(crate) struct FakeImageClipboard {
 impl FakeImageClipboard {
     pub(crate) fn png(bytes: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
-            result: std::sync::Mutex::new(Ok(ClipboardImage::Png(bytes))),
+            result: std::sync::Mutex::new(Ok(ClipboardImage::Encoded(bytes))),
         })
     }
 
@@ -579,7 +718,7 @@ impl GatedImageClipboard {
         Arc::new(Self {
             started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             release: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
-            image: ClipboardImage::Png(bytes),
+            image: ClipboardImage::Encoded(bytes),
         })
     }
 
@@ -781,6 +920,77 @@ mod tests {
         );
     }
 
+    fn tiny_png() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ]
+    }
+
+    #[test]
+    fn encoded_pasteboard_image_reads_png_and_stops() {
+        let png = tiny_png();
+        let mut requested = Vec::new();
+        let found = first_encoded_pasteboard_image(|uti| {
+            requested.push(uti.to_string());
+            if uti == "public.png" {
+                EncodedPasteboardRead::Bytes(png.clone())
+            } else {
+                panic!("png is present; must not read {uti}");
+            }
+        })
+        .expect("png is within the cap");
+        assert_eq!(found.as_deref(), Some(png.as_slice()));
+        assert_eq!(requested, ["public.png"]);
+        assert!(!ENCODED_PASTEBOARD_TYPES.contains(&"public.tiff"));
+    }
+
+    #[test]
+    fn encoded_pasteboard_image_skips_a_broken_png_and_a_jpeg_magic() {
+        let mut broken_png = tiny_png();
+        broken_png.truncate(8);
+        broken_png.extend_from_slice(b"not-ihdr");
+        let jpeg_magic = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let mut requested = Vec::new();
+        let found = first_encoded_pasteboard_image(|uti| {
+            requested.push(uti.to_string());
+            match uti {
+                "public.png" => EncodedPasteboardRead::Bytes(broken_png.clone()),
+                "public.jpeg" => EncodedPasteboardRead::Bytes(jpeg_magic.clone()),
+                _ => EncodedPasteboardRead::Missing,
+            }
+        })
+        .expect("a broken header is not a hard error");
+        assert!(found.is_none());
+        assert!(requested.iter().any(|uti| uti == "public.gif"));
+    }
+
+    #[test]
+    fn encoded_pasteboard_image_reports_an_oversize_png_without_reading_tiff() {
+        let mut requested = Vec::new();
+        let err = first_encoded_pasteboard_image(|uti| {
+            requested.push(uti.to_string());
+            assert_ne!(uti, "public.tiff");
+            if uti == "public.png" {
+                EncodedPasteboardRead::TooLarge
+            } else {
+                EncodedPasteboardRead::Missing
+            }
+        })
+        .expect_err("oversize encoded image");
+        assert_eq!(err, ClipboardError::TooLarge);
+        assert_eq!(requested[0], "public.png");
+    }
+
+    #[test]
+    fn encoded_pasteboard_image_is_absent_when_no_encoded_type_matches() {
+        let found = first_encoded_pasteboard_image(|_| EncodedPasteboardRead::Missing)
+            .expect("missing encoded image is not an error");
+        assert!(found.is_none());
+    }
+
     #[test]
     fn clipboard_error_display_is_spec_text() {
         assert_eq!(
@@ -881,5 +1091,75 @@ mod tests {
         let fitted = protocol::fit_image(&png).expect("fit encoded png");
         assert_eq!(fitted.mime, "image/png");
         assert_eq!(fitted.bytes, png);
+    }
+
+    #[test]
+    fn image_paste_budget_matches_grok_probe() {
+        assert_eq!(IMAGE_PASTE_TIMEOUT, Duration::from_secs(10));
+        assert!(IMAGE_PASTE_TIMEOUT > COPY_TIMEOUT);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn encoded_pasteboard_image_uses_a_later_valid_jpeg() {
+        let jpeg = encode_rgb(1, 1, image::ImageFormat::Jpeg);
+        let mut broken_png = tiny_png();
+        broken_png.truncate(8);
+        broken_png.extend_from_slice(b"not-ihdr");
+        let mut requested = Vec::new();
+        let found = first_encoded_pasteboard_image(|uti| {
+            requested.push(uti.to_string());
+            match uti {
+                "public.png" => EncodedPasteboardRead::Bytes(broken_png.clone()),
+                "public.jpeg" => EncodedPasteboardRead::Bytes(jpeg.clone()),
+                _ => panic!("valid jpeg must stop the search, got {uti}"),
+            }
+        })
+        .expect("jpeg header");
+        assert_eq!(found.as_deref(), Some(jpeg.as_slice()));
+        assert_eq!(requested, ["public.png", "public.jpeg"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn clipboard_png_is_stored_unscaled_and_gif_becomes_png() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = dir.path().join("s.jsonl");
+        std::fs::write(&session, b"").expect("session");
+        let store = chat::SessionImageStore::open(&session).expect("store");
+
+        let wide = encode_rgb(3000, 10, image::ImageFormat::Png);
+        let fitted = protocol::fit_image(&wide).expect("wide png fits");
+        assert_ne!(
+            fitted.bytes, wide,
+            "the fixture must be one that fit would scale"
+        );
+        let stored_path = store_fitted_bytes(wide.clone(), &store).expect("store png");
+        let stored = std::fs::read(&stored_path).expect("read stored png");
+        assert_eq!(stored, wide);
+        assert_eq!(
+            stored_path.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+
+        let gif = encode_rgb(1, 1, image::ImageFormat::Gif);
+        let gif_path = store_fitted_bytes(gif.clone(), &store).expect("store gif");
+        let stored_gif = std::fs::read(&gif_path).expect("read stored gif");
+        assert_ne!(stored_gif, gif);
+        assert!(stored_gif.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(
+            gif_path.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn encode_rgb(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .expect("encode test image");
+        bytes
     }
 }

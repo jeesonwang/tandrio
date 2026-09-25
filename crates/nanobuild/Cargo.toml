@@ -41,6 +41,17 @@ vte = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 arboard = "=3.5.0"
 image = { workspace = true }
+objc2 = "0.6.3"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSPasteboard",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSString",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "=3.5.0", features = ["wayland-data-control"] }

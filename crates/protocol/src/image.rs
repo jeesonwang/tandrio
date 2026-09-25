@@ -220,6 +220,34 @@ pub fn fit_image(input: &[u8]) -> Result<FittedImage, &'static str> {
     Err(IMAGE_TOO_LARGE)
 }
 
+/// Check the header and keep the original bytes. Does not decode or scale.
+///
+/// Clipboard paste stores this result so the chip can appear immediately.
+/// A 3024-wide screenshot takes several seconds to decode and scale; Command+V
+/// never does that work, and neither do Grok or Codex before the image shows.
+/// [`fit_image`] still runs when a request is built.
+pub fn accept_encoded_image(input: &[u8]) -> Result<FittedImage, &'static str> {
+    if input.len() > MAX_RAW_IMAGE_BYTES {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    let mime = sniff_mime(input).ok_or(UNSUPPORTED_IMAGE_FORMAT)?;
+    let (width, height) = read_dimensions(input)?;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(IMAGE_TOO_LARGE)?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    Ok(FittedImage {
+        bytes: input.to_vec(),
+        mime,
+        width,
+        height,
+        decoded_width: width,
+        decoded_height: height,
+    })
+}
+
 pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
     match mime {
         "image/png" => Some(".png"),
@@ -445,6 +473,20 @@ fn composite_on_white(image: &DynamicImage) -> image::RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_encoded_image_keeps_the_original_png() {
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        let accepted = accept_encoded_image(&png).expect("png header");
+        assert_eq!(accepted.bytes, png);
+        assert_eq!(accepted.mime, "image/png");
+        assert_eq!((accepted.width, accepted.height), (1, 1));
+    }
 
     #[test]
     fn legacy_string_and_objects_round_trip() {
